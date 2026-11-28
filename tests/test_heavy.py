@@ -156,8 +156,11 @@ def test_a_waiter_beside_a_job_past_its_turn_counts_the_room_that_job_may_take_a
         (state / "taking").mkdir()
         sample = state / "taking" / f"{holder.pid}.json"
         sample.write_text(json.dumps({"now_gb": 2.0, "peak_gb": 9.0, "at": time.time()}))
+        # the room this test wants is its own, pinned here rather than borrowed from the gate's default,
+        # because the default is now worked out per job and a test that borrows it asserts policy by accident
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp"),
                "HEAVY_DIR": str(state), "HEAVY_FAKE_MACHINE": "10 0 50", "HEAVY_POLL": "0.2", "PYTHONPATH": SRC,
+               "HEAVY_MIN_FREE_GB": "6",
                "HEAVY_LOG": str(tmp_path / "heavy.log"), "HEAVY_FAKE_STARTED": PROCESSES_STARTED}
         waiter = subprocess.Popen([sys.executable, "-m", "claude_ops.heavy", "t-chat", "second", "--", "echo", "ran"],
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
@@ -200,8 +203,11 @@ def test_a_job_that_gave_the_slot_up_still_counts_for_the_next_waiter(tmp_path):
         (state / "taking").mkdir()
         sample = state / "taking" / f"{old.pid}.json"
         sample.write_text(json.dumps({"now_gb": 2.0, "peak_gb": 9.0, "at": time.time()}))
+        # the room this test wants is its own, pinned here rather than borrowed from the gate's default,
+        # because the default is now worked out per job and a test that borrows it asserts policy by accident
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp"),
                "HEAVY_DIR": str(state), "HEAVY_FAKE_MACHINE": "10 0 50", "HEAVY_POLL": "0.2", "PYTHONPATH": SRC,
+               "HEAVY_MIN_FREE_GB": "6",
                "HEAVY_TURN_MIN": "60", "HEAVY_FAKE_STARTED": PROCESSES_STARTED}
         os.environ["HEAVY_DIR"] = str(state)   # the words for two jobs, read in this process, with this folder
         os.environ["HEAVY_FAKE_STARTED"] = PROCESSES_STARTED
@@ -395,8 +401,11 @@ def test_a_job_that_declares_its_need_starts_where_an_undeclared_one_waits(tmp_p
     --need-gb or by HEAVY_NEED_GB. What it declared is kept with what it took, and a waiter's ask shows in
     status."""
     state = tmp_path / "heavy"
+    # the room this test wants is its own, pinned here rather than borrowed from the gate's default,
+    # because the default is now worked out per job and a test that borrows it asserts policy by accident
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp"),
-           "HEAVY_DIR": str(state), "HEAVY_FAKE_MACHINE": "4.4 0 50", "HEAVY_POLL": "0.2", "PYTHONPATH": SRC}
+           "HEAVY_DIR": str(state), "HEAVY_FAKE_MACHINE": "4.4 0 50", "HEAVY_POLL": "0.2", "PYTHONPATH": SRC,
+           "HEAVY_MIN_FREE_GB": "6"}
 
     def heavy(*args, **extra):
         return subprocess.run([sys.executable, "-m", "claude_ops.heavy", *args], capture_output=True,
@@ -445,7 +454,10 @@ def test_a_run_over_its_need_makes_the_next_run_wait_for_its_peak(monkeypatch, t
     said = []
     monkeypatch.setattr(h, "say", said.append)
     peak = [1.4]
-    monkeypatch.setattr(h, "group_memory", lambda _pgid, _seen=None: (peak[0], peak[0]))
+    # the stand-in takes any arguments on purpose: group_memory has grown a parameter three times,
+    # and a stand-in that names them is a second declaration of the signature, which breaks on a
+    # change the real callers accept
+    monkeypatch.setattr(h, "group_memory", lambda *_a, **_k: (peak[0], peak[0]))
     monkeypatch.setattr(h, "peak_of_children", lambda: peak[0])
     try:
         assert h.run("t-chat", "invented sheet job", ["sleep", "0.4"], need_gb="1") == 0
@@ -679,7 +691,7 @@ def test_heavy_queue(monkeypatch):
           f"and a machine short of memory with the default limit is the machine ({note})")
     rc, out = heavy("t", "swap-history", "--", "echo", "ran-with-swap", HEAVY_FAKE_MACHINE="20 19 50")
     check(rc == 0 and "ran-with-swap" in out, "and such a job runs")
-    p = start("t", "gated", "--", "true", HEAVY_FAKE_MACHINE="3 2 50")
+    p = start("t", "gated", "--", "true", HEAVY_FAKE_MACHINE="3 2 50", HEAVY_MIN_FREE_GB="6")
     time.sleep(1.5)
     check(p.poll() is None, "⛔ a job does not start while memory is short")
     p.terminate(); p.wait(timeout=10)
@@ -1317,7 +1329,7 @@ def test_hold_max_wait_gives_up_on_the_gate_and_withdraws_its_ask(tmp_path):
     try:
         t0 = time.time()
         r = _hold(state, "short of memory", sleeper.pid, "--max-wait", "1", HEAVY_FAKE_MACHINE="3 2 50",
-                  HEAVY_HOOK=str(hook))
+                  HEAVY_MIN_FREE_GB="6", HEAVY_HOOK=str(hook))
         assert r.returncode == 3, (r.returncode, r.stdout, r.stderr)
         assert time.time() - t0 < 20
         assert "gave up after" in r.stderr and "gate (memory)" in r.stderr, r.stderr
@@ -1325,8 +1337,10 @@ def test_hold_max_wait_gives_up_on_the_gate_and_withdraws_its_ask(tmp_path):
         assert gave.endswith("; the biggest process is bigapp (pid 4242) at 3.2 GB, and 2.5 GB is wired"), gave
         waiting = [ln for ln in r.stderr.splitlines() if "heavy: waiting, " in ln]
         assert waiting and waiting[0].endswith("; the biggest process is bigapp (pid 4242) at 3.2 GB, and 2.5 GB is "
-                                               "wired. A job that needs less memory can say so with --need-gb <GB> or "
-                                               "HEAVY_NEED_GB, and then waits only until that much is free"), r.stderr
+                                               "wired. HEAVY_MIN_FREE_GB is set to 6 GB, so it asks that and none is "
+                                               "worked out. A job that needs less memory can say so with "
+                                               "--need-gb <GB> or HEAVY_NEED_GB, and then waits only until that much "
+                                               "is free"), r.stderr
         assert not list((state / "queue").glob("*.json")), "its ticket goes with it"
         events = [ln.split()[0] for ln in told.read_text().splitlines()]
         assert events == ["asked", "withdrawn"], events
@@ -1345,7 +1359,8 @@ def test_a_job_memory_holds_with_no_declared_need_is_told_how_to_declare_one_onc
             {"chat": "t-chat", "what": "short of memory", "rc": rc, "peak_gb": peak, "minutes": 1.0, "end": end}))
     sleeper = subprocess.Popen(["sleep", "60"])
     try:
-        r = _hold(state, "short of memory", sleeper.pid, "--max-wait", "1", HEAVY_FAKE_MACHINE="3 2 50")
+        r = _hold(state, "short of memory", sleeper.pid, "--max-wait", "1", HEAVY_FAKE_MACHINE="3 2 50",
+                  HEAVY_MIN_FREE_GB="6")
         assert r.returncode == 3, (r.returncode, r.stderr)
         waiting = [ln for ln in r.stderr.splitlines() if "heavy: waiting, " in ln]
         assert waiting and waiting[0].endswith("and then waits only until that much is free (its last run under "
@@ -1403,7 +1418,7 @@ def test_hold_runs_without_gate_tells_a_gate_give_up_as_running_without_the_slot
     sleeper = subprocess.Popen(["sleep", "60"])
     try:
         r = _hold(state, "short of memory", sleeper.pid, "--max-wait", "1", "--runs-without", "gate",
-                  HEAVY_FAKE_MACHINE="3 2 50")
+                  HEAVY_FAKE_MACHINE="3 2 50", HEAVY_MIN_FREE_GB="6")
         assert r.returncode == 3, (r.returncode, r.stdout, r.stderr)
         line = [ln for ln in r.stderr.splitlines() if "short of memory stopped waiting after" in ln]
         assert line and "and runs without the slot, held by the machine's gate (memory)" in line[-1], r.stderr
@@ -1438,7 +1453,8 @@ def test_status_json_gives_the_machine_the_slot_and_each_waiters_reason_kind(tmp
         assert _hold(state, "holds", holder.pid, HEAVY_FAKE_MACHINE="20 2 50").returncode == 0
         gated = subprocess.Popen(
             [sys.executable, "-m", "claude_ops.heavy", "hold", "t-chat", "needs room", "--pid", str(waiter.pid)],
-            env={**_heavy_env(state, HEAVY_POLL="0.2"), "HEAVY_FAKE_MACHINE": "3 2 50"},
+            env={**_heavy_env(state, HEAVY_POLL="0.2"), "HEAVY_FAKE_MACHINE": "3 2 50",
+                 "HEAVY_MIN_FREE_GB": "6"},
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             # the waiter is a new python process, so poll for its ticket (a loaded machine starts it slowly)
