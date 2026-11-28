@@ -417,3 +417,62 @@ def test_the_command_prints_overlaps_and_exits_1_when_there_are_any(repo, tmp_pa
     rc = cli.main(["pr-changes", "--git-dir", str(repo), "--ref-prefix", "", "--prs-file", str(prs), "--json"])
     rows = json.loads(capsys.readouterr().out)
     assert rc == 0 and [r["number"] for r in rows] == [12, 13]
+
+
+def test_an_old_reading_keeps_the_files_of_each_pull_request_whose_head_did_not_move(repo, tmp_path):
+    """After the cache's age, the listing is asked again, and a pull request whose head commit and base are
+    the ones the last reading saw keeps that reading's files without a git call. Only a moved head is
+    read again, so a cold call costs the pull requests that changed, not all of them."""
+    cache = tmp_path / "cache.json"
+    calls = []
+    heads = {"fix/keep": git(repo, "rev-parse", "fix/keep").stdout.strip(),
+             "feat/board": git(repo, "rev-parse", "feat/board").stdout.strip()}
+
+    def run(argv, **kw):
+        calls.append(list(argv))
+        if argv[:3] == ["gh", "pr", "list"]:
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(
+                [{"number": 12, "headRefName": "fix/keep", "baseRefName": "main", "title": "Keep open questions",
+                  "headRefOid": heads["fix/keep"]},
+                 {"number": 13, "headRefName": "feat/board", "baseRefName": "main", "title": "The board renders",
+                  "headRefOid": heads["feat/board"]}]), stderr="")
+        return subprocess.run(argv, **kw)
+
+    def diffs():
+        return sorted(a[-1] for a in calls if "diff" in a)
+
+    first = {r["number"]: r["files"] for r in pc.changes("o/r", str(repo), run=run, cache=cache, now=lambda: 1000.0,
+                                                          ref_prefix="")}
+    assert diffs() == ["main...feat/board", "main...fix/keep"]
+    git(repo, "checkout", "-q", "feat/board")
+    (repo / "chain.sh").write_text(SH.replace("echo taken", "echo taken again"))
+    git(repo, "commit", "-q", "-am", "board moves")
+    git(repo, "checkout", "-q", "main")
+    heads["feat/board"] = git(repo, "rev-parse", "feat/board").stdout.strip()
+    calls.clear()
+    later = pc.changes("o/r", str(repo), run=run, cache=cache, now=lambda: 1000.0 + pc.CACHE_S + 1, ref_prefix="")
+    by = {r["number"]: r["files"] for r in later}
+    assert diffs() == ["main...feat/board"], "only the pull request whose head moved is read again"
+    assert by[12] == first[12], "the unmoved one keeps the files it had"
+    assert by[13]["chain.sh"] == ["settle_taken"] and by[13]["app.ts"] == ["Board"], "the moved one is read as it is now"
+    assert [r.get("head") for r in later] == [heads["fix/keep"], heads["feat/board"]]
+
+
+def test_a_pull_request_listed_without_its_head_is_always_read_again(repo, tmp_path):
+    """A listing that carries no head commit (a caller's own `prs`, or an older gh) can never prove a head
+    did not move, so its pull requests are read on every fresh reading, as before."""
+    cache = tmp_path / "cache.json"
+    calls = []
+
+    def run(argv, **kw):
+        calls.append(list(argv))
+        if argv[:3] == ["gh", "pr", "list"]:
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(
+                [{"number": 12, "headRefName": "fix/keep", "baseRefName": "main", "title": "Keep open questions"}]),
+                stderr="")
+        return subprocess.run(argv, **kw)
+
+    pc.changes("o/r", str(repo), run=run, cache=cache, now=lambda: 1000.0, ref_prefix="")
+    calls.clear()
+    pc.changes("o/r", str(repo), run=run, cache=cache, now=lambda: 1000.0 + pc.CACHE_S + 1, ref_prefix="")
+    assert [a[-1] for a in calls if "diff" in a] == ["main...fix/keep"]

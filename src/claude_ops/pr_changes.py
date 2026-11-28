@@ -19,7 +19,10 @@ which open pull request already changes the same function, by number.
   `unread` list the caller passes. The answer is cached in a JSON file for ten minutes, per
   repository and per repository folder (the worktrees of one clone share an entry, and the
   entries of other repositories stay), because the readers of it run often. A cached pull request
-  that was unread is read again on the next call, and nothing is cached when gh failed.
+  that was unread is read again on the next call, and nothing is cached when gh failed. Once the
+  cache is older than that, the listing is asked again, and a pull request whose head commit and
+  base are the ones the last reading saw keeps that reading's files, so only the pull requests
+  whose head moved are read again.
   `deadline_s` puts one clock over the whole read. Every gh and git call is limited by what is
   left of it (never by more than `TIMEOUT_S`), and the pull requests the read did not reach come
   back unread with the reason, so the next call within the cache's age reads only those. Without
@@ -113,7 +116,7 @@ def list_prs(repo: str | None, *, run=subprocess.run) -> tuple[list[dict], str |
     """(`open_prs`, None), or ([], why) when gh could not list them: it is not there, it failed
     (no login, no network, no such repository) or answered something that is not a listing."""
     argv = ["gh", "pr", "list", "--state", "open", "--limit", "200",
-            "--json", "number,headRefName,baseRefName,title"]
+            "--json", "number,headRefName,baseRefName,title,headRefOid"]
     if repo:
         argv += ["--repo", repo]
     try:
@@ -130,7 +133,8 @@ def list_prs(repo: str | None, *, run=subprocess.run) -> tuple[list[dict], str |
     if not isinstance(rows, list):
         return [], "gh answered something that is not a listing"
     return [{"number": int(r["number"]), "branch": r.get("headRefName") or "",
-             "base": r.get("baseRefName") or "", "title": r.get("title") or ""}
+             "base": r.get("baseRefName") or "", "title": r.get("title") or "",
+             **({"head": r["headRefOid"]} if r.get("headRefOid") else {})}
             for r in rows if isinstance(r, dict) and "number" in r], None
 
 
@@ -329,6 +333,7 @@ def changes(repo: str | None, git_dir: str = ".", *, run=subprocess.run, prs: li
     key = f"{repo or common}@{common}"
     rows: list[dict] | None = None
     at = None
+    entry = None
     if cache is not None and prs is None:
         entry = _cached(cache).get(key)
         if entry and now() - float(entry.get("at", 0)) < max_age and isinstance(entry.get("changes"), list):
@@ -343,7 +348,14 @@ def changes(repo: str | None, git_dir: str = ".", *, run=subprocess.run, prs: li
                 unread.append(f"the open pull requests {UNREAD}: {failed}")
             return []
         rows = [{**pr, "files": {}} for pr in listed if pr.get("branch")]
-    todo = [r for r in rows if fresh or r.get("unread")]
+        # a pull request's files depend only on its head and its base (the diff is base...head), so one whose
+        # head commit and base are the ones an earlier reading saw keeps that reading's files, at any age
+        kept = _kept(entry)
+        for r in rows:
+            seen = kept.get((r["number"], r.get("head"), r.get("base")))
+            if r.get("head") and seen is not None:
+                r["files"], r["kept"] = seen, True
+    todo = [r for r in rows if (fresh and not r.pop("kept", False)) or r.get("unread")]
     refs = refs_in(top, run=run)
     remote = ref_prefix.rstrip("/") if ref_prefix.endswith("/") else ""
     if fetch and remote:
@@ -376,6 +388,15 @@ def changes(repo: str | None, git_dir: str = ".", *, run=subprocess.run, prs: li
         except OSError:
             pass
     return rows
+
+
+def _kept(entry) -> dict:
+    """{(number, head, base): files} of an earlier reading's pull requests that were read and carry their
+    head commit, from a cache entry of any age; {} when there is none."""
+    rows = entry.get("changes") if isinstance(entry, dict) else None
+    return {(r["number"], r["head"], r.get("base")): r["files"] for r in rows or ()
+            if isinstance(r, dict) and r.get("head") and not r.get("unread") and isinstance(r.get("files"), dict)
+            and "number" in r}
 
 
 def _cached(cache: Path) -> dict:
