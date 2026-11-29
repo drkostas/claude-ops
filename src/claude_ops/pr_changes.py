@@ -20,6 +20,11 @@ which open pull request already changes the same function, by number.
   repository and per repository folder (the worktrees of one clone share an entry, and the
   entries of other repositories stay), because the readers of it run often. A cached pull request
   that was unread is read again on the next call, and nothing is cached when gh failed.
+  `deadline_s` puts one clock over the whole read. Every gh and git call is limited by what is
+  left of it (never by more than `TIMEOUT_S`), and the pull requests the read did not reach come
+  back unread with the reason, so the next call within the cache's age reads only those. Without
+  it the only limit is `TIMEOUT_S` for each call, and a read of N pull requests makes hundreds of
+  calls, so its worst case is hundreds of times that limit.
 - `names_in(text)` finds the file paths and the function names a text names: a path with a
   directory and a code extension, a word followed by `(`, a word in backticks, the last part of a
   dotted name, or a word with an underscore. Short and everyday words are left out.
@@ -33,7 +38,7 @@ which open pull request already changes the same function, by number.
   the same as one that found no overlap, and that silence is the failure this module exists to
   remove.
 
-    claude-ops pr-changes --repo owner/name [--git-dir DIR] [--fetch] [--text "..."] [--json]
+    claude-ops pr-changes --repo owner/name [--git-dir DIR] [--fetch] [--deadline SECONDS] [--text "..."] [--json]
 
 The command exits 1 when `--text` has overlaps, 2 when nothing (or not everything) could be read,
 and 0 otherwise. With `--json` the unread lines go to standard error, so the output stays JSON.
@@ -56,6 +61,31 @@ CACHE_S = 600
 CACHE = Path(os.environ.get("CLAUDE_OPS_PR_CHANGES_CACHE") or "/tmp/claude-ops-pr-changes.json")
 #: how long gh and git may take, each
 TIMEOUT_S = 60
+
+
+class OutOfTime(subprocess.SubprocessError):
+    """Raised by a bounded `run` in place of a call that would start after the read's deadline.
+    A SubprocessError, so every caller that already treats a failed call as unread treats it so."""
+
+
+def within(run, seconds: float, *, clock=time.monotonic):
+    """(`run` under one clock for the whole read, a function giving the seconds left). A call
+    starts only while time is left, and its own `timeout` is lowered to what is left, so the sum of
+    all the calls cannot pass `seconds` by more than the time one call takes to be stopped. Each
+    gh and git call has a limit of its own (`TIMEOUT_S`), and that cannot bound a read of hundreds
+    of calls: the worst case is the number of calls times the limit."""
+    end = clock() + seconds
+
+    def left() -> float:
+        return end - clock()
+
+    def bounded(argv, *args, timeout=None, **kw):
+        remaining = left()
+        if remaining <= 0:
+            raise OutOfTime(f"the {seconds:g} s allowed for the whole read ran out")
+        return run(argv, *args, timeout=remaining if timeout is None else min(timeout, remaining), **kw)
+
+    return bounded, left
 #: the extensions of files whose functions are read, and whose paths count when a text names them
 CODE = (".py", ".sql", ".sh", ".bash", ".ts", ".tsx", ".js", ".mjs")
 #: words a text uses that are not the name of something a pull request changes
@@ -271,14 +301,25 @@ def pr_files(git_dir: str, base: str, branch: str, *, run=subprocess.run, ref_pr
 
 def changes(repo: str | None, git_dir: str = ".", *, run=subprocess.run, prs: list[dict] | None = None,
             cache: Path | None = CACHE, max_age: float = CACHE_S, now=time.time,
-            ref_prefix: str = "origin/", fetch: bool = False, unread: list[str] | None = None) -> list[dict]:
+            ref_prefix: str = "origin/", fetch: bool = False, unread: list[str] | None = None,
+            deadline_s: float | None = None, clock=time.monotonic) -> list[dict]:
     """The open pull requests with what each changes: [{number, branch, base, title, files}], and
     `unread` (the reason) on one git could not read, whose `files` is {}. From the cache while it is
     younger than `max_age` seconds, for the same repository read in the same repository folder; a
     cached pull request that was unread is read again. `fetch` fetches the branches that are not in
     `git_dir` once, before reading. `prs` stands in for gh (a listing already in hand, or a test's).
     When gh could not list the pull requests, the answer is [] and the reason is appended to
-    `unread` (a list the caller passes), and nothing is cached."""
+    `unread` (a list the caller passes), and nothing is cached.
+
+    `deadline_s` is the time the whole call may take, counted by `clock` (seconds, monotonic): see
+    `within`. A pull request the read did not reach, or was inside of when the time ran out, comes
+    back unread with that reason and `files` {}, is kept that way in the cache, and is the only
+    kind the next call within the cache's age reads. So a caller with a wait of its own gets an
+    answer in time, and the answer completes over a few calls. None leaves only the limit of each
+    call."""
+    left = None
+    if deadline_s is not None:
+        run, left = within(run, deadline_s, clock=clock)
     top, common, why = folder_of(git_dir, run=run)
     if top is None:
         rows, failed = list_prs(repo, run=run) if prs is None else (prs, None)
@@ -311,7 +352,15 @@ def changes(repo: str | None, git_dir: str = ".", *, run=subprocess.run, prs: li
             git(top, "fetch", "--quiet", remote, *dict.fromkeys(missing), run=run)
             refs = refs_in(top, run=run)
     for r in todo:
+        if left is not None and left() <= 0:
+            r["unread"] = f"not reached, the {deadline_s:g} s allowed for the whole read ran out"
+            continue
         files, failed = read_files(top, r.get("base") or "main", r["branch"], run=run, ref_prefix=ref_prefix, refs=refs)
+        if left is not None and left() <= 0:
+            # a call that was stopped reads like a call that found nothing, so what git answered
+            # for this pull request may be a part of it and is not kept
+            r["unread"] = f"not finished, the {deadline_s:g} s allowed for the whole read ran out"
+            continue
         r["files"] = files
         if failed:
             r["unread"] = failed
@@ -431,13 +480,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--exclude", action="append", default=[], metavar="PR", help="a number or branch to leave out (repeatable)")
     ap.add_argument("--prs-file", metavar="FILE", help="a JSON listing of pull requests in place of gh")
     ap.add_argument("--no-cache", action="store_true", help="read the pull requests again")
+    ap.add_argument("--deadline", type=float, metavar="SECONDS",
+                    help="the time the whole read may take; pull requests it did not reach are reported unread")
     ap.add_argument("--ref-prefix", default="origin/", help="where the branches are read (default origin/)")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     prs = json.loads(Path(a.prs_file).read_text()) if a.prs_file else None
     problems: list[str] = []
     rows = changes(a.repo, a.git_dir, prs=prs, cache=None if a.no_cache or prs is not None else CACHE,
-                   ref_prefix=a.ref_prefix, fetch=a.fetch, unread=problems)
+                   ref_prefix=a.ref_prefix, fetch=a.fetch, unread=problems, deadline_s=a.deadline)
     unread = unread_lines(rows, problems)
     if a.text:
         found = overlaps(rows, a.text, exclude=a.exclude)
