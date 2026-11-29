@@ -548,7 +548,13 @@ needs more. A job that knows its size declares it with `--need-gb <GB>` (or `HEA
 gate asks that much free memory instead of `HEAVY_MIN_FREE_GB` (6). Declare it for a one-off job too. A
 small job with no need waits for 6 GB free, which a busy machine may not have for hours, and the peak a job
 says when it ends is the size to declare next time. A run that peaks more than a quarter
-over its need says so, and the next run of that name waits for that peak. Give a job that should end by itself `--max-hold <minutes>`. With `--notify` and a
+over its need says so, and the next run of that name waits for that peak. The disk works the same way. A job
+that declares nothing waits while the disk is under `HEAVY_MIN_DISK_PCT` (10) free, a share that on a large
+disk is far more than a small job writes, so a job that knows what it writes declares it with
+`--need-disk-gb <GB>` (or `HEAVY_NEED_DISK_GB`) and waits only while the free disk is under
+`HEAVY_DISK_FLOOR_GB` (30) plus that much. Declaring 0 still keeps the floor. A run whose free disk fell more
+than it declared says so in one line, and that fall counts every writer on the disk, so measure the job before
+declaring more. Give a job that should end by itself `--max-hold <minutes>`. With `--notify` and a
 `HEAVY_NOTIFY` command, the result reaches the chat instead of a polling loop. `claude-ops heavy
 status` says who holds the slot and who waits, and why. A job that fails the same way three times in a row (`HEAVY_REPEAT_FAILS`)
 says so with `AGAIN:`, and `status` lists it under "failing the same way": fix the cause (often the

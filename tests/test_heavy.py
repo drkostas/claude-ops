@@ -435,6 +435,149 @@ def test_a_job_that_declares_its_need_starts_where_an_undeclared_one_waits(tmp_p
         waiter.communicate(timeout=30)
 
 
+def test_a_declared_disk_need_waits_only_under_the_floor_plus_that_need(monkeypatch, tmp_path):
+    """A job that says what it writes is held by the disk only while the free disk is under HEAVY_DISK_FLOOR_GB
+    plus that much, not under the share of the disk kept for a job nobody measured. The floor stays whatever the
+    job declares, so a job declaring 0 still leaves it, and a large declaration waits longer than none."""
+    h = _fresh(monkeypatch, tmp_path)
+    assert (h.MIN_DISK_PCT, h.DISK_FLOOR_GB) == (10, 30)
+    said = []
+    monkeypatch.setattr(h, "say", said.append)
+    assert h.declared_disk_need() == (None, None)
+    assert h.declared_disk_need("1") == (1.0, ("--need-disk-gb", "--need-disk-gb 1"))
+    monkeypatch.setenv("HEAVY_NEED_DISK_GB", "2")
+    assert h.declared_disk_need() == (2.0, ("HEAVY_NEED_DISK_GB", "HEAVY_NEED_DISK_GB=2"))
+    assert h.declared_disk_need("0")[0] == 0.0, "--need-disk-gb is read before HEAVY_NEED_DISK_GB, and 0 is a need"
+    monkeypatch.delenv("HEAVY_NEED_DISK_GB")
+    assert not said
+    assert h.declared_disk_need("-3")[0] == 0.0 and "held to 0 GB, and the 30 GB floor still holds" in said[-1]
+    assert h.declared_disk_need("400")[0] == 400.0, "there is no ceiling: a job that writes a lot waits for it"
+    for bad in ("lots", "nan", "inf"):
+        assert h.declared_disk_need(bad) == (None, None) and "is not a number of GB" in said[-1], bad
+
+    # ⭐ the case behind the change: 86.5 GB free is 8.7% of a 1 TB disk, which holds a job that writes megabytes
+    short_share = (20, 2, 8.7, 1, 86.5)
+    assert h.reasons(short_share) == [("disk", "disk at 8.7% free (needs 10%)")]
+    assert h.reasons(short_share, None, 1.0) == [], "a job that declares 1 GB has room in 86.5 GB"
+    # ⛔ the floor holds whatever is declared, each edge too: a comparison moved by one must turn a check red
+    assert h.reasons((20, 2, 3, 1, 30), None, 0.0) == [], "exactly the floor free is enough for a job declaring 0"
+    assert h.reasons((20, 2, 3, 1, 29.9), None, 0.0) == [
+        ("disk", "only 29.9 GB of disk free (needs 30, the 30 GB floor and the 0 GB this job declares)")]
+    assert h.reasons((20, 2, 3, 1, 31), None, 1.0) == [] and h.reasons((20, 2, 3, 1, 30.9), None, 1.0)
+    assert h.reasons((20, 2, 0.5, 1, 5), None, 0.0)[0][0] == "disk", "a declaration of 0 never passes a full disk"
+    # a large declaration waits where a job that declares nothing would start
+    roomy_share = (20, 2, 11, 1, 109)
+    assert h.reasons(roomy_share) == [] and "needs 110" in h.reasons(roomy_share, None, 80.0)[0][1]
+    # a reading without the disk's GB has no GB to compare a declaration with, so the share decides
+    assert h.reasons((20, 2, 8.7, 1), None, 1.0) == [("disk", "disk at 8.7% free (needs 10%)")]
+    assert [k for k, _w in h.reasons((3, 2, 50, 1, 20), 6, 1.0)] == ["memory", "disk"], "and memory still counts"
+
+    # the hour note names the limit this job's disk gate used, and tells a job with no declaration how to make one
+    why = h.short(short_share)
+    note = h.held_note(why, {"disk"}, 61, 20)
+    assert "That is the machine, not a limit this job set" in note and note.endswith(h.disk_words()), note
+    assert "--need-disk-gb <GB> or HEAVY_NEED_DISK_GB" in h.disk_words() and "30 GB floor" in h.disk_words()
+    declared = ("--need-disk-gb", "--need-disk-gb 1")
+    note = h.held_note("only 25 GB of disk free (needs 31, ...)", {"disk"}, 61, 20, disk_declared=declared)
+    assert "--need-disk-gb <GB>" not in note, "a job that declared what it writes is not told to declare it"
+    monkeypatch.setenv("HEAVY_MIN_DISK_PCT", "8")
+    assert "own limit (HEAVY_MIN_DISK_PCT=8)" in h.held_note(why, {"disk"}, 61, 20)
+    note = h.held_note("only 25 GB of disk free (needs 31, ...)", {"disk"}, 61, 20, disk_declared=declared)
+    assert "HEAVY_MIN_DISK_PCT" not in note and "That is the machine" in note, \
+        "a declared job's gate never read the share, so a share set beside it is not what holds it"
+    monkeypatch.setenv("HEAVY_DISK_FLOOR_GB", "50")
+    note = h.held_note("only 25 GB of disk free (needs 51, ...)", {"disk"}, 61, 20, disk_declared=declared)
+    assert "own limit (HEAVY_DISK_FLOOR_GB=50)" in note, note
+    h = _fresh(monkeypatch, tmp_path, HEAVY_DISK_FLOOR_GB="50")
+    assert h.reasons((20, 2, 5, 1, 50.9), None, 1.0) and h.reasons((20, 2, 5, 1, 51), None, 1.0) == [], \
+        "HEAVY_DISK_FLOOR_GB sets the floor, at its edge too"
+
+
+def test_a_fall_of_the_free_disk_over_the_declaration_is_said(monkeypatch, tmp_path):
+    """A declaration is checked: the free disk is read as the job starts and as it ends, the fall is kept with
+    the job's record, and a fall larger than what the job declared is one line. The fall is the whole disk's, so
+    the line asks for the job to be measured rather than calling the job the cause."""
+    import signal
+    h = _fresh(monkeypatch, tmp_path, HEAVY_FAKE_MACHINE="20 0 50 1 100", HEAVY_CHECK="0.1")
+    assert h.judge_disk("x", None, 100, 90) is None, "no declaration, no judgement"
+    assert h.judge_disk("x", 1.0, None, 90) is None and h.judge_disk("x", 1.0, 100, None) is None
+    assert h.judge_disk("x", 1.0, 100, 99) is None, "a fall of exactly the declaration is within it"
+    assert h.judge_disk("x", 1.0, 100, 104) is None, "a disk that gained room says nothing"
+    handlers = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    said = []
+    monkeypatch.setattr(h, "say", said.append)
+    readings: list[float] = []
+    monkeypatch.setattr(h, "disk_free_gb", lambda: readings.pop(0))
+    try:
+        readings[:] = [100.0, 96.8]
+        assert h.run("t-chat", "invented page read", ["true"], need_disk_gb="1") == 0
+        line = ("the free disk fell 3.2 GB while invented page read ran (100 to 96.8 GB), more than the 1 GB it "
+                "declares. The fall counts every writer on the disk, so measure what this job writes and declare that")
+        assert line in said and any("declares 1 GB of disk)" in x for x in said), said
+        readings[:] = [100.0, 99.5]
+        said.clear()
+        assert h.run("t-chat", "invented page read", ["true"], need_disk_gb="1") == 0
+        assert not any("the free disk fell" in x for x in said), said
+        readings[:] = [100.0, 90.0]
+        assert h.run("t-chat", "undeclared read", ["true"]) == 0
+        assert not any("the free disk fell" in x for x in said), "a job that declared nothing is not judged"
+        done = sorted((json.loads(f.read_text()) for f in h.DONE.glob("*.json")), key=lambda d: d["end"])
+        assert [(d["disk_need_gb"], d["disk_drop_gb"]) for d in done][-1] == (None, 10.0), done
+    finally:
+        for s, f in handlers.items():
+            signal.signal(s, f)
+        sys.modules.pop("claude_ops.heavy", None)
+
+
+def test_a_job_that_declares_its_disk_starts_where_an_undeclared_one_waits(tmp_path):
+    """With 86.5 GB free, 8.7% of the disk, a job that declares nothing waits for 10% and is told how to declare
+    what it writes, and the same job declaring 1 GB runs at once, by --need-disk-gb or by HEAVY_NEED_DISK_GB.
+    What it declared and how far the free disk fell are kept with what it took, and status shows a waiter's
+    declaration beside the floor that holds it."""
+    state = tmp_path / "heavy"
+    env = {**_heavy_env(state, HEAVY_POLL="0.2"), "HEAVY_FAKE_MACHINE": "20 0 8.7 1 86.5"}
+
+    def heavy(*args, **extra):
+        return subprocess.run([sys.executable, "-m", "claude_ops.heavy", *args], capture_output=True,
+                              text=True, timeout=60, env={**env, **extra})
+
+    undeclared = subprocess.Popen([sys.executable, "-m", "claude_ops.heavy", "t-chat", "page read", "--",
+                                   "echo", "ran"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                  env=env)
+    try:
+        time.sleep(1.5)
+        assert undeclared.poll() is None, "an undeclared job waits for 10% of the disk with 8.7% free"
+    finally:
+        undeclared.terminate()
+        out = undeclared.communicate(timeout=30)[0]
+    assert "disk at 8.7% free (needs 10%)" in out and "--need-disk-gb <GB> or HEAVY_NEED_DISK_GB" in out, out
+    r = heavy("t-chat", "page read", "--need-disk-gb", "1", "--", "echo", "ran-declared")
+    assert r.returncode == 0 and "ran-declared" in r.stdout and "declares 1 GB of disk" in r.stderr, \
+        r.stdout + r.stderr
+    r = heavy("t-chat", "page read", "--", "echo", "ran-by-env", HEAVY_NEED_DISK_GB="1")
+    assert r.returncode == 0 and "ran-by-env" in r.stdout, r.stdout + r.stderr
+    done = [json.loads(f.read_text()) for f in (state / "done").glob("*.json")]
+    assert sorted((d["disk_need_gb"], d["disk_drop_gb"]) for d in done) == [(1.0, 0.0), (1.0, 0.0)], done
+    full = "20 0 3 1 29.9"
+    waiter = subprocess.Popen([sys.executable, "-m", "claude_ops.heavy", "t-chat", "page read", "--need-disk-gb",
+                               "0", "--", "echo", "ran"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                              env={**env, "HEAVY_FAKE_MACHINE": full})
+    try:
+        deadline = time.time() + 30
+        while True:
+            st = heavy("status", HEAVY_FAKE_MACHINE=full).stdout
+            if "declares 0 GB of disk" in st and "the 30 GB floor" in st:     # the ticket first, then its gate's words
+                break
+            assert time.time() < deadline, f"no waiter held by the floor within 30 s: {st}"
+            time.sleep(0.1)
+        assert "only 29.9 GB of disk free (needs 30, the 30 GB floor and the 0 GB this job declares)" in st, st
+        data = json.loads(heavy("status", "--json", HEAVY_FAKE_MACHINE=full).stdout)
+        assert [w["disk_need_gb"] for w in data["waiting"]] == [0.0], data["waiting"]
+    finally:
+        waiter.terminate()
+        waiter.communicate(timeout=30)
+
+
 def test_a_run_over_its_need_makes_the_next_run_wait_for_its_peak(monkeypatch, tmp_path):
     """The whole path in one process: a run that declares 1 GB and peaks at 1.4 GB says so and keeps the
     peak, the next run of that name waits for 1.4 GB, and a run within its need asks the need again. The

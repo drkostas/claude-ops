@@ -5,6 +5,7 @@ memory or disk is short.
     claude-ops heavy <chat> <what> --max-hold <minutes> -- <command...>   the same, ended after that long
     claude-ops heavy <chat> <what> --notify -- <command...>   the same, and the result goes to <chat>
     claude-ops heavy <chat> <what> --need-gb <GB> -- <command...>   the same, for a job that needs that much
+    claude-ops heavy <chat> <what> --need-disk-gb <GB> -- <command...>   the same, for a job that writes about that much
     claude-ops heavy hold <chat> <what> --pid <pid>   take the slot for a process that already runs
     claude-ops heavy release --pid <pid>              give a held slot back
     claude-ops heavy hold <chat> <what> --pid <pid> --max-wait <s>   the same, but give up after that long
@@ -22,7 +23,9 @@ rating the memory pressure critical, and the data volume over HEAVY_MIN_DISK_PCT
 HEAVY_MAX_SWAP_GB (14) holds it only while the free disk is also under HEAVY_SWAP_DISK_FACTOR (3)
 times the swap in use. Swap is history, and hurts only when its files could fill the disk, so the
 room it needs grows with the swap and not with the size of the disk: a share of a large disk counted
-a hundred gigabytes free as short. Otherwise it waits and says why.
+a hundred gigabytes free as short. A job that declares how much it writes to disk (below) is held by the
+disk only while the free disk is under HEAVY_DISK_FLOOR_GB (30) plus that much, instead of the share.
+Otherwise it waits and says why.
 
 THE CAP. A gate at the start is not enough, since a job that starts within limits can grow. A job
 runs in its own process group, and every HEAVY_CHECK seconds (10) the memory of the whole group (top's
@@ -57,6 +60,18 @@ NEED_SLACK (a quarter) over the need is one line, and it is kept for that job na
 The next run of that name asks the larger of its need and that peak, until a run stays within its need
 again. Declared needs add up against free memory as every job does: a waiter beside a job past its turn
 still counts the room that job may take again.
+
+A JOB MAY SAY WHAT IT WRITES. HEAVY_MIN_DISK_PCT (10) is a share of the disk kept free for a job nobody has
+measured, and on a large disk it held a job that writes a few megabytes behind tens of gigabytes that job
+would never touch. A job that knows how much it writes declares it with --need-disk-gb <GB> or
+HEAVY_NEED_DISK_GB (0 or more), and the gate then holds it only while the free disk is under
+HEAVY_DISK_FLOOR_GB (30) plus that need. The floor stays whatever the job declares, so a job that declares 0
+still leaves room for everything else on the machine, and a job that declares a large need waits longer than
+one that declares nothing. A job that declares nothing keeps the share as before, and when the disk holds it,
+its first waiting line about the disk and its hour note say how to declare. A declaration is checked: the free
+disk is read when the job starts and when it ends, the fall is kept in the job's record (disk_drop_gb), and a
+fall larger than the declaration is one line. The fall is the whole volume's, other writers and deletes
+included, so it is a reason to measure the job and not a measure of it.
 
 THE TURN. Each waiter leaves a ticket. The next holder is the oldest ticket of the chat that held the
 slot least recently, so a chat that queues eight jobs takes every other turn instead of all eight
@@ -120,7 +135,7 @@ gate used (free_gb, swap_gb, disk_free_pct, disk_free_gb, pressure), `short` the
 that hold a job now, `slot` the holder or null, `past_turn` the jobs still running past their turn, `waiting`
 each waiter in the order it goes next, and `failing` the jobs failing the same way. A waiter's `gate` is null
 when only the turn holds it, else its reason `kinds`, the gate's `words`, `held_s`, `most_free_gb` and
-`ask_gb`.
+`ask_gb`. The holder and each waiter carry `need_gb` and `disk_need_gb`, what each declared or null.
 
 A call made inside a heavy job runs at once, inside the outer job's slot and memory cap: the job is
 given HEAVY_HELD, the pid that holds the slot. A caller whose ancestor holds the slot with `hold` (a step of a
@@ -220,6 +235,8 @@ MAX_SWAP_GB = _num("HEAVY_MAX_SWAP_GB", 14)
 #: swap over its limit holds a job only while the free disk is under this many times the swap (see reasons)
 SWAP_DISK_FACTOR = _num("HEAVY_SWAP_DISK_FACTOR", 3)
 MIN_DISK_PCT = _num("HEAVY_MIN_DISK_PCT", 10)
+#: the free disk a job that declared what it writes always leaves, whatever it declared (see reasons)
+DISK_FLOOR_GB = _num("HEAVY_DISK_FLOOR_GB", 30)
 MAX_GB = _num("HEAVY_MAX_GB", 8)
 POLL = _num("HEAVY_POLL", 5)
 CHECK = _num("HEAVY_CHECK", 10)
@@ -232,7 +249,8 @@ TURN_MIN = _num("HEAVY_TURN_MIN", 60)
 OWN_LIMIT_NOTE_MIN = _num("HEAVY_OWN_LIMIT_NOTE_MIN", 60)
 #: the settings behind each kind of reason the gate gives, to tell a job's own limit from the machine
 LIMIT_VARS = {"memory": ("HEAVY_MIN_FREE_GB", "HEAVY_NEED_GB"), "pressure": (),
-              "swap": ("HEAVY_MAX_SWAP_GB", "HEAVY_SWAP_DISK_FACTOR"), "disk": ("HEAVY_MIN_DISK_PCT",)}
+              "swap": ("HEAVY_MAX_SWAP_GB", "HEAVY_SWAP_DISK_FACTOR"),
+              "disk": ("HEAVY_MIN_DISK_PCT", "HEAVY_DISK_FLOOR_GB")}
 #: how many runs in a row of one job that fail the same way are worth saying
 REPEAT_FAILS = int(_num("HEAVY_REPEAT_FAILS", 3))
 #: how far back `status` and failing() look for such a run of failures
@@ -286,12 +304,31 @@ def machine() -> tuple[float, float, float, float, float | None]:
     pages = {k: int(v) for k, v in re.findall(r"Pages (free|inactive|speculative):\s+(\d+)", vm)}
     free = sum(pages.values()) * page / 1e9
     swap = swap_gb()
-    st = os.statvfs("/System/Volumes/Data" if Path("/System/Volumes/Data").exists() else "/")
+    st = os.statvfs(_volume())
     disk = st.f_bavail * 100 / st.f_blocks
     disk_gb = st.f_bavail * st.f_frsize / 1e9
     level = _out("/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level").strip()
     return (round(free, 1), round(swap, 1), round(disk, 1), float(level) if level.isdigit() else 1.0,
             round(disk_gb, 1))
+
+
+def _volume() -> str:
+    """The volume whose free space the gate reads: macOS's data volume, or / elsewhere."""
+    return "/System/Volumes/Data" if Path("/System/Volumes/Data").exists() else "/"
+
+
+def disk_free_gb() -> float | None:
+    """The data volume's free GB, the last reading machine() gives, alone (HEAVY_FAKE_MACHINE's fifth value in
+    tests, None when it has none). A job's start and end read it, to say how far the free disk fell meanwhile."""
+    fake = os.environ.get("HEAVY_FAKE_MACHINE")
+    if fake:
+        vals = fake.split()
+        return float(vals[4]) if len(vals) > 4 else None
+    try:
+        st = os.statvfs(_volume())
+    except OSError:
+        return None
+    return round(st.f_bavail * st.f_frsize / 1e9, 1)
 
 
 def swap_gb() -> float:
@@ -304,10 +341,12 @@ def swap_gb() -> float:
     return round(float(m.group(1)) / 1024, 1) if m else 0.0
 
 
-def reasons(m: tuple, ask_gb: float | None = None) -> list[tuple[str, str]]:
+def reasons(m: tuple, ask_gb: float | None = None, disk_need_gb: float | None = None) -> list[tuple[str, str]]:
     """What holds a heavy job on a machine read as `m` (machine()'s tuple), each as (kind, words), the kind
     being memory, pressure, swap or disk. Empty when it has room. `ask_gb` is the free memory this job asks
-    (gate_gb), MIN_FREE_GB when it is not given."""
+    (gate_gb), MIN_FREE_GB when it is not given. `disk_need_gb` is the disk this job declares it writes
+    (declared_disk_need): the disk then holds it only under DISK_FLOOR_GB plus that much free, and without it,
+    or with a reading that has no GB of the disk, under MIN_DISK_PCT."""
     free, swap, disk = m[:3]
     level = m[3] if len(m) > 3 else 1.0
     disk_gb = m[4] if len(m) > 4 else None
@@ -325,7 +364,15 @@ def reasons(m: tuple, ask_gb: float | None = None) -> list[tuple[str, str]]:
     if swap > MAX_SWAP_GB and disk_gb is not None and disk_gb < SWAP_DISK_FACTOR * swap:
         why.append(("swap", f"swap at {swap} GB (limit {MAX_SWAP_GB:g}) with {disk_gb:g} GB of disk free "
                             f"(needs {SWAP_DISK_FACTOR:g} times the swap, {round(SWAP_DISK_FACTOR * swap, 1):g} GB)"))
-    if disk < MIN_DISK_PCT:
+    # A share of the disk is room for a job nobody measured, and on a large disk it is tens of gigabytes a
+    # small job never touches. A job that says what it writes waits for that much above a floor kept in GB,
+    # so even a job that declares 0 leaves the floor for everything else on the machine.
+    if disk_need_gb is not None and disk_gb is not None:
+        needs = round(DISK_FLOOR_GB + disk_need_gb, 2)
+        if disk_gb < needs:
+            why.append(("disk", f"only {disk_gb:g} GB of disk free (needs {needs:g}, the {DISK_FLOOR_GB:g} GB "
+                                f"floor and the {disk_need_gb:g} GB this job declares)"))
+    elif disk < MIN_DISK_PCT:
         why.append(("disk", f"disk at {disk}% free (needs {MIN_DISK_PCT:g}%)"))
     return why
 
@@ -432,6 +479,53 @@ def declared_need(given: str | None = None) -> tuple[float | None, tuple[str, st
         say(f"{name} {need:g} is held to {held:g} GB, between the floor of {NEED_FLOOR_GB:g} GB and the "
             f"{MAX_GB:g} GB memory cap")
     return held, (name, f"{name} {raw}" if name == "--need-gb" else f"{name}={raw}")
+
+
+def declared_disk_need(given: str | None = None) -> tuple[float | None, tuple[str, str] | None]:
+    """(the disk this job says it writes, in GB, where that came from and its words), from `given`
+    (--need-disk-gb) or else HEAVY_NEED_DISK_GB. (None, None) when it declares nothing, and its gate then keeps
+    MIN_DISK_PCT of the disk free. A need under 0 is held to 0, and a value that is not a number is said and left
+    out, as if none was declared. There is no ceiling: a job that writes a lot waits for that much."""
+    name = "--need-disk-gb" if given is not None else "HEAVY_NEED_DISK_GB"
+    raw = given if given is not None else os.environ.get("HEAVY_NEED_DISK_GB", "")
+    if not str(raw).strip():
+        return None, None
+    try:
+        need = float(raw)
+    except ValueError:
+        need = math.nan
+    if not math.isfinite(need):
+        say(f"{name} {raw!r} is not a number of GB, so this job keeps {MIN_DISK_PCT:g}% of the disk free like one "
+            "that declares nothing")
+        return None, None
+    if need < 0:
+        say(f"{name} {need:g} is held to 0 GB, and the {DISK_FLOOR_GB:g} GB floor still holds")
+        need = 0.0
+    return round(need, 2), (name, f"{name} {raw}" if name == "--need-disk-gb" else f"{name}={raw}")
+
+
+def disk_words() -> str:
+    """Pure. What a job the disk held that declared nothing it writes is told. It keeps MIN_DISK_PCT of the disk
+    free, room for a job nobody measured, which on a large disk is far more than a small job writes."""
+    return (f"A job that writes little to disk can say how much with --need-disk-gb <GB> or HEAVY_NEED_DISK_GB, and "
+            f"then waits only while the free disk is under the {DISK_FLOOR_GB:g} GB floor plus that much")
+
+
+def judge_disk(what: str, need: float | None, before: float | None, after: float | None) -> str | None:
+    """After a run that declared `need` GB of disk: when the free disk fell more than that between `before` and
+    `after` (GB), one line that says so, which is said and returned. The fall is the whole volume's, other
+    writers and deletes included, so the line asks for the job to be measured. Nothing for a run that declared
+    nothing, a reading that failed, or a fall within the need."""
+    if need is None or before is None or after is None:
+        return None
+    drop = round(before - after, 1)
+    if drop <= need:
+        return None
+    line = (f"the free disk fell {drop:g} GB while {what} ran ({before:g} to {after:g} GB), more than the {need:g} "
+            "GB it declares. The fall counts every writer on the disk, so measure what this job writes and declare "
+            "that")
+    say(line)
+    return line
 
 
 def _peak_file(what: str) -> Path:
@@ -544,20 +638,25 @@ def last_peak(what: str, records: list[dict] | None = None) -> float | None:
 
 
 def held_note(why: str, kinds: set[str], minutes: float, most_free: float, ask_gb: float | None = None,
-              declared: tuple[str, str] | None = None, cause: str = "", last_gb: float | None = None) -> str:
+              declared: tuple[str, str] | None = None, cause: str = "", last_gb: float | None = None,
+              disk_declared: tuple[str, str] | None = None) -> str:
     """What a waiter says once its gate has held it for OWN_LIMIT_NOTE_MIN: for how long, what holds it in the
     gate's own words, whether that is a limit set in the job's own environment or the machine, and what would
     let it start. `ask_gb` is the free memory the job asks (MIN_FREE_GB when not given), and `declared` is
     where its declared need came from and its words, ("--need-gb", "--need-gb 2") say, when it declared one:
     its memory limit is then that need and not HEAVY_MIN_FREE_GB. `cause` (cause_if_memory) follows the gate's words.
-    A job held for memory with no declared need is told how to declare one (need_words, with `last_gb`)."""
+    A job held for memory with no declared need is told how to declare one (need_words, with `last_gb`).
+    `disk_declared` is the same for what the job declares it writes: its disk limit is then HEAVY_DISK_FLOOR_GB
+    and not HEAVY_MIN_DISK_PCT, and a job the disk holds with none declared is told how (disk_words)."""
     own: list[tuple[str, str]] = []
     for k in sorted(kinds):
         if k == "memory" and declared:
             own.append(declared)
             continue
-        own += [(v, f"{v}={os.environ[v]}") for v in LIMIT_VARS.get(k, ())
-                if v in os.environ and v != "HEAVY_NEED_GB"]
+        names = LIMIT_VARS.get(k, ())
+        if k == "disk":      # only the limit this job's disk gate used is its own
+            names = ("HEAVY_DISK_FLOOR_GB",) if disk_declared else ("HEAVY_MIN_DISK_PCT",)
+        own += [(v, f"{v}={os.environ[v]}") for v in names if v in os.environ and v != "HEAVY_NEED_GB"]
     note = (f"the gate has held this job for {_ago(minutes)}: {why}{cause}. "
             + (f"That is this job's own limit ({', '.join(words for _name, words in own)})"
                if own else "That is the machine, not a limit this job set"))
@@ -571,6 +670,8 @@ def held_note(why: str, kinds: set[str], minutes: float, most_free: float, ask_g
     note += f". It starts when the machine has more {room}, or stop the job"
     if "memory" in kinds and not declared:
         note += ". " + need_words(last_gb)
+    if "disk" in kinds and not disk_declared:
+        note += ". " + disk_words()
     return note
 
 
@@ -815,14 +916,15 @@ def turn_order(ws: list[dict]) -> list[dict]:
     return [by_chat[c][i] for i in range(rounds) for c in chats if i < len(by_chat[c])]
 
 
-def _ticket(chat: str, what: str, holder_pid: int, need_gb: float | None = None) -> Path:
+def _ticket(chat: str, what: str, holder_pid: int, need_gb: float | None = None,
+            disk_need_gb: float | None = None) -> Path:
     """A waiter's ticket. `need_gb` is the free memory a job that declared its need asks, None for one that
-    declared nothing."""
+    declared nothing, and `disk_need_gb` the disk it declares it writes, None for none."""
     QUEUE.mkdir(parents=True, exist_ok=True)
     t = QUEUE / f"{time.time_ns():020d}.{os.getpid()}.json"
     t.write_text(json.dumps({"chat": chat, "what": what, "waiter": os.getpid(),
                              "pid": holder_pid, "since": time.strftime("%H:%M"), "session": _session(),
-                             "need_gb": need_gb}))
+                             "need_gb": need_gb, "disk_need_gb": disk_need_gb}))
     return t
 
 
@@ -889,12 +991,14 @@ def gave_up_line(what: str, g: GaveUp, runs_without: str | None = None) -> str:
 
 
 def wait_turn(chat: str, what: str, holder_pid: int, need: float | None = None,
-              declared: tuple[str, str] | None = None, max_wait: float | None = None) -> bool:
+              declared: tuple[str, str] | None = None, max_wait: float | None = None,
+              disk_need: float | None = None, disk_declared: tuple[str, str] | None = None) -> bool:
     """Wait for this caller's turn, then take the slot for `holder_pid`. False when `holder_pid`
     ended while it waited (a CI worker that was cancelled). `need` is the memory the job declares
     (declared_need), and `declared` where that came from: the gate then asks gate_gb instead of
-    MIN_FREE_GB. With `max_wait` (seconds) a caller that is still waiting after that long stops: its ticket
-    goes, HEAVY_HOOK is told `withdrawn`, and GaveUp says whether the gate or a holder was in the way."""
+    MIN_FREE_GB. `disk_need` and `disk_declared` are the same for the disk it declares it writes
+    (declared_disk_need). With `max_wait` (seconds) a caller that is still waiting after that long stops: its
+    ticket goes, HEAVY_HOOK is told `withdrawn`, and GaveUp says whether the gate or a holder was in the way."""
     began = time.time()
     ask = gate_gb(what, need)
     if need is not None and ask > need:
@@ -902,7 +1006,7 @@ def wait_turn(chat: str, what: str, holder_pid: int, need: float | None = None,
             f"waits for {ask:g} GB free")
         if declared:
             declared = (declared[0], f"{declared[1]}, raised to {ask:g} GB by its last run's peak")
-    ticket = _ticket(chat, what, holder_pid, ask if need is not None else None)
+    ticket = _ticket(chat, what, holder_pid, ask if need is not None else None, disk_need)
     hook("asked", chat, what, holder_pid)
     took = False
     said: tuple | None = None
@@ -914,7 +1018,7 @@ def wait_turn(chat: str, what: str, holder_pid: int, need: float | None = None,
     held_since, most_free, noted, kinds = None, 0.0, False, set()
     # A job with no declared need that memory holds is told how to declare one (need_words), once in its waiting
     # lines and again in its held note, with the peak of the last run of its name that exited 0, read when first said.
-    hinted = False
+    hinted = disk_hinted = False
     last: list[float | None] = []
 
     def peak() -> float | None:
@@ -931,7 +1035,7 @@ def wait_turn(chat: str, what: str, holder_pid: int, need: float | None = None,
             started = Starts()
             clear_stale(started)
             m = machine()
-            held = reasons(m, ask)
+            held = reasons(m, ask, disk_need)
             # beside jobs past their turn, the room they may take again is not free
             back, words = taking_back(holder(), started)
             if not held and back and m[0] - back < ask:
@@ -945,7 +1049,7 @@ def wait_turn(chat: str, what: str, holder_pid: int, need: float | None = None,
                 mins = (time.time() - held_since) / 60
                 if mins >= OWN_LIMIT_NOTE_MIN and not noted:
                     say(held_note(why, kinds, mins, most_free, ask, declared, cause_if_memory(kinds),
-                                  peak() if need is None and "memory" in kinds else None))
+                                  peak() if need is None and "memory" in kinds else None, disk_declared))
                     noted = True
             else:
                 held_since, most_free, noted, kinds = None, 0.0, False, set()
@@ -973,7 +1077,7 @@ def wait_turn(chat: str, what: str, holder_pid: int, need: float | None = None,
                     continue
                 (SLOT / "who.json").write_text(json.dumps(
                     {"chat": chat, "what": what, "pid": holder_pid, "since": time.strftime("%H:%M"),
-                     "at": time.time(), "session": _session(), "need_gb": need}))
+                     "at": time.time(), "session": _session(), "need_gb": need, "disk_need_gb": disk_need}))
                 LAST.mkdir(parents=True, exist_ok=True)
                 (LAST / chat).touch()
                 took = True
@@ -995,6 +1099,9 @@ def wait_turn(chat: str, what: str, holder_pid: int, need: float | None = None,
                 if need is None and "memory" in held_kinds and not hinted:
                     line += ". " + need_words(peak())
                     hinted = True
+                if disk_need is None and "disk" in held_kinds and not disk_hinted:
+                    line += ". " + disk_words()
+                    disk_hinted = True
                 say(line)
                 said = key
             time.sleep(POLL if max_wait is None else max(0.0, min(POLL, began + max_wait - time.time())))
@@ -1175,14 +1282,15 @@ def peak_of_children() -> float:
 
 
 def remember(chat: str, what: str, rc: int, peak: float, minutes: float, ended: str | None,
-             need: float | None = None) -> Path:
-    """Keep what a finished job took, in DONE/<pid>.json, with the need it declared (None for none)."""
+             need: float | None = None, disk_need: float | None = None, disk_drop: float | None = None) -> Path:
+    """Keep what a finished job took, in DONE/<pid>.json, with the need it declared (None for none), the disk it
+    declared it writes (None for none) and how far the free disk fell while it ran (None when it was not read)."""
     DONE.mkdir(parents=True, exist_ok=True)
     for old in sorted(DONE.glob("*.json"), key=lambda x: x.stat().st_mtime)[:-DONE_KEEP]:
         old.unlink(missing_ok=True)
     took = {"chat": chat, "what": what, "rc": rc, "peak_gb": peak, "minutes": round(minutes, 1),
             "ended": ended, "at": time.strftime("%Y-%m-%d %H:%M"), "end": round(time.time(), 2),
-            "session": _session(), "need_gb": need}
+            "session": _session(), "need_gb": need, "disk_need_gb": disk_need, "disk_drop_gb": disk_drop}
     took["how"] = failed_how(took)
     (DONE / f"{os.getpid()}.json").write_text(json.dumps(took))
     return DONE / f"{os.getpid()}.json"
@@ -1347,9 +1455,10 @@ def job_env(chat: str, what: str, held: int | None = None) -> dict[str, str]:
 
 
 def run(chat: str, what: str, cmd: list[str], max_hold: float | None = None,
-        notify_chat: bool = False, need_gb: str | None = None) -> int:
+        notify_chat: bool = False, need_gb: str | None = None, need_disk_gb: str | None = None) -> int:
     """Run `cmd` as a heavy job: wait for the turn and for room, run it under the memory cap, and say what it
-    took. `need_gb` is --need-gb's value; without it HEAVY_NEED_GB is read (declared_need)."""
+    took. `need_gb` is --need-gb's value; without it HEAVY_NEED_GB is read (declared_need). `need_disk_gb` is
+    --need-disk-gb's; without it HEAVY_NEED_DISK_GB is read (declared_disk_need)."""
     # A heavy job inside a heavy job runs at once. A job that calls the queue again (a script that
     # wraps its own steps) would wait for the slot its own parent holds, and nothing could give it
     # back. Inside another heavy job (HEAVY_HELD names the holder) it runs in the outer job's process
@@ -1377,15 +1486,19 @@ def run(chat: str, what: str, cmd: list[str], max_hold: float | None = None,
                 f"(HEAVY_SELF_QUEUED)")
             return 2
     need, declared = declared_need(need_gb)
+    disk_need, disk_declared = declared_disk_need(need_disk_gb)
     if inside is None:
-        wait_turn(chat, what, os.getpid(), need, declared)
+        wait_turn(chat, what, os.getpid(), need, declared, disk_need=disk_need, disk_declared=disk_declared)
         slot_pid, held = os.getpid(), None
         say(f"running {what} for {chat} (memory cap {MAX_GB:g} GB"
-            + (f", declared need {need:g} GB)" if need is not None else ")"))
+            + (f", declared need {need:g} GB" if need is not None else "")
+            + (f", declares {disk_need:g} GB of disk)" if disk_need is not None else ")"))
     else:
         slot_pid = held = int(inside["pid"])
         say(f"running {what} for {chat} inside {inside['chat']}: {inside['what']}, which holds the slot, "
             f"under its own memory cap of {MAX_GB:g} GB")
+    # the free disk as the job starts, so its end can say how far it fell (judge_disk, and the done record)
+    disk_before = disk_free_gb()
     # the job is the caller's own command: it runs in the caller's environment, by design, plus
     # HEAVY_HELD, so a call it makes to the queue knows it already holds the slot
     last = [""]
@@ -1517,8 +1630,11 @@ def run(chat: str, what: str, cmd: list[str], max_hold: float | None = None,
             "(stream, one part at a time), or run it with HEAVY_MAX_GB set to what it needs.")
     if why is None:
         say(f"{what} is done: exit {rc}, peak memory {peak:g} GB, {minutes:.1f} min")
-    remember(chat, what, rc, peak, minutes, why, need)
+    disk_after = disk_free_gb()
+    drop = round(disk_before - disk_after, 1) if disk_before is not None and disk_after is not None else None
+    remember(chat, what, rc, peak, minutes, why, need, disk_need, drop)
     judge_need(chat, what, need, peak)
+    judge_disk(what, disk_need, disk_before, disk_after)
     again = next((s for s in streaks(done_jobs()) if (s["chat"], s["what"]) == (chat, what)), None)
     if again is not None and not worth_saying(again["count"]):
         again = None
@@ -1540,7 +1656,8 @@ def status_data() -> dict:
     next. A waiter's `gate` is None when nothing but the turn holds it, else its reason `kinds` (memory,
     pressure, swap, disk), the gate's `words`, how many `held_s` seconds it has held, the `most_free_gb`
     seen in that time and the `ask_gb` that waiter's own gate asks for (None on a ticket written before this
-    was recorded). `failing` lists the jobs that fail the same way."""
+    was recorded). The slot and each waiter carry `need_gb` and `disk_need_gb`, the memory and the disk each
+    declared, None when it declared none. `failing` lists the jobs that fail the same way."""
     m = machine()
     free, swap, disk, level, disk_gb = m
     clear_stale()
@@ -1554,8 +1671,8 @@ def status_data() -> dict:
     }
     if h:
         out["slot"] = {"chat": h["chat"], "what": h["what"], "pid": h["pid"], "since": h["since"],
-                       "held_min": round(held_min(h), 1), "need_gb": h.get("need_gb"), "past_turn": past_turn(h),
-                       **sampled(h)}
+                       "held_min": round(held_min(h), 1), "need_gb": h.get("need_gb"),
+                       "disk_need_gb": h.get("disk_need_gb"), "past_turn": past_turn(h), **sampled(h)}
     for j in past_jobs():
         out["past_turn"].append({"chat": j["chat"], "what": j["what"], "pid": j["pid"], "since": j["since"],
                                  "held_min": round(held_min(j), 1)})
@@ -1568,7 +1685,8 @@ def status_data() -> dict:
                     "most_free_gb": (w.get("held") or {}).get("most_free_gb"),
                     "ask_gb": (w.get("held") or {}).get("ask_gb")}
         out["waiting"].append({"position": i, "chat": w["chat"], "what": w["what"], "pid": w["pid"],
-                               "since": w["since"], "need_gb": w.get("need_gb"), "gate": gate})
+                               "since": w["since"], "need_gb": w.get("need_gb"),
+                               "disk_need_gb": w.get("disk_need_gb"), "gate": gate})
     for f in failing():
         out["failing"].append({"chat": f["chat"], "what": f["what"], "how": f["how"], "count": f["count"],
                                "last": f["last"]})
@@ -1590,6 +1708,8 @@ def status(as_json: bool = False) -> int:
         late = (f", past its turn of {TURN_MIN:g} min: the next waiter starts beside it"
                 if past_turn(h) else "")
         need = f", declared need {float(h['need_gb']):g} GB" if h.get("need_gb") is not None else ""
+        if h.get("disk_need_gb") is not None:
+            need += f", declares {float(h['disk_need_gb']):g} GB of disk"
         s = sampled(h)
         out = (f", swapped out: {s['resident_gb']:g} GB of its {s['peak_resident_gb']:g} GB resident peak in memory"
                if s["swapped_out"] else "")
@@ -1615,6 +1735,8 @@ def status(as_json: bool = False) -> int:
                          else ceiling_words(most_free, float(gate["ask_gb"]), mins,
                                             can_declare=w.get("need_gb") is None))
             asks = f", asks {float(w['need_gb']):g} GB free" if w.get("need_gb") is not None else ""
+            if w.get("disk_need_gb") is not None:
+                asks += f", declares {float(w['disk_need_gb']):g} GB of disk"
             print(f"  {i}. {w['chat']}: {w['what']} (pid {w['pid']}, waiting since {w['since']}{asks}{held})")
     for s in failing():
         print(f"failing the same way: {s['chat']}: {s['what']} ({s['how']}, {s['count']} times in a row, "
@@ -1625,7 +1747,8 @@ def status(as_json: bool = False) -> int:
     return 0
 
 
-USAGE = ("usage: claude-ops heavy <chat> <what> [--max-hold <minutes>] [--notify] [--need-gb <GB>] -- <command...> |"
+USAGE = ("usage: claude-ops heavy <chat> <what> [--max-hold <minutes>] [--notify] [--need-gb <GB>] "
+         "[--need-disk-gb <GB>] -- <command...> |"
          " claude-ops heavy hold <chat> <what> --pid <pid> [--max-wait <seconds> [--runs-without gate|any]] |"
          " claude-ops heavy release --pid <pid> | claude-ops heavy status [--json]")
 
@@ -1696,8 +1819,10 @@ def main(argv: list[str] | None = None) -> int:
         if (wait is not None and wait < 0) or (runs_without is not None and runs_without not in RUNS_WITHOUT):
             print(USAGE, file=sys.stderr)
             return 2
+        disk_need, disk_declared = declared_disk_need()
         try:
-            return 0 if wait_turn(argv[1], argv[2], pid, *declared_need(), max_wait=wait) else 1
+            return 0 if wait_turn(argv[1], argv[2], pid, *declared_need(), max_wait=wait, disk_need=disk_need,
+                                  disk_declared=disk_declared) else 1
         except GaveUp as g:
             say(gave_up_line(argv[2], g, runs_without))
             return EXIT_GAVE_UP_GATE if g.gate else EXIT_GAVE_UP_HOLDER
@@ -1706,12 +1831,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if len(argv) >= 4 and "--" in argv[2:]:
         cut = argv.index("--", 2)
-        opts, cmd, minutes, tell, need = argv[2:cut], argv[cut + 1:], None, False, None
+        opts, cmd, minutes, tell, need, disk = argv[2:cut], argv[cut + 1:], None, False, None, None
         while opts and cmd:
             if opts[0] == "--notify":
                 tell, opts = True, opts[1:]
             elif opts[0] == "--need-gb" and len(opts) >= 2:
                 need, opts = opts[1], opts[2:]
+            elif opts[0] == "--need-disk-gb" and len(opts) >= 2:
+                disk, opts = opts[1], opts[2:]
             elif opts[0] == "--max-hold" and len(opts) >= 2:
                 try:
                     minutes = float(opts[1])
@@ -1723,7 +1850,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 break
         if not opts and cmd:
-            return run(argv[0], argv[1], cmd, max_hold=minutes, notify_chat=tell, need_gb=need)
+            return run(argv[0], argv[1], cmd, max_hold=minutes, notify_chat=tell, need_gb=need, need_disk_gb=disk)
     print(USAGE, file=sys.stderr)
     return 2
 
