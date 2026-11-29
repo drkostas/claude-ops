@@ -283,6 +283,91 @@ def test_the_cache_answers_while_young_and_for_the_same_repository(repo, tmp_pat
     assert len([c for c in calls if c[0] == "gh"]) == gh_calls + 2
 
 
+# three open pull requests (the third reads the same branch as the second) for the deadline tests
+LISTING = [{"number": 12, "headRefName": "fix/keep", "baseRefName": "main", "title": "Keep open questions"},
+           {"number": 13, "headRefName": "feat/board", "baseRefName": "main", "title": "The board renders"},
+           {"number": 15, "headRefName": "feat/board", "baseRefName": "main", "title": "The board again"}]
+
+
+class Timed:
+    """A `run` whose every call costs `cost` seconds of a fake clock. It records the clock at the
+    start of each call and the timeout the call was given, answers gh from LISTING and runs git for real."""
+
+    def __init__(self, cost=1.0):
+        self.t, self.cost, self.calls = 0.0, cost, []
+
+    def clock(self):
+        return self.t
+
+    def run(self, argv, **kw):
+        self.calls.append((argv[0], self.t, kw.get("timeout")))
+        self.t += self.cost
+        if argv[:3] == ["gh", "pr", "list"]:
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(LISTING), stderr="")
+        return subprocess.run(argv, **{k: v for k, v in kw.items() if k != "timeout"})
+
+
+def test_within_limits_each_call_to_what_is_left_and_starts_none_after_the_deadline():
+    t = Timed(cost=2.0)
+    run, left = pc.within(t.run, 5.0, clock=t.clock)
+    run(["git", "--version"], capture_output=True)
+    assert [c[2] for c in t.calls] == [5.0] and left() == 3.0, "a call with no limit of its own gets what is left"
+    run(["git", "--version"], capture_output=True, timeout=pc.TIMEOUT_S)
+    assert t.calls[-1][2] == 3.0 and left() == 1.0, "the limit of one call never passes what is left of the whole"
+    run(["git", "--version"], capture_output=True, timeout=0.5)
+    assert t.calls[-1][2] == 0.5, "a call's own shorter limit stays"
+    with pytest.raises(pc.OutOfTime, match="the 5 s allowed for the whole read ran out"):
+        run(["git", "--version"], capture_output=True)
+    assert len(t.calls) == 3, "no call is started after the deadline"
+    assert issubclass(pc.OutOfTime, subprocess.SubprocessError), "so every caller that treats a failed call as unread does"
+
+
+def test_a_deadline_ends_the_read_says_what_it_did_not_reach_and_the_next_call_reads_only_those(repo, tmp_path):
+    cache, t = tmp_path / "cache.json", Timed()
+    # four calls before the first pull request (folder, listing, refs ...), then four, three and three
+    first = pc.changes("o/r", str(repo), run=t.run, cache=cache, now=lambda: 1000.0, ref_prefix="", deadline_s=8.5, clock=t.clock)
+    by = {r["number"]: r for r in first}
+    assert by[12]["files"]["src/dispatch.py"] == ["kept_by_owner"] and "unread" not in by[12], "read in time"
+    assert by[13]["unread"] == "not finished, the 8.5 s allowed for the whole read ran out" and by[13]["files"] == {}, \
+        "the time ran out inside it, so what git answered is not kept as if it were all of it"
+    assert by[15]["unread"] == "not reached, the 8.5 s allowed for the whole read ran out" and by[15]["files"] == {}
+    assert all(timeout <= 8.5 - start + 1e-9 for _, start, timeout in t.calls), "no call was allowed past the deadline"
+    assert all(start < 8.5 for _, start, _ in t.calls), "none started after it"
+    # the answer stays in the cache with its marks, so the next call reads only the two it lacks
+    n = len(t.calls)
+    second = pc.changes("o/r", str(repo), run=t.run, cache=cache, now=lambda: 1001.0, ref_prefix="", deadline_s=100.0, clock=t.clock)
+    ran = t.calls[n:]
+    assert not [c for c in ran if c[0] == "gh"], "the listing is from the cache"
+    assert len(ran) == 2 + 1 + 3 + 3, "folder (2), refs (1), then the two pull requests that were not read (3 each)"
+    assert all("unread" not in r for r in second)
+    assert {r["number"]: r["files"] for r in second}[13] == {"src/dispatch.py": ["Dispatcher", "move"], "app.ts": ["Board"]}
+    assert {r["number"]: r["files"] for r in second}[12] == by[12]["files"], "the one read in time is not read again"
+
+
+def test_warnings_with_a_deadline_carry_the_unread_lines_so_a_stopped_read_is_never_an_empty_answer(repo, tmp_path):
+    t = Timed()
+    lines = pc.warnings("fix kept_by_owner", repo="o/r", git_dir=str(repo), run=t.run, cache=tmp_path / "c.json",
+                        now=lambda: 1000.0, ref_prefix="", deadline_s=8.5, clock=t.clock)
+    assert lines == ["open pull request #12 (Keep open questions) already changes kept_by_owner in src/dispatch.py",
+                     "open pull request #13 (The board renders) could not be read: not finished, the 8.5 s allowed for the whole read ran out",
+                     "open pull request #15 (The board again) could not be read: not reached, the 8.5 s allowed for the whole read ran out"]
+
+
+def test_without_a_deadline_each_call_keeps_the_limit_it_always_had(repo, tmp_path):
+    t = Timed()
+    rows = pc.changes("o/r", str(repo), run=t.run, cache=tmp_path / "c.json", now=lambda: 1000.0, ref_prefix="")
+    assert all("unread" not in r for r in rows)
+    assert {c[2] for c in t.calls} == {pc.TIMEOUT_S}, "git and gh are each limited by TIMEOUT_S and nothing else"
+
+
+def test_the_command_takes_a_deadline(repo, tmp_path, capsys):
+    prs = tmp_path / "prs.json"
+    prs.write_text(json.dumps(PRS))
+    rc = cli.main(["pr-changes", "--git-dir", str(repo), "--ref-prefix", "", "--prs-file", str(prs), "--deadline", "100", "--json"])
+    rows = json.loads(capsys.readouterr().out)
+    assert rc == 0 and [r["number"] for r in rows] == [12, 13] and all("unread" not in r for r in rows)
+
+
 def test_open_prs_is_empty_when_gh_fails_or_answers_nonsense():
     def failing(argv, **kw):
         return subprocess.CompletedProcess(argv, 1, stdout="", stderr="no auth")
