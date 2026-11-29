@@ -421,12 +421,15 @@ claude-ops pr-changes --repo owner/name --text "fix spawn_helpers"     # which o
   nothing, and `--fetch` fetches the missing branches first. The command exits 2 when something
   could not be read and nothing matched, so a reader cannot take "nothing found" from a reader
   that read nothing. The listing is cached for ten minutes, per repository folder, and
-  `--no-cache` reads again.
+  `--no-cache` reads again. `--deadline SECONDS` (`deadline_s=` in Python) puts one clock over the
+  whole read: the pull requests it did not reach are listed as unread with that reason, and the
+  next call within the cache's age reads only those.
 
 ## A job that outlives the chat
 
 ```bash
 claude-ops detach --log /tmp/release.log -- ./release.sh v1.2   # prints the pid
+claude-ops detach -- ./release.sh v1.2                          # the log is a new file in the logs folder, named on stderr
 until grep -q '^detach end:' /tmp/release.log; do sleep 5; done   # wait for it to end
 kill -TERM -<pid>                                               # stop it and everything it started
 ```
