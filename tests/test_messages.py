@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 from claude_ops import messages
 
@@ -225,3 +226,85 @@ def test_said_since_person_starts_after_an_answered_box_but_not_a_declined_one()
     assert messages.said_since_person([_a("2026-01-05T10:00:00Z", "Started by a schedule.")]) == [
         "Started by a schedule."]
     assert messages.said_since_person([]) == []
+
+
+def _iso(h: float) -> str:
+    """An ISO time `h` hours after 2026-01-01 00:00 UTC."""
+    import datetime as _dt
+    t = _dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc) + _dt.timedelta(hours=h)
+    return t.isoformat().replace("+00:00", "Z")
+
+
+def _full(p, since):
+    """What a read from the first line finds at or after `since`: the answer a range read must equal."""
+    keep = ("id", "text", "at", "line", "how", "copies")
+    rows = [e for e in messages.timeline(p, only_person=True)
+            if not e.get("command") and e["at"] is not None and e["at"] >= since]
+    return [{k: e.get(k) for k in keep if k != "id"} | {"id": f"{e['session']}:{e['line']}"} for e in rows]
+
+
+def _ranged(p, since):
+    keep = ("id", "text", "at", "line", "how", "copies")
+    return [{k: e.get(k) for k in keep} for e in messages.person_messages([p], since=since)]
+
+
+def test_a_range_is_read_from_where_it_starts_with_the_same_ids(tmp_path, monkeypatch):
+    monkeypatch.setattr(messages, "SEEK_GAP", 256)
+    pad = "x" * 300
+    records = []
+    for h in range(0, 72):
+        records += [_u(_iso(h), f"ask {h}", origin={"kind": "human"}), _a(_iso(h + 0.1), f"done {h} {pad}"),
+                    _u(_iso(h + 0.2), [{"type": "tool_result", "content": pad}])]
+        if h % 5 == 0:
+            records += [_q(_iso(h + 0.3), f"queued {h}"), _att(_iso(h + 0.4), f"queued {h}")]
+    root, p = _chat(tmp_path, records)
+    for hours in (30, 60, 70, 71.5):   # 42, 12, 2 and half an hour before the last line
+        since = messages.parse_when(_iso(hours))
+        start = messages.start_of(p, since)
+        assert start > 0, "a range that starts late in the transcript is not read from its first line"
+        assert _ranged(p, since) == _full(p, since), hours
+        assert messages.timeline(p, only_person=True, since=since)[0]["line"] > 2, \
+            "the lines before the start are counted, not read"
+    # a range that starts before the transcript does reads all of it
+    assert messages.start_of(p, messages.parse_when(_iso(-10))) == 0
+
+
+def test_a_text_queued_again_and_again_across_the_start_folds_as_in_a_full_read(tmp_path, monkeypatch):
+    monkeypatch.setattr(messages, "SEEK_GAP", 64)
+    words = "continue " + "z" * 1000
+    records = []
+    # the same words queued every 2 hours, each copy 3 minutes after its enqueue: each is within
+    # QUEUE_WINDOW of the one before, so which line of each pair a read keeps depends on the first
+    # pair. The range below starts QUEUE_WINDOW after a moment just after one of the copies.
+    for h in range(0, 40, 2):
+        records += [_q(_iso(h), words), _att(_iso(h + 0.05), words), _a(_iso(h + 0.5), "ok")]
+    root, p = _chat(tmp_path, records)
+    since = messages.parse_when(_iso(30.1))
+    with p.open("rb") as fh:
+        first_guess = messages.offset_of(fh, since - messages.QUEUE_WINDOW)
+    assert messages.start_of(p, since) < first_guess, \
+        "the start moves back past the window while the same text keeps waiting for a copy"
+    got = _ranged(p, since)
+    assert got == _full(p, since)
+    assert [e["how"] for e in got] == ["queued"] * 4 and all(e["copies"] for e in got)
+
+
+def test_a_deadline_reads_the_newest_transcripts_and_names_the_rest(tmp_path):
+    root = tmp_path / "projects"
+    paths = {}
+    for sid, h in (("old", 1), ("mid", 5), ("new", 9)):
+        paths[sid] = write_chat(root, "-work", sid, [_u(_iso(h), f"ask in {sid}", origin={"kind": "human"})])
+    idx = [{"id": sid, "path": str(p), "active_at": messages.parse_when(_iso(h + 1)), "title": sid}
+           for (sid, p), h in zip(paths.items(), (1, 5, 9))]
+    ticks = iter([0, 10, 20, 30, 40])
+    unread = []
+    got = messages.person_messages(idx, deadline_s=15, clock=lambda: next(ticks), unread=unread)
+    assert [e["text"] for e in got] == ["ask in new"]
+    assert sorted(Path(u["path"]).stem for u in unread) == ["mid", "old"]
+    assert unread[0]["unread"] == "not reached, the 15 s allowed for the whole read ran out"
+    assert messages.complete_after(unread) == messages.parse_when(_iso(6)), \
+        "every message after the newest unread transcript's last write is in the answer"
+    assert messages.complete_after([]) is None
+    # with no deadline every transcript is read and nothing is unread
+    unread = []
+    assert len(messages.person_messages(idx, unread=unread)) == 3 and unread == []

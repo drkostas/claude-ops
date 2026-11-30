@@ -9,9 +9,12 @@ records misses a large part of what was asked (about a third of the mid-turn mes
 measurement), and those asides are the ones most likely to be forgotten.
 
 `person_messages` reads every shape, keeps only what a person typed, and folds the copies of one
-queued message into one entry. `around` shows the conversation before and after any entry, so a
-message can be read with what it answered and what was done about it. `said_since_person` is what
-the assistant wrote after the person last spoke, which a question it asks often points at.
+queued message into one entry. With `since` it reads each transcript from where the range starts
+(a transcript can hold gigabytes, and the range may be its last hour), and `deadline_s` bounds the
+whole read and says how far back a cut answer is whole. `around` shows the conversation before
+and after any entry, so a message can be read with what it answered and what was done about it.
+`said_since_person` is what the assistant wrote after the person last spoke, which a question it
+asks often points at.
 
     claude-ops messages --since 7d --chat build
     claude-ops messages --around <session id>:<line> --before 6 --after 10
@@ -52,6 +55,8 @@ _ARGS = re.compile(r"<command-args>(.*?)</command-args>", re.S)
 QUEUE_WINDOW = 6 * 3600
 #: the cheap test a line must pass before it is parsed
 _WANT = (b'"type":"user"', b'"type": "user"', b"queue-operation", b"queued_command")
+#: the search for where a range starts in a transcript ends when the part left is this many bytes
+SEEK_GAP = 1 << 20
 
 
 def _at(ts: str | None) -> float | None:
@@ -172,19 +177,153 @@ def _entry(d: dict, path: Path, line: int, program_tag: re.Pattern) -> dict | No
     return None
 
 
+def _record_at(raw: bytes) -> float | None:
+    """The time of one transcript line, or None for a line with no time (or no record)."""
+    if b'"timestamp"' not in raw:
+        return None
+    try:
+        d = json.loads(raw.decode("utf-8", errors="replace"))
+    except ValueError:
+        return None
+    return _at(d.get("timestamp")) if isinstance(d, dict) else None
+
+
+def _time_from(fh, start: int, end: int | None = None) -> float | None:
+    """The time of the first line with one from the byte `start` (the start of a line) and before
+    the byte `end`, or None."""
+    fh.seek(start)
+    while end is None or fh.tell() < end:
+        raw = fh.readline()
+        if not raw:
+            return None
+        at = _record_at(raw)
+        if at is not None:
+            return at
+    return None
+
+
+def _time_after(fh, pos: int, end: int) -> float | None:
+    """`_time_from` the first line that starts after the byte `pos` (the line holding `pos` is
+    skipped unless `pos` is 0)."""
+    fh.seek(pos)
+    if pos:
+        fh.readline()
+    return _time_from(fh, fh.tell(), end)
+
+
+def offset_of(fh, when: float, *, gap: int | None = None) -> int:
+    """The start of a line in the open transcript `fh` at or before the first line whose time is
+    `when` or later, found by halving the file. A transcript is written in time order, so every line
+    before that one is older and need not be read. 0 for a transcript under `gap` bytes."""
+    gap = SEEK_GAP if gap is None else gap
+    lo, hi = 0, fh.seek(0, 2)
+    while hi - lo > gap:
+        mid = (lo + hi) // 2
+        at = _time_after(fh, mid, hi)
+        if at is None or at >= when:
+            hi = mid
+        else:
+            lo = mid
+    if lo == 0:
+        return 0
+    fh.seek(lo)
+    fh.readline()
+    return fh.tell()
+
+
+def _fold_texts(fh, start: int, *, until_at: float | None = None, end: int | None = None,
+                queued_only: bool = False, program_tag: re.Pattern = PROGRAM_TAG) -> set[str]:
+    """The texts of the lines from the byte `start` that timeline folds (or, `queued_only`, that it
+    keeps waiting for a copy), up to the byte `end` or the first such line whose time is `until_at`
+    or later."""
+    out: set[str] = set()
+    path = Path(getattr(fh, "name", ""))
+    fh.seek(start)
+    while end is None or fh.tell() < end:
+        raw = fh.readline()
+        if not raw:
+            break
+        if not any(w in raw for w in _WANT):
+            continue
+        try:
+            d = json.loads(raw.decode("utf-8", errors="replace"))
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        at = _at(d.get("timestamp"))
+        if until_at is not None and at is not None and at >= until_at:
+            break
+        e = _entry(d, path, 0, program_tag)
+        if e is None:
+            continue
+        if e.get("source") == "queue" or (not queued_only and (
+                e.get("source") or (e["role"] in ("system", "chat") and e.get("text")))):
+            out.add(_norm(e.get("text") or ""))
+    return out
+
+
+def start_of(path: Path | str, since: float, *, program_tag: re.Pattern = PROGRAM_TAG,
+             gap: int | None = None) -> int:
+    """The byte to read the transcript `path` from so that its entries at or after the time `since`
+    are the ones a read from its first line gives. Copies of a queued message are folded into the
+    first one within QUEUE_WINDOW, so the read starts QUEUE_WINDOW before `since`. A line before the
+    start can only fold a line within QUEUE_WINDOW after the start's own time, and only when it
+    waits for a copy, so the start moves back to QUEUE_WINDOW before its own time each time a text
+    that waits for a copy there is also folded in that window after the start. 0 reads the whole
+    transcript."""
+    try:
+        fh = Path(path).open("rb")
+    except OSError:
+        return 0
+    with fh:
+        start = offset_of(fh, since - QUEUE_WINDOW, gap=gap)
+        while start:
+            t0 = _time_from(fh, start)
+            if t0 is None:
+                return start
+            after = _fold_texts(fh, start, until_at=t0 + QUEUE_WINDOW, program_tag=program_tag)
+            if not after:
+                return start
+            before = offset_of(fh, t0 - QUEUE_WINDOW, gap=gap)
+            if not (after & _fold_texts(fh, before, end=start, queued_only=True, program_tag=program_tag)):
+                return start
+            start = before
+        return 0
+
+
+def _lines_before(fh, offset: int, chunk: int = 8 << 20) -> int:
+    """How many lines end before the byte `offset`: counted, not parsed."""
+    fh.seek(0)
+    n, left = 0, offset
+    while left > 0:
+        data = fh.read(min(chunk, left))
+        if not data:
+            break
+        n += data.count(b"\n")
+        left -= len(data)
+    return n
+
+
 def timeline(path: Path | str, *, program_tag: re.Pattern = PROGRAM_TAG,
-             only_person: bool = False) -> list[dict]:
+             only_person: bool = False, since: float | None = None) -> list[dict]:
     """Every entry of one transcript in order, with the copies of each queued message folded into
-    the first (its `copies` lists the lines of the others)."""
+    the first (its `copies` lists the lines of the others). With `since`, the lines before
+    `start_of(path, since)` are counted and not read, so the entries at or after `since` are the
+    same (line numbers too), and a transcript of gigabytes costs a read of its range. Earlier
+    entries may then be missing."""
     path = Path(path)
     out: list[dict] = []
     pending: dict[str, dict] = {}   # a queued message's text -> its entry, until its copy arrives
+    start = start_of(path, since, program_tag=program_tag) if since is not None else 0
     try:
         fh = path.open("rb")
     except OSError:
         return out
     with fh:
-        for line, raw in enumerate(fh, 1):
+        first = _lines_before(fh, start) + 1 if start else 1
+        fh.seek(start)
+        for line, raw in enumerate(fh, first):
             if only_person and not any(w in raw for w in _WANT):
                 continue
             try:
@@ -248,15 +387,33 @@ def select(idx: list[dict], *, chats: Iterable[str] = (), folders: Iterable[str]
 
 def person_messages(transcripts: Iterable[dict | Path | str], *, since: float | None = None,
                     until: float | None = None, grep: str | None = None, commands: bool = False,
-                    program_tag: re.Pattern = PROGRAM_TAG) -> list[dict]:
+                    program_tag: re.Pattern = PROGRAM_TAG, deadline_s: float | None = None,
+                    clock=time.monotonic, unread: list[dict] | None = None) -> list[dict]:
     """What the person typed, oldest first, across the given transcripts (index entries or
     paths). Slash commands are left out unless `commands`. Each entry carries `title` and `cwd`
-    when it came from an index entry, and `id` ("<session>:<line>") for `around`."""
+    when it came from an index entry, and `id` ("<session>:<line>") for `around`. With `since`,
+    each transcript is read from where the range starts (`timeline`).
+
+    `deadline_s` is the time the whole call may take, counted by `clock` (seconds, monotonic). The
+    transcripts are then read newest first, one is started only while time is left, and each one
+    not reached is appended to `unread` (a list the caller passes) as {"path", "active_at",
+    "unread"}. Every message newer than the last write of every unread transcript is in the
+    answer, so `complete_after(unread)` says how far back a cut answer is whole. A transcript that
+    was started is read to its end, so the call can pass `deadline_s` by the time one read takes."""
     rx = re.compile(grep, re.I) if grep else None
     out = []
-    for t in transcripts:
-        meta = t if isinstance(t, dict) else {"path": str(t)}
-        for e in timeline(meta["path"], program_tag=program_tag, only_person=True):
+    metas = [t if isinstance(t, dict) else {"path": str(t)} for t in transcripts]
+    end = None
+    if deadline_s is not None:
+        end = clock() + deadline_s
+        metas.sort(key=_active_at, reverse=True)
+    for meta in metas:
+        if end is not None and clock() >= end:
+            if unread is not None:
+                unread.append({"path": meta["path"], "active_at": _active_at(meta),
+                               "unread": f"not reached, the {deadline_s:g} s allowed for the whole read ran out"})
+            continue
+        for e in timeline(meta["path"], program_tag=program_tag, only_person=True, since=since):
             if e.get("command") and not commands:
                 continue
             if since is not None and (e["at"] is None or e["at"] < since):
@@ -268,6 +425,23 @@ def person_messages(transcripts: Iterable[dict | Path | str], *, since: float | 
             e.update(id=f"{e['session']}:{e['line']}", title=meta.get("title"), cwd=meta.get("cwd"))
             out.append(e)
     return sorted(out, key=lambda e: e["at"] or 0)
+
+
+def _active_at(meta: dict) -> float:
+    """When a transcript was last written: its index entry's `active_at`, or the file's own time."""
+    at = meta.get("active_at") or meta.get("mtime")
+    if at is not None:
+        return float(at)
+    try:
+        return Path(meta["path"]).stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def complete_after(unread: list[dict]) -> float | None:
+    """The time after which an answer of `person_messages` is whole, from the transcripts it did
+    not reach (no message of theirs is newer than their last write), or None when it reached all."""
+    return max((float(u["active_at"]) for u in unread), default=None)
 
 
 def locate(message_id: str, root: Path = ROOT) -> tuple[Path, int]:
@@ -412,6 +586,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--after", type=int, default=5)
     p.add_argument("--tools", action="store_true", help="with --around: include tool calls")
     p.add_argument("--results", action="store_true", help="with --around: include tool results")
+    p.add_argument("--deadline", type=float, metavar="SECONDS",
+                   help="stop starting transcripts after this many seconds, newest first, and say how far back it is whole")
     a = p.parse_args(argv)
     width = None if a.full else a.width
 
@@ -431,7 +607,12 @@ def main(argv: list[str] | None = None) -> int:
     until = parse_when(a.until)
     idx = select(sessions.build_index(), chats=a.chat, folders=a.folder, session_ids=a.session,
                  since=since)
-    rows = person_messages(idx, since=since, until=until, grep=a.grep, commands=a.commands)
+    unread: list[dict] = []
+    rows = person_messages(idx, since=since, until=until, grep=a.grep, commands=a.commands,
+                           deadline_s=a.deadline, unread=unread)
+    if unread:
+        print(f"partial: {len(unread)} transcript(s) not reached in {a.deadline:g} s, "
+              f"whole after {_when(complete_after(unread))}", file=sys.stderr)
     if a.limit:
         rows = rows[-a.limit:]
     if a.json:
