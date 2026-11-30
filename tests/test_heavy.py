@@ -799,16 +799,19 @@ def test_heavy_queue(monkeypatch):
                 return st
             time.sleep(0.2)
 
-    def held_since(what):
-        """When a waiter's own limits began to hold it, as its ticket says; None before it says."""
-        for t in (STATE / "queue").glob("*.json"):
+    def said_until(log, cond, timeout=30.0):
+        """A waiter's HEAVY_LOG, read again until `cond` holds for it or `timeout` passes. say() flushes
+        each line to the waiter's output before it writes the line to that log, so a line the log holds
+        is in the output too. A fixed sleep after the moment the line was due read red on a loaded machine."""
+        end = time.time() + timeout
+        while True:
             try:
-                w = json.loads(t.read_text())
-            except (OSError, ValueError):
-                continue
-            if w.get("what") == what and (w.get("held") or {}).get("at"):
-                return float(w["held"]["at"])
-        return None
+                text = log.read_text(encoding="utf-8")
+            except OSError:
+                text = ""
+            if cond(text) or time.time() > end:
+                return text
+            time.sleep(0.2)
 
     # --- ⭐ a waiter held by its own limits does not hold up the others ---------------------------
     big = start("big-chat", "needs 50 GB", "--", "true", HEAVY_MIN_FREE_GB="50")
@@ -823,13 +826,14 @@ def test_heavy_queue(monkeypatch):
     big.terminate(); big.wait(timeout=10)
 
     # --- a limit out of reach is said once ----------------------------------------------------------
+    note_log = STATE / "out-of-reach.log"
     out_of_reach = start("big-chat", "needs 50 GB", "--", "true", HEAVY_MIN_FREE_GB="50",
-                         HEAVY_OWN_LIMIT_NOTE_MIN="0.03", HEAVY_FAKE_MACHINE="10.6 2 50")
+                         HEAVY_OWN_LIMIT_NOTE_MIN="0.03", HEAVY_FAKE_MACHINE="10.6 2 50",
+                         HEAVY_LOG=str(note_log))
     st = status_until(lambda s: "in that time was 10.6 GB" in s)
-    # the note is said at the first poll 1.8 s (0.03 min) after its limits began to hold it, which
-    # its ticket names: timed from its start instead, a loaded machine had not reached it yet
-    at = held_since("needs 50 GB") or time.time()
-    time.sleep(max(0.0, at + 1.8 + 4.0 - time.time()))
+    # the note is said at the first poll 1.8 s (0.03 min) after its limits began to hold it. A sleep
+    # timed from that moment still ended before a loaded machine's poll, so the test waits for the line
+    said_until(note_log, lambda s: "39.4 GB short of the 50 GB it asks for" in s)
     check("held by its gate" in st and "in that time was 10.6 GB, 39.4 GB short of the 50 GB it asks for" in st,
           f"status shows how long and the most memory free beside the waiter: {st.strip()[-190:]!r}")
     check("the 6 GB" not in st,
