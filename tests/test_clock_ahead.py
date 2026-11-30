@@ -42,6 +42,20 @@ def bash(command, cwd="/"):
     ("worked 13:00 to 13:25 on it", ["13:25"]),
     ("on 9 Mar 13:30 it ran", ["13:30"]),
     ("2026-03-09T13:30 then", ["13:30"]),
+    # ⭐ a date AFTER the time, and it is today, so the time is still judged
+    ("13:30 on 9 Mar it ran", ["13:30"]),
+    ("13:30 on 2026-03-09 it ran", ["13:30"]),
+    ("13:30, 9 Mar 2026", ["13:30"]),
+    # ⛔ and a date in the NEXT sentence cannot reach back and exempt this one
+    ("it ran at 13:30. On 10 Mar the batch runs.", ["13:30"]),
+    ("it ran at 13:30; 10 Mar is the next one", ["13:30"]),
+    # the nearer date decides, and here it is the one before the time
+    ("on 9 Mar 13:30 ran, and 10 Mar is next", ["13:30"]),
+    # ⛔ THE LIMIT, NAMED ON PURPOSE. A date has to sit beside the time, with only a comma, "on" or "of"
+    # between them, on either side. A date further along the same sentence does not exempt it, because the
+    # patterns before a time are anchored the same way and widening both is a decision about what the guard
+    # stops refusing, not a repair of a pattern that looked one way
+    ("the 13:30 raise on 10 Mar was the last", ["13:30"]),
     ("it stopped at 13:20. Then at 13:31 it ran", ["13:20", "13:31"]),
     # a forward word far back names who or what, not a deadline
     ("the run (pid 34662) was ended by its pid at 13:25", ["13:25"]),
@@ -82,6 +96,15 @@ def test_a_time_a_few_minutes_ahead_is_found(text, found):
     "on 10 Mar 13:30 it runs",
     "Mar 8, 13:30 was the last",
     "2026-03-10T13:30 then",
+    # ⭐ the same date, written AFTER the time, which the patterns used to look past
+    "13:30 on 10 Mar it ran",
+    "13:30 on 10 Mar 2026 it ran",
+    "13:30, 10 Mar",
+    "13:30 on 2026-03-10 it ran",
+    "13:30, 2026-03-10",
+    "13:30 on Mar 10 it ran",
+    # the nearer date decides, and here the one before the time is another day
+    "on 10 Mar 13:30 ran, and 9 Mar was the one before",
     'the log says "13:40 waiting for the lock"',
     "the line `13:40 waiting` reads",
     "    13:25 an indented log line",
@@ -338,3 +361,23 @@ def test_the_cli_and_the_chain_offer_the_hook(config, monkeypatch):
     rc, out, err = chain.run_module("claude_ops.hooks.clock_ahead", ["--config", str(config)],
                                     json.dumps(mcp("nothing timed")))
     assert rc == 0 and err == ""
+
+
+@pytest.mark.parametrize("after, answer", [
+    (" on 2026-03-09 it ran", True),
+    (" on 2026-03-10 it ran", False),
+    (", 2026-03-10", False),
+    (" on 9 Mar", True),
+    (" on 10 Mar", False),
+    (" on 10 Mar 2026", False),
+    (" on Mar 10", False),
+    (" then it stopped", None),
+    (" to 13:30 it waits", None),
+    (". On 10 Mar the batch runs", None),
+    (" on 2026-02-30 it ran", False),
+])
+def test_a_date_after_a_time_is_read_the_same_way_as_one_before_it(after, answer):
+    """The three date patterns end in `$`, so they only ever saw a date immediately before a time. A
+    sentence that writes the date after it ("00:05 on 17 Nov") read as a bare time. Nothing decided that,
+    and `dated_after` reads the same shapes turned round, answering the same three values."""
+    assert ca.dated_after(after, NOW.date()) is answer

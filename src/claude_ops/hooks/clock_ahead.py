@@ -16,7 +16,8 @@ alone:
 
 - a time with a zone or an offset after it (`08:46Z`, `05:25 UTC`, `10:00 -03`, `10:00+02:00`, and the
   words in `zones`);
-- a time with a date before it that is not today (`15 Nov 10:00`, `2026-11-15T10:00`);
+- a time with a date beside it that is not today, before it or after it (`15 Nov 10:00`,
+  `2026-11-15T10:00`, `10:00 on 15 Nov`);
 - text in code (fenced, indented or inline) and in quotes, which is usually a log line or a name;
 - a time with one of `forward_words` before it in the same sentence (`after 17:49`, `until 15:00`,
   `between 14:00 and 15:30`), since a time still to come is written ahead on purpose;
@@ -106,6 +107,17 @@ _MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct",
 _ISO_DATE = re.compile(r"(\d{4})-(\d{2})-(\d{2})(?:T|\s+)?(?:at\s+)?$")
 _DAY_MONTH = re.compile(r"(\d{1,2})\s+([A-Za-z]{3,9})\.?,?(?:\s+(\d{4}))?,?\s+(?:at\s+)?$")
 _MONTH_DAY = re.compile(r"([A-Za-z]{3,9})\.?\s+(\d{1,2}),?(?:\s+(\d{4}))?,?\s+(?:at\s+)?$")
+#: ⭐ THE SAME THREE DATES, LOOKED FOR JUST AFTER A TIME. The three patterns above end in `$`, so each one
+#: only ever matched a date that sits immediately BEFORE the time, and a sentence that puts the date after it
+#: ("00:05 on 17 Nov", "13:30, 2026-03-10") read as a bare time and was judged against today's clock. Nothing
+#: decided that; the patterns simply looked one way. These are the same shapes turned round, anchored at the
+#: start of the text that follows the time, and the connector between them is only what a sentence actually
+#: writes there (a comma, "on", "of"). A full stop is not one of them, so a date in the next sentence cannot
+#: reach back and exempt this time.
+_JOIN = r"^(?:\s*,)?\s*(?:on|of)?\s*"
+_ISO_DATE_AFTER = re.compile(_JOIN + r"(\d{4})-(\d{2})-(\d{2})\b")
+_DAY_MONTH_AFTER = re.compile(_JOIN + r"(\d{1,2})\s+([A-Za-z]{3,9})\.?(?:,?\s+(\d{4}))?\b")
+_MONTH_DAY_AFTER = re.compile(_JOIN + r"([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:,?\s+(\d{4}))?\b")
 _SENTENCE_END = re.compile(r"[.!?;]\s|\n")
 #: a dotted time of day (`13.22`, `13.22.05`). It is judged only where `dotted_expected` says a time is
 #: expected, since `1.04` and `3.14` are as often a decimal or a version
@@ -186,17 +198,18 @@ def _month(word: str) -> int | None:
     return _MONTHS.index(w) + 1 if w in _MONTHS else None
 
 
-def dated(before: str, today: dt.date) -> bool | None:
-    """Whether the words just before a time give it a date: True when that date is today, False when it
-    is another day, None when there is no date."""
-    m = _ISO_DATE.search(before)
+def _dated(text: str, today: dt.date, iso, day_month, month_day) -> bool | None:
+    """Whether `text` holds a date beside a time, with the three patterns given: True when that date is
+    today, False when it is another day, None when there is none. One body, so a date before a time and a
+    date after it can never be read by two different rules."""
+    m = iso.search(text)
     if m:
         try:
             return dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3))) == today
         except ValueError:
             return False
-    for rx, day_i, month_i in ((_DAY_MONTH, 1, 2), (_MONTH_DAY, 2, 1)):
-        m = rx.search(before)
+    for rx, day_i, month_i in ((day_month, 1, 2), (month_day, 2, 1)):
+        m = rx.search(text)
         if m and _month(m.group(month_i)):
             try:
                 year = int(m.group(3)) if m.group(3) else today.year
@@ -204,6 +217,17 @@ def dated(before: str, today: dt.date) -> bool | None:
             except ValueError:
                 return False
     return None
+
+
+def dated(before: str, today: dt.date) -> bool | None:
+    """Whether the words just before a time give it a date: True when that date is today, False when it
+    is another day, None when there is no date."""
+    return _dated(before, today, _ISO_DATE, _DAY_MONTH, _MONTH_DAY)
+
+
+def dated_after(after: str, today: dt.date) -> bool | None:
+    """The same for the words just after a time ("00:05 on 17 Nov"), answering the same three values."""
+    return _dated(after, today, _ISO_DATE_AFTER, _DAY_MONTH_AFTER, _MONTH_DAY_AFTER)
 
 
 def dotted_expected(text: str, m: re.Match, today: dt.date) -> bool:
@@ -249,6 +273,10 @@ def ahead(text: str, now: dt.datetime, cfg: Config) -> list[tuple[str, float]]:
         if _NOT.search(before):
             continue
         on = dated(before, now.date())
+        if on is None:
+            # nothing before the time said which day, so ask the words after it, in the same window the
+            # other way round. A date immediately before wins, because it is the nearer of the two
+            on = dated_after(clean[m.end():m.end() + LOOKBACK], now.date())
         if on is False:
             continue
         written = now.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0)
