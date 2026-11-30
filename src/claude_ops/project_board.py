@@ -102,8 +102,24 @@ class OutOfBudget(BoardError):
     """The Board has made `budget` writes; run again later."""
 
 
+#: GitHub adds this to a rate-limit refusal only when the request carried no credential, so it is
+#: the one part of the message that tells an anonymous caller apart from a credentialed one.
+ANONYMOUS_LIMIT = "Authenticated requests get a higher rate limit"
+
+
 class RateLimited(BoardError):
     """GitHub refused a write for its rate limit; wait before writing again."""
+
+
+class NotAuthenticated(BoardError):
+    """The request carried no credential, so GitHub applied its limit for anonymous callers.
+
+    This is not a rate limit to wait out. The anonymous allowance is shared by everyone calling
+    from the same address, so it can be spent by something else entirely, and waiting changes
+    nothing while the credential is still missing. It is reported separately because the two need
+    opposite responses, and because the usual cause is an environment where `gh` cannot reach its
+    stored token, such as a daemon, a scheduled job or a container that inherits no session.
+    """
 
 
 def _gh(args: list[str], stdin: str | None = None, env: dict | None = None) -> subprocess.CompletedProcess:
@@ -196,6 +212,12 @@ class Board:
         errors = reply.get("errors") or []
         if out.returncode != 0 or errors:
             words = "; ".join(e.get("message", "") for e in errors) or (out.stderr or "").strip()
+            if ANONYMOUS_LIMIT in words:
+                # GitHub offers a higher limit only to a caller that did not use one, so this
+                # sentence is how an anonymous request is told apart from a credentialed one that
+                # ran out. Without the distinction a missing token reads as ordinary load, and the
+                # advice that follows a rate limit (wait, then retry) is the wrong advice for it.
+                raise NotAuthenticated(words)
             if "rate limit" in words.lower():
                 raise RateLimited(words or "rate limited")
             raise BoardError(words or f"gh exited {out.returncode}")

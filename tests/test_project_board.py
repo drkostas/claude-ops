@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 import pytest
 
 from claude_ops import project_board
-from claude_ops.project_board import Board, BoardError, OutOfBudget, RateLimited
+from claude_ops.project_board import Board, BoardError, NotAuthenticated, OutOfBudget, RateLimited
 
 
 class AlreadyThere(Exception):
@@ -664,3 +664,39 @@ def test_no_seconds_means_no_time_bound():
     b.ensure()
     now[0] = 10_000.0
     assert b.put("k1", title="t", body="b")["item"]
+
+
+def test_anonymous_rate_limit_is_reported_as_a_missing_credential():
+    """A rate limit that offers a higher one is the reply to a request with no credential.
+
+    The two need opposite responses. A credentialed caller that runs out waits and retries; an
+    anonymous one waits for nothing, because the allowance it hit belongs to its address and is
+    shared with everything else calling from there.
+    """
+    anon = ("gh: API rate limit exceeded for 192.0.2.1. (But here's the good news: Authenticated "
+            "requests get a higher rate limit. Check out the documentation for more details.) (HTTP 403)")
+
+    def gh(args, stdin=None):
+        return run(1, "", anon)
+
+    board = Board(repo="o/r", title="Work", gh=gh)
+    with pytest.raises(NotAuthenticated) as raised:
+        board.graphql("query { viewer { login } }")
+    assert "192.0.2.1" in str(raised.value), "the refusal keeps GitHub's own words, address included"
+
+
+def test_a_credentialed_rate_limit_is_still_a_rate_limit():
+    """The new case must not swallow the old one, which is the way this kind of split goes wrong."""
+    def gh(args, stdin=None):
+        return run(1, json.dumps({"errors": [{"message": "API rate limit exceeded for user ID 1234"}]}))
+
+    board = Board(repo="o/r", title="Work", gh=gh)
+    with pytest.raises(RateLimited):
+        board.graphql("query { viewer { login } }")
+
+
+def test_a_missing_credential_is_still_a_board_error():
+    """Anything already catching BoardError keeps catching this, so no caller loses its handling."""
+    assert issubclass(NotAuthenticated, BoardError)
+    assert not issubclass(NotAuthenticated, RateLimited), \
+        "and it is NOT a RateLimited, because a caller that waits on one would wait for nothing"
