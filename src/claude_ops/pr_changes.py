@@ -479,7 +479,14 @@ def warnings(text: str, *, repo: str | None = None, git_dir: str = ".", exclude=
              with_unread: bool = True, **kw) -> list[str]:
     """One line per overlap: "open pull request #12 (A title) already changes spawn_helpers in
     src/pkg/dispatch.py", then `unread_lines` for what could not be read (`with_unread=False` leaves
-    those out). `listing` stands in for `changes` (a test's, or one already in hand)."""
+    those out). `listing` stands in for `changes` (a test's, or one already in hand).
+    A text that names no file and no function (`names_in`) can match no pull request, so with no
+    `listing` it returns [] before anything is read: no reading could name an overlap, and a line
+    about a pull request that could not be read says nothing about such a text. A `listing` already
+    in hand still gives its unread lines."""
+    named = names_in(text)
+    if listing is None and not named["files"] and not named["functions"]:
+        return []
     problems: list[str] = []
     rows = changes(repo, git_dir, unread=problems, **kw) if listing is None else listing
     out = []

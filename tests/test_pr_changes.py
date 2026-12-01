@@ -353,6 +353,25 @@ def test_warnings_with_a_deadline_carry_the_unread_lines_so_a_stopped_read_is_ne
                      "open pull request #15 (The board again) could not be read: not reached, the 8.5 s allowed for the whole read ran out"]
 
 
+def test_a_text_that_names_no_file_and_no_function_reads_no_pull_request(monkeypatch):
+    calls = []
+
+    def counted(*a, **k):
+        calls.append(k.get("deadline_s"))
+        return [{"number": 14, "title": "Unreadable", "files": {}, "unread": "its branch is not in the folder"}]
+
+    monkeypatch.setattr(pc, "changes", counted)
+    assert pc.names_in("busy job 0") == {"files": set(), "functions": set()}
+    assert pc.warnings("busy job 0", repo="o/r", git_dir=".", deadline_s=20) == []
+    assert calls == [], "a text that names nothing starts no read, since no reading could name an overlap"
+    lines = pc.warnings("fix kept_by_owner", repo="o/r", git_dir=".", deadline_s=20)
+    assert calls == [20] and lines == ["open pull request #14 (Unreadable) could not be read: its branch is not in the folder"], \
+        "and a text that names a function still reads, and still says what it could not read"
+    assert pc.warnings("busy job 0", listing=counted()) == \
+        ["open pull request #14 (Unreadable) could not be read: its branch is not in the folder"], \
+        "a listing already in hand still gives its unread lines"
+
+
 def test_without_a_deadline_each_call_keeps_the_limit_it_always_had(repo, tmp_path):
     t = Timed()
     rows = pc.changes("o/r", str(repo), run=t.run, cache=tmp_path / "c.json", now=lambda: 1000.0, ref_prefix="")
