@@ -33,6 +33,8 @@ class FakeGitHub:
             if project else None
         self.parents, self.fail, self.n, self.ignored = {}, fail, 0, False
         self.labels, self.labelled, self.views, self.label_race = {}, {}, [], False
+        self.unindexed, self.searches = set(), []    # issues the search does not see yet; each query asked
+        self.honour_repo = True                       # False: a search that answers wider than its repo: asks
 
     def _id(self, prefix):
         self.n += 1
@@ -81,6 +83,23 @@ class FakeGitHub:
 
     def resource(self, v):
         return {"resource": {"id": "PR9"} if "/pull/" in v["url"] else None}
+
+    def search(self, v):
+        """GitHub's issue search, by words: every issue of the repository whose body holds the quoted
+        words, in any position and as the start of a longer word too, as GitHub's matching does."""
+        self.searches.append(v["q"])
+        repo = re.search(r"repo:(\S+)", v["q"]).group(1)
+        words = re.search(r'"([^"]*)"', v["q"]).group(1)
+        names = {i: n for n, i in self.labels.items()}
+        nodes = [{"id": nid, "number": i["number"], "url": f"https://github.com/{i.get('repo', 'o/r')}/issues/{i['number']}",
+                  "title": i["title"], "body": i["body"], "closed": i["closed"],
+                  "repository": {"nameWithOwner": i.get("repo", "o/r")},
+                  "parent": {"id": self.parents[nid]} if nid in self.parents else None,
+                  "labels": {"nodes": [{"name": names[x]} for x in self.labelled.get(nid, [])]}}
+                 for nid, i in self.issues.items()
+                 if words in i["body"] and nid not in self.unindexed
+                 and (not self.honour_repo or i.get("repo", "o/r") == repo)]
+        return {"search": {"issueCount": len(nodes), "nodes": nodes}}
 
     # labels and views
     def createLabel(self, v):
@@ -303,6 +322,105 @@ def test_a_failure_part_way_keeps_what_was_written():
     gh.ops.clear()
     b.put("k1", title="t", body="b", had=e.value.had)
     assert "createIssue" not in gh.ops and gh.ops == ["addProjectV2ItemById"]
+
+
+def test_a_record_whose_state_was_never_kept_takes_its_issue_back():
+    # the caller made the issue, then stopped before it wrote `had` down (a lost database connection)
+    gh = FakeGitHub()
+    b = board(gh)
+    b.ensure()
+    first = b.put("k1", title="t", body="b")
+    gh.ops.clear()
+    again = b.put("k1", title="t", body="b", had=None)
+    assert len(gh.issues) == 1 and "createIssue" not in gh.ops
+    assert again["node"] == first["node"] and again["number"] == first["number"] and again["item"] == first["item"]
+    assert gh.ops == ["search", "addProjectV2ItemById", "node"]      # the item is found, not added twice
+    assert gh.searches[-1] == 'repo:o/r is:issue in:body "board-key: k1"'
+
+
+def test_a_taken_back_issue_is_brought_to_what_the_record_says():
+    gh = FakeGitHub()
+    b = board(gh)
+    b.ensure()
+    goal = b.put("goal", title="Goal", body="")
+    first = b.put("k1", title="t", body="b", parent=goal["node"], labels=["kind:bug"])
+    gh.ops.clear()
+    again = b.put("k1", title="t two", body="b two", closed=True, parent=None, labels=["kind:bug"], had=None)
+    issue = gh.issues[first["node"]]
+    assert len(gh.issues) == 2 and issue["title"] == "t two" and issue["body"].endswith("b two") and issue["closed"]
+    assert first["node"] not in gh.parents and again["parent"] is None
+    assert gh.ops[:4] == ["search", "updateIssue", "closeIssue", "removeSubIssue"]
+    assert "addLabelsToLabelable" not in gh.ops and again["labels"] == ["kind:bug"]
+
+
+def test_only_the_exact_marker_is_taken():
+    # the search finds k10's issue for the words "board-key: k1"; it is not k1's
+    gh = FakeGitHub()
+    b = board(gh)
+    b.ensure()
+    k10 = b.put("k10", title="t", body="mentions board-key: k1 in its text")
+    gh.ops.clear()
+    k1 = b.put("k1", title="t", body="b")
+    assert gh.ops[:2] == ["search", "createIssue"] and k1["node"] != k10["node"] and len(gh.issues) == 2
+
+
+def test_an_issue_of_another_repository_is_not_taken():
+    gh = FakeGitHub()
+    b = board(gh)
+    b.ensure()
+    made = b.put("k1", title="t", body="b")
+    gh.issues[made["node"]]["repo"] = "o/elsewhere"
+    gh.honour_repo = False
+    gh.ops.clear()
+    again = b.put("k1", title="t", body="b", had=None)
+    assert "createIssue" in gh.ops and again["node"] != made["node"]
+
+
+def test_of_two_issues_with_one_marker_the_lowest_number_is_taken():
+    gh = FakeGitHub()
+    b = board(gh)
+    b.ensure()
+    one = b.put("k1", title="t", body="b")
+    two = b.put("k1", title="t", body="b")      # made twice before find existed: no had passed
+    gh.createIssue({"title": "t", "body": gh.issues[one["node"]]["body"]})
+    gh.ops.clear()
+    again = b.put("k1", title="t", body="b", had=None)
+    assert two["node"] == one["node"]            # put itself now takes it back rather than making a twin
+    assert again["number"] == 1 and "createIssue" not in gh.ops
+
+
+def test_an_issue_the_search_does_not_see_yet_is_made_again():
+    # the limit: GitHub's search finds an issue only once it has indexed it
+    gh = FakeGitHub()
+    b = board(gh)
+    b.ensure()
+    made = b.put("k1", title="t", body="b")
+    gh.unindexed.add(made["node"])
+    gh.ops.clear()
+    b.put("k1", title="t", body="b", had=None)
+    assert "createIssue" in gh.ops and len(gh.issues) == 2
+
+
+def test_a_search_github_refused_makes_no_issue():
+    gh = FakeGitHub(fail="search")
+    b = board(gh)
+    b.ensure()
+    with pytest.raises(BoardError) as e:
+        b.put("k1", title="t", body="b")
+    assert not gh.issues and not e.value.had.get("node")
+
+
+def test_find_reads_and_writes_nothing_else():
+    gh = FakeGitHub()
+    b = board(gh)
+    b.ensure()
+    made = b.put("k1", title="t", body="b", labels=["kind:docs"])
+    writes, ops = b.writes, len(gh.ops)
+    got = b.find("k1")
+    assert got == {"node": made["node"], "number": made["number"], "url": made["url"], "title": "t",
+                   "body": made["body"], "closed": False, "parent": None, "labels": ["kind:docs"]}
+    assert b.writes == writes and gh.ops[ops:] == ["search"]
+    assert b.find("k2") is None
 
 
 def test_rate_limit_is_its_own_error():
