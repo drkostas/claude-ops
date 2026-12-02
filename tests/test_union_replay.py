@@ -116,6 +116,32 @@ def test_the_report_exits_1_on_the_shape_and_names_both_commits(repo, capsys):
     assert "the line: three" in out
 
 
+def test_the_advice_covers_a_pushed_branch_without_a_force_push(repo, capsys):
+    write(repo, "journal.md", ["one", "two", "three"])
+    commit(repo, "add three")
+    write(repo, "journal.md", ["one", "two", "three and a half"])
+    commit(repo, "say it better")
+    assert union.report_replay_risk(repo, "base", "journal.md") == 1
+    out = capsys.readouterr().out
+    remedy = union.squash_remedy("base")
+    assert remedy in out
+    assert out.index("squash this branch's commits on journal.md") < out.index(remedy)
+    assert "A branch not pushed yet is squashed in place (git reset --soft base" in remedy
+    assert "A pushed branch is never force-pushed" in remedy
+    assert "a fresh branch from base" in remedy
+    for flag in ("--force", "push -f", "--force-with-lease"):
+        assert flag not in out
+
+
+def test_no_remedy_is_printed_when_nothing_can_double(repo, capsys):
+    write(repo, "journal.md", ["one", "two", "three"])
+    commit(repo, "add three")
+    write(repo, "journal.md", ["one", "two", "three", "four"])
+    commit(repo, "add four")
+    assert union.report_replay_risk(repo, "base", "journal.md") == 0
+    assert union.squash_remedy("base") not in capsys.readouterr().out
+
+
 def test_the_report_says_why_two_add_only_commits_are_safe(repo, capsys):
     write(repo, "journal.md", ["one", "two", "three"])
     commit(repo, "add three")
