@@ -385,6 +385,34 @@ def permission_mode(screen: str | None) -> str | None:
     return None
 
 
+#: the key that moves Claude Code to its next permission mode, as tmux names it, and the most presses any
+#: mode needs to reach any other: the modes come round in a cycle of five (accept edits, plan, bypass
+#: permissions, auto, the default), each press one step, measured on Claude Code 2.1 in December 2026
+CYCLE_KEY = "BTab"
+CYCLE_PRESSES = 5
+
+
+def switch_mode(target: str | None, read, press, *, presses: int = CYCLE_PRESSES, settle: float = 0.8,
+                sleep=time.sleep) -> tuple[str | None, int]:
+    """Move a running session to the permission mode `target` (a MODES value, or None for the default) by
+    pressing CYCLE_KEY and reading the footer after each press. `read()` returns the session's screen (None
+    when it cannot be read) and `press()` sends one CYCLE_KEY. Returns (the mode the footer shows at the end,
+    the presses made). It stops as soon as the footer shows `target`, after `presses` presses, or at once when
+    the screen cannot be read, so a session whose screen nobody can see is never pressed blind.
+
+    Pressing passes through the modes in between (plan on the way from accept edits to bypass), each for less
+    than `settle` seconds. A caller must not press while a dialog or a typed line holds the input, since the key
+    then goes to that instead."""
+    made = 0
+    screen = read()
+    while screen is not None and permission_mode(screen) != target and made < presses:
+        press()
+        made += 1
+        sleep(settle)
+        screen = read()
+    return (permission_mode(screen) if screen is not None else None), made
+
+
 #: the flags a restart carries over, and whether each takes a value. Nothing else is kept.
 #: Not the rest of the command line: `ps` prints arguments without their quoting, so a chat
 #: started with a first prompt reads back as loose words, and the first of them would reach the

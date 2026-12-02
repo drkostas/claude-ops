@@ -297,7 +297,7 @@ def input_age(name: str, *, now: float | None = None, env: Mapping[str, str] | N
 
 
 #: the keys `press` sends, by their tmux names, and PasteEnd, the bracketed-paste end marker
-KEYS = ("Escape", "Enter", "PasteEnd")
+KEYS = ("Escape", "Enter", "PasteEnd", "BTab")
 #: what PasteEnd types: the sequence a terminal sends at the end of a bracketed paste
 PASTE_END = "\x1b[201~"
 
@@ -307,7 +307,8 @@ def press(target: str, key: str, *, transport: str = "tmux",
     """Press one key in a tmux session: Escape, to close a menu without choosing anything in it
     (`update.rc_menu`), or Enter, to send a paste of your own that the session still holds in its
     input line (`update.held_paste`), or PasteEnd, to close a bracketed paste the session is still
-    inside. A paste whose end marker never arrived keeps the session reading every later key as part
+    inside, or BTab (Shift+Tab), which moves Claude Code to its next permission mode (`update.switch_mode`).
+    A paste whose end marker never arrived keeps the session reading every later key as part
     of the paste, so an Enter becomes a newline in it and nothing is sent. One end marker closes it,
     and the input, with any Enter pressed meanwhile, is taken as usual. Outside a paste Claude Code
     ignores the marker: nothing is typed and nothing is sent. Nothing is logged, since a key carries
