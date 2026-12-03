@@ -43,6 +43,11 @@ from datetime import datetime, timedelta, timezone
 
 #: the first line of every issue body this writes, so an issue can be found by its record's key
 MARKER = "<!-- board-key: {key} -->"
+#: the longest issue body GitHub takes. A longer one is refused ("Body is too long (maximum is 65536
+#: characters)"), and since a refused record ends a pass, every record after it waited too.
+BODY_LIMIT = 65536
+#: the line that ends a body cut to fit BODY_LIMIT, with the number of characters left out
+CUT_NOTE = "\n\n({n} characters left out here, because GitHub keeps at most 65,536 in an issue body.)"
 #: the most writes one `put` can make (issue, title or body, state, parent, project item, fields, labels)
 PUT_WRITES = 8
 #: the colour a new single-select option gets
@@ -111,8 +116,30 @@ def _gh(args: list[str], stdin: str | None = None, env: dict | None = None) -> s
 
 
 def body_with_marker(key: str, body: str) -> str:
-    """Pure. The issue body as written: the marker line, then the caller's text."""
-    return MARKER.format(key=key) + "\n" + body
+    """Pure. The issue body as written: the marker line, then the caller's text, cut to fit (fit_body)."""
+    return fit_body(MARKER.format(key=key) + "\n" + body)
+
+
+def fit_body(text: str, limit: int = BODY_LIMIT) -> str:
+    """Pure. `text` when it fits in `limit`, else its start and CUT_NOTE with the number of characters left out.
+
+    The start ends at its last line break, or else its last space, when one falls in the second half of what fits,
+    so a cut does not split a word when it can help it. The marker line comes first, so a cut never removes it and
+    the issue is still found by its key. The size is measured in UTF-8 bytes, which is never less than the count in
+    characters or in UTF-16 units, so the cut fits whichever unit GitHub counts. The answer depends only on `text`,
+    so the same long body gives the same digest on every pass and is not written again."""
+    if len(text.encode("utf-8")) <= limit:
+        return text
+    # the note for the whole text is at least as long as the note for any part of it, so its room is enough
+    room = limit - len(CUT_NOTE.format(n=f"{len(text):,}").encode("utf-8"))
+    head = text.encode("utf-8")[:room].decode("utf-8", "ignore")
+    for sep in ("\n", " "):
+        at = head.rfind(sep)
+        if at > len(head) // 2:
+            head = head[:at]
+            break
+    head = head.rstrip()
+    return head + CUT_NOTE.format(n=f"{len(text) - len(head):,}")
 
 
 def digest(text: str) -> str:
