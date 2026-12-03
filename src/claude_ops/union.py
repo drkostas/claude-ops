@@ -307,7 +307,7 @@ def squash_remedy(base: str) -> str:
     published is rewritten. A caller that refuses a branch for this shape prints the same line, so a
     check before the push and a refusal after it give one remedy."""
     return (f"A branch not pushed yet is squashed in place (git reset --soft {base}, then one commit). A pushed "
-            f"branch is never force-pushed: put the one squashed commit on a fresh branch from {base}, open a new "
+            f"branch is never force-pushed. Put the one squashed commit on a fresh branch from {base}, open a new "
             f"pull request for it, and close this one")
 
 

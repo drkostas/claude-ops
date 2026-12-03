@@ -127,7 +127,8 @@ def test_the_advice_covers_a_pushed_branch_without_a_force_push(repo, capsys):
     assert remedy in out
     assert out.index("squash this branch's commits on journal.md") < out.index(remedy)
     assert "A branch not pushed yet is squashed in place (git reset --soft base" in remedy
-    assert "A pushed branch is never force-pushed" in remedy
+    assert "A pushed branch is never force-pushed. Put the one squashed commit" in remedy
+    assert ": " not in remedy and "; " not in remedy
     assert "a fresh branch from base" in remedy
     for flag in ("--force", "push -f", "--force-with-lease"):
         assert flag not in out
