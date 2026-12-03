@@ -246,6 +246,35 @@ def test_put_creates_the_issue_with_its_marker_item_and_fields():
     assert {"text": "backups"} in issue["values"].values()
 
 
+def test_a_body_longer_than_github_takes_is_cut_with_its_marker_and_a_note():
+    # GitHub refuses an issue body over 65,536 characters, and the refusal ended the whole pass
+    gh = FakeGitHub()
+    b = board(gh)
+    b.ensure()
+    lines = [f"line {n} of a long text" for n in range(4000)]
+    text = "\n".join(lines)
+    had = b.put("k1", title="Long", body=text)
+    body = gh.issues[had["node"]]["body"]
+    assert len(body.encode("utf-8")) <= 65536, len(body.encode("utf-8"))
+    assert body.startswith("<!-- board-key: k1 -->\n")
+    kept, note = body.rsplit("\n\n(", 1)
+    full = "<!-- board-key: k1 -->\n" + text
+    left = len(full) - len(kept)
+    assert note == f"{left:,} characters left out here, because GitHub keeps at most 65,536 in an issue body.)", note
+    assert full.startswith(kept) and kept.endswith(lines[kept.count("\n") - 1]), kept[-40:]
+    before = b.writes
+    assert b.put("k1", title="Long", body=text, had=had) == had and b.writes == before
+
+
+def test_a_cut_counts_bytes_and_never_splits_a_character():
+    text = "\u03b1" * 40000                      # 40,000 characters, 80,000 bytes in UTF-8
+    cut = project_board.fit_body(text)
+    assert len(cut.encode("utf-8")) <= 65536 and "\ufffd" not in cut
+    assert project_board.fit_body("short") == "short"
+    exact = "x" * 65536
+    assert project_board.fit_body(exact) == exact
+
+
 def test_put_with_nothing_changed_writes_nothing():
     gh = FakeGitHub()
     b = board(gh)
