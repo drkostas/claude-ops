@@ -587,3 +587,17 @@ def test_an_entry_without_a_run_id_falls_back_to_its_name():
     runs = [ran("Scanner", 7, "1 secret found", "2026-01-01T10:00:00Z")]
     message = merge.why_not_merged(rollup, "owner/repo", "abc123", FakeGh([[]], check_runs=runs))
     assert message == "not every check passed: Scanner: neutral (1 secret found)", message
+
+
+def test_decision_comment_says_the_outcome_and_the_reason():
+    assert merge.decision_comment(
+        True, "a bot's patch bump of ws, touching only lockfiles and manifests") == (
+        "Auto-merged. a bot's patch bump of ws, touching only lockfiles and manifests")
+    assert merge.decision_comment(
+        False, "major move in web/package-lock.json: ws 7.5.13 to 8.23.1 (allowed up to minor)") == (
+        "Auto-merge held. major move in web/package-lock.json: ws 7.5.13 to 8.23.1 (allowed up to minor)")
+
+
+def test_decision_comment_without_a_reason_is_just_the_outcome():
+    assert merge.decision_comment(True, "") == "Auto-merged."
+    assert merge.decision_comment(False, "   ") == "Auto-merge held."

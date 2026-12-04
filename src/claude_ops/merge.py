@@ -422,6 +422,17 @@ def dependency_bump_review(pr: dict, up_to: str, diff: str | None = None,
     return dependency_bump.review_pr(pr, up_to=up_to, diff=diff, bots=bots)
 
 
+def decision_comment(merged: bool, reason: str) -> str:
+    """Pure. One short, public line to leave on a dependency pull request once a program has decided
+    it, so a reader sees the outcome and why on the pull request itself rather than nowhere. `merged`
+    is True when it was merged on its own, False when it was held for a maintainer. `reason` is shown
+    as given, so a caller passes a reason written for the public (the ones `review` and `verdict`
+    return are); never an internal note."""
+    head = "Auto-merged." if merged else "Auto-merge held."
+    reason = (reason or "").strip()
+    return f"{head} {reason}" if reason else head
+
+
 # ---------------------------------------------------------------------------
 # Cascade: merge several pull requests, each only when it is green, bringing a
 # pull request that falls behind its base up to date between merges.
