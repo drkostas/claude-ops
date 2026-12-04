@@ -99,7 +99,7 @@ def test_a_held_job_says_a_new_waiting_line_only_when_the_kinds_of_reason_change
     for k in [k for k in os.environ if k.startswith("HEAVY_")]:
         monkeypatch.delenv(k)
     for k, v in {"HEAVY_DIR": str(tmp_path), "HEAVY_MIN_FREE_GB": "6", "HEAVY_MAX_SWAP_GB": "14",
-                 "HEAVY_SWAP_DISK_FACTOR": "3", "HEAVY_MIN_DISK_PCT": "10",
+                 "HEAVY_SWAP_DISK_FACTOR": "3", "HEAVY_MIN_DISK_GB": "20",
                  "HEAVY_FAKE_CAUSE": "4242 bigapp 3G 2.5"}.items():   # its machine is a stand-in, so is the cause
         monkeypatch.setenv(k, v)
     sys.modules.pop("claude_ops.heavy", None)
@@ -614,12 +614,12 @@ def test_heavy_queue(monkeypatch):
           f"each record keeps when it ended and how it failed (read from {h.DONE}): {recs}")
 
     # --- the gate ---------------------------------------------------------------------------------
-    h = module(HEAVY_MIN_FREE_GB="6", HEAVY_MAX_SWAP_GB="14", HEAVY_MIN_DISK_PCT="10")
+    h = module(HEAVY_MIN_FREE_GB="6", HEAVY_MAX_SWAP_GB="14", HEAVY_MIN_DISK_GB="20")
     check(h.short((20, 2, 50, 1, 500)) == "", "a machine with room is not short")
-    why = h.short((3, 18.5, 8, 1, 40))
-    check("memory free" in why and "swap at 18.5" in why and "disk at 8" in why,
+    why = h.short((3, 18.5, 8, 1, 15))
+    check("memory free" in why and "swap at 18.5" in why and "disk at 15 GB free" in why,
           f"a short machine says each reason ({why})")
-    check([k for k, _w in h.reasons((3, 18.5, 8, 4, 40))] == ["memory", "pressure", "swap", "disk"],
+    check([k for k, _w in h.reasons((3, 18.5, 8, 4, 15))] == ["memory", "pressure", "swap", "disk"],
           "and each reason has its kind")
     check(h.short((20, 19, 50, 1, 500)) == "",
           "swap far over its limit with memory free and room on the disk holds nothing: swap is history")
@@ -630,15 +630,19 @@ def test_heavy_queue(monkeypatch):
     why = h.short((20, 19, 30, 1, 50))
     check("swap at 19" in why and "50 GB of disk free" in why and "needs 3 times the swap, 57 GB" in why,
           f"⭐ high swap with the disk under 3 times the swap holds, and says both sizes ({why})")
-    check("disk at 9.9" in h.short((20, 2, 9.9, 1, 400)) and "disk at 9.9" in h.short((20, 19, 9.9, 1, 400)),
-          "⭐ under HEAVY_MIN_DISK_PCT free always holds, whatever the swap and however many GB that is")
+    # ⭐ the floor is in GB for the same reason the swap rule is: 400 GB free of a 4 TB disk is 10%, and
+    # a share of the disk held every job there while no job could write anything like 400 GB
+    check(h.short((20, 2, 9.9, 1, 400)) == "" and h.short((20, 19, 9.9, 1, 400)) == "",
+          "⭐ a small SHARE of a large disk holds nothing, whatever the swap, now the floor is in GB")
+    check("disk at 19 GB free" in h.short((20, 2, 80, 1, 19)) and "disk at 19 GB free" in h.short((20, 19, 80, 1, 19)),
+          "⭐ under HEAVY_MIN_DISK_GB always holds, whatever the swap and whatever share of the disk that is")
     check(h.short((20, 19, 11)) == "" and h.short((20, 19, 11, 1)) == "",
-          "a reading without the disk's GB has nothing to compare the swap with, and holds nothing for swap")
+          "a reading without the disk's GB has nothing for either disk rule to compare, and holds nothing")
     # each limit at its edge: a comparison moved by one (`<` to `<=`) must turn a check red
     check(h.short((6, 2, 50, 1, 500)) == "" and "memory free" in h.short((5.9, 2, 50, 1, 500)),
           "exactly HEAVY_MIN_FREE_GB free is enough, a little under is not")
-    check(h.short((20, 2, 10, 1, 500)) == "" and "disk at 9.9" in h.short((20, 2, 9.9, 1, 500)),
-          "exactly HEAVY_MIN_DISK_PCT free is enough, a little under is not")
+    check(h.short((20, 2, 10, 1, 20)) == "" and "disk at 19.9 GB free" in h.short((20, 2, 10, 1, 19.9)),
+          "exactly HEAVY_MIN_DISK_GB free is enough, a little under is not")
     check(h.short((20, 14, 30, 1, 20)) == "" and "swap at 14.1" in h.short((20, 14.1, 30, 1, 20)),
           "swap exactly at HEAVY_MAX_SWAP_GB beside a short disk is allowed, a little over is not")
     check(h.short((20, 19, 30, 1, 57)) == "" and "swap at 19" in h.short((20, 19, 30, 1, 56.9)),
@@ -655,7 +659,7 @@ def test_heavy_queue(monkeypatch):
               f"the machine's own reading has the data volume's free GB ({m})")
     # ⭐ the note after a long hold names what held the job, in the gate's own words. module() only sets, so the
     # limits the checks above set are taken away first: a setting in the environment is the job's own limit
-    for k in ("HEAVY_MIN_FREE_GB", "HEAVY_MAX_SWAP_GB", "HEAVY_MIN_DISK_PCT", "HEAVY_SWAP_DISK_FACTOR"):
+    for k in ("HEAVY_MIN_FREE_GB", "HEAVY_MAX_SWAP_GB", "HEAVY_MIN_DISK_GB", "HEAVY_SWAP_DISK_FACTOR"):
         monkeypatch.delenv(k, raising=False)
     h = module()
     swap_why = h.short((20, 19, 30, 1, 50))
