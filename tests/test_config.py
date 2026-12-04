@@ -58,6 +58,29 @@ def test_settings_digest_leaves_out_what_a_running_session_reloads(tmp_path):
     assert cc.settings_digest(s) == cc.digest_json(s)
 
 
+def test_a_start_only_setting_is_no_reason_to_restart(tmp_path):
+    s = tmp_path / "settings.json"
+    base = {"model": "opus", "remoteControlAtStartup": False}
+
+    def both(**change):
+        s.write_text(json.dumps({**base, **change}))
+        return cc.restart_digest(s), cc.start_only_digest(s)
+
+    restart, start = both()
+    # turning Remote Control on at start does nothing to a running session
+    assert both(remoteControlAtStartup=True)[0] == restart
+    assert both(remoteControlAtStartup=True)[1] != start
+    # a setting a session reads at start still counts, and leaves the start-only part alone
+    assert both(model="sonnet") == (both(model="sonnet")[0], start) and both(model="sonnet")[0] != restart
+    # the plain fingerprint keeps every key, as before
+    s.write_text(json.dumps(base))
+    plain = cc.settings_digest(s)
+    s.write_text(json.dumps({**base, "remoteControlAtStartup": True}))
+    assert cc.settings_digest(s) != plain
+    assert cc.restart_digest(tmp_path / "missing.json") is None
+    assert cc.start_only_digest(tmp_path / "missing.json") is None
+
+
 def test_instruction_files_follow_at_imports(tmp_path):
     md = tmp_path / "CLAUDE.md"
     md.write_text("intro\n@RTK.md\n@tools.md\nnot @an import\n")
