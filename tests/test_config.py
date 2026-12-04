@@ -136,6 +136,22 @@ def test_login_digest_follows_the_account_and_nothing_else(tmp_path):
     assert cc.login_digest(tmp_path / "missing.json") is None
 
 
+def test_resume_dialog_dismissed_reads_the_key_and_an_unreadable_file_is_unknown(tmp_path):
+    f = tmp_path / "claude.json"
+    f.write_text(json.dumps({"mcpServers": {}, "resumeReturnDismissed": True}))
+    assert cc.resume_dialog_dismissed(f) is True
+    for value in (False, "true", 1, None):
+        f.write_text(json.dumps({"resumeReturnDismissed": value}))
+        assert cc.resume_dialog_dismissed(f) is False, value
+    f.write_text(json.dumps({"mcpServers": {}}))
+    assert cc.resume_dialog_dismissed(f) is False
+    f.write_text("{not json")
+    assert cc.resume_dialog_dismissed(f) is None
+    f.write_text("[]")
+    assert cc.resume_dialog_dismissed(f) is None
+    assert cc.resume_dialog_dismissed(tmp_path / "missing.json") is None
+
+
 def test_mcp_server_shapes_hold_fingerprints_and_a_package_never_the_arguments(tmp_path):
     p = tmp_path / "claude.json"
     token = "tok-" + "0123456789"
