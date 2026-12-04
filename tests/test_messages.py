@@ -357,3 +357,18 @@ def test_timeline_stops_at_its_deadline_and_says_where(tmp_path, monkeypatch):
     assert cut == [5] and [e["line"] for e in got] == [1, 2, 3, 4]
     cut = []
     assert len(messages.timeline(p, stop_at=2.0, clock=lambda: 1.0, cut=cut)) == 30 and cut == []
+
+
+def test_a_read_with_no_deadline_never_looks_at_the_clock(tmp_path, monkeypatch):
+    """Every caller that passes no deadline must read exactly as before, so the clock is never called.
+    The guard is the order of a condition in timeline (`stop_at is not None` first), which a tidy-up
+    could reverse with no other test noticing, so a clock that raises holds it."""
+    monkeypatch.setattr(messages, "DEADLINE_CHECK_LINES", 5)
+    p = _long_chat(tmp_path / "projects")
+
+    def clock():
+        raise AssertionError("a read with no deadline looked at the clock")
+
+    assert len(messages.timeline(p, clock=clock)) == 60
+    idx = [{"id": "big", "path": str(p), "active_at": messages.parse_when(_iso(7)), "title": "big"}]
+    assert [e["text"] for e in messages.person_messages(idx, clock=clock)] == [f"ask {i}" for i in range(6)]
