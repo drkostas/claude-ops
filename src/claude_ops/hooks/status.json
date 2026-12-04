@@ -1,0 +1,86 @@
+{
+  "_about": "Every hook in this package that can run as a program, and whether a setup is expected to wire it. A hook does nothing until something names it as an entry point, so a hook nobody names is either deliberately off or an oversight, and only a written reason tells them apart. A new hook is an oversight until somebody says otherwise, which is why test_hook_declarations fails on a hook missing from this file.",
+  "_statuses": {
+    "in_use": "A setup is expected to name this hook as an entry point.",
+    "conditional": "Wired only where the thing it guards exists. The reason says which thing.",
+    "retired": "Deliberately not wired any more. The reason says what made it unnecessary.",
+    "undecided": "Nobody has recorded why it is not wired. This list may only shrink."
+  },
+  "hooks": {
+    "ask_what_you_need": {
+      "status": "in_use"
+    },
+    "chain": {
+      "status": "in_use"
+    },
+    "clock_ahead": {
+      "status": "in_use"
+    },
+    "conflict_markers": {
+      "status": "in_use"
+    },
+    "context_monitor": {
+      "status": "undecided",
+      "reason": "No recorded intent. Its only commit is a bulk import of many files at once, so no message states what it is for or whether it was ever meant to be wired."
+    },
+    "guarded_labels": {
+      "status": "in_use"
+    },
+    "held_worktrees": {
+      "status": "in_use"
+    },
+    "ignores_stdin": {
+      "status": "retired",
+      "reason": "Retired. It refused commands that piped input into a pass-through wrapper, for a wrapper version that could not read standard input. Later versions read it, so the condition it checked can no longer arise."
+    },
+    "kept_out": {
+      "status": "in_use"
+    },
+    "mail_guard": {
+      "status": "conditional",
+      "reason": "Wired only where outbound mail is enabled. It lets a draft through and gates a send on a rule or a one-time approval, so a setup with no mail capability has nothing for it to guard."
+    },
+    "merge_gate": {
+      "status": "in_use"
+    },
+    "no_restore": {
+      "status": "in_use"
+    },
+    "no_session_links": {
+      "status": "in_use"
+    },
+    "open_question": {
+      "status": "in_use"
+    },
+    "plain_voice": {
+      "status": "in_use"
+    },
+    "protected_checkouts": {
+      "status": "in_use"
+    },
+    "public_voice": {
+      "status": "in_use"
+    },
+    "quoted_globs": {
+      "status": "in_use"
+    },
+    "raise_gate": {
+      "status": "in_use"
+    },
+    "refused_tools": {
+      "status": "in_use"
+    },
+    "rtk_rewrite": {
+      "status": "in_use"
+    },
+    "stale_status": {
+      "status": "in_use"
+    },
+    "stray_refs": {
+      "status": "in_use"
+    },
+    "wide_kill": {
+      "status": "in_use"
+    }
+  }
+}
