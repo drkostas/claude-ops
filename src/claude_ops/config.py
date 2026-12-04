@@ -123,6 +123,25 @@ def login_digest(path: os.PathLike | str = CLAUDE_JSON) -> str | None:
     return fingerprint(json.dumps([account.get(k) for k in LOGIN_KEYS]).encode())
 
 
+#: the key in Claude Code's user config that answers its "Resume this conversation?" question for good. Without
+#: it, every `claude --resume` stops on that question (it warns that a resume uses part of the usage limit)
+#: until a person answers, so a session restarted by a script waits there with no error.
+RESUME_DIALOG_KEY = "resumeReturnDismissed"
+
+
+def resume_dialog_dismissed(path: os.PathLike | str = CLAUDE_JSON) -> bool | None:
+    """Whether Claude Code will resume a conversation without asking first: True when the user config holds
+    RESUME_DIALOG_KEY as true, False when the file is readable and the key is missing or anything else. None
+    when the file cannot be read, which says nothing either way."""
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return data.get(RESUME_DIALOG_KEY) is True
+
+
 def _canonical(data) -> bytes:
     return json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
 
