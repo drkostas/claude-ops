@@ -1404,17 +1404,24 @@ def _decorated(node: ast.AST, decorator: str) -> bool:
         for d in node.decorator_list)
 
 
-def tool_digests(source: str, decorator: str = "tool") -> dict[str, str]:
+def tool_digests(source: str, decorator: str = "tool", *, code_only: bool = False) -> dict[str, str]:
     """A digest of each function in a Python module's text that is decorated `@<object>.<decorator>()`
     (an MCP server's tools, as FastMCP declares them), by function name, and under "" a digest of the
     rest of the module, the code every tool shares. Comments and layout do not count: each digest is
     taken over the syntax tree, so two readings differ only for a tool whose code, arguments or
     description changed, and a changed "" means every tool may behave differently. {} for text that
-    is not Python."""
+    is not Python.
+
+    `code_only` leaves every docstring out (the module's, each tool's, which is its description, and
+    each helper's), so two readings differ only where the code or the arguments changed. A client
+    that already loaded a tool keeps the description it loaded, so a new description alone gives a
+    restarted session nothing it can run; this is the reading for deciding whether new code waits."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
         return {}
+    if code_only:
+        tree = _without_docstrings(tree)
     out: dict[str, str] = {}
 
     def digest(node: ast.AST) -> str:
@@ -1432,6 +1439,18 @@ def tool_digests(source: str, decorator: str = "tool") -> dict[str, str]:
 
     out[""] = digest(_Shared().visit(tree))
     return out
+
+def _without_docstrings(tree: ast.Module) -> ast.Module:
+    """`tree` with the docstring of the module, of each class and of each function taken out. A body
+    that held only its docstring keeps a `pass`, so the tree stays a valid module."""
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = node.body
+            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
+                    and isinstance(body[0].value.value, str):
+                node.body = body[1:] or [ast.Pass()]
+    return tree
+
 
 def _whole_file(result) -> str | None:
     """The path a tool result shows the whole content of, or None (a range, an image, an error)."""
