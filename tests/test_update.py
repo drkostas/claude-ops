@@ -1393,6 +1393,14 @@ def test_tool_digests_name_the_tools_whose_code_changed():
     assert [k for k in before if before[k] != arg[k]] == ["ask"], "a new argument changes that tool only"
     shared = cu.tool_digests(SERVER.replace("TIMEOUT = 60", "TIMEOUT = 90"))
     assert [k for k in before if before[k] != shared[k]] == [""], "shared code changes the shared digest"
+    helper = cu.tool_digests(SERVER.replace('return {"path": path, "timeout": TIMEOUT}',
+                                            'return {"path": path, "timeout": TIMEOUT, "retries": 2}'))
+    assert [k for k in before if before[k] != helper[k]] == [""], \
+        "a changed helper body changes the shared digest and no tool's"
+    body = cu.tool_digests(SERVER.replace('json.dumps(_call("/ask?q=" + question))',
+                                          'json.dumps(_call("/ask?question=" + question))'))
+    assert [k for k in before if before[k] != body[k]] == ["ask"], \
+        "a changed tool body leaves the shared digest alone"
     added = cu.tool_digests(SERVER.replace("    return mcp", "    @mcp.tool()\n    def ping() -> str:\n"
                                                              "        return \"pong\"\n\n    return mcp"))
     assert set(added) - set(before) == {"ping"} and all(added[k] == before[k] for k in before), \
