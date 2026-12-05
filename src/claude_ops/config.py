@@ -59,16 +59,23 @@ RELOADED_KEYS = ("hooks", "permissions")
 KEPT_FROM_START = {"permissions": ("blockReadsOutsideWorkingDirectories",)}
 
 
-def settings_digest(path: os.PathLike | str = SETTINGS) -> str | None:
+#: the settings keys whose whole effect is something Claude Code does as a session starts, such as
+#: connecting Remote Control. A session already running has nothing to take from a change to them, so a
+#: restart would only repeat what the next start does anyway. They are left out of restart_digest and
+#: fingerprinted on their own by start_only_digest.
+START_ONLY_KEYS = ("remoteControlAtStartup",)
+
+
+def settings_digest(path: os.PathLike | str = SETTINGS, leave_out: tuple[str, ...] = ()) -> str | None:
     """A fingerprint of a settings file without what a running session reloads by itself
-    (RELOADED_KEYS, apart from KEPT_FROM_START), so it changes only when a change needs a restart.
-    None when the file is missing or unreadable."""
+    (RELOADED_KEYS, apart from KEPT_FROM_START) and without the keys in `leave_out`, so it changes only
+    when a change needs a restart. None when the file is missing or unreadable."""
     try:
         data = json.loads(Path(path).read_text())
     except (OSError, ValueError):
         return None
     if isinstance(data, dict):
-        kept = {k: v for k, v in data.items() if k not in RELOADED_KEYS}
+        kept = {k: v for k, v in data.items() if k not in RELOADED_KEYS and k not in leave_out}
         for key, names in KEPT_FROM_START.items():
             part = data.get(key)
             if isinstance(part, dict):
@@ -77,6 +84,23 @@ def settings_digest(path: os.PathLike | str = SETTINGS) -> str | None:
                     kept[key] = held
         data = kept
     return fingerprint(json.dumps(data, sort_keys=True, separators=(",", ":")).encode())
+
+
+def restart_digest(path: os.PathLike | str = SETTINGS) -> str | None:
+    """settings_digest without START_ONLY_KEYS: a change to it means a running session works differently
+    once it restarts. None when the file is missing or unreadable."""
+    return settings_digest(path, leave_out=START_ONLY_KEYS)
+
+
+def start_only_digest(path: os.PathLike | str = SETTINGS) -> str | None:
+    """A fingerprint of the START_ONLY_KEYS of a settings file alone: a change to it takes effect at a
+    session's next start and is no reason to restart one. None when the file is missing or unreadable."""
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+    part = {k: data[k] for k in START_ONLY_KEYS if k in data} if isinstance(data, dict) else {}
+    return fingerprint(json.dumps(part, sort_keys=True, separators=(",", ":")).encode())
 
 
 #: what names the account Claude Code is signed in to; the rest of `oauthAccount` (the profile,
@@ -97,6 +121,25 @@ def login_digest(path: os.PathLike | str = CLAUDE_JSON) -> str | None:
     if not isinstance(account, dict) or not account.get("accountUuid"):
         return None
     return fingerprint(json.dumps([account.get(k) for k in LOGIN_KEYS]).encode())
+
+
+#: the key in Claude Code's user config that answers its "Resume this conversation?" question for good. Without
+#: it, every `claude --resume` stops on that question (it warns that a resume uses part of the usage limit)
+#: until a person answers, so a session restarted by a script waits there with no error.
+RESUME_DIALOG_KEY = "resumeReturnDismissed"
+
+
+def resume_dialog_dismissed(path: os.PathLike | str = CLAUDE_JSON) -> bool | None:
+    """Whether Claude Code will resume a conversation without asking first: True when the user config holds
+    RESUME_DIALOG_KEY as true, False when the file is readable and the key is missing or anything else. None
+    when the file cannot be read, which says nothing either way."""
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return data.get(RESUME_DIALOG_KEY) is True
 
 
 def _canonical(data) -> bytes:

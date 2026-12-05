@@ -58,6 +58,29 @@ def test_settings_digest_leaves_out_what_a_running_session_reloads(tmp_path):
     assert cc.settings_digest(s) == cc.digest_json(s)
 
 
+def test_a_start_only_setting_is_no_reason_to_restart(tmp_path):
+    s = tmp_path / "settings.json"
+    base = {"model": "opus", "remoteControlAtStartup": False}
+
+    def both(**change):
+        s.write_text(json.dumps({**base, **change}))
+        return cc.restart_digest(s), cc.start_only_digest(s)
+
+    restart, start = both()
+    # turning Remote Control on at start does nothing to a running session
+    assert both(remoteControlAtStartup=True)[0] == restart
+    assert both(remoteControlAtStartup=True)[1] != start
+    # a setting a session reads at start still counts, and leaves the start-only part alone
+    assert both(model="sonnet") == (both(model="sonnet")[0], start) and both(model="sonnet")[0] != restart
+    # the plain fingerprint keeps every key, as before
+    s.write_text(json.dumps(base))
+    plain = cc.settings_digest(s)
+    s.write_text(json.dumps({**base, "remoteControlAtStartup": True}))
+    assert cc.settings_digest(s) != plain
+    assert cc.restart_digest(tmp_path / "missing.json") is None
+    assert cc.start_only_digest(tmp_path / "missing.json") is None
+
+
 def test_instruction_files_follow_at_imports(tmp_path):
     md = tmp_path / "CLAUDE.md"
     md.write_text("intro\n@RTK.md\n@tools.md\nnot @an import\n")
@@ -111,6 +134,22 @@ def test_login_digest_follows_the_account_and_nothing_else(tmp_path):
     f.write_text(json.dumps({"mcpServers": {}}))
     assert cc.login_digest(f) is None
     assert cc.login_digest(tmp_path / "missing.json") is None
+
+
+def test_resume_dialog_dismissed_reads_the_key_and_an_unreadable_file_is_unknown(tmp_path):
+    f = tmp_path / "claude.json"
+    f.write_text(json.dumps({"mcpServers": {}, "resumeReturnDismissed": True}))
+    assert cc.resume_dialog_dismissed(f) is True
+    for value in (False, "true", 1, None):
+        f.write_text(json.dumps({"resumeReturnDismissed": value}))
+        assert cc.resume_dialog_dismissed(f) is False, value
+    f.write_text(json.dumps({"mcpServers": {}}))
+    assert cc.resume_dialog_dismissed(f) is False
+    f.write_text("{not json")
+    assert cc.resume_dialog_dismissed(f) is None
+    f.write_text("[]")
+    assert cc.resume_dialog_dismissed(f) is None
+    assert cc.resume_dialog_dismissed(tmp_path / "missing.json") is None
 
 
 def test_mcp_server_shapes_hold_fingerprints_and_a_package_never_the_arguments(tmp_path):

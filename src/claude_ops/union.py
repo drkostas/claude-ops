@@ -300,6 +300,17 @@ def replay_doubles(wt: Path, base: str, path: str, head: str = "HEAD", env=None)
     return out
 
 
+def squash_remedy(base: str) -> str:
+    """How to squash a branch whose rebase can double a line, without a force push, for a branch on
+    `base`. A squash in place rewrites commits, so it fits only a branch nobody else has yet. A
+    branch that is already pushed takes its one commit to a fresh branch instead, so nothing that is
+    published is rewritten. A caller that refuses a branch for this shape prints the same line, so a
+    check before the push and a refusal after it give one remedy."""
+    return (f"A branch not pushed yet is squashed in place (git reset --soft {base}, then one commit). A pushed "
+            f"branch is never force-pushed. Put the one squashed commit on a fresh branch from {base}, open a new "
+            f"pull request for it, and close this one")
+
+
 def report_replay_risk(wt: Path, base: str, path: str, head: str = "HEAD", env=None) -> int:
     """Print what `base..head` does to `path` and whether a rebase can double a line of it. 1 when
     it can, 0 when it cannot."""
@@ -320,6 +331,7 @@ def report_replay_risk(wt: Path, base: str, path: str, head: str = "HEAD", env=N
         print(f"squash this branch's commits on {path} into one, so its final text arrives once. "
               f"A later commit that only removes the extra line is undone by the same union and "
               f"comes out of the rebase empty")
+        print(squash_remedy(base))
         return 1
     if len(rows) > 1:
         print("each of them only adds lines, so none of these can double one. Squashing them all "

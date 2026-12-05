@@ -1393,11 +1393,43 @@ def test_tool_digests_name_the_tools_whose_code_changed():
     assert [k for k in before if before[k] != arg[k]] == ["ask"], "a new argument changes that tool only"
     shared = cu.tool_digests(SERVER.replace("TIMEOUT = 60", "TIMEOUT = 90"))
     assert [k for k in before if before[k] != shared[k]] == [""], "shared code changes the shared digest"
+    helper = cu.tool_digests(SERVER.replace('return {"path": path, "timeout": TIMEOUT}',
+                                            'return {"path": path, "timeout": TIMEOUT, "retries": 2}'))
+    assert [k for k in before if before[k] != helper[k]] == [""], \
+        "a changed helper body changes the shared digest and no tool's"
+    body = cu.tool_digests(SERVER.replace('json.dumps(_call("/ask?q=" + question))',
+                                          'json.dumps(_call("/ask?question=" + question))'))
+    assert [k for k in before if before[k] != body[k]] == ["ask"], \
+        "a changed tool body leaves the shared digest alone"
     added = cu.tool_digests(SERVER.replace("    return mcp", "    @mcp.tool()\n    def ping() -> str:\n"
                                                              "        return \"pong\"\n\n    return mcp"))
     assert set(added) - set(before) == {"ping"} and all(added[k] == before[k] for k in before), \
         "a new tool is a new name, and the others keep their digests"
     assert cu.tool_digests("def broken(:\n") == {}
+
+
+def test_code_only_tool_digests_ignore_every_description():
+    before = cu.tool_digests(SERVER, code_only=True)
+    assert set(before) == {"ask", "status", ""}
+    assert before != cu.tool_digests(SERVER), "the two readings are different digests"
+    told = cu.tool_digests(SERVER.replace('"""The service\'s state."""', '"""The service\'s state, now."""'),
+                           code_only=True)
+    assert told == before, "a new description changes no code-only digest"
+    helper = SERVER.replace("def _call(path):\n", 'def _call(path):\n    """Call the service."""\n')
+    assert cu.tool_digests(helper, code_only=True) == before, "nor does a helper's docstring"
+    module = '"""A demo server."""\n' + SERVER
+    assert cu.tool_digests(module, code_only=True) == before, "nor the module's"
+    bare = SERVER.replace('        """The service\'s state."""\n        return json.dumps(_call("/status"))\n',
+                          '        """The service\'s state."""\n')
+    assert cu.tool_digests(bare, code_only=True)["status"] != before["status"], \
+        "a tool left with only its docstring is a changed tool, read as a pass"
+    arg = cu.tool_digests(SERVER.replace("def ask(question: str)", "def ask(question: str, short: bool = False)"),
+                          code_only=True)
+    assert [k for k in before if before[k] != arg[k]] == ["ask"], "a new argument still changes that tool"
+    code = cu.tool_digests(SERVER.replace('_call("/status")', '_call("/state")'), code_only=True)
+    assert [k for k in before if before[k] != code[k]] == ["status"], "a changed line still changes that tool"
+    shared = cu.tool_digests(SERVER.replace("TIMEOUT = 60", "TIMEOUT = 90"), code_only=True)
+    assert [k for k in before if before[k] != shared[k]] == [""], "shared code still changes the shared digest"
 
 
 def _rows(path, rows):

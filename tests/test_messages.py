@@ -308,3 +308,67 @@ def test_a_deadline_reads_the_newest_transcripts_and_names_the_rest(tmp_path):
     # with no deadline every transcript is read and nothing is unread
     unread = []
     assert len(messages.person_messages(idx, unread=unread)) == 3 and unread == []
+
+
+def _long_chat(root, sid="big", asks=6, filler=9):
+    """One transcript of `asks` questions, each followed by `filler` assistant lines, so a read of
+    it crosses several of the deadline's checks."""
+    records = []
+    for i in range(asks):
+        records.append(_u(_iso(i), f"ask {i}", origin={"kind": "human"}))
+        records += [_a(_iso(i + 0.1), f"working {i}.{k}") for k in range(filler)]
+    return write_chat(root, "-work", sid, records)
+
+
+def test_a_deadline_stops_the_read_inside_one_transcript(tmp_path, monkeypatch):
+    """One transcript can be larger than the whole time allowed (gigabytes, for a chat that ran for
+    weeks). A deadline checked only between transcripts let such a read run to the transcript's end,
+    so a caller that gave up at its own limit got no answer at all."""
+    monkeypatch.setattr(messages, "DEADLINE_CHECK_LINES", 5)
+    p = _long_chat(tmp_path / "projects")
+    idx = [{"id": "big", "path": str(p), "active_at": messages.parse_when(_iso(7)), "title": "big"}]
+    ticks = iter(range(0, 1000, 10))   # each look at the clock is 10 s later
+    unread = []
+    got = messages.person_messages(idx, deadline_s=25, clock=lambda: next(ticks), unread=unread)
+    asks = [e["text"] for e in got]
+    assert asks and asks == [f"ask {i}" for i in range(len(asks))] and len(asks) < 6, \
+        "the questions before the cut are kept, in order, and the rest are not read"
+    (cut,) = unread
+    assert cut["unread"].startswith("read to line ") and cut["unread"].endswith(
+        "the 25 s allowed for the whole read ran out")
+    assert messages.complete_after(unread) == messages.parse_when(_iso(7)), \
+        "a transcript cut part-way is whole only after its last write"
+
+
+def test_a_transcript_read_inside_its_deadline_is_whole(tmp_path, monkeypatch):
+    monkeypatch.setattr(messages, "DEADLINE_CHECK_LINES", 5)
+    p = _long_chat(tmp_path / "projects")
+    idx = [{"id": "big", "path": str(p), "active_at": messages.parse_when(_iso(7)), "title": "big"}]
+    unread = []
+    got = messages.person_messages(idx, deadline_s=1000, clock=lambda: 0.0, unread=unread)
+    assert [e["text"] for e in got] == [f"ask {i}" for i in range(6)] and unread == []
+
+
+def test_timeline_stops_at_its_deadline_and_says_where(tmp_path, monkeypatch):
+    monkeypatch.setattr(messages, "DEADLINE_CHECK_LINES", 5)
+    p = _long_chat(tmp_path / "projects", asks=3)
+    cut = []
+    got = messages.timeline(p, stop_at=0.0, clock=lambda: 1.0, cut=cut)
+    assert cut == [5] and [e["line"] for e in got] == [1, 2, 3, 4]
+    cut = []
+    assert len(messages.timeline(p, stop_at=2.0, clock=lambda: 1.0, cut=cut)) == 30 and cut == []
+
+
+def test_a_read_with_no_deadline_never_looks_at_the_clock(tmp_path, monkeypatch):
+    """Every caller that passes no deadline must read exactly as before, so the clock is never called.
+    The guard is the order of a condition in timeline (`stop_at is not None` first), which a tidy-up
+    could reverse with no other test noticing, so a clock that raises holds it."""
+    monkeypatch.setattr(messages, "DEADLINE_CHECK_LINES", 5)
+    p = _long_chat(tmp_path / "projects")
+
+    def clock():
+        raise AssertionError("a read with no deadline looked at the clock")
+
+    assert len(messages.timeline(p, clock=clock)) == 60
+    idx = [{"id": "big", "path": str(p), "active_at": messages.parse_when(_iso(7)), "title": "big"}]
+    assert [e["text"] for e in messages.person_messages(idx, clock=clock)] == [f"ask {i}" for i in range(6)]

@@ -18,11 +18,13 @@ slows down. This is one queue for every heavy job: a job waits for its turn and 
 a memory cap, and gives the slot back.
 
 THE GATE. A job starts only with HEAVY_MIN_FREE_GB (6) of free and reclaimable memory, macOS not
-rating the memory pressure critical, and the data volume over HEAVY_MIN_DISK_PCT (10) free; swap over
+rating the memory pressure critical, and HEAVY_MIN_DISK_GB (20) free on the data volume; swap over
 HEAVY_MAX_SWAP_GB (14) holds it only while the free disk is also under HEAVY_SWAP_DISK_FACTOR (3)
 times the swap in use. Swap is history, and hurts only when its files could fill the disk, so the
 room it needs grows with the swap and not with the size of the disk: a share of a large disk counted
-a hundred gigabytes free as short. Otherwise it waits and says why.
+a hundred gigabytes free as short. The floor is measured the same way, in gigabytes, because what a
+job can fill does not grow with the volume either. A tenth of a large disk held back far more than any
+job could use, and a tenth of a small one held back too little. Otherwise it waits and says why.
 
 THE CAP. A gate at the start is not enough, since a job that starts within limits can grow. A job
 runs in its own process group, and every HEAVY_CHECK seconds (10) the memory of the whole group (top's
@@ -219,7 +221,7 @@ MIN_FREE_GB = _num("HEAVY_MIN_FREE_GB", 6)
 MAX_SWAP_GB = _num("HEAVY_MAX_SWAP_GB", 14)
 #: swap over its limit holds a job only while the free disk is under this many times the swap (see reasons)
 SWAP_DISK_FACTOR = _num("HEAVY_SWAP_DISK_FACTOR", 3)
-MIN_DISK_PCT = _num("HEAVY_MIN_DISK_PCT", 10)
+MIN_DISK_GB = _num("HEAVY_MIN_DISK_GB", 20)
 MAX_GB = _num("HEAVY_MAX_GB", 8)
 POLL = _num("HEAVY_POLL", 5)
 CHECK = _num("HEAVY_CHECK", 10)
@@ -232,7 +234,7 @@ TURN_MIN = _num("HEAVY_TURN_MIN", 60)
 OWN_LIMIT_NOTE_MIN = _num("HEAVY_OWN_LIMIT_NOTE_MIN", 60)
 #: the settings behind each kind of reason the gate gives, to tell a job's own limit from the machine
 LIMIT_VARS = {"memory": ("HEAVY_MIN_FREE_GB", "HEAVY_NEED_GB"), "pressure": (),
-              "swap": ("HEAVY_MAX_SWAP_GB", "HEAVY_SWAP_DISK_FACTOR"), "disk": ("HEAVY_MIN_DISK_PCT",)}
+              "swap": ("HEAVY_MAX_SWAP_GB", "HEAVY_SWAP_DISK_FACTOR"), "disk": ("HEAVY_MIN_DISK_GB",)}
 #: how many runs in a row of one job that fail the same way are worth saying
 REPEAT_FAILS = int(_num("HEAVY_REPEAT_FAILS", 3))
 #: how far back `status` and failing() look for such a run of failures
@@ -274,8 +276,9 @@ def _out(*cmd: str) -> str:
 def machine() -> tuple[float, float, float, float, float | None]:
     """(free and reclaimable memory GB, swap used GB, data volume free %, macOS's memory pressure
     level: 1 normal, 2 warn, 4 critical, data volume free GB). HEAVY_FAKE_MACHINE ("free swap disk
-    [level [disk GB]]") stands in for the readings in tests; without the disk's GB the swap rule has
-    nothing to compare with, and holds nothing."""
+    [level [disk GB]]") stands in for the readings in tests; without the disk's GB neither disk rule has
+    anything to compare with, and both hold nothing. The free share is still read and still shown by
+    `status`, so a person sees it; no rule decides on it."""
     fake = os.environ.get("HEAVY_FAKE_MACHINE")
     if fake:
         vals = [float(x) for x in fake.split()]
@@ -308,7 +311,7 @@ def reasons(m: tuple, ask_gb: float | None = None) -> list[tuple[str, str]]:
     """What holds a heavy job on a machine read as `m` (machine()'s tuple), each as (kind, words), the kind
     being memory, pressure, swap or disk. Empty when it has room. `ask_gb` is the free memory this job asks
     (gate_gb), MIN_FREE_GB when it is not given."""
-    free, swap, disk = m[:3]
+    free, swap = m[:2]
     level = m[3] if len(m) > 3 else 1.0
     disk_gb = m[4] if len(m) > 4 else None
     ask = MIN_FREE_GB if ask_gb is None else ask_gb
@@ -325,8 +328,12 @@ def reasons(m: tuple, ask_gb: float | None = None) -> list[tuple[str, str]]:
     if swap > MAX_SWAP_GB and disk_gb is not None and disk_gb < SWAP_DISK_FACTOR * swap:
         why.append(("swap", f"swap at {swap} GB (limit {MAX_SWAP_GB:g}) with {disk_gb:g} GB of disk free "
                             f"(needs {SWAP_DISK_FACTOR:g} times the swap, {round(SWAP_DISK_FACTOR * swap, 1):g} GB)"))
-    if disk < MIN_DISK_PCT:
-        why.append(("disk", f"disk at {disk}% free (needs {MIN_DISK_PCT:g}%)"))
+    # The floor is in gigabytes for the same reason the swap rule is. What a job writes does not grow
+    # with the volume, so a share of the disk is the wrong unit in both directions: a tenth of a large
+    # disk held every job back with about ninety gigabytes free, far more than a job could fill, and a
+    # tenth of a small volume let one start with under ten.
+    if disk_gb is not None and disk_gb < MIN_DISK_GB:
+        why.append(("disk", f"disk at {disk_gb:g} GB free (needs {MIN_DISK_GB:g} GB)"))
     return why
 
 
