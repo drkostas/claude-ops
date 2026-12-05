@@ -2,6 +2,7 @@
 escaped one, a plain shell glob and an unrelated program all go through."""
 import io
 import json
+import pathlib
 
 import pytest
 
@@ -100,3 +101,42 @@ def test_the_program_is_read_past_wrappers_and_assignments():
     assert qg.program(["FOO=1", "/usr/bin/find", "."]) == "find"
     assert qg.program(["sudo", "rg", "x"]) == "rg"
     assert qg.program([]) == ""
+
+
+def _refusal_text() -> str:
+    """The guard's own words for an unquoted pattern, through its real entry point."""
+    return qg.check({"tool_name": "Bash",
+                     "tool_input": {"command": "grep -rn x --include=*.c ."}}) or ""
+
+
+def test_the_guard_can_still_refuse_an_unquoted_pattern():
+    """Plant the positive before trusting either negative below."""
+    said = _refusal_text()
+    assert said and "--include" in said, f"the guard no longer refuses the known-bad: {said!r}"
+
+
+def test_refusal_and_header_agree_on_the_failure_model():
+    """The refusal text is documentation, and it is the copy nobody updates.
+
+    A guard's message reaches a reader at the moment they are thinking about the mechanism, so
+    when it disagrees with the module's own explanation the reader learns the wrong model under
+    the best possible conditions. These two drifted once: the message said an unmatched pattern
+    "refuses the entire line before anything runs", describing a LOUD failure, after the measured
+    behaviour was found to be quieter and worse (one command stops, the shell carries on, and a
+    command substitution yields empty so the line states a false answer). Asserting both copies
+    together means the next correction cannot land in one alone.
+    """
+    header = pathlib.Path(qg.__file__).read_text().split('"""')[1]
+    for text, where in ((header, "module header"), (_refusal_text(), "refusal message")):
+        low = text.lower()
+        assert "carries on" in low or "one command" in low, (
+            f"the {where} no longer says the shell carries on past an unmatched pattern; if the "
+            f"measured behaviour changed, change BOTH copies, because a reader meets the refusal "
+            f"at the moment they are thinking about this and believes it"
+        )
+        assert "entire line" not in low and "whole line" not in low, (
+            f"the {where} is back to the abort model (an unmatched pattern refusing the whole "
+            f"line). That was measured false across six shell contexts, and it is the reassuring "
+            f"direction: it tells a reader a mistake announces itself, when inside a loop or a "
+            f"command substitution it does not"
+        )
