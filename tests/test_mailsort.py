@@ -166,3 +166,51 @@ def test_a_contacts_own_routine_notices_are_left_out():
     assert contact_of({"From": "sam@firm.example", "Subject": "Invoice"}, CONTACTS,
                       text="Please Forward the Matching Invoice to us") is None
     assert contact_of({"From": "sam@firm.example", "Subject": "Invoice"}, CONTACTS, text="the invoice is attached") is CONTACTS[0]
+
+
+# --- configured notices ---------------------------------------------------------------------------
+import datetime as dt  # noqa: E402
+
+from claude_ops.mailsort import iso_week, notice_of  # noqa: E402
+
+NOTICES = [
+    {"name": "approved", "from": ["billing@example.com"], "subject": "Timesheet Approved",
+     "find": "Approved At: (?P<at>[0-9/]+ [0-9:]+)", "date": "at", "formats": ["%d/%m/%Y %H:%M"]},
+    {"name": "paid", "from": ["example.net"], "subject": "Payment statement"},
+    {"name": "sent", "from": ["me@example.org"], "to": ["payroll@example.net"],
+     "find": "week ending (?P<we>[0-9]{1,2} [A-Z][a-z]+)", "date": "we", "formats": ["%d %B"]},
+]
+AT = dt.datetime(2026, 12, 2, 10, 0, tzinfo=dt.timezone.utc)
+
+
+def test_a_notice_with_a_dated_pattern():
+    got = notice_of({"From": "billing@example.com", "Subject": "Timesheet Approved"},
+                    "Timesheet ID: 1<br/><strong>Approved At</strong>: 27/11/2026 15:32<br/>", NOTICES, AT)
+    assert got["groups"] == {"at": "27/11/2026 15:32"}   # inline markup is taken out, a <br/> ends a word
+    got = notice_of({"From": "billing@example.com", "Subject": "timesheet approved"},
+                    "Timesheet ID: 1 Approved At: 27/11/2026 15:32", NOTICES, AT)
+    assert got == {"name": "approved", "groups": {"at": "27/11/2026 15:32"},
+                   "day": dt.date(2026, 11, 27), "week": "2026-W48"}
+
+
+def test_a_notice_without_a_date_is_the_day_it_was_sent():
+    got = notice_of({"From": "Pay Team <pay@mail.example.net>", "Subject": "Payment statement"}, "", NOTICES, AT)
+    assert (got["name"], got["day"], got["week"]) == ("paid", dt.date(2026, 12, 2), "2026-W49")
+    assert notice_of({"From": "pay@example.net", "Subject": "Payment statement"}, "", NOTICES)["day"] is None
+
+
+def test_a_sent_notice_needs_its_recipient_and_a_yearless_date_takes_the_nearest_year():
+    hdr = {"From": "Me <me@example.org>", "To": '"Payroll, Team" <payroll@example.net>', "Subject": "Re: Invoice"}
+    got = notice_of(hdr, "Attaching my invoice for the week ending 29 November, thanks", NOTICES, AT)
+    assert (got["name"], got["day"], got["week"]) == ("sent", dt.date(2026, 11, 29), "2026-W48")
+    new_year = dt.datetime(2026, 12, 30, tzinfo=dt.timezone.utc)
+    assert notice_of(hdr, "week ending 3 January", NOTICES, new_year)["day"] == dt.date(2027, 1, 3)
+    assert notice_of({**hdr, "To": "someone@example.com"}, "week ending 29 November", NOTICES, AT) is None
+
+
+def test_an_unreadable_date_is_unknown_never_guessed():
+    got = notice_of({"From": "billing@example.com", "Subject": "Timesheet Approved"},
+                    "Approved At: 31/02/2026 10:00", NOTICES, AT)
+    assert got["name"] == "approved" and got["day"] is None and got["week"] is None
+    assert notice_of({"From": "other@example.com", "Subject": "Timesheet Approved"}, "", NOTICES, AT) is None
+    assert iso_week(dt.date(2027, 1, 1)) == "2026-W53"

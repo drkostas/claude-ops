@@ -14,6 +14,8 @@ library:
 - The notice readers (`neon_usage`, `vercel_deploy_failed`, `gitguardian_incidents`) turn a
   platform's own notice mail into the fact it states, such as "project X has used 80% of its monthly
   compute", so a watcher can record the fact instead of the mail.
+- `notice_of` does the same for any routine notice the user describes in configuration (a sender, a
+  subject, a pattern and where its date is), and answers the date and ISO week the notice is about.
 
     from claude_ops.mailsort import Sorter
     sorter = Sorter(kinds={"scanner": ["gitguardian.com"], "platform": ["vercel.com", "neon.tech"]},
@@ -25,9 +27,10 @@ Nothing here reads a mailbox (see `claude_ops.gmail`) or writes anything.
 """
 from __future__ import annotations
 
+import datetime as dt
 import re
 from dataclasses import dataclass, field
-from email.utils import parseaddr
+from email.utils import getaddresses, parseaddr
 
 #: the local parts automated senders use; a mail from one is never "a person writing"
 AUTOMATED_LOCAL = re.compile(
@@ -256,3 +259,87 @@ def gitguardian_incidents(subject: str, text: str) -> list[dict]:
         for r in re.finditer(r"([\w.-]+)/\s?([\w.-]+) \(commit ([0-9a-f]{7,40})\)", after):
             out.append({"kind": kind, "repo": f"{r.group(1)}/{r.group(2)}", "commit": r.group(3)})
     return out
+
+
+# --- configured notices: a routine mail the user describes, read into its date and week ---------
+
+def _date_in(raw: str, formats, at: dt.datetime | None) -> dt.date | None:
+    """Pure. The first of `formats` that reads `raw`. A format without a year (no %Y or %y) takes the
+    year that puts the date nearest to `at`, so "29 November" in a mail of 2 December is the past
+    November and "3 January" in a mail of 30 December is the coming January."""
+    raw = " ".join((raw or "").split())
+    for f in formats:
+        yearless = "%Y" not in f and "%y" not in f
+        try:
+            # a fixed leap year, so "29 February" parses before the real year is chosen
+            got = dt.datetime.strptime(f"{raw} 2000", f"{f} %Y") if yearless else dt.datetime.strptime(raw, f)
+        except ValueError:
+            continue
+        day = got.date()
+        if yearless:
+            if at is None:
+                return None
+            near = []
+            for y in (at.year - 1, at.year, at.year + 1):
+                try:
+                    near.append(day.replace(year=y))
+                except ValueError:
+                    pass
+            day = min(near, key=lambda d: abs((d - at.date()).days)) if near else None
+        return day
+    return None
+
+
+def iso_week(day: dt.date) -> str:
+    """Pure. The ISO week a day falls in, as "2026-W48"."""
+    y, w, _ = day.isocalendar()
+    return f"{y}-W{w:02d}"
+
+
+def notice_of(headers: dict, text: str, notices, at: dt.datetime | None = None) -> dict | None:
+    """Pure. The first configured notice a message is, or None.
+
+    Each notice is a dict. `name` names it. `from` and `to` are sender and recipient patterns (a whole
+    address, a domain with its subdomains, or "@domain"), and each one given must match. `subject` is
+    the beginning of the subject, case ignored. `find` is a regular expression searched in the subject
+    and text with their whitespace folded and any HTML markup taken out, and it must match when given. `date` is the name of one of
+    its groups that holds the day the notice is about, read with `formats` (strptime formats; one
+    without a year takes the year nearest to `at`). With no `date`, the day is the day the message
+    was sent (`at`). Answers {"name", "groups", "day", "week"}, where `week` is the ISO week of `day`
+    ("2026-W48"), and `day` and `week` are None when the day could not be read, so a caller records
+    that a notice came without guessing which day it was about.
+
+        notice_of({"From": "payroll@example.com", "Subject": "Timesheet approved"},
+                  "Approved at: 27/11/2026 15:32",
+                  [{"name": "approved", "from": ["example.com"], "subject": "Timesheet approved",
+                    "find": "Approved at: (?P<at>[0-9/]+ [0-9:]+)", "date": "at",
+                    "formats": ["%d/%m/%Y %H:%M"]}])
+        # {"name": "approved", "groups": {"at": "27/11/2026 15:32"}, "day": date(2026, 11, 27),
+        #  "week": "2026-W48"}
+    """
+    h = {k.lower(): v for k, v in (headers or {}).items()}
+    sender = address(h.get("from", ""))
+    to = [a.strip().lower() for _, a in getaddresses([h.get("to") or ""]) if a.strip()]
+    subject = " ".join((h.get("subject") or "").split())
+    # an HTML body: a line break or a block ends a word, and inline markup (<strong>) does not
+    plain = re.sub(r"<[^>]*>", "", re.sub(r"(?i)<(br|/?p|/?div|/?tr|/?td|/?li)\b[^>]*>", " ", text or ""))
+    body = " ".join(f"{subject} {plain}".split())
+    for n in notices or ():
+        if n.get("from") and not _matches(sender, n["from"]):
+            continue
+        if n.get("to") and not any(_matches(a, n["to"]) for a in to):
+            continue
+        if n.get("subject") and not subject.lower().startswith(n["subject"].lower()):
+            continue
+        groups = {}
+        if n.get("find"):
+            m = re.search(n["find"], body)
+            if not m:
+                continue
+            groups = {k: v for k, v in m.groupdict().items() if v is not None}
+        if n.get("date"):
+            day = _date_in(groups.get(n["date"], ""), n.get("formats") or (), at)
+        else:
+            day = at.date() if at else None
+        return {"name": n.get("name"), "groups": groups, "day": day, "week": iso_week(day) if day else None}
+    return None
