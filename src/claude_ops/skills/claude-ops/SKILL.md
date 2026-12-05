@@ -3,12 +3,9 @@ name: claude-ops
 description: >
   Use when you work with other Claude Code chats on the same Mac. That covers finding an old chat
   in any project folder and resuming it, starting a named chat in tmux, sending a message into a
-  running chat, handing work to another chat, waiting for a chat to finish its turn or noticing
-  that a background agent stalled, bringing back
-  transcripts that disappeared, and sharing Playwright browser profiles between chats. It also
-  covers bringing open chats up to date after Claude Code or a CLAUDE.md changed, giving a chat its
-  own git worktree, and moving a conversation to another folder. Also use it when a send into
-  iTerm2 or tmux behaved strangely, or when a chat received half a message.
+  running chat, waiting for a chat to finish its turn, bringing open chats up to date after
+  Claude Code or a CLAUDE.md changed, and giving a chat its own git worktree. Also use it when a
+  send into iTerm2 or tmux behaved strangely.
 ---
 
 # claude-ops
@@ -17,6 +14,13 @@ Many Claude Code chats can run at once, each in its own project folder, and they
 reach each other. This skill is how to do that with the `claude-ops` command without losing a
 message, typing into the wrong window or losing a transcript. Every rule below came from a real
 failure.
+
+It also covers handing work to another chat, noticing that a background agent stalled, bringing
+back transcripts that disappeared, sharing Playwright browser profiles between chats, moving a
+conversation to another folder, and a chat that received half a message. Those are in the body
+rather than the description, because a long description costs every other skill its own place in
+the list a chat is shown, so load this skill for them even though the description does not name
+them.
 
 ```bash
 claude-ops sessions [query]          # every chat from every folder, newest first
