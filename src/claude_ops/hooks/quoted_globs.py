@@ -2,11 +2,14 @@
 
 Some flags take a pattern meant for the PROGRAM, not for the shell: grep's `--include`, find's
 `-name`, ripgrep's `--glob`. Written without quotes, the shell expands the pattern first, and the
-program never sees it. Under zsh an unmatched pattern is worse than wrong, because the shell
-refuses the whole line with "no matches found" and nothing runs, so a long command fails for a
-reason that is nowhere in its own output. Under bash the pattern silently becomes whatever happened
-to be in the current folder, or stays literal, and the result is a search over the wrong set with no
-error at all.
+program never sees it. Under zsh an unmatched pattern stops only the ONE command it is in, and
+the shell carries on, which is quieter and worse than an abort: after `;` the next command runs,
+inside a loop body the rest of that iteration is skipped while later iterations complete, and
+inside `$(...)` the substitution yields EMPTY with its line continuing, so a count or a test over
+it reads zero and states a FALSE ANSWER instead of failing. Only `&&` actually stops. Under bash
+the pattern silently becomes whatever happened to be in the current folder, or stays literal, and
+the result is a search over the wrong set with no error at all. Measured across six shell contexts; the substitution case is the one that produces a
+confident wrong answer, because the line completes and the missing part leaves no gap to notice.
 
 This hook refuses such a command before it runs (exit 2, with the reason sent back to the model).
 It reads the Bash tool call's command line, finds every simple command on it, and for each one
@@ -134,8 +137,9 @@ def check(payload: dict, argv: list[str] | None = None) -> str | None:
             joined = f"{flag}={value}" if f"{flag}={value}" in command else f"{flag} {value}"
             fixed = f"{flag}='{value}'" if "=" in joined else f"{flag} '{value}'"
             return (f"`{joined}` leaves the pattern for the shell to expand, and {flag} wants it "
-                    f"whole. Under zsh an unmatched pattern refuses the entire line before anything "
-                    f"runs, and under bash it silently searches the wrong set. Write {fixed}")
+                    f"whole. Under zsh an unmatched pattern stops only this one command while the "
+                    f"shell carries on, so inside $(...) it yields empty and the line states a false "
+                    f"answer, and under bash it silently searches the wrong set. Write {fixed}")
     return None
 
 
