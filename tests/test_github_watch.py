@@ -1,3 +1,10 @@
+import http.client
+import io
+import json
+import urllib.error
+import urllib.request
+
+from claude_ops import github_watch as gw
 from claude_ops.github_watch import (item_events, item_state, open_items_by, parse_fingerprint,
                                      pull_request_fields, pull_request_fingerprint, release_tags)
 from claude_ops.watch import State, run_source
@@ -167,3 +174,92 @@ def test_an_unlinked_commit_is_ours_when_its_git_author_or_committer_says_so():
     })
     events = item_events("o/p", 3, pull_request=True, me="me", also_me=("me@example.org", "my name"), get=get)
     assert [(e["id"], e["who"]) for e in events] == [("commit:4", "Someone Else")]
+
+
+# ---- a read whose request never completed is sent again -------------------------------------------
+# ⛔ THE POINT OF THESE IS THE PAIR, NEVER EITHER HALF ALONE. A test that only shows a failure being
+# sent again would pass just as well if everything were sent again, which would turn a missing path or
+# a refused credential into three identical questions. So each kind that IS sent again is checked
+# beside a near miss that must NOT be, and the near misses are real answers rather than nonsense.
+
+def _boom(*errors, then=None):
+    """A stand-in urlopen that raises each of `errors` in turn, then answers `then`, counting calls."""
+    calls = []
+
+    class Answer:
+        def __enter__(self): return io.BytesIO(json.dumps(then if then is not None else {}).encode())
+        def __exit__(self, *a): return False
+
+    def urlopen(req, timeout=None):
+        calls.append(getattr(req, "full_url", req))
+        if len(calls) <= len(errors):
+            raise errors[len(calls) - 1]
+        return Answer()
+    return urlopen, calls
+
+
+def test_a_failure_that_never_reached_a_server_is_sent_again():
+    for e in (urllib.error.URLError("[Errno 8] nodename nor servname provided"),
+              TimeoutError("The read operation timed out"),
+              ConnectionResetError("connection reset by peer"),
+              http.client.RemoteDisconnected("server closed the connection"),
+              json.JSONDecodeError("Expecting value", "", 0)):
+        assert gw._dropped(e) is True, e
+
+
+def test_an_answer_with_a_status_is_judged_on_that_status():
+    def http_error(code):
+        return urllib.error.HTTPError("https://api.github.com/x", code, "", {}, None)
+    # ⭐ sent again: the front end answered for a server that did not
+    for code in (502, 503, 504):
+        assert gw._dropped(http_error(code)) is True, code
+    # ⛔ NEAR MISSES, and the reason the HTTPError branch has to come FIRST: HTTPError is a subclass
+    # of URLError, so without that order every one of these would read as never having reached a
+    # server, and a missing path would be asked three times.
+    for code in (400, 401, 403, 404, 422, 451):
+        assert gw._dropped(http_error(code)) is False, code
+
+
+def test_a_dropped_read_is_sent_again_and_then_succeeds():
+    urlopen, calls = _boom(TimeoutError("timed out"), then={"ok": 1})
+    slept = []
+    out = _with_urlopen(urlopen, lambda: gw._get("/x", sleep=slept.append))
+    assert out == {"ok": 1}
+    assert len(calls) == 2, calls                               # the first failed, the second answered
+    assert slept == [gw.DROPPED_WAIT * 1]                       # waited once, scaled by the attempt
+
+
+def test_it_gives_up_after_its_last_try_and_raises_the_real_error():
+    urlopen, calls = _boom(*[TimeoutError("timed out")] * gw.DROPPED_TRIES)
+    slept = []
+    try:
+        _with_urlopen(urlopen, lambda: gw._get("/x", sleep=slept.append))
+    except TimeoutError:
+        pass
+    else:
+        raise AssertionError("it swallowed a failure that never cleared")
+    assert len(calls) == gw.DROPPED_TRIES, calls
+    assert len(slept) == gw.DROPPED_TRIES - 1                   # no wait after the last try
+
+
+def test_an_answer_is_not_asked_twice():
+    # ⛔ THE ARM THAT MAKES THE ONE ABOVE MEAN SOMETHING. Without it, a retry of everything passes.
+    bad = urllib.error.HTTPError("https://api.github.com/x", 404, "Not Found", {}, None)
+    urlopen, calls = _boom(bad, then={"ok": 1})
+    try:
+        _with_urlopen(urlopen, lambda: gw._get("/x", sleep=lambda s: None))
+    except urllib.error.HTTPError as e:
+        assert e.code == 404
+    else:
+        raise AssertionError("a 404 was sent again")
+    assert len(calls) == 1, calls                               # asked ONCE, not three times
+
+
+def _with_urlopen(urlopen, run):
+    """Run `run` with github_watch's urlopen replaced, and always put the real one back."""
+    real = urllib.request.urlopen
+    urllib.request.urlopen = urlopen
+    try:
+        return run()
+    finally:
+        urllib.request.urlopen = real
