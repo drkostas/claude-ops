@@ -242,3 +242,66 @@ def test_an_unreadable_commit_gives_unknown_lines_and_merges(repo):
     head = write(repo, "b.txt", "b\n")
     f = gf.facts(repo, head, "0" * 40, ["main"])
     assert f["new_lines"] == "unknown" and f["base_merges"] == "unknown" and f["adds_nothing_new"] is None
+
+
+def _write_many(repo, name, text, msg="edit"):
+    (repo / name).parent.mkdir(parents=True, exist_ok=True)
+    (repo / name).write_text(text)
+    git(repo, "add", name)
+    git(repo, "commit", "-qm", msg)
+    return git(repo, "rev-parse", "HEAD")
+
+
+OLD_TESTS = '''import pytest
+
+
+def fixture_one():
+    return 1
+
+
+def test_alpha():
+    assert fixture_one() == 1
+
+
+def test_beta():
+    x = fixture_one()
+    assert x == 1
+'''
+
+
+def test_a_change_that_only_reframes_old_tests_adds_none(repo):
+    _write_many(repo, "tests/test_thing.py", OLD_TESTS, "tests")
+    topic(repo)
+    head = _write_many(repo, "tests/test_thing.py", OLD_TESTS.replace("x = fixture_one()", "x = fixture_one() + 0"), "reframe")
+    f = gf.facts(repo, head, head, ["main"])
+    one = f["tests"]["rebased"]
+    assert one["added"] == [] and one["changed"] == [{"path": "tests/test_thing.py", "name": "test_beta"}]
+    assert one["removed"] == [] and one["unread"] == []
+
+
+def test_new_test_functions_are_named_as_added_and_a_removed_one_is_named(repo):
+    _write_many(repo, "tests/test_thing.py", OLD_TESTS, "tests")
+    topic(repo)
+    new = OLD_TESTS.replace("def test_alpha():\n    assert fixture_one() == 1\n\n\n", "") + "\n\ndef test_gamma():\n    assert True\n\n\nasync def test_delta():\n    assert True\n"
+    head = _write_many(repo, "tests/test_thing.py", new, "more")
+    one = gf.facts(repo, head, head, ["main"])["tests"]["tested"]
+    assert [r["name"] for r in one["added"]] == ["test_delta", "test_gamma"]
+    assert [r["name"] for r in one["removed"]] == ["test_alpha"]
+    assert one["changed"] == []
+
+
+def test_a_new_test_file_adds_all_its_functions_and_a_non_python_test_file_is_not_read(repo):
+    topic(repo)
+    _write_many(repo, "pkg/widget_test.py", "def test_one():\n    pass\n\ndef helper():\n    pass\n", "py")
+    head = _write_many(repo, "tests/widget.spec.js", "it('works', () => {});\n", "js")
+    one = gf.facts(repo, head, head, ["main"])["tests"]["rebased"]
+    assert one["added"] == [{"path": "pkg/widget_test.py", "name": "test_one"}]
+    assert one["unread"] == ["tests/widget.spec.js"]
+
+
+def test_a_branch_with_no_test_file_reports_empty_lists_and_an_unreadable_commit_is_unknown(repo):
+    topic(repo)
+    head = write(repo, "b.txt", "b\n")
+    one = gf.facts(repo, head, head, ["main"])["tests"]["tested"]
+    assert one == {"added": [], "changed": [], "removed": [], "unread": []}
+    assert gf.facts(repo, head, "0" * 40, ["main"])["tests"] == "unknown"

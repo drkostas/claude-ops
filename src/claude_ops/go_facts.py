@@ -15,6 +15,7 @@ rests on a few facts about the pair, and each of them is easy to state wrongly b
 - **Does the rebased commit add a line the tested one did not?** The lines the branch's own change adds at
   the rebased commit that its own change did not add at the tested one, by file and line, counted copy by copy.
   A clean rebase adds none. The same lines in another place do not count, because only the lines are compared.
+- **Which test functions does the change add, and which does it only change?** By file and name, read from the diff of each commit, for Python test files (test_*.py and *_test.py). A claim that a change adds tests can then be read against the diff. A changed file in a test folder of another kind is listed as not read, because a count of none for a language that was not read would be a false answer. It is printed as information and does not change the exit status.
 - **Did either commit take the base into the branch?** The merge commits in each commit's own history that
   have a parent the base already holds, which is the branch merged with the base in place of rebased onto it.
   This is printed as a fact and does not change the exit status.
@@ -35,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from collections import Counter
@@ -137,6 +139,74 @@ def base_merges(root: Path, commit: str, base: str, *, env=None) -> Optional[lis
     return found
 
 
+#: a file is read as a Python test file when its name says so. Another language is not guessed at.
+_TEST_FILE = re.compile(r"(^|/)(test_[^/]*|[^/]*_test)\.py$")
+_DEF = re.compile(r"^(\s*)(?:async\s+)?def\s+(test\w*)\s*\(")
+_ANY_DEF = re.compile(r"^(\s*)(?:async\s+)?def\s+\w+\s*\(")
+_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _test_spans(text: str) -> dict[str, tuple[int, int]]:
+    """Each test function of a Python file, by name, as the lines it covers (1-based, inclusive)."""
+    lines = text.splitlines()
+    spans: dict[str, tuple[int, int]] = {}
+    for n, line in enumerate(lines, 1):
+        m = _DEF.match(line)
+        if not m:
+            continue
+        indent = len(m.group(1))
+        end = n
+        for k in range(n + 1, len(lines) + 1):
+            row = lines[k - 1]
+            if row.strip() and (len(row) - len(row.lstrip())) <= indent and not row.lstrip().startswith(("#", "@", ")")):
+                break
+            if row.strip():
+                end = k          # a blank line after the last statement is between functions, not in one
+        spans[m.group(2)] = (n, end)
+    return spans
+
+
+def test_functions(root: Path, start: str, commit: str, *, env=None) -> Optional[dict]:
+    """The test functions the branch's own change adds and the ones it only changes, by file and name, read from
+    its diff from `start`. A Python file named test_*.py or *_test.py is read. A changed file of another kind that
+    looks like a test file by its folder is listed in `unread`, since a count of none for a language that was not
+    read would be a false answer. None when git cannot read it."""
+    names = _paths(root, start, commit, env=env)
+    if names is None:
+        return None
+    out: dict = {"added": [], "changed": [], "removed": [], "unread": []}
+    for path in names:
+        if not _TEST_FILE.search(path):
+            if re.search(r"(^|/)(tests?|spec|__tests__)/", path):
+                out["unread"].append(path)
+            continue
+        new = _out(root, "show", f"{commit}:{path}", env=env)
+        old = _out(root, "show", f"{start}:{path}", env=env)
+        new_spans = _test_spans(new.decode(errors="replace")) if new is not None else {}
+        old_spans = _test_spans(old.decode(errors="replace")) if old is not None else {}
+        diff = _out(root, "--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "-U0", start, commit, "--", path, env=env)
+        if diff is None:
+            return None
+        touched: set[int] = set()
+        cuts: list[int] = []      # a pure deletion sits between line `at` and `at + 1` of the new file
+        for line in diff.decode(errors="replace").splitlines():
+            m = _HUNK.match(line)
+            if m:
+                at, count = int(m.group(3)), int(m.group(4)) if m.group(4) is not None else 1
+                if count:
+                    touched.update(range(at, at + count))
+                else:
+                    cuts.append(at)
+        for name, (a, b) in sorted(new_spans.items()):
+            if name not in old_spans:
+                out["added"].append({"path": path, "name": name})
+            elif any(a <= n <= b for n in touched) or any(a <= c and c + 1 <= b for c in cuts):
+                out["changed"].append({"path": path, "name": name})
+        for name in sorted(set(old_spans) - set(new_spans)):
+            out["removed"].append({"path": path, "name": name})
+    return out
+
+
 def facts(root: Path, tested: str, rebased: str, bases: list[str], *, env=None) -> dict:
     """Every fact about the pair, as plain data. `unknown` stands for a fact that could not be read, and
     a comparison that needs one is `None` rather than true or false."""
@@ -144,7 +214,8 @@ def facts(root: Path, tested: str, rebased: str, bases: list[str], *, env=None) 
     t, r = resolve(root, tested, env=env), resolve(root, rebased, env=env)
     out: dict = {"tested": t or UNKNOWN, "rebased": r or UNKNOWN, "bases": [], "change_ids_agree": None,
                  "files": UNKNOWN, "files_agree": None, "between": UNKNOWN, "between_is_base_move": None,
-                 "new_lines": UNKNOWN, "adds_nothing_new": None, "base_merges": UNKNOWN}
+                 "new_lines": UNKNOWN, "adds_nothing_new": None, "base_merges": UNKNOWN,
+                 "tests": UNKNOWN}
     base_shas = [(b, resolve(root, b, env=env)) for b in bases]
     ids_agree: list[Optional[bool]] = []
     for name, sha in base_shas:
@@ -188,6 +259,9 @@ def facts(root: Path, tested: str, rebased: str, bases: list[str], *, env=None) 
             new = [k for k in add_r for _ in range(extra.get(k, 0))]
             out["new_lines"] = [{"path": path, "line": text} for path, text in new]
             out["adds_nothing_new"] = not new
+        tt, tr = test_functions(root, mb_t, t, env=env), test_functions(root, mb_r, r, env=env)
+        if tt is not None and tr is not None:
+            out["tests"] = {"tested": tt, "rebased": tr}
         between, moved = _paths(root, t, r, env=env), _paths(root, mb_t, mb_r, env=env)
         if between is not None and moved is not None:
             out["between"] = {"changed_between_the_commits": between, "changed_by_the_base": moved,
@@ -234,6 +308,20 @@ def render(f: dict) -> str:
             lines.append(f"  {row['path']} +{row['line'].strip()[:80]!r}")
         if len(f["new_lines"]) > 5:
             lines.append(f"  and {len(f['new_lines']) - 5} more")
+    ts = f["tests"]
+    if ts == UNKNOWN:
+        lines.append("Test functions the change adds or changes: unknown")
+    else:
+        for side in ("tested", "rebased"):
+            one = ts[side]
+            lines.append(f"Test functions at the {side} commit. Added {len(one['added'])}, only changed {len(one['changed'])}, "
+                         f"removed {len(one['removed'])}"
+                         + (f". Test files not read (not Python) {len(one['unread'])}" if one["unread"] else ""))
+            for key in ("added", "changed", "removed"):
+                for row in one[key]:
+                    lines.append(f"  {key} {row['path']}::{row['name']}")
+            for path in one["unread"]:
+                lines.append(f"  not read {path}")
     m = f["base_merges"]
     lines.append("Merges of the base into the branch: unknown" if m == UNKNOWN else
                  f"Merges of the base into the branch: tested {len(m['tested'])}, rebased {len(m['rebased'])}"
