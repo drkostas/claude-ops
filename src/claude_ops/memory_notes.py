@@ -41,6 +41,16 @@ WITHIN_S = 86_400
 #: appending to the old note writes it hours later
 ROLL_GRACE_S = 600
 
+#: Claude Code loads only the first INDEX_MAX_LINES lines or INDEX_MAX_BYTES bytes of a memory folder's
+#: MEMORY.md at the start of a session, whichever comes first, and drops the rest without a word. It
+#: reminds a session to shorten the index once either reaches INDEX_NEAR of its cap (Claude Code 2.1.337,
+#: and https://code.claude.com/docs/en/memory). Those reminders follow Claude Code's own writes only, so an
+#: index changed any other way grows past its cap unseen.
+INDEX_NAME = "MEMORY.md"
+INDEX_MAX_BYTES = 25_000
+INDEX_MAX_LINES = 200
+INDEX_NEAR = 0.8
+
 LINK = re.compile(r"\[([^\]]+)\]\(([^)\s]+\.md)\)")
 DATED = re.compile(r"-\d{4}-\d{2}-\d{2}.*$")
 
@@ -129,6 +139,17 @@ def birth_time(path: Path) -> float | None:
         return None
 
 
+@dataclass(frozen=True)
+class FullIndex:
+    folder: Path          # the memory folder
+    path: Path            # its index
+    size: int             # bytes
+    lines: int
+    dimension: str        # "bytes" or "lines", whichever is nearer its cap
+    fraction: float       # that dimension's share of its cap
+    over: bool            # past either cap, so its end is not loaded
+
+
 def memory_folders(projects: Path = PROJECTS) -> list[Path]:
     """Each project's memory folder once by its real path, sorted. Several project folders can link to
     one shared memory folder, and without this every note in it would count once per link. Of the
@@ -193,3 +214,32 @@ def large_notes(projects: Path = PROJECTS, *, min_bytes: int = MIN_BYTES, within
                 label = index.links.get(nxt)    # still written after the roll: its successor's
             found.append(LargeNote(folder, Path(entry.path), st.st_size, st.st_mtime, label))
     return sorted(found, key=lambda n: -n.size)
+
+
+def full_indexes(projects: Path = PROJECTS, *, index_name: str = INDEX_NAME,
+                 max_bytes: int = INDEX_MAX_BYTES, max_lines: int = INDEX_MAX_LINES,
+                 near: float = INDEX_NEAR) -> list[FullIndex]:
+    """Every memory folder's index (`index_name`) at `near` or more of `max_bytes` or `max_lines`,
+    fullest first. `over` is true past either cap, where the loader already drops its end. Each real
+    folder is read once (memory_folders). A folder whose index is missing or cannot be read is skipped,
+    and no projects folder answers []."""
+    try:
+        folders = memory_folders(projects)
+    except OSError:
+        return []
+    found: list[FullIndex] = []
+    for folder in folders:
+        path = folder / index_name
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        size = len(data)
+        lines = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+        by_bytes, by_lines = size / max_bytes, lines / max_lines
+        dimension, fraction = ("bytes", by_bytes) if by_bytes >= by_lines else ("lines", by_lines)
+        if fraction < near:
+            continue
+        found.append(FullIndex(folder, path, size, lines, dimension, fraction,
+                               size > max_bytes or lines > max_lines))
+    return sorted(found, key=lambda i: -i.fraction)
