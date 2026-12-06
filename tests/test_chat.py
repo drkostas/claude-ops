@@ -157,7 +157,9 @@ def test_project_dir_matches_claude_code_naming(tmp_path, monkeypatch):
     monkeypatch.setattr(chat, "PROJECTS", tmp_path)
     d = chat.project_dir(Path("/"))
     assert d == tmp_path / "-"
-    assert chat.project_dir(tmp_path).name == str(tmp_path.resolve()).replace("/", "-")
+    # nothing exists yet, so the newest spelling: every character not a letter or digit is "-"
+    assert chat.project_dir(tmp_path).name == "".join(
+        c if c.isascii() and c.isalnum() else "-" for c in str(tmp_path.resolve()))
 
 
 def test_only_the_last_prompt_on_screen_counts():
