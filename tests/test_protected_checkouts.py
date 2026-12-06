@@ -139,6 +139,19 @@ def test_a_variable_or_a_subshell_does_not_hide_a_change(home, unset, command):
 
 
 @pytest.mark.parametrize("command", [
+    # a subshell keeps its cd: what follows it runs where the line was, not inside the protected folder
+    'cd /tmp && ID=$(cd ~/worktrees/app-live && python3 -m tool id) && echo "$ID" > rel.txt',
+    "cd /tmp && X=$(cd ~/worktrees/app-live && git log -1) && python3 - <<'PY'\n"
+    "from pathlib import Path\nPath('notes.md').write_text('x')\nPY",
+    '(cd ~/worktrees/app-live && ls); echo y > rel.txt',
+    # a substitution whose output is not its folder gives the variable nothing to resolve
+    'L=$(cd ~/worktrees/app-live && ls | head -1); echo "$L" > /tmp/first',
+])
+def test_a_subshell_keeps_its_folder_to_itself(home, unset, command):
+    assert bash(command, home) is None, command
+
+
+@pytest.mark.parametrize("command", [
     # the line that was refused: F holds an absolute path outside the protected folder
     'cd ~/worktrees/app-live && python3 -m tool note abc "x" | tail -1; T=$(date \'+%H:%M\'); '
     'F=~/notes/n.md; printf \'%s\\n\' "y" >> "$F"',
@@ -159,10 +172,35 @@ def test_a_write_held_in_a_variable_goes_where_the_variable_points(home, unset, 
     # near misses: code that only reads a protected file, and code that writes elsewhere
     ("python3 - <<'PY'\nprint(open('~/worktrees/app-live/src/x.py').read())\nPY", False),
     ("python3 - <<'PY'\nfrom pathlib import Path\nprint(Path('~/worktrees/app-live/x').read_text())\nPY", False),
-    ("python3 - <<'PY'\nopen('/tmp/out.txt', 'w').write(open('~/worktrees/app-live/x').read())\nPY", True),
+    ("python3 - <<'PY'\nopen('/tmp/out.txt', 'w').write(open('~/worktrees/app-live/x').read())\nPY", False),
     ("python3 - <<'PY'\nopen('/tmp/out.txt', 'w').write('y')\nPY", False),
     # a string's replace is not a file's
     ("python3 - <<'PY'\nprint(open('~/worktrees/app-live/x').read().replace('a', 'b'))\nPY", False),
+    # the write is followed to what it acts on: a name assigned the path, a path built with /, a from-import
+    ("python3 - <<'PY'\nfrom pathlib import Path\np = Path('~/worktrees/app-live')\n(p / 'x.py').write_text('y')\nPY",
+     True),
+    ("python3 - <<'PY'\nfrom pathlib import Path\nPath('~/worktrees/app-live/new').mkdir()\nPY", True),
+    ("python3 - <<'PY'\nfrom os import remove\nremove('/w/worktrees/app-live/x.py')\nPY", True),
+    ("python3 - <<'PY'\nimport os\nf = os.path.expanduser('~/worktrees/app-live/x')\nwith open(f, 'a') as h:\n"
+     "    h.write('y')\nPY", True),
+    ("perl -e \"open(my \\$f, '>', '/w/worktrees/app-live/x'); print \\$f 1\"", True),
+    ("python3 -c \"from pathlib import Path; p = Path('/w/worktrees/app-live/x'); p.write_text('y')\"", True),
+    # a name holds the path assigned above the write, not one assigned after it
+    ("python3 - <<'PY'\np = '/tmp/a'\nopen(p, 'w').write('y')\np = '/w/worktrees/app-live/x'\nprint(open(p).read())\nPY",
+     False),
+    ("python3 - <<'PY'\np = '/tmp/a'\nprint(open(p).read())\np = '/w/worktrees/app-live/x'\nopen(p, 'w').write('y')\nPY",
+     True),
+    # near misses next to the boundary: the code names a protected path and writes, but not to that path
+    ("python3 - <<'PY'\nimport sys, os\nsys.path.insert(0, os.path.expanduser('~/worktrees/app-live'))\n"
+     "open('/tmp/q.sql', 'w').write('select 1')\nPY", False),
+    ("python3 - <<'PY'\nimport subprocess\nsubprocess.run(['~/worktrees/app-live/tools/ship.sh', '7'])\n"
+     "open('/tmp/log', 'a').write('ran')\nPY", False),
+    ("python3 - <<'PY'\nimport shutil\nshutil.copy('~/worktrees/app-live/x.py', '/tmp/x.py')\nPY", False),
+    ("python3 - <<'PY'\nfrom pathlib import Path\np = Path('~/worktrees/app-live/x')\n"
+     "Path('/tmp/y').write_text(p.read_text())\nPY", False),
+    ("node -e \"const fs=require('fs'); fs.writeFileSync('/tmp/o', fs.readFileSync('/w/worktrees/app-live/x'))\"",
+     False),
+    ("perl -e \"open(my \\$f, '<', '/w/worktrees/app-live/x'); print <\\$f>\"", False),
 ])
 def test_inline_code_that_writes_names_its_files(home, unset, command, refused):
     assert bool(bash(command, home)) == refused, command
@@ -173,6 +211,9 @@ def test_code_too_deep_for_the_parser_is_read_the_plain_way(home, unset):
     command = f"python3 - <<'PY'\nx = {deep}\nopen('~/worktrees/app-live/x', 'w').write('y')\nPY"
     assert commandline.script_literals(f"x = {deep}\nprint('a')") == ["a"]
     assert bash(command, home)
+    # read the plain way, a literal still counts only inside a write call's own parentheses
+    reads = f"python3 - <<'PY'\nx = {deep}\nprint(open('~/worktrees/app-live/x').read())\nPY"
+    assert bash(reads, home) is None
 
 
 def test_an_unresolved_start_is_named_in_the_refusal(home, unset):

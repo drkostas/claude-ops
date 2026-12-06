@@ -99,7 +99,8 @@ def parse(command: str) -> list[dict]:
     """The command line as simple commands (split on &&, ||, ;, |, & and newlines), each as
     {"words": [...], "writes": [files its output is redirected into], "heredoc": body or None,
     "piped": whether a pipe feeds it, "after": the operator that ends it (`&&`, `||`, `|`, `;`, `&`,
-    a newline as "\\n", or "" for the last command)}.
+    a newline as "\\n", or "" for the last command), "frames": the subshells it runs in, each `(` or
+    `$(` as its own number, outermost first}.
     Line continuations are joined, here-document bodies are kept apart from the words, and
     redirections and subshell parentheses are not words. An unfinished quote gives []."""
     command = CONTINUATION.sub(r"\1", command)
@@ -120,9 +121,11 @@ def parse(command: str) -> list[dict]:
         return []
 
     def fresh(piped: bool = False) -> dict:
-        return {"words": [], "writes": [], "heredoc": None, "piped": piped, "after": ""}
+        return {"words": [], "writes": [], "heredoc": None, "piped": piped, "after": "", "frames": ()}
 
     out = [fresh()]
+    opened: list[int] = []                    # the subshells open at this token, outermost first
+    count = 0
     pending: str | None = None                # the redirection whose target word comes next
     for t in tokens:
         if pending is not None:
@@ -144,9 +147,16 @@ def parse(command: str) -> list[dict]:
             if words and words[-1].isdigit() and len(words[-1]) <= 2:
                 fd = words.pop()              # the descriptor of `2>&1` or `1>file`
             pending = t if fd in ("", "1") or t == "<<" else "fd"
-        elif t in ("(", ")"):
-            continue
+        elif t == "(":
+            count += 1
+            opened.append(count)
+        elif t == ")":
+            if opened:
+                opened.pop()
         else:
+            # a command belongs to the deepest subshell any of its words is in: `X=$(cd a` is the cd's
+            if len(opened) >= len(out[-1]["frames"]):
+                out[-1]["frames"] = tuple(opened)
             if "__heredoc_" in t:                # a here-document inside a word: "$(cat <<EOF ...)"
                 t = HEREDOC_MARK.sub(lambda m: bodies[int(m.group(1))], t)
             out[-1]["words"].append(t)
@@ -327,13 +337,41 @@ def parse_git(args: list[str], here: str, names: dict | None = None) -> dict | N
     return {"dir": where, "globals": passed, "sub": args[i], "args": args[i + 1:]}
 
 
+#: the first word of `NAME=$(...)`, as parse leaves it
+SUBSTITUTED = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=\$$")
+
+
 def steps(command: str, cwd: str):
     """Each simple command on the line (as parse gives it, its words unwrapped) with the folder it
     runs in, and `names`, the variables the line assigned before it. `cd`, `pushd` and `popd` are
     followed and not given out, and neither is a command that only sets variables. `$PWD` is the
-    folder the shell is in at that point, as the shell keeps it, not the hook's own."""
+    folder the shell is in at that point, as the shell keeps it, not the hook's own. A subshell, `( ... )`
+    or `$( ... )`, keeps its `cd` and its variables to itself: once it closes, what follows runs where
+    the line was before it opened."""
     here, stack, names = cwd, [], {"PWD": cwd}
+    frames: tuple = ()
+    saved: list = []                          # the folder, pushd stack and names as each open subshell began
+    assigned: dict = {}                       # a subshell's number -> the variable `NAME=$(...)` gives its output
+    last: dict = {}                           # a subshell's number -> the words of the last command it ran
     for cmd in parse(command):
+        inside = cmd.get("frames", ())
+        same = 0
+        while same < min(len(frames), len(inside)) and frames[same] == inside[same]:
+            same += 1
+        while len(saved) > same:
+            number, reached = frames[len(saved) - 1], here
+            here, stack, names = saved.pop()
+            name = assigned.pop(number, None)
+            # `L=$(cd D && pwd)` prints the folder the subshell reached, so L names that folder
+            if name and os.path.basename((last.get(number) or [""])[0]) == "pwd":
+                names = dict(names, **{name: reached})
+        saved += [(here, list(stack), dict(names)) for _ in inside[same:]]
+        frames = inside
+        opens = SUBSTITUTED.match(cmd["words"][0]) if cmd["words"] and len(inside) > same else None
+        if opens:
+            assigned[inside[-1]] = opens.group(1)
+        if inside:
+            last[inside[-1]] = unwrap(cmd["words"])
         set_now = assignments(cmd["words"], names)
         if set_now is not None:
             names = set_now
@@ -386,18 +424,24 @@ SCRIPT_FLAGS = ("-c", "-e")
 QUOTED_LITERAL = re.compile(r"'([^'\n]*)'" + r'|"([^"\n]*)"')
 
 
-def inline_scripts(command: str, cwd: str) -> list[tuple[str, str]]:
-    """(code, the folder it runs in) for each program on the line that is given its code inline: a
-    here-document to `python3 -`, or `python3 -c CODE`, `node -e CODE`, `perl -e CODE`."""
+def inline_programs(command: str, cwd: str) -> list[tuple[str, str, str]]:
+    """(program, code, the folder it runs in) for each program on the line that is given its code
+    inline: a here-document to `python3 -`, or `python3 -c CODE`, `node -e CODE`, `perl -e CODE`."""
     out = []
     for cmd, here in steps(command, cwd):
         words = cmd["words"]
-        if not SCRIPT_PROGRAM.match(os.path.basename(words[0])):
+        program = os.path.basename(words[0])
+        if not SCRIPT_PROGRAM.match(program):
             continue
         if cmd.get("heredoc"):
-            out.append((cmd["heredoc"], here))
-        out += [(words[i + 1], here) for i, w in enumerate(words[:-1]) if w in SCRIPT_FLAGS]
+            out.append((program, cmd["heredoc"], here))
+        out += [(program, words[i + 1], here) for i, w in enumerate(words[:-1]) if w in SCRIPT_FLAGS]
     return out
+
+
+def inline_scripts(command: str, cwd: str) -> list[tuple[str, str]]:
+    """(code, the folder it runs in) for each program given its code inline (see inline_programs)."""
+    return [(code, here) for _program, code, here in inline_programs(command, cwd)]
 
 
 def script_literals(code: str) -> list[str]:
@@ -426,27 +470,162 @@ def script_writes(command: str, cwd: str) -> list[tuple[str, str]]:
     return out
 
 
-#: a call in inline code that changes a file: Path.write_text or write_bytes, open() in a writing mode,
-#: shutil's copy, move and rmtree, os's remove, unlink, rename and replace, Node's fs writes, and Perl's open
-#: for writing. Code without one only reads what it names.
-WRITE_CALL = re.compile(
-    r"""\.write_(?:text|bytes)\(|\bopen\([^)]*,\s*(?:mode\s*=\s*)?['"][^'"]*[wax+]|"""
-    r"""\bshutil\.(?:copy\w*|move|rmtree)\(|\bos\.(?:remove|unlink|rename|replace|rmdir|truncate)\(|"""
-    r"""\.(?:unlink|rmdir|touch|mkdir)\(|\b(?:write|append|copy)File(?:Sync)?\(|\b(?:rename|rm|unlink)Sync\(|"""
-    r"""\bopen\s*\(?\s*(?:my\s+)?\$?\w*\s*,\s*['"][>+]""")
+#: Python calls that change the file their FIRST argument names, by module (`os.remove(p)`)
+FIRST_ARG_WRITES = {
+    "os": {"remove", "unlink", "rmdir", "removedirs", "mkdir", "makedirs", "truncate", "rename", "replace",
+           "renames", "chmod", "chown", "utime"},
+    "shutil": {"rmtree", "move", "chown"},
+}
+#: Python calls that change the file their SECOND argument names (`shutil.copy(src, dst)`)
+SECOND_ARG_WRITES = {
+    "os": {"rename", "replace", "renames", "symlink", "link"},
+    "shutil": {"copy", "copy2", "copyfile", "copytree", "copymode", "copystat", "move"},
+}
+#: methods of a path object that change the file the path names (`Path(p).write_text(...)`)
+PATH_METHOD_WRITES = {"write_text", "write_bytes", "mkdir", "touch", "unlink", "rmdir", "rename", "replace",
+                      "chmod", "symlink_to", "hardlink_to"}
+#: methods of a path object that change the file their first argument names (`p.rename(target)`)
+PATH_METHOD_TARGETS = {"rename", "replace"}
+#: functions that build a path from their first argument
+PATH_BUILDERS = {"Path", "PurePath", "PosixPath", "expanduser", "abspath", "realpath", "normpath"}
+#: a mode that opens a file to change it
+WRITE_MODE = re.compile(r"[wax+]")
+#: a write call in code that is not Python, with a literal path inside its own parentheses: Node's fs
+#: writes (the destination of copyFile and rename too), Perl's open for writing, unlink and mkdir, and
+#: Ruby's File writes
+OTHER_WRITES = (
+    re.compile(r"""\b(?:writeFile|appendFile|mkdir|rmdir|rm|unlink|truncate|chmod)(?:Sync)?\(\s*(['"`])([^'"`]+)\1"""),
+    re.compile(r"""\b(?:copyFile|rename|cp|symlink)(?:Sync)?\(\s*(['"`])[^'"`]*\1\s*,\s*(['"`])([^'"`]+)\2"""),
+    re.compile(r"""\bopen\s*\(?\s*(?:my\s+)?\\?[$\w]+\s*,\s*(['"])(?:\+?>>?|\+<)\1\s*,\s*(['"])([^'"]+)\2"""),
+    re.compile(r"""\bopen\s*\(?\s*(?:my\s+)?\\?[$\w]+\s*,\s*(['"])\s*(?:\+?>>?|\+<)\s*([^'"]+)\1"""),
+    re.compile(r"""\b(?:unlink|mkdir|rmdir)\s*\(?\s*(['"])([^'"]+)\1"""),
+    re.compile(r"""\bFile(?:Utils)?\.(?:write|delete|unlink|mkdir_p|rm_rf|rm|touch)\(\s*(['"])([^'"]+)\1"""),
+)
+
+
+def _python_write_targets(tree) -> list[str]:
+    """The literal paths a parsed Python script writes: what each write call acts on, when that is a
+    string literal, a path built from one (`Path('x')`, `Path('x') / 'y'`, `os.path.expanduser('x')`,
+    `os.path.join('x', 'y')`), or a plain name assigned one of those. A literal the code only reads, or
+    passes to anything else, is not a target."""
+    names: dict[str, list[tuple[tuple, str, bool]]] = {}
+    imported: dict[str, str] = {}
+
+    def path_of(node) -> tuple[str, bool] | None:
+        """(the literal path, whether it is a path object) that an expression stands for, or None."""
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value, False
+        if isinstance(node, ast.Name):
+            # the value the name holds on that line: the newest assignment above it (`p = 'a'` ... `p = 'b'`)
+            where = (getattr(node, "lineno", 0), getattr(node, "col_offset", 0))
+            found = [(at, value, obj) for at, value, obj in names.get(node.id, []) if at <= where]
+            return found[-1][1:] if found else None
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            left, right = path_of(node.left), path_of(node.right)
+            if left and right:
+                return left[0].rstrip("/") + "/" + right[0], True
+            return None
+        if isinstance(node, ast.Call) and node.args:
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+            if name == "join":
+                parts = [path_of(a) for a in node.args]
+                return (os.path.join(*[p[0] for p in parts]), False) if all(parts) else None
+            if name in PATH_BUILDERS:
+                inner = path_of(node.args[0])
+                return (inner[0], name[0].isupper() or inner[1]) if inner else None
+        return None
+
+    def module_of(func) -> tuple[str, str]:
+        """(module, function) a call names: `os.remove` and `from os import remove` both give os, remove."""
+        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+            return imported.get(func.value.id, func.value.id), func.attr
+        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Attribute):
+            return func.value.attr, func.attr
+        if isinstance(func, ast.Name):
+            return imported.get("." + func.id, ""), func.id
+        return "", ""
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update({a.asname or a.name: a.name for a in node.names})
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.update({"." + (a.asname or a.name): node.module.split(".")[0] for a in node.names})
+    # a name keeps every path it is assigned, in the order the code assigns them
+    for node in sorted((n for n in ast.walk(tree) if isinstance(n, ast.Assign)),
+                       key=lambda n: (n.end_lineno, n.end_col_offset)):
+        if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            value = path_of(node.value)
+            if value:
+                names.setdefault(node.targets[0].id, []).append(((node.end_lineno, node.end_col_offset), *value))
+
+    out = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        module, name = module_of(node.func)
+        args = node.args
+        if name == "open" and module in ("", "io", "codecs") and args:
+            mode = args[1] if len(args) > 1 else next((k.value for k in node.keywords if k.arg == "mode"), None)
+            target = path_of(args[0])
+            if target and isinstance(mode, ast.Constant) and isinstance(mode.value, str) \
+                    and WRITE_MODE.search(mode.value):
+                out.append(target[0])
+            continue
+        if module in FIRST_ARG_WRITES and name in FIRST_ARG_WRITES[module] and args and path_of(args[0]):
+            out.append(path_of(args[0])[0])
+        if module in SECOND_ARG_WRITES and name in SECOND_ARG_WRITES[module] and len(args) > 1 \
+                and path_of(args[1]):
+            out.append(path_of(args[1])[0])
+        if isinstance(node.func, ast.Attribute) and node.func.attr in PATH_METHOD_WRITES | {"open"}:
+            receiver = path_of(node.func.value)
+            # a path object's own methods: a plain string's replace or a file object's write is not one
+            if not receiver or not receiver[1]:
+                continue
+            if node.func.attr == "open":
+                mode = args[0] if args else next((k.value for k in node.keywords if k.arg == "mode"), None)
+                if isinstance(mode, ast.Constant) and isinstance(mode.value, str) and WRITE_MODE.search(mode.value):
+                    out.append(receiver[0])
+                continue
+            out.append(receiver[0])
+            if node.func.attr in PATH_METHOD_TARGETS and args and path_of(args[0]):
+                out.append(path_of(args[0])[0])
+    return out
+
+
+def _other_write_targets(code: str) -> list[str]:
+    """The literal paths inside the parentheses of a write call in code that is not Python (OTHER_WRITES)."""
+    return [m.group(m.lastindex) for pattern in OTHER_WRITES for m in pattern.finditer(code)]
+
+
+def script_write_targets(command: str, cwd: str) -> list[tuple[str, str]]:
+    """(the folder the code runs in, the target as the code names it) for each file that inline code on
+    the line writes, where the code names it as a literal (see inline_programs). Python is read by its
+    syntax tree and only what a write call acts on counts, so code that reads one file and writes another
+    names only the second. Code in another language counts a literal only inside a write call's own
+    parentheses. Python that does not parse is read that way too, so a hook never stops on odd input. A
+    target can still start with a shell variable (`$S/x`, the shell fills it in an unquoted
+    here-document), so a caller judges it as it judges such a redirection (unknown_start)."""
+    out = []
+    for program, code, here in inline_programs(command, cwd):
+        targets = None
+        if program.startswith("python"):
+            try:
+                targets = _python_write_targets(ast.parse(code))
+            except (SyntaxError, ValueError, RecursionError, MemoryError):
+                targets = None
+        if targets is None:
+            targets = _other_write_targets(code) + [
+                m.group(2) for m in re.finditer(
+                    r"""\bopen\(\s*(['"])([^'"]+)\1\s*,\s*(?:mode\s*=\s*)?['"][^'"]*[wax+]""", code)]
+        out += [(here, os.path.expanduser(t)) for t in targets if t.strip() and "\n" not in t]
+    return out
 
 
 def script_write_paths(command: str, cwd: str) -> list[str]:
-    """The files inline code names as literal paths, for each inline script (see inline_scripts) that
-    calls something that changes a file (WRITE_CALL). For a hook that keeps writes out of a folder: it
-    reads every path such code names as a place it may write, and leaves code that only reads alone."""
-    out = []
-    for code, here in inline_scripts(command, cwd):
-        if not WRITE_CALL.search(code):
-            continue
-        out += [os.path.normpath(os.path.join(here, os.path.expanduser(x))) for x in script_literals(code)
-                if x.startswith(("/", "~")) and "\n" not in x and " " not in x.strip()]
-    return out
+    """The files inline code on the line writes (script_write_targets), as absolute paths. A target that
+    starts with a shell variable is joined to the folder, the cautious reading."""
+    return [os.path.normpath(os.path.join(here, t)) for here, t in script_write_targets(command, cwd)]
 
 
 def unknown_start(target: str) -> bool:
