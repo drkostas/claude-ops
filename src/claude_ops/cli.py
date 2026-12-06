@@ -40,6 +40,8 @@ HOOKS = {
                     "hooks": [{"type": "command", "command": "claude-ops hook kept-out"}]},
                    {"matcher": "Bash|Write|Edit|MultiEdit|mcp__.*",
                     "hooks": [{"type": "command", "command": "claude-ops hook clock-ahead"}]},
+                   {"matcher": "Bash|Write|Edit|MultiEdit|mcp__.*",
+                    "hooks": [{"type": "command", "command": "claude-ops hook relative-time"}]},
                    {"matcher": "Bash|Write|Edit|MultiEdit",
                     "hooks": [{"type": "command", "command": "claude-ops hook stale-status"}]}],
 }
@@ -182,6 +184,9 @@ def cmd_hook(a) -> int:
     if a.name == "clock-ahead":
         from .hooks import clock_ahead
         return clock_ahead.main([])
+    if a.name == "relative-time":
+        from .hooks import relative_time
+        return relative_time.main([])
     if a.name == "mail-guard":
         from .hooks import mail_guard
         return mail_guard.main([])
@@ -546,7 +551,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("name", choices=("ask-what-you-need", "context-check", "context-mark", "no-session-links",
                                     "public-voice", "protected-checkouts", "plain-voice", "open-question",
                                     "merge-gate", "held-worktrees", "conflict-markers", "guarded-labels", "kept-out", "no-restore", "mail-guard", "wide-kill",
-                                    "clock-ahead", "stale-status", "stray-refs", "raise-gate",
+                                    "clock-ahead", "relative-time", "stale-status", "stray-refs", "raise-gate",
                                     "rtk-rewrite", "chain"))
     s.set_defaults(func=cmd_hook)
 
