@@ -12,6 +12,12 @@ rests on a few facts about the pair, and each of them is easy to state wrongly b
   to that file at each commit (the patch id of the file's diff from the commit's own merge base), and the
   paths where the two differ. A file's whole content is printed too, for reference only, because it
   legitimately differs after a clean rebase whenever the base also changed that file.
+- **Does the rebased commit add a line the tested one did not?** The lines the branch's own change adds at
+  the rebased commit that its own change did not add at the tested one, by file and line, counted copy by copy.
+  A clean rebase adds none. The same lines in another place do not count, because only the lines are compared.
+- **Did either commit take the base into the branch?** The merge commits in each commit's own history that
+  have a parent the base already holds, which is the branch merged with the base in place of rebased onto it.
+  This is printed as a fact and does not change the exit status.
 - **Did the rebase touch only what the base moved?** The files that differ between the two commits,
   against the files the base itself changed between the two merge bases. A path in only one list is a
   file the rebase changed by hand, or one the base moved that the rebase left alone.
@@ -31,6 +37,7 @@ import argparse
 import json
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Optional
 
@@ -94,13 +101,50 @@ def _own_change(root: Path, start: str, commit: str, path: str, *, env=None) -> 
     return words[0] if words else None
 
 
+def added_lines(root: Path, start: str, commit: str, *, env=None) -> Optional[Counter]:
+    """The lines the branch's own change adds, as a multiset of (file, line): its diff from `start` (the
+    commit's merge base) with no context lines. None when git cannot read it."""
+    d = _out(root, "diff", "--no-color", "--no-ext-diff", "--no-renames", "-U0", start, commit, env=env)
+    if d is None:
+        return None
+    found: Counter = Counter()
+    path = ""
+    for line in d.decode(errors="surrogateescape").splitlines():
+        if line.startswith("+++ "):
+            path = line[4:].removeprefix("b/")
+        elif line.startswith("+") and not line.startswith("+++"):
+            found[(path, line[1:])] += 1
+    return found
+
+
+def base_merges(root: Path, commit: str, base: str, *, env=None) -> Optional[list[str]]:
+    """The merge commits in `commit`'s own history from `base` that took the base into the branch (a parent
+    after the first is a commit `base` holds), oldest first. None when git cannot read it."""
+    out = _out(root, "rev-list", "--reverse", "--merges", "--parents", f"{base}..{commit}", env=env)
+    if out is None:
+        return None
+    found = []
+    for line in out.decode().splitlines():
+        shas = line.split()
+        for parent in shas[2:]:
+            held = subprocess.run([GIT, "-C", str(root), "merge-base", "--is-ancestor", parent, base],
+                                  capture_output=True, timeout=120, env=env)
+            if held.returncode == 0:
+                found.append(shas[0])
+                break
+            if held.returncode != 1:
+                return None
+    return found
+
+
 def facts(root: Path, tested: str, rebased: str, bases: list[str], *, env=None) -> dict:
     """Every fact about the pair, as plain data. `unknown` stands for a fact that could not be read, and
     a comparison that needs one is `None` rather than true or false."""
     root = Path(root)
     t, r = resolve(root, tested, env=env), resolve(root, rebased, env=env)
     out: dict = {"tested": t or UNKNOWN, "rebased": r or UNKNOWN, "bases": [], "change_ids_agree": None,
-                 "files": UNKNOWN, "files_agree": None, "between": UNKNOWN, "between_is_base_move": None}
+                 "files": UNKNOWN, "files_agree": None, "between": UNKNOWN, "between_is_base_move": None,
+                 "new_lines": UNKNOWN, "adds_nothing_new": None, "base_merges": UNKNOWN}
     base_shas = [(b, resolve(root, b, env=env)) for b in bases]
     ids_agree: list[Optional[bool]] = []
     for name, sha in base_shas:
@@ -116,6 +160,9 @@ def facts(root: Path, tested: str, rebased: str, bases: list[str], *, env=None) 
     first = base_shas[0][1] if base_shas else None
     if not (t and r and first):
         return out
+    merges = {"tested": base_merges(root, t, first, env=env), "rebased": base_merges(root, r, first, env=env)}
+    if None not in merges.values():
+        out["base_merges"] = merges
     mb_t = _out(root, "merge-base", first, t, env=env)
     mb_r = _out(root, "merge-base", first, r, env=env)
     mb_t, mb_r = (mb_t.decode().strip() if mb_t else None), (mb_r.decode().strip() if mb_r else None)
@@ -135,6 +182,12 @@ def facts(root: Path, tested: str, rebased: str, bases: list[str], *, env=None) 
                 out["files"] = rows
                 out["files_agree"] = False if False in flags else None if None in flags else True
                 out["files_differ"] = [row["path"] for row in rows if row["same_change"] is False]
+        add_t, add_r = added_lines(root, mb_t, t, env=env), added_lines(root, mb_r, r, env=env)
+        if add_t is not None and add_r is not None:
+            extra = add_r - add_t
+            new = [k for k in add_r for _ in range(extra.get(k, 0))]
+            out["new_lines"] = [{"path": path, "line": text} for path, text in new]
+            out["adds_nothing_new"] = not new
         between, moved = _paths(root, t, r, env=env), _paths(root, mb_t, mb_r, env=env)
         if between is not None and moved is not None:
             out["between"] = {"changed_between_the_commits": between, "changed_by_the_base": moved,
@@ -146,7 +199,7 @@ def facts(root: Path, tested: str, rebased: str, bases: list[str], *, env=None) 
 
 def status(f: dict) -> int:
     """0 when every comparison was made and agrees, 1 when one disagrees, 3 when none disagrees and one is unknown."""
-    checks = [f["change_ids_agree"], f["files_agree"], f["between_is_base_move"]]
+    checks = [f["change_ids_agree"], f["files_agree"], f["between_is_base_move"], f["adds_nothing_new"]]
     if False in checks:
         return 1
     return 0 if all(c is True for c in checks) else 3
@@ -171,6 +224,20 @@ def render(f: dict) -> str:
             mark = {True: "  ", False: "!=", None: "??"}[row["same_change"]]
             lines.append(f"  {mark} {row['path']}  change {row['tested_change']} / {row['rebased_change']}"
                          f"  (content {row['tested']} / {row['rebased']}, for reference)")
+    lines.append("")
+    if f["new_lines"] == UNKNOWN:
+        lines.append("Lines the rebased commit adds that the tested one did not: unknown")
+    else:
+        lines.append(f"Lines the rebased commit adds that the tested one did not: {len(f['new_lines'])}. "
+                     f"None? {_word(f['adds_nothing_new'])}")
+        for row in f["new_lines"][:5]:
+            lines.append(f"  {row['path']} +{row['line'].strip()[:80]!r}")
+        if len(f["new_lines"]) > 5:
+            lines.append(f"  and {len(f['new_lines']) - 5} more")
+    m = f["base_merges"]
+    lines.append("Merges of the base into the branch: unknown" if m == UNKNOWN else
+                 f"Merges of the base into the branch: tested {len(m['tested'])}, rebased {len(m['rebased'])}"
+                 + "".join(f"\n  {k} {c[:12]}" for k in ("tested", "rebased") for c in m[k]))
     lines.append("")
     b = f["between"]
     if b == UNKNOWN:
