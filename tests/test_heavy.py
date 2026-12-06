@@ -1616,3 +1616,137 @@ def test_a_job_inside_a_hold_is_ended_at_its_own_memory_cap(tmp_path):
     finally:
         if stray:
             _kill(stray)
+
+
+def _old_file(path: Path, mb: float, days: float = 2) -> Path:
+    """A file of `mb` MB of real (non-sparse) bytes, last changed `days` days ago."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(os.urandom(int(mb * 1024 * 1024)))
+    then = time.time() - days * 86400
+    os.utime(path, (then, then))
+    return path
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="clones and the private size are APFS's")
+def test_a_delete_is_priced_by_what_it_frees_and_a_clone_frees_nothing(tmp_path):
+    """The size a disk line gives is what a delete would free now. A plain file frees its bytes. A copy made by
+    cloning shares every byte with its original, so deleting either frees nothing, though both still show their
+    full size. A file with a second name keeps its data under the other one, so deleting one name frees nothing."""
+    from claude_ops import heavy as h
+    plain = _old_file(tmp_path / "plain.bin", 4)
+    st = plain.stat()
+    assert h.freed_bytes(str(plain), st) == st.st_blocks * 512 >= 4 * 1024 * 1024, "a plain file frees its bytes"
+    original = _old_file(tmp_path / "original.bin", 4)
+    subprocess.run(["/bin/cp", "-c", str(original), str(tmp_path / "clone.bin")], check=True)
+    for p in (original, tmp_path / "clone.bin"):
+        assert p.stat().st_size == 4 * 1024 * 1024, "a clone still shows its full size"
+        assert h.freed_bytes(str(p), p.stat()) == 0, "and frees nothing while its twin holds the same bytes"
+    linked = _old_file(tmp_path / "linked.bin", 4)
+    os.link(linked, tmp_path / "second-name.bin")
+    assert h.freed_bytes(str(linked), linked.stat()) == 0, "a file with a second name frees nothing"
+
+
+def test_where_the_private_size_cannot_be_read_a_file_is_priced_by_its_blocks(monkeypatch, tmp_path):
+    """Another system, or a file macOS will not describe, is priced by the blocks it holds, never by a guess."""
+    from claude_ops import heavy as h
+    monkeypatch.setattr(h, "_private_size", lambda path: None)
+    f = _old_file(tmp_path / "f.bin", 1)
+    assert h.freed_bytes(str(f), f.stat()) == f.stat().st_blocks * 512
+
+
+def test_the_jobs_own_files_are_the_largest_old_ones_it_could_free(monkeypatch, tmp_path):
+    """own_files names the files a delete would free the most from, largest first and at most OWN_FILES, among
+    those unchanged for OWN_FILES_AGE_H hours and freeing OWN_FILES_MIN_MB. It reads nested folders, never follows
+    a link, and reads a file it meets twice (two folders that overlap) once."""
+    from claude_ops import heavy as h
+    monkeypatch.setattr(h, "OWN_FILES_MIN_MB", 1)
+    monkeypatch.setattr(h, "OWN_FILES", 3)
+    job = tmp_path / "job"
+    for name, mb in (("a.json", 5), ("runs/b.json", 4), ("runs/deep/c.json", 3), ("d.json", 2)):
+        _old_file(job / name, mb)
+    _old_file(job / "fresh.json", 6, days=0)            # still being written: not named
+    _old_file(job / "small.json", 0.5)                  # under the floor: not named
+    elsewhere = _old_file(tmp_path / "elsewhere" / "big.bin", 8)
+    (job / "link.bin").symlink_to(elsewhere)            # a link to a file outside: never followed
+    (job / "linked-dir").symlink_to(elsewhere.parent)
+    alias = tmp_path / "alias"
+    alias.symlink_to(job)                               # the same folder reached by a second path: read once
+    files, complete = h.own_files([str(job), str(alias)])
+    assert complete
+    assert [os.path.relpath(p, job) for p, _ in files] == ["a.json", "runs/b.json", "runs/deep/c.json"], files
+    assert [round(n / 1024 / 1024) for _, n in files] == [5, 4, 3]
+
+
+def test_a_look_that_runs_out_of_time_says_so(monkeypatch, tmp_path):
+    """A look through a large folder stops at its budget, and the words say a larger file may be missed rather
+    than presenting what was read as all there is."""
+    from claude_ops import heavy as h
+    monkeypatch.setattr(h, "OWN_FILES_MIN_MB", 1)
+    _old_file(tmp_path / "job" / "a.json", 2)
+    files, complete = h.own_files([str(tmp_path / "job")], budget_s=-1)
+    assert files == [] and complete is False
+    words = h.own_files_words([str(tmp_path / "job")], (files, complete))
+    assert "the look stopped after" in words and "may be missed" in words, words
+
+
+def test_a_disk_line_names_the_files_and_says_nothing_is_deleted(monkeypatch, tmp_path):
+    """The words give each file's path in the job's folder and what deleting it would free, say that nothing is
+    deleted, name a swap file as the system's own, and say plainly when no file of the job's would free enough."""
+    from claude_ops import heavy as h
+    job = str(tmp_path / "job")
+    found = ([(os.path.join(job, "runs", "a.json"), 2_300_000_000), ("/System/Volumes/VM/swapfile3", 1_073_741_824),
+              ("/path/to/other/c.json", 450_000_000)], True)
+    words = h.own_files_words([job], found)
+    assert words == (f". The job's own files unchanged for 24 hours that would free the most if deleted, in {job}: "
+                     "runs/a.json 2.3 GB, /System/Volumes/VM/swapfile3 1.1 GB (the system's own swap or sleep "
+                     "file, never to remove), /path/to/other/c.json 450 MB. Nothing is deleted"), words
+    assert h.own_files_words([job], ([], True)) == (f". No file in {job} unchanged for 24 hours would free 100 MB or "
+                                                     "more if deleted")
+    assert h.own_files_words([], ([], True)) == "", "no folder to look in says nothing"
+    assert h.is_swap_file("/private/var/vm/sleepimage") and h.is_swap_file("/path/to/swapfile12")
+    assert not h.is_swap_file("/path/to/swapfiles.txt") and not h.is_swap_file("/System/Volumes/VMware/a")
+
+
+def test_only_a_wait_on_the_disk_names_the_files(monkeypatch, tmp_path):
+    """Disk and swap are the reasons a delete would ease. A wait for memory, pressure or a holder names none."""
+    from claude_ops import heavy as h
+    monkeypatch.setattr(h, "own_files_words", lambda folders=None, found=None: ". NAMED")
+    assert h.files_if_disk(["disk"]) == ". NAMED" and h.files_if_disk({"swap", "memory"}) == ". NAMED"
+    assert h.files_if_disk(["memory", "pressure"]) == "" and h.files_if_disk([]) == ""
+
+
+def test_the_jobs_folders_are_where_it_runs_and_what_it_names(monkeypatch, tmp_path):
+    """The job's own folders are the one it runs in and each one HEAVY_OWN_DIRS names, each once, a missing one
+    left out. A stand-in machine reads only the named ones, so a test never looks through the folder it runs from."""
+    from claude_ops import heavy as h
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir(), b.mkdir()
+    monkeypatch.chdir(a)
+    monkeypatch.delenv("HEAVY_FAKE_MACHINE", raising=False)
+    monkeypatch.setenv("HEAVY_OWN_DIRS", os.pathsep.join([str(b), str(a), str(tmp_path / "gone")]))
+    real_a, real_b = os.path.realpath(a), os.path.realpath(b)
+    assert h.own_folders() == [real_a, real_b], "the folder it runs in first, and a named one that is the same once"
+    monkeypatch.setenv("HEAVY_FAKE_MACHINE", "20 2 5 1 10")
+    assert h.own_folders() == [real_b, real_a]
+    monkeypatch.delenv("HEAVY_OWN_DIRS")
+    assert h.own_folders() == []
+
+
+def test_a_job_held_for_disk_is_told_its_own_files_once(tmp_path):
+    """End to end. A job the gate holds for disk names, in its first waiting line, the files of its own that would
+    free the most if deleted, and says it once in the whole wait."""
+    state, job = tmp_path / "heavy", tmp_path / "job"
+    _old_file(job / "results" / "run-1.json", 3)
+    sleeper = subprocess.Popen(["sleep", "60"])
+    try:
+        r = _hold(state, "short of disk", sleeper.pid, "--max-wait", "1", HEAVY_FAKE_MACHINE="20 2 5 1 10",
+                  HEAVY_OWN_DIRS=str(job), HEAVY_OWN_FILES_MIN_MB="1")
+        assert r.returncode == 3, (r.returncode, r.stderr)
+        waiting = [ln for ln in r.stderr.splitlines() if "heavy: waiting, " in ln]
+        assert waiting and "disk at 10 GB free (needs 20 GB)" in waiting[0], r.stderr
+        assert f"would free the most if deleted, in {job}: results/run-1.json 3 MB. Nothing is deleted" in waiting[0], \
+            waiting[0]
+        assert sum("would free the most" in ln for ln in r.stderr.splitlines()) == 1, r.stderr
+    finally:
+        sleeper.kill()
+        sleeper.wait()

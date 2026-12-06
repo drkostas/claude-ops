@@ -26,6 +26,17 @@ a hundred gigabytes free as short. The floor is measured the same way, in gigaby
 job can fill does not grow with the volume either. A tenth of a large disk held back far more than any
 job could use, and a tenth of a small one held back too little. Otherwise it waits and says why.
 
+A WAIT ON THE DISK NAMES THE JOB'S OWN FILES. A job held for disk or for swap (whose files fill the disk)
+is told once, in its waiting line, which files of its own would free the most if deleted: the largest
+OWN_FILES (5) in the folder it runs in, and in each folder HEAVY_OWN_DIRS names (separated as PATH is),
+that have not changed for OWN_FILES_AGE_H hours (24) and would free at least HEAVY_OWN_FILES_MIN_MB (100). The
+line only names them, and nothing is deleted. A caller whose own finished output fills the disk otherwise
+waits without knowing it holds part of the shortage. The size given is what a delete would free now, not
+the size the file appears to have: on APFS a cloned copy shares its bytes and frees nothing, and a file
+with a second name (a hard link) keeps its data under the other one (freed_bytes). The look takes at most
+OWN_FILES_BUDGET_S seconds (3), never follows a link or crosses to another volume, and says when it stopped
+early. A swap file is named as the system's own and never as one to remove.
+
 THE CAP. A gate at the start is not enough, since a job that starts within limits can grow. A job
 runs in its own process group, and every HEAVY_CHECK seconds (10) the memory of the whole group (top's
 MEM, which counts compressed pages) is added up; past HEAVY_MAX_GB (8) the group is ended and the
@@ -411,6 +422,166 @@ def standing_cause() -> str:
 def cause_if_memory(kinds) -> str:
     """"; " and standing_cause() when `kinds` holds a memory kind, else ""."""
     return f"; {standing_cause()}" if set(kinds) & set(MEMORY_KINDS) else ""
+
+
+#: kinds of reason a delete on the data volume would ease, so a line about them also names the job's own large files
+DISK_KINDS = ("disk", "swap")
+#: how many of the job's own files a disk line names
+OWN_FILES = 5
+#: a file changed within this many hours may still be in use, so it is not named
+OWN_FILES_AGE_H = 24
+#: a file whose delete would free less than this many MB is not worth naming
+OWN_FILES_MIN_MB = _num("HEAVY_OWN_FILES_MIN_MB", 100)
+#: how long the look through the job's folders may take, in seconds
+OWN_FILES_BUDGET_S = 3.0
+#: where macOS keeps its swap files (also matched by name, swapfile followed by digits)
+SWAP_DIRS = ("/System/Volumes/VM", "/private/var/vm")
+_SWAP_NAME = re.compile(r"swapfile\d*")
+#: getattrlist: ATTR_CMN_RETURNED_ATTRS, ATTR_CMNEXT_PRIVATESIZE, FSOPT_ATTR_CMN_EXTENDED | FSOPT_NOFOLLOW
+_RETURNED, _PRIVATESIZE, _CMN_EXTENDED_NOFOLLOW = 0x80000000, 0x00000008, 0x00000021
+_libc: list = []
+
+
+def _private_size(path: str) -> int | None:
+    """The bytes of `path` that are not shared with a clone or a snapshot, which macOS reports as freed at once
+    if the file is deleted (getattrlist, ATTR_CMNEXT_PRIVATESIZE), or None where it cannot say (another system,
+    an older macOS, a file it refuses to read)."""
+    if sys.platform != "darwin":
+        return None
+    import ctypes
+    import ctypes.util
+    import struct
+
+    class _AttrList(ctypes.Structure):
+        _fields_ = [("bitmapcount", ctypes.c_ushort), ("reserved", ctypes.c_uint16),
+                    ("commonattr", ctypes.c_uint32), ("volattr", ctypes.c_uint32), ("dirattr", ctypes.c_uint32),
+                    ("fileattr", ctypes.c_uint32), ("forkattr", ctypes.c_uint32)]
+    try:
+        if not _libc:
+            _libc.append(ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True))
+        want = _AttrList(5, 0, _RETURNED, 0, 0, 0, _PRIVATESIZE)
+        buf = ctypes.create_string_buffer(64)
+        if _libc[0].getattrlist(os.fsencode(path), ctypes.byref(want), buf, len(buf), _CMN_EXTENDED_NOFOLLOW) != 0:
+            return None
+        # the length, then the attributes returned (five groups), then the private size
+        returned_fork = struct.unpack_from("=I5I", buf.raw)[5]
+        return struct.unpack_from("=q", buf.raw, 24)[0] if returned_fork & _PRIVATESIZE else None
+    except (OSError, AttributeError, TypeError):
+        return None
+
+
+def freed_bytes(path: str, st: os.stat_result) -> int:
+    """What deleting `path` would free now. A file with a second name (a hard link) frees nothing, since its data
+    stays under the other name. On macOS it is the private size (_private_size), so a cloned copy that shows
+    gigabytes frees what is its own and no more. Where that cannot be read, the blocks the file holds."""
+    if st.st_nlink > 1:
+        return 0
+    private = _private_size(path)
+    if private is not None:
+        return private
+    blocks = getattr(st, "st_blocks", None)
+    return blocks * 512 if blocks is not None else st.st_size
+
+
+def is_swap_file(path: str) -> bool:
+    """True for a file the system swaps to, which is never the job's to remove."""
+    folder = os.path.dirname(path)
+    return (any(folder == d or folder.startswith(d + os.sep) for d in SWAP_DIRS)
+            or bool(_SWAP_NAME.fullmatch(os.path.basename(path))))
+
+
+def own_folders() -> list[str]:
+    """The folders whose files are the job's own: the one it runs in, and each one HEAVY_OWN_DIRS names. A stand-in
+    machine (HEAVY_FAKE_MACHINE) reads only HEAVY_OWN_DIRS, so a test never looks through the folder it runs from."""
+    named = [d for d in os.environ.get("HEAVY_OWN_DIRS", "").split(os.pathsep) if d.strip()]
+    here = [] if os.environ.get("HEAVY_FAKE_MACHINE") else [os.getcwd()]
+    folders = []
+    for d in here + named:
+        d = os.path.realpath(os.path.expanduser(d.strip()))     # one folder named two ways is read once
+        if d not in folders and os.path.isdir(d):
+            folders.append(d)
+    return folders
+
+
+def own_files(folders: list[str], now: float | None = None, budget_s: float | None = None,
+              freed=freed_bytes) -> tuple[list[tuple[str, int]], bool]:
+    """The job's own files that would free the most if deleted, largest first, as (path, bytes), at most OWN_FILES,
+    each unchanged for OWN_FILES_AGE_H hours and freeing at least OWN_FILES_MIN_MB, and whether every folder was read
+    to the end. It never follows a link, never crosses to another volume, reads a file found twice once, and stops
+    after `budget_s` (OWN_FILES_BUDGET_S). A folder or file it may not read is passed over."""
+    now = time.time() if now is None else now
+    stop = time.monotonic() + (OWN_FILES_BUDGET_S if budget_s is None else budget_s)
+    old_before = now - OWN_FILES_AGE_H * 3600
+    least = OWN_FILES_MIN_MB * 1024 * 1024
+    found: dict[tuple[int, int], tuple[int, str]] = {}
+    complete = True
+    for top in folders:
+        try:
+            device = os.stat(top).st_dev
+        except OSError:
+            continue
+        stack = [top]
+        while stack:
+            if time.monotonic() > stop:
+                complete = False
+                break
+            folder = stack.pop()
+            try:
+                entries = list(os.scandir(folder))
+            except OSError:
+                continue
+            for e in entries:
+                try:                       # a link is neither a folder nor a file here, so it is never followed
+                    st = e.stat(follow_symlinks=False)
+                    if e.is_dir(follow_symlinks=False):
+                        if st.st_dev == device:
+                            stack.append(e.path)
+                        continue
+                    if not e.is_file(follow_symlinks=False) or st.st_mtime > old_before:
+                        continue
+                    # the blocks a file holds bound what its delete can free, so a small one costs no system call
+                    if getattr(st, "st_blocks", st.st_size // 512 + 1) * 512 < least:
+                        continue
+                    size = freed(e.path, st)
+                except OSError:
+                    continue
+                if size >= least:          # met again by another path: the first one it was found by stands
+                    found.setdefault((st.st_dev, st.st_ino), (size, e.path))
+        if not complete:
+            break
+    biggest = sorted(found.values(), reverse=True)[:OWN_FILES]
+    return [(path, size) for size, path in biggest], complete
+
+
+def _gb(n: int) -> str:
+    return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{n / 1e6:.0f} MB"
+
+
+def own_files_words(folders: list[str] | None = None, found: tuple[list[tuple[str, int]], bool] | None = None) -> str:
+    """The sentence a waiting line about the disk ends with: the job's own files that would free the most if deleted,
+    each with that size, or that none of its files would free OWN_FILES_MIN_MB. "" when it has no folder to look in.
+    `found` is own_files' answer, read here when it is not given."""
+    folders = own_folders() if folders is None else folders
+    if not folders:
+        return ""
+    files, complete = own_files(folders) if found is None else found
+    where = " and ".join(folders)
+    cut = "" if complete else f" (the look stopped after {OWN_FILES_BUDGET_S:g} s, so a larger one may be missed)"
+    if not files:
+        return (f". No file in {where} unchanged for {OWN_FILES_AGE_H:g} hours would free {OWN_FILES_MIN_MB:g} MB "
+                f"or more if deleted{cut}")
+    names = []
+    for path, size in files:
+        shown = os.path.relpath(path, folders[0]) if path.startswith(folders[0] + os.sep) else path
+        names.append(f"{shown} {_gb(size)}" + (" (the system's own swap or sleep file, never to remove)"
+                                               if is_swap_file(path) else ""))
+    return (f". The job's own files unchanged for {OWN_FILES_AGE_H:g} hours that would free the most if deleted, "
+            f"in {where}: " + ", ".join(names) + f". Nothing is deleted{cut}")
+
+
+def files_if_disk(kinds) -> str:
+    """own_files_words() when `kinds` holds a disk kind, else ""."""
+    return own_files_words() if set(kinds) & set(DISK_KINDS) else ""
 
 
 def short(m: tuple) -> str:
@@ -922,6 +1093,8 @@ def wait_turn(chat: str, what: str, holder_pid: int, need: float | None = None,
     # A job with no declared need that memory holds is told how to declare one (need_words), once in its waiting
     # lines and again in its held note, with the peak of the last run of its name that exited 0, read when first said.
     hinted = False
+    # A job held for disk or swap is told once which of its own files would free the most (own_files_words).
+    pointed = False
     last: list[float | None] = []
 
     def peak() -> float | None:
@@ -1002,6 +1175,10 @@ def wait_turn(chat: str, what: str, holder_pid: int, need: float | None = None,
                 if need is None and "memory" in held_kinds and not hinted:
                     line += ". " + need_words(peak())
                     hinted = True
+                # a first line about the disk names the job's own files that would free the most, once a wait
+                if not pointed and held_kinds & set(DISK_KINDS):
+                    line += files_if_disk(held_kinds)
+                    pointed = True
                 say(line)
                 said = key
             time.sleep(POLL if max_wait is None else max(0.0, min(POLL, began + max_wait - time.time())))
