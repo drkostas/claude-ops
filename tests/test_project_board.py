@@ -923,3 +923,55 @@ def test_remove_lets_any_other_refusal_through():
     b.ensure()
     with pytest.raises(BoardError, match="refused"):
         b.remove(["T1"])
+
+
+# ---- a connection that was never made ------------------------------------------------------------
+#: ⭐ what the command line prints when it could not reach the API at all. The phrases already matched
+#: are requests that got somewhere and then stopped, so none of them covers this.
+NO_CONNECTION = ('Post "https://api.github.com/graphql": error connecting to api.github.com: '
+                 'dial tcp: lookup api.github.com: no such host')
+
+
+def test_a_connection_that_was_never_made_is_sent_again():
+    gh, waits, failures = FakeGitHub(), [], [1]
+
+    def flaky(args, stdin=None):
+        if failures:
+            failures.pop()
+            return run(1, "", NO_CONNECTION)
+        return gh(args, stdin)
+    b = board(flaky, sleep=waits.append)
+    project = b.ensure()
+    assert project["number"] and [w for w in waits if w] == [project_board.REFUSED_WAIT]
+    assert gh.ops[0] == "repository"          # the dropped query reached GitHub on the second try
+
+
+def test_an_answer_about_the_request_is_not_sent_again():
+    # ⛔ THE ARM THAT MAKES THE TEST ABOVE MEAN ANYTHING. Without it, a pattern matching everything
+    # passes, and a missing path or a refused credential would be asked REFUSED_TRIES times.
+    for stderr in ("gh: Not Found (HTTP 404)",
+                   "gh: Bad credentials (HTTP 401)",
+                   "gh: Resource not accessible by integration (HTTP 403)",
+                   "gh: Could not resolve to a node with the global id of 'X'",
+                   "Field 'EOF' doesn't exist on type 'Query'"):
+        calls = []
+
+        def gh(args, stdin=None, _e=stderr):
+            calls.append(args)
+            return run(1, "", _e)
+        with pytest.raises(BoardError):
+            board(gh, sleep=lambda s: None).ensure()
+        assert len(calls) == 1, f"{stderr!r} was sent again {len(calls)} times"
+
+
+def test_every_dropped_phrase_is_matched_and_every_answer_is_not():
+    # ⭐ the pattern itself, both ways round, so a later edit cannot quietly widen or narrow it
+    for t in ("i/o timeout", "operation timed out", "TLS handshake timeout",
+              "unexpected end of JSON input", "Something went wrong while executing your query",
+              "error connecting to api.github.com", "dial tcp: lookup x: no such host",
+              "read: connection reset by peer", "connect: connection refused",
+              "unexpected EOF", "server closed the connection"):
+        assert project_board.DROPPED_READ.search(t), t
+    for t in ("Not Found (HTTP 404)", "Bad credentials (HTTP 401)", "API rate limit exceeded",
+              "Could not resolve to a node", "Field 'EOF' doesn't exist on type 'Query'"):
+        assert not project_board.DROPPED_READ.search(t), t
