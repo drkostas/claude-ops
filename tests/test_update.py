@@ -1561,3 +1561,45 @@ def test_dialog_names_what_holds_the_screen_and_presses_nothing():
     talk = "⏺ It asked: Do you want to proceed? Enter to select.\n───\n❯ \n───\n  ⏵⏵ accept edits on"
     assert cu.dialog(talk) is None
     assert cu.dialog(None) is None and cu.dialog("") is None
+
+
+def test_switch_mode_presses_until_the_footer_shows_the_mode():
+    cycle = ["accept edits on", "plan mode on", "bypass permissions on", "auto mode on", ""]
+    at = [0]
+    pressed = []
+
+    def read():
+        return "❯ \n  ⏵⏵ " + cycle[at[0] % 5] + " (shift+tab to cycle)"
+
+    def press():
+        pressed.append(cu.CYCLE_KEY)
+        at[0] += 1
+    got, made = cu.switch_mode("bypassPermissions", read, press, sleep=lambda s: None)
+    assert (got, made) == ("bypassPermissions", 2) and pressed == ["BTab", "BTab"]
+    got, made = cu.switch_mode("bypassPermissions", read, press, sleep=lambda s: None)
+    assert (got, made) == ("bypassPermissions", 0)
+    at[0] = 3
+    got, made = cu.switch_mode("bypassPermissions", read, press, sleep=lambda s: None)
+    assert (got, made) == ("bypassPermissions", 4)
+    at[0] = 4
+    got, made = cu.switch_mode(None, read, press, sleep=lambda s: None)
+    assert (got, made) == (None, 0)
+
+
+def test_switch_mode_never_presses_a_screen_it_cannot_read():
+    pressed = []
+    got, made = cu.switch_mode("bypassPermissions", lambda: None, lambda: pressed.append(1),
+                                   sleep=lambda s: None)
+    assert (got, made, pressed) == (None, 0, [])
+
+
+def test_switch_mode_gives_up_after_its_presses():
+    pressed = []
+    got, made = cu.switch_mode("bypassPermissions", lambda: "plan mode on", lambda: pressed.append(1),
+                                   presses=3, sleep=lambda s: None)
+    assert (got, made, len(pressed)) == ("plan", 3, 3)
+
+
+def test_the_mode_key_is_one_press_accepts():
+    from claude_ops import inject
+    assert cu.CYCLE_KEY in inject.KEYS
