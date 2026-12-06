@@ -1649,7 +1649,7 @@ def test_the_refusal_says_which_frame_was_missing_without_quoting_the_screen():
     ok, why = cu.empty_prompt(echoed)
     assert not ok
     assert "a rule below and none above" in why, why
-    assert "2 task line(s)" in why, why
+    assert "3 line(s) below the last rule" in why, why
     for word in ("some words of its own", "an answered question"):
         assert word not in why, why
     # a prompt character inside a line is no input line at all, and the reason says so
@@ -1657,3 +1657,38 @@ def test_the_refusal_says_which_frame_was_missing_without_quoting_the_screen():
     assert "no input line" in cu.empty_prompt(mid)[1]
 
 
+
+
+def test_the_status_area_is_counted_by_position_not_by_its_glyphs():
+    """The real screen's task lines carry no box-drawing branch, so a glyph count reads zero.
+
+    It draws a filled circle for the first entry and an open one for the rest, and the filled
+    circle also begins Claude's own messages higher up the screen, so neither glyph marks the
+    status area. Its position does: everything below the last rule.
+    """
+    screen = "\n".join([
+        "⏺ a message of Claude's own, far above the box",
+        "  some output under it",
+        "─" * 234,                     # the top rule, but no input line at all
+        "  ⏵⏵ bypass permissions on · 14 background tasks · ↓ to manage",
+        "⏺ main",
+        "◯ general-purpose  waiting on something",
+        "◯ general-purpose  waiting on another thing",
+        "◯ general-purpose  and a third",
+        "◯ general-purpose  and a fourth",
+    ])
+    ok, why = cu.empty_prompt(screen)
+    assert not ok
+    # six lines sit below that rule: the status line, the filled entry and four open ones
+    assert "6 line(s) below the last rule" in why, why
+    assert "no input line" in why, why
+    # and nothing of the screen's own text is repeated
+    for word in ("general-purpose", "a message of Claude's own", "waiting on"):
+        assert word not in why, why
+
+
+def test_a_screen_with_no_rule_at_all_says_so():
+    """With no rule anywhere there is no status area to count, which the reason states."""
+    ok, why = cu.empty_prompt("just some output\nand another line\n")
+    assert not ok
+    assert "no rule anywhere" in why, why

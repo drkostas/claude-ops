@@ -796,11 +796,17 @@ def _why_no_box(lines: list[str]) -> str:
     this names only shapes and counts. It still tells the next reader which rule was missing,
     which is the difference between a session that is busy and one whose frame this reader cannot
     follow.
+
+    The status area is counted by position, as the lines below the last rule, because the glyphs
+    drawn there are not a reliable mark of it: a screen listing background tasks draws them with a
+    circle that also begins Claude's own messages higher up, and draws no box-drawing branch at
+    all.
     """
     at = [i for i, ln in enumerate(lines)
           if ln.strip().startswith("\u276f") and not OPTION.match(ln.strip())]
     options = sum(1 for ln in lines if OPTION.match(ln.strip()))
-    tasks = sum(1 for ln in lines if ln.strip().startswith(("\u2514", "\u251c")))
+    rules = [i for i, ln in enumerate(lines) if _rule_line(ln)]
+    status = len(lines) - rules[-1] - 1 if rules else None
     if not at:
         what = f"no input line on {len(lines)} lines"
         if options:
@@ -812,8 +818,10 @@ def _why_no_box(lines: list[str]) -> str:
         frame = ("a rule above and none below" if above else
                  "a rule below and none above" if below else "no rule on either side")
         what = f"an input line {len(lines) - i} line(s) from the bottom with {frame}"
-    if tasks:
-        what += f", {tasks} task line(s)"
+    if status:
+        what += f", {status} line(s) below the last rule"
+    elif not rules:
+        what += ", no rule anywhere"
     return f"Claude's input box is not on its screen ({what})"
 
 
