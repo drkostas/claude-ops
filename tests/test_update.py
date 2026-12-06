@@ -1,4 +1,6 @@
 """When a chat may be touched, and how it is restarted in place."""
+from __future__ import annotations
+
 import pathlib
 import signal
 import datetime as dt
