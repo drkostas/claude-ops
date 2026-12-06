@@ -9,8 +9,10 @@ from the remote's default branch on a branch `chat/<name>`.
   project folder named after the worktree's path, not the repo's. Both are linked here.
 - `claude --worktree` is not used: it puts the worktree inside the repo, which inside a synced
   folder (Dropbox, Google Drive) would sync every worktree.
-- Claude Code's folder name for a path changed. Older versions turned only "/" into "-", newer ones
-  turn "." into "-" too. Memory is looked for under both, and worktree paths have no dots.
+- Claude Code's folder name for a path changed. The oldest versions turned only "/" into "-", later
+  ones "." too, and the newest every character that is not a letter or digit ("_" too). Memory is
+  looked for under every spelling (`paths.project_names`). Worktree paths have no dots, but a chat
+  name may hold "_", so the worktree's own folder is made under the newest spelling.
 - The name is used as given. A disk that ignores case would let `Fix` and `fix` share a folder, so
   a folder is reused only when its branch is `chat/<name>`, and refused otherwise.
 """
@@ -24,7 +26,7 @@ from pathlib import Path
 from typing import Optional
 
 WORKTREES = Path(os.path.expanduser("~/worktrees"))
-from .paths import PROJECTS  # noqa: E402
+from .paths import PROJECTS, project_names  # noqa: E402
 GIT = "/usr/bin/git"
 #: a chat name as it is typed, where Claude and tmux allow it: letters of either case, digits,
 #: dashes and underscores, never a dot or a colon (tmux refuses both) and never a space
@@ -60,10 +62,8 @@ def home_repo(path: Path, *, env: Env = None) -> Path:
 
 
 def project_dirs(path: Path, projects: Path = PROJECTS) -> list[Path]:
-    """Claude Code's project folder for `path`, under both spellings it has used, newest first."""
-    s = str(path)
-    new, old = projects / s.replace("/", "-").replace(".", "-"), projects / s.replace("/", "-")
-    return [new] if new == old else [new, old]
+    """Claude Code's project folder for `path`, under every spelling it has used, newest first."""
+    return [projects / name for name in project_names(path)]
 
 
 def excluded_files(root: Path) -> list[Path]:
