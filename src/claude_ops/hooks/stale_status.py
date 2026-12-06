@@ -43,7 +43,8 @@ command, joined to the next with `&&`, tested in an if, elif, while or until con
 with `set -e` before it, piped after `set -o pipefail`, followed by `|| exit 1`, and a command whose
 first exit after the watch is `exit "$rc"` of a variable saved with `rc=$?` straight after the watch, or
 an `exit $?` straight after it. Several watches may each save their own status and the command end with
-`exit $rc` of a variable computed from them (`rc=$((r1 + r2))`), or with tests joined by `&&` that each
+`exit $rc` of a variable that is their sum or bitwise or (`rc=$((r1 + r2))`; a product, a difference, a
+comparison or `&&` can be 0 when a watch failed, so it carries nothing), or with tests joined by `&&` that each
 pass only on 0 (`[ $r1 -eq 0 ] && [ $r2 -eq 0 ]`). A watch in the body of a for, while or until loop is refused unless
 `|| exit 1` after it or `set -e` before it ends the loop at the first failure, since a loop gives only
 its last round's status. A command in the foreground is not read, since its output and status are read
@@ -402,6 +403,10 @@ DECLARE = {"local", "export", "declare", "typeset", "readonly"}
 DERIVES_ARITHMETIC = re.compile(r"(?<![\w$])([A-Za-z_][A-Za-z0-9_]*)=\$\(\((.*?)\)\)")
 DERIVES_COPY = re.compile(r"(?<![\w$])([A-Za-z_][A-Za-z0-9_]*)=\"?\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?\"?(?=[\s;&|)]|$)")
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+#: ⛔ the only arithmetic that carries a failure: names joined by + or |, each with or without a $. A sum or a
+#: bitwise or of statuses (each 0 to 255) is 0 only when every one is 0, while a product, a difference, a
+#: comparison or && can be 0 when a watch failed (`$((r1 * r2))` is 0 when the other watch passed)
+SUM_OF_NAMES = re.compile(r"^\s*\$?[A-Za-z_][A-Za-z0-9_]*(?:\s*[+|]\s*\$?[A-Za-z_][A-Za-z0-9_]*)*\s*$")
 #: a test that passes only when a variable holds 0: `[ $rc -eq 0 ]`, `[[ "$rc" == 0 ]]`, `test $rc = 0`
 ZERO_OPS = {"-eq", "=", "=="}
 
@@ -451,7 +456,8 @@ def saved_status(words: list[str]) -> str | None:
 def derived_statuses(command: str) -> list[tuple[str, set[str]]]:
     """(variable, the names its value reads) for each assignment in the command that computes a value
     from other variables, `rc=$((r1 + r2))` or `rc=$r1`."""
-    out = [(m.group(1), set(NAME.findall(m.group(2)))) for m in DERIVES_ARITHMETIC.finditer(command)]
+    out = [(m.group(1), set(NAME.findall(m.group(2)))) for m in DERIVES_ARITHMETIC.finditer(command)
+           if SUM_OF_NAMES.match(m.group(2))]
     return out + [(m.group(1), {m.group(2)}) for m in DERIVES_COPY.finditer(command)]
 
 

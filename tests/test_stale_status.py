@@ -221,6 +221,11 @@ HIDDEN = [
     'gh pr checks 7 --watch; r1=$?; gh pr checks 8 --watch; r2=$?; rc=$((r2 * 1)); exit $rc',
     'gh pr checks 7 --watch; r1=$?; [ $r1 -ne 0 ]',
     'gh pr checks 7 --watch; r1=$?; gh pr checks 8 --watch; r2=$?; [ $r1 -eq 0 ] && [ $r2 -eq 0 ]; echo done',
+    # arithmetic that reads the red watch's status and still comes to 0: only a sum or an or carries it
+    'gh pr checks 7 --watch; r1=$?; gh pr checks 8 --watch; r2=$?; rc=$((r1 * r2)); exit $rc',
+    'gh pr checks 7 --watch; r1=$?; gh pr checks 7 --watch; r2=$?; rc=$((r1 - r2)); exit $rc',
+    'gh pr checks 7 --watch; r1=$?; rc=$((r1 > 5)); exit $rc',
+    'gh pr checks 7 --watch; r1=$?; rc=$((r1 && 0)); exit $rc',
 ]
 REPORTED = [
     'gh pr checks 7 --watch',
@@ -243,6 +248,7 @@ REPORTED = [
     'gh pr checks 7 --watch; r1=$?; gh pr checks 8 --watch; r2=$?; echo done; rc=$((r1 + r2)); exit $rc',
     'gh pr checks 8 --watch; a=$?; gh pr checks 7 --watch; b=$?; rc=$((a + b)); s=$rc; exit "$s"',
     'gh pr checks 7 --watch; rc=$?; echo done; test $rc -eq 0',
+    'gh pr checks 8 --watch; r1=$?; gh pr checks 7 --watch; r2=$?; rc=$(( $r1 | $r2 )); exit $rc',
 ]
 # The command tests the gate's status itself, so the hook leaves it to the command.
 HANDLED = [
