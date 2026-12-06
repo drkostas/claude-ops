@@ -1,4 +1,6 @@
 """When a chat may be touched, and how it is restarted in place."""
+from __future__ import annotations
+
 import pathlib
 import signal
 import datetime as dt
@@ -199,8 +201,8 @@ def test_resume_line_keeps_gives_and_removes_a_chats_own_mcp_servers():
 
 
 def test_empty_prompt():
-    assert cu.empty_prompt("hello\n❯ \n───\n  ⏵⏵ accept edits on")[0]
-    assert not cu.empty_prompt("❯ half a sentence\n───")[0]
+    assert cu.empty_prompt("hello\n───\n❯ \n───\n  ⏵⏵ accept edits on")[0]
+    assert not cu.empty_prompt("───\n❯ half a sentence\n───")[0]
     assert not cu.empty_prompt("You have 1 unsent feedback draft\nEnter to review & send · Esc to discard")[0]
     assert not cu.empty_prompt(None)[0]
 
@@ -496,16 +498,16 @@ def test_ready_names_a_question_waiting_for_the_person(tmp_path, monkeypatch):
     ok, why = cu.ready(100, MCP_ONLY, "C1", asking, ago(3600), NOW, projects=projects)
     assert not ok and "question" in why
     monkeypatch.setattr(cu, "last_activity", lambda p: ago(120))
-    ok, why = cu.ready(100, MCP_ONLY, "C1", "ok\n❯ \n", ago(110), NOW, projects=projects)
+    ok, why = cu.ready(100, MCP_ONLY, "C1", "ok\n───\n❯ \n───\n", ago(110), NOW, projects=projects)
     assert ok, why
-    assert not cu.ready(100, WITH_CMD, "C1", "ok\n❯ \n", ago(110), NOW, projects=projects)[0]
+    assert not cu.ready(100, WITH_CMD, "C1", "ok\n───\n❯ \n───\n", ago(110), NOW, projects=projects)[0]
     agent = projects / "-work-x" / "C1" / "subagents"
     agent.mkdir(parents=True)
     (agent / "agent-b2.jsonl").write_text("{}\n")
     monkeypatch.setattr(cu.time, "time", lambda: NOW.timestamp())
     import os
     os.utime(agent / "agent-b2.jsonl", (NOW.timestamp() - 10, NOW.timestamp() - 10))
-    ok, why = cu.ready(100, MCP_ONLY, "C1", "ok\n❯ \n", ago(110), NOW, projects=projects)
+    ok, why = cu.ready(100, MCP_ONLY, "C1", "ok\n───\n❯ \n───\n", ago(110), NOW, projects=projects)
     assert not ok and "agent-b2" in why
 
 
@@ -1036,7 +1038,7 @@ def test_anything_after_the_error_means_the_chat_moved_on(tmp_path):
 # a background grep a chat started and forgot, as Claude Code's shell wraps it
 GREP = ("/bin/zsh -c source /tmp/snapshot.sh 2>/dev/null || true && eval 'rtk proxy bash -c '\"'\"'grep -rl x "
         "~/Projects/*/ | head -20'\"'\"'' < /dev/null && pwd -P >| /tmp/claude-cwd")
-PROMPT = "done 7:24 PM\n❯ \n───\n  ⏵⏵ bypass permissions on · 1 shell"
+PROMPT = "done 7:24 PM\n───\n❯ \n───\n  ⏵⏵ bypass permissions on · 1 shell"
 
 
 def test_shown_command_is_the_command_the_chat_ran():
@@ -1186,7 +1188,7 @@ def test_a_cancelled_question_left_on_screen_is_not_a_question():
     assert cu.empty_prompt(permission) == (False, cu.ASKING)
     trust = "❯ 1. Yes, I trust this folder\n  2. No, exit\nEnter to confirm · Esc to cancel\n"
     assert cu.empty_prompt(trust) == (False, cu.ASKING)
-    assert cu.empty_prompt("⏺ done\n❯ half a message\n") == (False, cu.TYPED)
+    assert cu.empty_prompt("⏺ done\n───\n❯ half a message\n───\n") == (False, cu.TYPED)
 
 
 def test_remote_control_state_reads_the_newest_system_record(tmp_path):
@@ -1512,7 +1514,7 @@ def test_ready_says_no_while_a_session_compacts(monkeypatch):
     monkeypatch.setattr(cu, "background_agent", lambda *a, **k: None)
     ended = now - dt.timedelta(minutes=5)
     assert cu.ready(1, {1: {"ppid": 0}}, "x", SPINNING, ended, now, commands={}) == (False, cu.COMPACTS)
-    assert cu.ready(1, {1: {"ppid": 0}}, "x", "\u276f\n", ended, now, commands={})[0]
+    assert cu.ready(1, {1: {"ppid": 0}}, "x", "\u2500\u2500\u2500\n\u276f\n\u2500\u2500\u2500\n", ended, now, commands={})[0]
 
 
 def test_the_remote_control_menu_is_seen_whatever_its_escape_word():
@@ -1561,3 +1563,132 @@ def test_dialog_names_what_holds_the_screen_and_presses_nothing():
     talk = "⏺ It asked: Do you want to proceed? Enter to select.\n───\n❯ \n───\n  ⏵⏵ accept edits on"
     assert cu.dialog(talk) is None
     assert cu.dialog(None) is None and cu.dialog("") is None
+
+
+def _framed(tasks: int, box: str = "❯", label: str | None = None,
+            task_text: str = "running", reported: int | None = None) -> str:
+    """A screen with the input box framed by two rules and `tasks` task lines below the lower one.
+
+    Claude Code lists one line per background task under the box, so the box's distance from the
+    bottom grows with the work in flight. The rules are as wide as a real pane's, because the top
+    one carries a label set inside it and a label is only a small share of that width. A screen can
+    report more tasks than it has room to list, which `reported` sets apart from the lines drawn.
+    """
+    width = 234
+    top = "─" * width if label is None else (
+        "─" * 8 + f" {label} " + "─" * (width - 10 - len(label)))
+    out = ["Some earlier output", "more output", top, box, "─" * width,
+           f"  ⏵⏵ bypass permissions on · {reported or tasks} background tasks"]
+    out += [f"  └ task {i} {task_text}" for i in range(tasks)]
+    return "\n".join(out)
+
+
+def test_the_box_is_found_under_any_number_of_task_lines():
+    """(1) (2) (3) The box is read wherever the task list puts it."""
+    for tasks in (0, 5, 14):
+        ok, why = cu.empty_prompt(_framed(tasks))
+        assert ok, f"{tasks} tasks: {why}"
+
+
+def test_the_box_is_found_nine_lines_from_the_bottom():
+    """(4) The live case a fixed eight-line window missed."""
+    # a real screen reports more tasks than it has room to list: 14 reported, 6 lines drawn,
+    # which with the lower rule and the status line puts the box exactly 9 lines up
+    screen = _framed(6, reported=14)
+    lines = [ln for ln in screen.splitlines() if ln.strip()]
+    box = [i for i, ln in enumerate(lines) if ln.strip().startswith("❯")][-1]
+    assert len(lines) - box == 9, f"this shape must put the box 9 lines up, not {len(lines) - box}"
+    assert cu.empty_prompt(screen)[0]
+
+
+def test_a_half_typed_box_under_a_task_list_is_refused_as_typed():
+    """(5) A message joined to half-typed text would send both."""
+    assert cu.empty_prompt(_framed(14, box="❯ git stat")) == (False, cu.TYPED)
+
+
+def test_a_top_rule_carrying_a_session_name_is_still_a_rule():
+    """(6) The top rule has a label set inside it, so a rule-characters-only test misses it."""
+    assert cu.empty_prompt(_framed(14, label="some-session"))[0]
+    assert cu.empty_prompt(_framed(0, label="a-much-longer-session-name"))[0]
+
+
+def test_a_prompt_character_with_a_rule_on_one_side_only_is_not_the_box():
+    """(7) Prose and an answered question's echo have a rule on one side at most."""
+    prose = "\n".join(["I ran ❯ git status for you", "and here is what it said",
+                       "─" * 40, "  ⏵⏵ bypass permissions on · 2 background tasks"])
+    lines = [ln.strip() for ln in prose.splitlines() if ln.strip()]
+    assert cu._input_box(lines) is None
+    assert not cu.empty_prompt(prose)[0]
+
+
+def test_a_task_label_holding_a_dialog_s_words_is_not_a_question():
+    """(8) Below the lower rule a task's label is free text, and nothing is being asked."""
+    screen = _framed(3, task_text="waiting for the user to press enter")
+    ok, why = cu.empty_prompt(screen)
+    assert ok, why
+    assert cu.dialog(screen) is None
+
+
+def test_a_question_s_option_line_is_not_the_box_even_when_framed():
+    """(9) A question draws its options with the same character the input line uses.
+
+    A real screen can frame them, so the frame alone cannot tell them apart, and OPTION is what
+    does. Sending here would answer the question with whatever was sent.
+    """
+    framed_option = _framed(2, box="❯ 1. Yes")
+    assert cu._input_box([ln.strip() for ln in framed_option.splitlines() if ln.strip()]) is None
+    assert not cu.empty_prompt(framed_option)[0]
+
+
+def test_the_refusal_says_which_frame_was_missing_without_quoting_the_screen():
+    """(10) The reason names line kinds and counts, so no session's own words travel with it."""
+    # shape (7) itself, a line that STARTS with the prompt character and has a rule below only
+    echoed = "\n".join(["an answered question left this behind", "❯ some words of its own",
+                        "─" * 40, "  tasks below", "  └ task 0 running",
+                        "  └ task 1 running"])
+    ok, why = cu.empty_prompt(echoed)
+    assert not ok
+    assert "a rule below and none above" in why, why
+    assert "3 line(s) below the last rule" in why, why
+    for word in ("some words of its own", "an answered question"):
+        assert word not in why, why
+    # a prompt character inside a line is no input line at all, and the reason says so
+    mid = "\n".join(["I ran ❯ git status for you", "─" * 40, "  └ task 0 running"])
+    assert "no input line" in cu.empty_prompt(mid)[1]
+
+
+
+
+def test_the_status_area_is_counted_by_position_not_by_its_glyphs():
+    """The real screen's task lines carry no box-drawing branch, so a glyph count reads zero.
+
+    It draws a filled circle for the first entry and an open one for the rest, and the filled
+    circle also begins Claude's own messages higher up the screen, so neither glyph marks the
+    status area. Its position does: everything below the last rule.
+    """
+    screen = "\n".join([
+        "⏺ a message of Claude's own, far above the box",
+        "  some output under it",
+        "─" * 234,                     # the top rule, but no input line at all
+        "  ⏵⏵ bypass permissions on · 14 background tasks · ↓ to manage",
+        "⏺ main",
+        "◯ general-purpose  waiting on something",
+        "◯ general-purpose  waiting on another thing",
+        "◯ general-purpose  and a third",
+        "◯ general-purpose  and a fourth",
+    ])
+    ok, why = cu.empty_prompt(screen)
+    assert not ok
+    # six lines sit below that rule: the status line, the filled entry and four open ones
+    assert "6 line(s) below the last rule" in why, why
+    assert "no input line" in why, why
+    # and nothing of the screen's own text is repeated
+    for word in ("general-purpose", "a message of Claude's own", "waiting on"):
+        assert word not in why, why
+
+
+def test_a_screen_with_no_rule_at_all_says_so():
+    """With no rule anywhere there is no status area to count, which the reason states."""
+    ok, why = cu.empty_prompt("just some output\nand another line\n")
+    assert not ok
+    assert "no rule anywhere" in why, why
