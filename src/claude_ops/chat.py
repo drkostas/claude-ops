@@ -26,7 +26,7 @@ from pathlib import Path
 
 from .inject import TMUX, tmux_sessions
 
-from .paths import PROJECTS  # noqa: E402
+from .paths import PROJECTS, project_names  # noqa: E402
 
 #: the words Claude Code's usage-limit question is found by. It is not a start-up question: the
 #: chat waits there until a person or a program answers it, and option 2 spends money
@@ -46,13 +46,27 @@ BLOCKED_ON = [
 ]
 
 
+def project_dirs(cwd: Path) -> list[Path]:
+    """Every project folder Claude Code may keep `cwd`'s conversations in, newest spelling first.
+    The path is resolved, because Claude Code names the folder after the real path."""
+    return [PROJECTS / name for name in project_names(cwd.resolve())]
+
+
 def project_dir(cwd: Path) -> Path:
-    return PROJECTS / str(cwd.resolve()).replace("/", "-")
+    """The one project folder of `cwd`: the newest spelling that exists, else the newest spelling.
+
+    The first that exists, rather than always the newest, because a caller with one path wants the
+    folder that holds the conversations, and a folder written by an older Claude Code holds them
+    under an older spelling. When none exists yet, the newest is the one the Claude Code in use
+    will make. A folder can have conversations under several spellings at once, so `transcripts`
+    reads all of them."""
+    dirs = project_dirs(cwd)
+    return next((d for d in dirs if d.is_dir()), dirs[0])
 
 
 def transcripts(cwd: Path) -> set[str]:
-    d = project_dir(cwd)
-    return {p.stem for p in d.glob("*.jsonl")} if d.exists() else set()
+    """The conversation ids kept for `cwd` under any spelling of its project folder."""
+    return {p.stem for d in project_dirs(cwd) if d.is_dir() for p in d.glob("*.jsonl")}
 
 
 def pane_text(name: str, *, styled: bool = False, env: Mapping[str, str] | None = None) -> str:
