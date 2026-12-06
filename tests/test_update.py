@@ -199,8 +199,8 @@ def test_resume_line_keeps_gives_and_removes_a_chats_own_mcp_servers():
 
 
 def test_empty_prompt():
-    assert cu.empty_prompt("hello\n❯ \n───\n  ⏵⏵ accept edits on")[0]
-    assert not cu.empty_prompt("❯ half a sentence\n───")[0]
+    assert cu.empty_prompt("hello\n───\n❯ \n───\n  ⏵⏵ accept edits on")[0]
+    assert not cu.empty_prompt("───\n❯ half a sentence\n───")[0]
     assert not cu.empty_prompt("You have 1 unsent feedback draft\nEnter to review & send · Esc to discard")[0]
     assert not cu.empty_prompt(None)[0]
 
@@ -496,16 +496,16 @@ def test_ready_names_a_question_waiting_for_the_person(tmp_path, monkeypatch):
     ok, why = cu.ready(100, MCP_ONLY, "C1", asking, ago(3600), NOW, projects=projects)
     assert not ok and "question" in why
     monkeypatch.setattr(cu, "last_activity", lambda p: ago(120))
-    ok, why = cu.ready(100, MCP_ONLY, "C1", "ok\n❯ \n", ago(110), NOW, projects=projects)
+    ok, why = cu.ready(100, MCP_ONLY, "C1", "ok\n───\n❯ \n───\n", ago(110), NOW, projects=projects)
     assert ok, why
-    assert not cu.ready(100, WITH_CMD, "C1", "ok\n❯ \n", ago(110), NOW, projects=projects)[0]
+    assert not cu.ready(100, WITH_CMD, "C1", "ok\n───\n❯ \n───\n", ago(110), NOW, projects=projects)[0]
     agent = projects / "-work-x" / "C1" / "subagents"
     agent.mkdir(parents=True)
     (agent / "agent-b2.jsonl").write_text("{}\n")
     monkeypatch.setattr(cu.time, "time", lambda: NOW.timestamp())
     import os
     os.utime(agent / "agent-b2.jsonl", (NOW.timestamp() - 10, NOW.timestamp() - 10))
-    ok, why = cu.ready(100, MCP_ONLY, "C1", "ok\n❯ \n", ago(110), NOW, projects=projects)
+    ok, why = cu.ready(100, MCP_ONLY, "C1", "ok\n───\n❯ \n───\n", ago(110), NOW, projects=projects)
     assert not ok and "agent-b2" in why
 
 
@@ -1036,7 +1036,7 @@ def test_anything_after_the_error_means_the_chat_moved_on(tmp_path):
 # a background grep a chat started and forgot, as Claude Code's shell wraps it
 GREP = ("/bin/zsh -c source /tmp/snapshot.sh 2>/dev/null || true && eval 'rtk proxy bash -c '\"'\"'grep -rl x "
         "~/Projects/*/ | head -20'\"'\"'' < /dev/null && pwd -P >| /tmp/claude-cwd")
-PROMPT = "done 7:24 PM\n❯ \n───\n  ⏵⏵ bypass permissions on · 1 shell"
+PROMPT = "done 7:24 PM\n───\n❯ \n───\n  ⏵⏵ bypass permissions on · 1 shell"
 
 
 def test_shown_command_is_the_command_the_chat_ran():
@@ -1186,7 +1186,7 @@ def test_a_cancelled_question_left_on_screen_is_not_a_question():
     assert cu.empty_prompt(permission) == (False, cu.ASKING)
     trust = "❯ 1. Yes, I trust this folder\n  2. No, exit\nEnter to confirm · Esc to cancel\n"
     assert cu.empty_prompt(trust) == (False, cu.ASKING)
-    assert cu.empty_prompt("⏺ done\n❯ half a message\n") == (False, cu.TYPED)
+    assert cu.empty_prompt("⏺ done\n───\n❯ half a message\n───\n") == (False, cu.TYPED)
 
 
 def test_remote_control_state_reads_the_newest_system_record(tmp_path):
@@ -1512,7 +1512,7 @@ def test_ready_says_no_while_a_session_compacts(monkeypatch):
     monkeypatch.setattr(cu, "background_agent", lambda *a, **k: None)
     ended = now - dt.timedelta(minutes=5)
     assert cu.ready(1, {1: {"ppid": 0}}, "x", SPINNING, ended, now, commands={}) == (False, cu.COMPACTS)
-    assert cu.ready(1, {1: {"ppid": 0}}, "x", "\u276f\n", ended, now, commands={})[0]
+    assert cu.ready(1, {1: {"ppid": 0}}, "x", "\u2500\u2500\u2500\n\u276f\n\u2500\u2500\u2500\n", ended, now, commands={})[0]
 
 
 def test_the_remote_control_menu_is_seen_whatever_its_escape_word():

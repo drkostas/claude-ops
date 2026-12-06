@@ -771,6 +771,48 @@ def plain_screen(styled: str) -> str:
     return "\n".join(out)
 
 
+#: the characters Claude Code draws its rules from, box frame included
+RULE_CHARS = frozenset(chr(c) for c in range(0x2500, 0x2580))
+
+
+def _rule_line(ln: str) -> bool:
+    """Whether a line is one of the rules Claude Code frames the input box with.
+
+    The top rule carries a label set inside it, the session's own name, so a test for a line made
+    of nothing but rule characters rejects it and finds only the rule beneath the box. Mostly rule
+    characters is the reading that matches both: on a real screen the top rule is 88 per cent rule
+    characters and the bottom one is 100 per cent.
+    """
+    t = ln.strip()
+    if len(t) < 3:                      # the same minimum the plain-rule pattern has always used
+        return False
+    return sum(c in RULE_CHARS for c in t) >= 0.75 * len(t)
+
+
+def _input_box(lines: list[str]) -> int | None:
+    """Where a session's input line is, found by the box's own frame rather than by counting lines.
+
+    Claude Code frames the input line between two drawn rules, and lists a session's background
+    tasks below the lower rule, one line each. So the input line's distance from the bottom of the
+    screen grows with the work the session has in flight, and no fixed count can stand for "the
+    input box": a session with fourteen tasks listed keeps its box nine lines up, where a reader
+    that looked at the last eight lines found no input line at all and refused every message.
+
+    Both rules are required, which is what tells the box from a "\u276f" written in prose or left
+    behind in an answered question's echo: neither of those has a rule on both sides. The top rule
+    carries a label set inside it, the session's own name, so a test for a line of nothing but rule
+    characters would miss it. Everything below the lower rule is the status area and says nothing
+    about whether a message can be sent.
+    """
+    for i in range(len(lines) - 1, -1, -1):
+        ln = lines[i].strip()
+        if not ln.startswith("\u276f") or OPTION.match(ln):
+            continue
+        if i and _rule_line(lines[i - 1]) and i + 1 < len(lines) and _rule_line(lines[i + 1]):
+            return i
+    return None
+
+
 def empty_prompt(screen: str | None) -> tuple[bool, str]:
     """Is Claude showing its empty input line, with nothing asked on screen?
 
@@ -780,30 +822,30 @@ def empty_prompt(screen: str | None) -> tuple[bool, str]:
     if not screen:
         return False, UNREAD
     lines = [ln.rstrip() for ln in screen.splitlines() if ln.strip()]
+    box = _input_box(lines)
     tail = lines[-15:]
     # A dialog's words count only while it is live. A live dialog takes the place of the input line,
     # so an input line below the words means they are text above it: the echo Claude Code leaves of
     # a question that was answered or cancelled ("⎿ · Where do you want to start?"), or its own
     # prose ("Do you want me to ship it?"). Read as a question, such a line held the session until
     # it scrolled away.
-    inputs = [i for i, ln in enumerate(tail) if ln.strip().startswith("❯") and not OPTION.match(ln.strip())]
+    inputs = [box] if box is not None else []
     # A turn the account's usage limit stopped goes on by itself when the limit resets, and says so
     # under the input line ("Continuing automatically at 1:30am · esc to cancel"). That is no
     # question, and the session is not idle either: a restart or a typed message would drop the
     # turn it is about to continue. Only the line under the input line counts; the same words above
     # it are the stopped turn's own message, which stays on screen after it continued.
-    below = tail[inputs[-1] + 1:] if inputs else []
+    below = lines[box + 1:] if box is not None else []
     waits = next((ln for ln in below if CONTINUES in ln.lower()), None)
     if waits is not None:
         return False, f"{LIMITED} ({' '.join(waits.split())})"
-    asked = [i for i, ln in enumerate(tail)
+    asked = [i for i, ln in enumerate(lines)
              if any(d in ln.lower() for d in DIALOG) and CONTINUES not in ln.lower()]
-    if asked and not (inputs and inputs[-1] > asked[-1]):
+    if asked and not (box is not None and box > asked[-1]):
         return False, ASKING
-    prompts = [ln.strip() for ln in lines[-8:] if ln.strip().startswith("❯")]
-    if not prompts:
+    if box is None:
         return False, "Claude's input line is not on its screen"
-    if prompts[-1] != "❯":
+    if lines[box].strip() != "❯":
         return False, TYPED
     if paste_open(screen):
         return False, PASTE_OPEN
@@ -913,6 +955,7 @@ RC_MENU_HINTS = (RC_MENU[1], "esc to close")
 #: "Esc to interrupt" is excluded, since that is a running turn's hint and never this menu's
 RC_MENU_HINT = re.compile(r"\besc to (?!interrupt\b)[a-z]+")
 #: a line drawn only of the box rule that frames the input line
+#: a line drawn only of the box rule that frames the input line
 _RULE = re.compile(r"^[\u2500-\u257f]{3,}$")
 
 
@@ -958,6 +1001,7 @@ def dialog(screen: str | None) -> str | None:
     if not screen:
         return None
     lines = [ln.strip() for ln in screen.splitlines() if ln.strip()]
+    box = _input_box(lines)
     tail = lines[-15:]
     if empty_prompt(screen)[1] == ASKING:
         if rc_menu(screen):
@@ -967,8 +1011,7 @@ def dialog(screen: str | None) -> str | None:
             if any(w in ln for ln in low for w in words):
                 return name
         return "other: " + tail[-1][:80]
-    inputs = [i for i, ln in enumerate(tail) if ln.startswith("❯") and not OPTION.match(ln)]
-    above = tail[:inputs[-1]] if inputs else []
+    above = lines[:box] if box is not None else []
     if any(SURVEY in ln.lower() for ln in above[-6:]):
         return "survey"
     return None
