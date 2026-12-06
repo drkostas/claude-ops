@@ -39,6 +39,8 @@ claude-ops messages --around <session>:<line> --before 6 --after 10 --tools
 
 Text written by Claude Code, hooks, skills, task notifications, schedules and other sessions is left out, and so is text a program typed into the terminal (a message that opens with a bracketed tag such as `[watcher]`). Slash commands come with `--commands`. Each message has an id, `<session>:<line>`, and `--around` takes it. In Python, `messages.person_messages(transcripts, since=..., until=..., grep=...)` and `messages.around(path, line, before=..., after=...)` do the same. `messages.last_said(path, before=...)` is the last thing the assistant wrote, read from the end of the transcript, which is what a short reply such as "work on it" answers.
 
+A message one session sends to another can be refused, held or dropped by the receiver, and then only the sender's transcript says so, in a notice that starts with `[Cross-session delivery notice]`. `transcript.delivery_notices(path, offset)` returns those notices with what happened to each message, and the offset to read from next time.
+
 ## Find the tracebacks a service logged
 
 A service that logs to a file collects Python tracebacks nobody reads. `claude-ops tracebacks` groups them by exception type and the deepest frame (in your own code when `--prefer` names it), and reads only what came after a byte offset, so a scheduled pass sees each one once.
