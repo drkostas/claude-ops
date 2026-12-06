@@ -16,6 +16,7 @@ or takes longer than GIT_TIMEOUT_S, gives nothing.
 """
 from __future__ import annotations
 
+import ast
 import os
 import re
 import shlex
@@ -376,6 +377,51 @@ def writes(command: str, cwd: str, edits: bool = True) -> list[tuple[str, str]]:
     guess where it goes."""
     return [(os.path.normpath(os.path.join(here, target)), text)
             for here, target, text in write_targets(command, cwd, edits)]
+
+
+#: programs whose inline code, a here-document or the argument of `-c` or `-e`, can write a file itself
+SCRIPT_PROGRAM = re.compile(r"^(?:python[0-9.]*|node|ruby|perl)$")
+SCRIPT_FLAGS = ("-c", "-e")
+#: a quoted string in code that is not Python (or Python that does not parse), on one line
+QUOTED_LITERAL = re.compile(r"'([^'\n]*)'" + r'|"([^"\n]*)"')
+
+
+def inline_scripts(command: str, cwd: str) -> list[tuple[str, str]]:
+    """(code, the folder it runs in) for each program on the line that is given its code inline: a
+    here-document to `python3 -`, or `python3 -c CODE`, `node -e CODE`, `perl -e CODE`."""
+    out = []
+    for cmd, here in steps(command, cwd):
+        words = cmd["words"]
+        if not SCRIPT_PROGRAM.match(os.path.basename(words[0])):
+            continue
+        if cmd.get("heredoc"):
+            out.append((cmd["heredoc"], here))
+        out += [(words[i + 1], here) for i, w in enumerate(words[:-1]) if w in SCRIPT_FLAGS]
+    return out
+
+
+def script_literals(code: str) -> list[str]:
+    """The string literals in a piece of code: every str constant when it parses as Python (an
+    f-string's fixed parts included), else every quoted string on one line."""
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError):
+        return [a or b for a, b in QUOTED_LITERAL.findall(code)]
+    return [n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+
+
+def script_writes(command: str, cwd: str) -> list[tuple[str, str]]:
+    """(file, text) for each file that a program's inline code names as a literal absolute or `~` path,
+    with the code's other string literals as the text. What the code does with them is not known here,
+    so this is for a hook that judges text a program may write into a file it names (a time in a note
+    written by a Python here-document), never for one that must know what a file will hold."""
+    out = []
+    for code, here in inline_scripts(command, cwd):
+        literals = script_literals(code)
+        paths = [x for x in literals if x.startswith(("/", "~")) and "\n" not in x and " " not in x.strip()]
+        text = "\n".join(x for x in literals if x not in paths)
+        out += [(os.path.normpath(os.path.join(here, os.path.expanduser(x))), text) for x in paths]
+    return out
 
 
 def unknown_start(target: str) -> bool:

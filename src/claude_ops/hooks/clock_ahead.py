@@ -52,7 +52,8 @@ public-voice hook reads them. `files` holds glob patterns (`~` is expanded, and 
 of files whose written text is read: what a Write, an Edit or a MultiEdit puts in such a file, and
 what a Bash line writes into one (a here-document given to `cat` or `tee`, `echo` and `printf`
 sent to it with `>` or `>>`, and the new text of each substitution a `sed -i` or a `perl -i -p`
-makes in it). Only the lines the file does not hold yet are judged, so rewriting a
+makes in it, and the strings of a program's inline code that names the file as a literal path, such
+as a here-document to `python3 -` or `python3 -c`, since that program writes the file itself). Only the lines the file does not hold yet are judged, so rewriting a
 note does not judge the times already in it. Without `forward_words`, `zones` or the window, the
 defaults here are used.
 
@@ -338,6 +339,10 @@ def sourced_texts(payload: dict, cfg: Config) -> list[tuple[str, str | None]]:
             found += [(t, source) for _where, _target, t, source in published_from(command, cwd)]
         if cfg.files:
             found += [(new_lines(path, t), None) for path, t in commandline.writes(command, cwd)
+                      if watched(path, cfg)]
+            # a program given its code inline (a here-document to python3, or -c) writes the file itself,
+            # so the strings of code that names a watched file are read as what it may write there
+            found += [(new_lines(path, t), None) for path, t in commandline.script_writes(command, cwd)
                       if watched(path, cfg)]
         return found
     if tool in ("Write", "Edit", "MultiEdit"):

@@ -299,6 +299,34 @@ def test_what_a_bash_line_writes_into_a_watched_file(tmp_path):
                     now=NOW) is None
 
 
+def test_what_a_program_given_inline_code_may_write_into_a_watched_file(tmp_path):
+    notes = tmp_path / "memory"
+    notes.mkdir()
+    (notes / "state.md").write_text("The run ended at 13:10.\n")
+    c = cfg(files=[f"{notes}/*"])
+    note = f"{notes}/state.md"
+    py = f"python3 - <<'PY'\nopen('{note}', 'a').write('The queue was empty at 13:22.\\n')\nPY"
+    assert ca.check(bash(py, tmp_path), c, now=NOW).startswith("13:22 is 4 minutes ahead")
+    fstring = f"python3 - <<'PY'\nn = 3\nopen('{note}', 'a').write(f'read at 13:22, {{n}} left')\nPY"
+    assert ca.check(bash(fstring, tmp_path), c, now=NOW) is not None
+    inline = f"python3 -c \"open('{note}', 'a').write('seen at 13:22')\""
+    assert ca.check(bash(inline, tmp_path), c, now=NOW) is not None
+    node = f"node -e \"require('fs').appendFileSync('{note}', 'seen at 13:22')\""
+    assert ca.check(bash(node, tmp_path), c, now=NOW) is not None
+    # near misses: a file that is not watched, a time still to come, a line the note already holds,
+    # code that names no file, and a program that is not given its code inline
+    other = f"python3 - <<'PY'\nopen('{tmp_path}/other.md', 'a').write('seen at 13:22')\nPY"
+    assert ca.check(bash(other, tmp_path), c, now=NOW) is None
+    ahead = f"python3 - <<'PY'\nopen('{note}', 'a').write('it runs again after 13:22')\nPY"
+    assert ca.check(bash(ahead, tmp_path), c, now=NOW) is None
+    held = f"python3 - <<'PY'\nopen('{note}', 'w').write('The run ended at 13:10.')\nPY"
+    assert ca.check(bash(held, tmp_path), c, now=NOW) is None
+    nameless = "python3 - <<'PY'\nprint('seen at 13:22')\nPY"
+    assert ca.check(bash(nameless, tmp_path), c, now=NOW) is None
+    script = f"python3 tool.py {note} 'seen at 13:22'"
+    assert ca.check(bash(script, tmp_path), c, now=NOW) is None
+
+
 def test_a_note_line_that_starts_with_its_time_and_a_colon(tmp_path):
     notes = tmp_path / "memory"
     notes.mkdir()
