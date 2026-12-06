@@ -424,6 +424,29 @@ def script_writes(command: str, cwd: str) -> list[tuple[str, str]]:
     return out
 
 
+#: a call in inline code that changes a file: Path.write_text or write_bytes, open() in a writing mode,
+#: shutil's copy, move and rmtree, os's remove, unlink, rename and replace, Node's fs writes, and Perl's open
+#: for writing. Code without one only reads what it names.
+WRITE_CALL = re.compile(
+    r"""\.write_(?:text|bytes)\(|\bopen\([^)]*,\s*(?:mode\s*=\s*)?['"][^'"]*[wax+]|"""
+    r"""\bshutil\.(?:copy\w*|move|rmtree)\(|\bos\.(?:remove|unlink|rename|replace|rmdir|truncate)\(|"""
+    r"""\.(?:unlink|rmdir|touch|mkdir)\(|\b(?:write|append|copy)File(?:Sync)?\(|\b(?:rename|rm|unlink)Sync\(|"""
+    r"""\bopen\s*\(?\s*(?:my\s+)?\$?\w*\s*,\s*['"][>+]""")
+
+
+def script_write_paths(command: str, cwd: str) -> list[str]:
+    """The files inline code names as literal paths, for each inline script (see inline_scripts) that
+    calls something that changes a file (WRITE_CALL). For a hook that keeps writes out of a folder: it
+    reads every path such code names as a place it may write, and leaves code that only reads alone."""
+    out = []
+    for code, here in inline_scripts(command, cwd):
+        if not WRITE_CALL.search(code):
+            continue
+        out += [os.path.normpath(os.path.join(here, os.path.expanduser(x))) for x in script_literals(code)
+                if x.startswith(("/", "~")) and "\n" not in x and " " not in x.strip()]
+    return out
+
+
 def unknown_start(target: str) -> bool:
     """Whether a path, after expansion, still starts with a variable or a command substitution."""
     return target.startswith(("$", "`"))

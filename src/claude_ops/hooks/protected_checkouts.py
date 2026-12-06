@@ -129,6 +129,10 @@ def check_bash(command: str, cwd: str, patterns: list[re.Pattern]) -> str | None
         if sub == "symbolic-ref" and symbolic_ref_reads(args):
             continue
         return f"`git {sub}` in {where}"
+    for path in commandline.script_write_paths(command, cwd):
+        if protected(path, patterns):
+            return (f"inline code that writes files and names {path}. The hook cannot tell which of the "
+                    "paths it names the code writes, so it reads each as written")
     for here, target, _text in commandline.write_targets(command, cwd):
         if not commandline.unknown_start(target):
             path = os.path.normpath(os.path.join(here, target))

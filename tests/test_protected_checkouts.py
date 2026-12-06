@@ -150,6 +150,24 @@ def test_a_write_held_in_a_variable_goes_where_the_variable_points(home, unset, 
     assert bash(command, home) is None, command
 
 
+@pytest.mark.parametrize("command, refused", [
+    # code given inline that writes, and names a protected file: refused
+    ("python3 - <<'PY'\nfrom pathlib import Path\nPath('~/worktrees/app-live/src/x.py').write_text('y')\nPY", True),
+    ("python3 -c \"open('/w/worktrees/app-live/x.py', 'w').write('y')\"", True),
+    ("python3 - <<'PY'\nimport shutil\nshutil.copy('/tmp/a', '~/worktrees/app-next/a')\nPY", True),
+    ("node -e \"require('fs').writeFileSync('/w/worktrees/app-live/x.js', 'y')\"", True),
+    # near misses: code that only reads a protected file, and code that writes elsewhere
+    ("python3 - <<'PY'\nprint(open('~/worktrees/app-live/src/x.py').read())\nPY", False),
+    ("python3 - <<'PY'\nfrom pathlib import Path\nprint(Path('~/worktrees/app-live/x').read_text())\nPY", False),
+    ("python3 - <<'PY'\nopen('/tmp/out.txt', 'w').write(open('~/worktrees/app-live/x').read())\nPY", True),
+    ("python3 - <<'PY'\nopen('/tmp/out.txt', 'w').write('y')\nPY", False),
+    # a string's replace is not a file's
+    ("python3 - <<'PY'\nprint(open('~/worktrees/app-live/x').read().replace('a', 'b'))\nPY", False),
+])
+def test_inline_code_that_writes_names_its_files(home, unset, command, refused):
+    assert bool(bash(command, home)) == refused, command
+
+
 def test_an_unresolved_start_is_named_in_the_refusal(home, unset):
     why = bash('echo x > "$UNSET/worktrees/app-live/x"', home)
     assert "$UNSET/worktrees/app-live/x" in why and "name the path in full" in why
