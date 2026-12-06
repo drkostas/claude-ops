@@ -25,7 +25,10 @@ that state (a row, a JSON file) beside its record.
 GitHub limits writes (about 80 a minute and 500 an hour for one account), so each Board counts its
 writes and stops at `budget`, raising OutOfBudget before a record it cannot finish. A caller runs
 again later and carries on where it stopped. A failure part way through a record raises BoardError
-with `had` set to what was written, so the issue it made is not made twice.
+with `had` set to what was written, so the issue it made is not made twice. When `had` was never
+kept at all (the caller stopped, or its own next step failed, between the issue being made and the
+state being written down), `put` finds the issue again by the marker line its body starts with,
+through one search, instead of making a second one.
 
 Everything goes through the gh CLI (`gh api graphql`), so it uses whatever account gh is signed in
 to, and needs the `project` scope for the project and `repo` for the issues. Notifications are
@@ -50,6 +53,9 @@ BODY_LIMIT = 65536
 CUT_NOTE = "\n\n({n} characters left out here, because GitHub keeps at most 65,536 in an issue body.)"
 #: the most writes one `put` can make (issue, title or body, state, parent, project item, fields, labels)
 PUT_WRITES = 8
+#: issues one `find` asks GitHub's search for. Search matches words, so a key that starts another key
+#: (k1 and k10) finds both, and only an issue whose first line is the exact marker is taken
+FIND_PAGE = 20
 #: the colour a new single-select option gets
 COLOR = "GRAY"
 #: the colour a label gets when this makes it
@@ -351,6 +357,9 @@ class Board:
         A field set to "" is cleared. `labels` are added to the issue when `had` does not list them,
         and a label is never taken off, since a person may have put it there. Returns the new `had`,
         which the caller keeps.
+
+        When `had` has no node, the issue is looked for first (`find`) and made only when there is
+        none, so a record whose state the caller lost gets its own issue back, brought up to date.
         """
         if self.project is None:
             raise BoardError("call ensure() first")
@@ -364,14 +373,18 @@ class Board:
         self._in_put = True
         try:
             if not new.get("node"):
-                made = self.graphql(
-                    """mutation($repo: ID!, $title: String!, $body: String!) {
-                         createIssue(input: {repositoryId: $repo, title: $title, body: $body}) {
-                           issue { id number url } } }""",
-                    {"repo": self.repository_id, "title": title, "body": full}, write=True)["createIssue"]["issue"]
-                new.update(node=made["id"], number=made["number"], url=made["url"],
-                           title=title, body=digest(full), closed=False)
-            elif new.get("title") != title or new.get("body") != digest(full):
+                found = self.find(key)
+                if found:
+                    new.update(found)
+                else:
+                    made = self.graphql(
+                        """mutation($repo: ID!, $title: String!, $body: String!) {
+                             createIssue(input: {repositoryId: $repo, title: $title, body: $body}) {
+                               issue { id number url } } }""",
+                        {"repo": self.repository_id, "title": title, "body": full}, write=True)["createIssue"]["issue"]
+                    new.update(node=made["id"], number=made["number"], url=made["url"],
+                               title=title, body=digest(full), closed=False)
+            if new.get("title") != title or new.get("body") != digest(full):
                 self.graphql(
                     """mutation($id: ID!, $title: String!, $body: String!) {
                          updateIssue(input: {id: $id, title: $title, body: $body}) { issue { id } } }""",
@@ -415,6 +428,34 @@ class Board:
         finally:
             self._in_put = False
         return new
+
+    def find(self, key: str) -> dict | None:
+        """The issue of this repository whose body starts with `key`'s marker line, as `put` keeps it
+        (node, number, url, title, a digest of the body, closed, parent, labels), or None.
+
+        `put` asks this before it makes an issue for a record whose `had` has no node, so an issue
+        whose state the caller never kept is taken back instead of made again. It is one search read.
+        When several issues carry the marker (made twice before this existed), the one with the lowest
+        number is taken. GitHub's search finds an issue only once it has indexed it, so an issue made
+        moments before may not be found yet, and a caller still keeps `had` as soon as `put` returns."""
+        marker = MARKER.format(key=key)
+        words = marker.removeprefix("<!--").removesuffix("-->").strip()
+        words = words.replace('"', " ").replace("\\", " ")
+        data = self.graphql(
+            f"""query($q: String!) {{ search(query: $q, type: ISSUE, first: {FIND_PAGE}) {{ nodes {{
+                  ... on Issue {{ id number url title body closed repository {{ nameWithOwner }}
+                                 parent {{ id }} labels(first: 50) {{ nodes {{ name }} }} }} }} }} }}""",
+            {"q": f'repo:{self.repo} is:issue in:body "{words}"'})
+        mine = [n for n in ((data.get("search") or {}).get("nodes") or [])
+                if n.get("id") and (n.get("repository") or {}).get("nameWithOwner", "").lower() == self.repo.lower()
+                and ((n.get("body") or "").splitlines() or [""])[0].strip() == marker]
+        if not mine:
+            return None
+        issue = min(mine, key=lambda n: n["number"])
+        return {"node": issue["id"], "number": issue["number"], "url": issue["url"], "title": issue["title"],
+                "body": digest(issue.get("body") or ""), "closed": bool(issue.get("closed")),
+                "parent": (issue.get("parent") or {}).get("id"),
+                "labels": [n["name"] for n in ((issue.get("labels") or {}).get("nodes") or []) if n.get("name")]}
 
     # -- labels and parents of anything the account can write ------------------------------------
 
