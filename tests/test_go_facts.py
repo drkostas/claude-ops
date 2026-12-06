@@ -192,3 +192,53 @@ def test_the_command_prints_text_and_json_and_sets_the_exit_status(repo, capsys)
     assert gf.main([tested, "0" * 40, "--base", "main", "--repo", str(repo), "--json"]) == 3
     data = json.loads(capsys.readouterr().out)
     assert data["rebased"] == "unknown"
+
+
+def test_a_clean_rebase_adds_no_line_and_a_hand_added_line_is_named(repo):
+    topic(repo)
+    tested = write(repo, "b.txt", "b\n")
+    git(repo, "checkout", "-q", "main")
+    write(repo, "c.txt", "elsewhere\n")
+    rebased = rebase(repo)
+    f = gf.facts(repo, tested, rebased, ["main"])
+    assert f["new_lines"] == [] and f["adds_nothing_new"] is True
+    (repo / "b.txt").write_text("b\nsneaked in\n")
+    git(repo, "add", "b.txt")
+    git(repo, "commit", "-qm", "an added line during the rebase")
+    edited = git(repo, "rev-parse", "HEAD")
+    g = gf.facts(repo, tested, edited, ["main"])
+    assert g["new_lines"] == [{"path": "b.txt", "line": "sneaked in"}] and g["adds_nothing_new"] is False
+    assert gf.status(g) == 1
+
+
+def test_a_line_added_twice_is_counted_for_each_copy(repo):
+    topic(repo)
+    tested = write(repo, "b.txt", "same\n")
+    (repo / "b.txt").write_text("same\nsame\n")
+    git(repo, "add", "b.txt")
+    git(repo, "commit", "-qm", "a second copy")
+    two = git(repo, "rev-parse", "HEAD")
+    f = gf.facts(repo, tested, two, ["main"])
+    assert f["new_lines"] == [{"path": "b.txt", "line": "same"}]
+
+
+def test_a_branch_that_merged_the_base_is_named_and_a_rebased_one_is_not(repo):
+    topic(repo)
+    tested = write(repo, "b.txt", "b\n")
+    git(repo, "checkout", "-q", "main")
+    write(repo, "c.txt", "elsewhere\n")
+    git(repo, "checkout", "-q", "topic")
+    git(repo, "merge", "-q", "--no-ff", "-m", "merge main in", "main")
+    merged = git(repo, "rev-parse", "HEAD")
+    f = gf.facts(repo, tested, merged, ["main"])
+    assert f["base_merges"] == {"tested": [], "rebased": [merged]}
+    git(repo, "checkout", "-q", "-B", "again", tested)
+    rebased = rebase(repo, "again")
+    assert gf.facts(repo, tested, rebased, ["main"])["base_merges"] == {"tested": [], "rebased": []}
+
+
+def test_an_unreadable_commit_gives_unknown_lines_and_merges(repo):
+    topic(repo)
+    head = write(repo, "b.txt", "b\n")
+    f = gf.facts(repo, head, "0" * 40, ["main"])
+    assert f["new_lines"] == "unknown" and f["base_merges"] == "unknown" and f["adds_nothing_new"] is None
