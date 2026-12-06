@@ -292,3 +292,9 @@ def test_a_merge_the_hook_cannot_read_is_refused_when_it_names_a_listed_reposito
     assert "names merge and a repository whose merges need an approval" in capsys.readouterr().err
     assert run("gh pr merge 7 -R example-org/other") == 0
     assert run("echo library") == 0
+
+
+def test_repo_of_reads_through_github_remote_and_lowers_for_its_lists(clones):
+    """The reading keeps case (github_remote), and this hook lowers it, since its lists are in lower case."""
+    assert mg.repo_of(str(clones["service"])) == "example-org/service"
+    assert mg.repo_of(str(clones["library"])) == "example-org/library"
