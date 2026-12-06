@@ -1241,10 +1241,64 @@ def last_start(path: Path | None) -> str | None:
     return found
 
 
+#: how a background command's own result begins, with its id, and how a stop's result begins
+STARTED = "Command running in background with ID: "
+STOPPED = "Successfully stopped task: "
+_ID = re.compile(r"[A-Za-z0-9]+")
+
+
+def _results(rec: dict) -> list[tuple[str, str]]:
+    """Pure. (tool_use_id, text) of each tool result in one transcript record."""
+    out = []
+    for c in (rec.get("message") or {}).get("content") or []:
+        if isinstance(c, dict) and c.get("type") == "tool_result" and c.get("tool_use_id"):
+            body = c.get("content")
+            if isinstance(body, list):
+                body = " ".join(str(b.get("text", "")) for b in body if isinstance(b, dict))
+            out.append((c["tool_use_id"], str(body or "")))
+    return out
+
+
+def _after(said: str, opening: str) -> str | None:
+    """Pure. The id right after `opening` when `said` begins with it, or None."""
+    if not said.startswith(opening):
+        return None
+    m = _ID.match(said[len(opening):])
+    return m.group(0) if m else None
+
+
+def background_id(told: dict, text: str) -> str | None:
+    """Pure. The id a background command's own tool result gives it (`backgroundTaskId`, or its
+    first words), or None. Text that only mentions the words, such as a search's output, is not one."""
+    return str(told["backgroundTaskId"]) if told.get("backgroundTaskId") else _after(text.lstrip(), STARTED)
+
+
+def stopped_id(told: dict, text: str) -> str | None:
+    """Pure. The background id a stop tool's result says it stopped, or None. Only a result whose own
+    message begins "Successfully stopped task" counts, so a failed stop, or another tool's output that
+    quotes those words, stops nothing."""
+    said = told.get("message")
+    if said is None and text.lstrip().startswith("{"):
+        try:
+            said = (json.loads(text) or {}).get("message")
+        except (ValueError, AttributeError):
+            said = None
+    said = str(text if said is None else said).lstrip()
+    named = _after(said, STOPPED)
+    if named is None:
+        return None
+    return str(told.get("task_id") or named)
+
+
 def unfinished_background(path: Path | None, since: str | None = None) -> list[dict]:
     """Background shell commands a chat started that never finished: a `run_in_background` tool
-    call with no task notification after it. Each is {"tool_use_id", "command", "description",
-    "at"}, oldest first, or [] when the transcript cannot be read.
+    call with no task notification after it, and not stopped by the chat (a stop tool's result
+    "Successfully stopped task: <id>" naming the id its own result gave). Each is {"tool_use_id",
+    "command", "description", "at"}, oldest first, or [] when the transcript cannot be read.
+
+    A command the chat stopped gets no task notification, so without the stop it would be listed
+    as unfinished at every later restart. Both ids are read from tool results only (the structured
+    `backgroundTaskId` and `task_id`, or their words), never from text a person or a chat pasted.
 
     When a chat is stopped (a restart, a crash), its background commands stop with it, and the
     resumed chat is told only that "a background shell command didn't finish", without the
@@ -1257,9 +1311,25 @@ def unfinished_background(path: Path | None, since: str | None = None) -> list[d
         return []
     started: dict[str, dict] = {}
     seen: set[str] = set()
+    background: dict[str, str] = {}     # background id -> the tool_use_id that started it
+    stopped: set[str] = set()
     try:
         with open(path, "rb") as fh:
             for raw in fh:
+                if b'"tool_result"' in raw and (b"backgroundTaskId" in raw or STARTED.encode() in raw
+                                                or STOPPED.encode() in raw):
+                    try:
+                        rec = json.loads(raw)
+                    except ValueError:
+                        continue
+                    told = rec.get("toolUseResult") if isinstance(rec.get("toolUseResult"), dict) else {}
+                    for use_id, text in _results(rec):
+                        bg = background_id(told, text)
+                        if bg:
+                            background[bg] = use_id
+                        ended = stopped_id(told, text)
+                        if ended:
+                            stopped.add(ended)
                 if b"run_in_background" in raw and b'"tool_use"' in raw:
                     try:
                         rec = json.loads(raw)
@@ -1275,6 +1345,7 @@ def unfinished_background(path: Path | None, since: str | None = None) -> list[d
                     seen.update(m.decode() for m in re.findall(rb"<tool-use-id>([^<]+)</tool-use-id>", raw))
     except OSError:
         return []
+    seen.update(background[b] for b in stopped if b in background)
     return [t for k, t in started.items()
             if k not in seen and (since is None or (t["at"] or "") >= since)]
 

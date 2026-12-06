@@ -781,6 +781,53 @@ def test_unfinished_background_lists_commands_with_no_notification(tmp_path):
     assert update.unfinished_background(f, since="t2") == [], "a command started before `since` is not listed"
 
 
+def test_a_command_the_chat_stopped_is_not_unfinished(tmp_path):
+    """A stopped command gets no task notification. Its stop is the stop tool's result naming the id the
+    command's own result gave, and only such a result counts."""
+    import json
+    from claude_ops import update
+
+    def start(use_id, at):
+        return {"type": "assistant", "timestamp": at, "message": {"content": [{"type": "tool_use", "id": use_id,
+                "input": {"command": f"{use_id}.sh", "description": use_id, "run_in_background": True}}]}}
+
+    def result(use_id, text, told=None):
+        row = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": use_id, "content": text}]}}
+        if told is not None:
+            row["toolUseResult"] = told
+        return row
+
+    rows = [
+        start("toolu_A", "t1"),
+        result("toolu_A", "Command running in background with ID: bA. Output is being written to: /tmp/bA",
+               {"backgroundTaskId": "bA", "stdout": ""}),
+        start("toolu_B", "t2"),
+        result("toolu_B", "Command running in background with ID: bB. Output is being written to: /tmp/bB"),
+        start("toolu_C", "t3"),
+        result("toolu_C", "Command running in background with ID: bC.", {"backgroundTaskId": "bC"}),
+        start("toolu_D", "t4"),
+        result("toolu_D", "Command running in background with ID: bD.", {"backgroundTaskId": "bD"}),
+        # stopped, read from the structured fields
+        result("toolu_S1", json.dumps({"message": "Successfully stopped task: bA (toolu_A.sh)", "task_id": "bA"}),
+               {"message": "Successfully stopped task: bA (toolu_A.sh)", "task_id": "bA", "task_type": "local_bash"}),
+        # stopped, read from the result's words alone
+        result("toolu_S2", json.dumps({"message": "Successfully stopped task: bB (toolu_B.sh)"})),
+        # a stop that failed stops nothing
+        result("toolu_S3", "No task found with ID: bC", {"message": "No task found with ID: bC"}),
+        # another tool's output that quotes the words stops nothing, and neither does pasted text
+        result("toolu_G", "chat.jsonl: Successfully stopped task: bD", {"stdout": "Successfully stopped task: bD"}),
+        {"type": "user", "message": {"content": "they said: Successfully stopped task: bD"}},
+    ]
+    f = tmp_path / "chat.jsonl"
+    f.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    assert [t["tool_use_id"] for t in update.unfinished_background(f)] == ["toolu_C", "toolu_D"]
+    assert update.background_id({}, "  Command running in background with ID: b9. Output") == "b9"
+    assert update.background_id({}, "grep found: Command running in background with ID: b9") is None
+    assert update.stopped_id({}, "Successfully stopped task: b7 (x)") == "b7"
+    assert update.stopped_id({"message": "Successfully stopped task: b7 (x)", "task_id": "b8"}, "") == "b8"
+    assert update.stopped_id({}, "not json {") is None and update.stopped_id({}, "{not json") is None
+
+
 def test_last_start_is_the_newest_session_start_record(tmp_path):
     import json
     from claude_ops import update
