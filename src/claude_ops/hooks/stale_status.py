@@ -42,7 +42,10 @@ command other than a failing exit when it fails. These go through: the watch as 
 command, joined to the next with `&&`, tested in an if, elif, while or until condition or after `!`,
 with `set -e` before it, piped after `set -o pipefail`, followed by `|| exit 1`, and a command whose
 first exit after the watch is `exit "$rc"` of a variable saved with `rc=$?` straight after the watch, or
-an `exit $?` straight after it. A watch in the body of a for, while or until loop is refused unless
+an `exit $?` straight after it. Several watches may each save their own status and the command end with
+`exit $rc` of a variable that is their sum or bitwise or (`rc=$((r1 + r2))`; a product, a difference, a
+comparison or `&&` can be 0 when a watch failed, so it carries nothing), or with tests joined by `&&` that each
+pass only on 0 (`[ $r1 -eq 0 ] && [ $r2 -eq 0 ]`). A watch in the body of a for, while or until loop is refused unless
 `|| exit 1` after it or `set -e` before it ends the loop at the first failure, since a loop gives only
 its last round's status. A command in the foreground is not read, since its output and status are read
 when it ends.
@@ -394,6 +397,18 @@ VARIABLE_NAME = re.compile(r"^\$\{?(\?|[A-Za-z_][A-Za-z0-9_]*)")
 SAVES_STATUS = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=\$(?:\?|\{\?\})$")
 #: words that may stand before such an assignment
 DECLARE = {"local", "export", "declare", "typeset", "readonly"}
+#: an assignment that computes a status from saved ones, read in the command's own text because the
+#: split words no longer tell `$((r1 + r2))` from `$(r1 + r2)`: an arithmetic `rc=$((r1 + r2))`, or a copy
+#: `rc=$r1` / `rc="${r1}"`
+DERIVES_ARITHMETIC = re.compile(r"(?<![\w$])([A-Za-z_][A-Za-z0-9_]*)=\$\(\((.*?)\)\)")
+DERIVES_COPY = re.compile(r"(?<![\w$])([A-Za-z_][A-Za-z0-9_]*)=\"?\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?\"?(?=[\s;&|)]|$)")
+NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+#: ⛔ the only arithmetic that carries a failure: names joined by + or |, each with or without a $. A sum or a
+#: bitwise or of statuses (each 0 to 255) is 0 only when every one is 0, while a product, a difference, a
+#: comparison or && can be 0 when a watch failed (`$((r1 * r2))` is 0 when the other watch passed)
+SUM_OF_NAMES = re.compile(r"^\s*\$?[A-Za-z_][A-Za-z0-9_]*(?:\s*[+|]\s*\$?[A-Za-z_][A-Za-z0-9_]*)*\s*$")
+#: a test that passes only when a variable holds 0: `[ $rc -eq 0 ]`, `[[ "$rc" == 0 ]]`, `test $rc = 0`
+ZERO_OPS = {"-eq", "=", "=="}
 
 
 def leading(words: list[str]) -> tuple[list[str], list[str]]:
@@ -438,6 +453,59 @@ def saved_status(words: list[str]) -> str | None:
     return m.group(1) if m else None
 
 
+def derived_statuses(command: str) -> list[tuple[str, set[str]]]:
+    """(variable, the names its value reads) for each assignment in the command that computes a value
+    from other variables, `rc=$((r1 + r2))` or `rc=$r1`."""
+    out = [(m.group(1), set(NAME.findall(m.group(2)))) for m in DERIVES_ARITHMETIC.finditer(command)
+           if SUM_OF_NAMES.match(m.group(2))]
+    return out + [(m.group(1), {m.group(2)}) for m in DERIVES_COPY.finditer(command)]
+
+
+def carried_by(saved: str | None, derived: list[tuple[str, set[str]]]) -> set[str]:
+    """The variables that hold the gate's status: the one saved straight after it, and any computed from
+    one that does (`rc=$((r1 + r2))` holds both r1 and r2)."""
+    carried = {saved} if saved else set()
+    grew = bool(carried)
+    while grew:
+        grew = False
+        for name, reads in derived:
+            if name not in carried and reads & carried:
+                carried.add(name)
+                grew = True
+    return carried
+
+
+def zero_test(words: list[str]) -> str | None:
+    """The variable a test checks for 0 (`[ $rc -eq 0 ]`, `[[ 0 == "$rc" ]]`, `test $rc = 0`), or None
+    for any other command."""
+    _, w = leading(words)
+    if w[:1] == ["["] and w[-1:] == ["]"] or w[:1] == ["[["] and w[-1:] == ["]]"]:
+        w = w[1:-1]
+    elif w[:1] == ["test"]:
+        w = w[1:]
+    else:
+        return None
+    if len(w) != 3 or w[1] not in ZERO_OPS:
+        return None
+    for a, b in ((w[0], w[2]), (w[2], w[0])):
+        var = VARIABLE_NAME.match(a) if ONE_VARIABLE.match(a) else None
+        if var and b == "0":
+            return var.group(1)
+    return None
+
+
+def ends_testing(rest: list[dict], carried: set[str]) -> bool:
+    """Whether the command ends with tests that each pass only on 0, joined by `&&`, one of them of a
+    variable that holds the gate's status: `[ $r1 -eq 0 ] && [ $r2 -eq 0 ]` fails when either gate did."""
+    i = len(rest) - 1
+    while i > 0 and rest[i - 1]["after"] == "&&":
+        i -= 1
+    if i > 0 and rest[i - 1]["after"] not in (";", "\n"):
+        return False
+    tested = [zero_test(st["words"]) for st in rest[i:]]
+    return None not in tested and bool(set(tested) & carried)
+
+
 def shown(words: list[str], limit: int = 40) -> str:
     text = " ".join(leading(words)[1])
     return text if len(text) <= limit else text[:limit - 3] + "..."
@@ -461,9 +529,11 @@ def after_list(steps: list[dict], j: int) -> list[dict]:
     return out
 
 
-def hides(steps: list[dict], g: int, errexit: bool, pipefail: bool, in_loop: bool = False) -> str | None:
+def hides(steps: list[dict], g: int, errexit: bool, pipefail: bool, in_loop: bool = False,
+          derived: list[tuple[str, set[str]]] | None = None) -> str | None:
     """How the command hides the status of the gate at step g, or None when its exit still reports it.
-    `in_loop`: the gate is in the body of a for, while or until loop, whose status is its last round's."""
+    `in_loop`: the gate is in the body of a for, while or until loop, whose status is its last round's.
+    `derived`: the command's assignments that compute a value from other variables (derived_statuses)."""
     name = gate_name(steps[g]["words"])
     j = g
     while steps[j]["after"] == "|":
@@ -487,14 +557,18 @@ def hides(steps: list[dict], g: int, errexit: bool, pipefail: bool, in_loop: boo
     if not rest or stops:
         return None                                    # the gate's list is the last thing the command runs
     saved = saved_status(rest[0]["words"])             # `rc=$?` straight after the gate
+    carried = carried_by(saved, derived or [])
     for k, st in enumerate(rest):
         arg = exits_with(st["words"])
         if arg is None:
             continue
         var = VARIABLE_NAME.match(arg) if ONE_VARIABLE.match(arg) else None
-        if var and (var.group(1) == "?" and k == 0 or var.group(1) == saved):
+        if var and (var.group(1) == "?" and k == 0 or var.group(1) in carried):
             return None                                # `exit $?` straight after the gate, or exit "$rc" of rc=$?
         break
+    else:
+        if carried and ends_testing(rest, carried):
+            return None                                # `[ $r1 -eq 0 ] && [ $r2 -eq 0 ]` as the last list
     return f"then runs `{shown(rest[-1]['words'])}`, whose status the command ends with"
 
 
@@ -503,6 +577,7 @@ def hidden_gate(command: str) -> str | None:
     or None. A gate in a condition (if, elif, while, until) or after `!` is tested by the command itself,
     and passes."""
     steps = commandline.parse(command)
+    derived = derived_statuses(command)
     condition = errexit = pipefail = False
     loops = 0                                          # loop bodies the step is in (do ... done)
     for g, st in enumerate(steps):
@@ -516,7 +591,7 @@ def hidden_gate(command: str) -> str | None:
         errexit, pipefail = errexit or e, pipefail or p
         if condition or "!" in keys or not gate_name(words):
             continue
-        how = hides(steps, g, errexit, pipefail, in_loop=loops > 0)
+        how = hides(steps, g, errexit, pipefail, in_loop=loops > 0, derived=derived)
         if how:
             return how
     return None
