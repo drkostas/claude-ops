@@ -66,10 +66,9 @@ import subprocess
 import sys
 
 from . import commandline
+from .. import github_remote
 
 DEFAULT_CONFIG = "~/.config/claude-ops/merge-gate.json"
-#: a GitHub remote's owner/name, from an https or ssh URL
-REMOTE = re.compile(r"github\.com[:/]+([^/\s]+)/([^/\s]+?)(?:\.git)?/?$")
 #: the merge endpoint of the REST API
 MERGE_PATH = re.compile(r"(?:^|/)repos/([^/]+)/([^/]+)/pulls/(\d+)/merge/?$")
 #: a pull request's address, as `gh pr merge` takes it
@@ -149,14 +148,11 @@ def approval_config(argv: list[str]) -> dict | None:
 
 
 def repo_of(folder: str) -> str | None:
-    """owner/name of the GitHub remote `origin` of the clone at `folder`, in lower case, or None."""
-    try:
-        p = subprocess.run(["git", "-C", folder, "remote", "get-url", "origin"], capture_output=True,
-                           text=True, timeout=commandline.GIT_TIMEOUT_S)
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return None
-    m = REMOTE.search(p.stdout.strip()) if p.returncode == 0 else None
-    return f"{m.group(1)}/{m.group(2)}".lower() if m else None
+    """owner/name of the GitHub remote `origin` of the clone at `folder`, in lower case, or None. The
+    reading is github_remote's, and the lower case is this hook's own: it compares the name with its
+    configured lists, which it keeps in lower case, and GitHub matches a repository's name in any case."""
+    found = github_remote.of_folder(folder, timeout_s=commandline.GIT_TIMEOUT_S)
+    return found.lower() if found else None
 
 
 def option(words: list[str], *names: str) -> str | None:

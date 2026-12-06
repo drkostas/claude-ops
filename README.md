@@ -425,7 +425,14 @@ claude-ops pr-changes --repo owner/name --text "fix spawn_helpers"     # which o
   that read nothing. The listing is cached for ten minutes, per repository folder, and
   `--no-cache` reads again. `--deadline SECONDS` (`deadline_s=` in Python) puts one clock over the
   whole read: the pull requests it did not reach are listed as unread with that reason, and the
-  next call within the cache's age reads only those.
+  next call within the cache's age reads only those. Without `--repo` the repository is the one
+  the `--git-dir` folder's origin names, and a folder whose origin names none is said so.
+- `github_remote` (Python only) is the one reading of which GitHub repository an address names.
+  `slug("git@github.com:owner/app.git")` gives `owner/app`, for every form git writes a remote
+  in (https, ssh, `git://`, git's short ssh form, with a user name, a token or a port), with the
+  case kept, and None for another host, a local path or a page inside a repository.
+  `read(folder)` asks git for the folder's `origin` and gives the name or the reason there is
+  none, and `of_folder(folder)` gives the name alone. Both take `env` for the git process.
 
 ## A job that outlives the chat
 

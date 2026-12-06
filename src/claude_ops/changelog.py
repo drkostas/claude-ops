@@ -26,6 +26,8 @@ import subprocess
 import sys
 from dataclasses import asdict, dataclass
 
+from . import github_remote
+
 #: GitHub's merge commit subject
 MERGE = re.compile(r"^Merge pull request #(\d+) from (\S+)")
 #: a squash merge's subject ends with the pull request's number
@@ -90,10 +92,10 @@ def merged(old: str, new: str, repo: str = ".", env: dict | None = None) -> list
 
 
 def web_url(remote: str) -> str | None:
-    """The https address of a GitHub repository from its remote URL (https or ssh), else None."""
-    m = re.match(r"^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+/[^/]+?)(?:\.git)?/?$",
-                 remote.strip())
-    return f"https://github.com/{m.group(1)}" if m else None
+    """The https address of a GitHub repository from its remote address (any form github_remote.slug
+    reads), else None."""
+    found = github_remote.slug(remote)
+    return f"https://github.com/{found}" if found else None
 
 
 def line(c: Change) -> str:

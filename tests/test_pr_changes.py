@@ -495,3 +495,46 @@ def test_a_pull_request_listed_without_its_head_is_always_read_again(repo, tmp_p
     calls.clear()
     pc.changes("o/r", str(repo), run=run, cache=cache, now=lambda: 1000.0 + pc.CACHE_S + 1, ref_prefix="")
     assert [a[-1] for a in calls if "diff" in a] == ["main...fix/keep"]
+
+
+def test_list_prs_lists_the_repository_of_the_folder_it_is_given(tmp_path):
+    """With no repo, the listing is of git_dir's origin, never of the process's working folder."""
+    other = tmp_path / "other"
+    other.mkdir()
+    subprocess.run(["git", "-C", str(other), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(other), "remote", "add", "origin", "git@github.com:example-owner/other.git"],
+                   check=True)
+    asked = []
+
+    def run(argv, **kw):
+        if argv[0] == "git":
+            return subprocess.run(argv, **kw)
+        asked.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+
+    assert pc.list_prs(None, git_dir=str(other), run=run) == ([], None)
+    assert asked and asked[0][asked[0].index("--repo") + 1] == "example-owner/other"
+    assert pc.open_prs(None, git_dir=str(other), run=run) == []
+    # a repository named outright is listed as named, and git is not asked
+    asked.clear()
+    pc.list_prs("example-owner/named", git_dir=str(other), run=run)
+    assert asked[0][asked[0].index("--repo") + 1] == "example-owner/named"
+
+
+def test_list_prs_says_why_when_the_folder_names_no_repository(tmp_path):
+    loose = tmp_path / "loose"
+    loose.mkdir()
+    subprocess.run(["git", "-C", str(loose), "init", "-q"], check=True)
+    asked = []
+
+    def run(argv, **kw):
+        if argv[0] == "git":
+            return subprocess.run(argv, **kw)
+        asked.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+
+    rows, why = pc.list_prs(None, git_dir=str(loose), run=run)
+    assert rows == [] and "remote origin" in why and not asked
+    problems = []
+    assert pc.changes(None, str(loose), run=run, cache=None, unread=problems) == []
+    assert not asked and problems and "remote origin" in problems[0]
