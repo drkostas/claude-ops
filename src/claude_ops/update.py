@@ -789,6 +789,34 @@ def _rule_line(ln: str) -> bool:
     return sum(c in RULE_CHARS for c in t) >= 0.75 * len(t)
 
 
+def _why_no_box(lines: list[str]) -> str:
+    """Why no input box was found, described by the kind of each line rather than by its text.
+
+    A refusal that quoted the screen would put a session's own words into whatever reads it, so
+    this names only shapes and counts. It still tells the next reader which rule was missing,
+    which is the difference between a session that is busy and one whose frame this reader cannot
+    follow.
+    """
+    at = [i for i, ln in enumerate(lines)
+          if ln.strip().startswith("\u276f") and not OPTION.match(ln.strip())]
+    options = sum(1 for ln in lines if OPTION.match(ln.strip()))
+    tasks = sum(1 for ln in lines if ln.strip().startswith(("\u2514", "\u251c")))
+    if not at:
+        what = f"no input line on {len(lines)} lines"
+        if options:
+            what += f", {options} option line(s)"
+    else:
+        i = at[-1]
+        above = i and _rule_line(lines[i - 1])
+        below = i + 1 < len(lines) and _rule_line(lines[i + 1])
+        frame = ("a rule above and none below" if above else
+                 "a rule below and none above" if below else "no rule on either side")
+        what = f"an input line {len(lines) - i} line(s) from the bottom with {frame}"
+    if tasks:
+        what += f", {tasks} task line(s)"
+    return f"Claude's input box is not on its screen ({what})"
+
+
 def _input_box(lines: list[str]) -> int | None:
     """Where a session's input line is, found by the box's own frame rather than by counting lines.
 
@@ -849,7 +877,7 @@ def empty_prompt(screen: str | None) -> tuple[bool, str]:
     if asked and box is None:
         return False, ASKING
     if box is None:
-        return False, "Claude's input line is not on its screen"
+        return False, _why_no_box(lines)
     if lines[box].strip() != "❯":
         return False, TYPED
     if paste_open(screen):

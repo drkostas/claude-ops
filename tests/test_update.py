@@ -1625,3 +1625,33 @@ def test_a_task_label_holding_a_dialog_s_words_is_not_a_question():
     ok, why = cu.empty_prompt(screen)
     assert ok, why
     assert cu.dialog(screen) is None
+
+
+def test_a_question_s_option_line_is_not_the_box_even_when_framed():
+    """(9) A question draws its options with the same character the input line uses.
+
+    A real screen can frame them, so the frame alone cannot tell them apart, and OPTION is what
+    does. Sending here would answer the question with whatever was sent.
+    """
+    framed_option = _framed(2, box="❯ 1. Yes")
+    assert cu._input_box([ln.strip() for ln in framed_option.splitlines() if ln.strip()]) is None
+    assert not cu.empty_prompt(framed_option)[0]
+
+
+def test_the_refusal_says_which_frame_was_missing_without_quoting_the_screen():
+    """(10) The reason names line kinds and counts, so no session's own words travel with it."""
+    # shape (7) itself, a line that STARTS with the prompt character and has a rule below only
+    echoed = "\n".join(["an answered question left this behind", "❯ some words of its own",
+                        "─" * 40, "  tasks below", "  └ task 0 running",
+                        "  └ task 1 running"])
+    ok, why = cu.empty_prompt(echoed)
+    assert not ok
+    assert "a rule below and none above" in why, why
+    assert "2 task line(s)" in why, why
+    for word in ("some words of its own", "an answered question"):
+        assert word not in why, why
+    # a prompt character inside a line is no input line at all, and the reason says so
+    mid = "\n".join(["I ran ❯ git status for you", "─" * 40, "  └ task 0 running"])
+    assert "no input line" in cu.empty_prompt(mid)[1]
+
+
