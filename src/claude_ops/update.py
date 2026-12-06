@@ -839,9 +839,14 @@ def empty_prompt(screen: str | None) -> tuple[bool, str]:
     waits = next((ln for ln in below if CONTINUES in ln.lower()), None)
     if waits is not None:
         return False, f"{LIMITED} ({' '.join(waits.split())})"
-    asked = [i for i, ln in enumerate(lines)
+    # Only the screen above the box can hold a live dialog, because a dialog takes the input
+    # line's place: if a box was found, the dialog is gone. Below the box's lower rule is the
+    # status area, where a background task's own label is free text and can carry a dialog's
+    # words ("waiting for the user to press enter") without anything being asked.
+    scanned = lines[:box] if box is not None else lines
+    asked = [i for i, ln in enumerate(scanned)
              if any(d in ln.lower() for d in DIALOG) and CONTINUES not in ln.lower()]
-    if asked and not (box is not None and box > asked[-1]):
+    if asked and box is None:
         return False, ASKING
     if box is None:
         return False, "Claude's input line is not on its screen"

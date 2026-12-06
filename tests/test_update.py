@@ -1561,3 +1561,67 @@ def test_dialog_names_what_holds_the_screen_and_presses_nothing():
     talk = "⏺ It asked: Do you want to proceed? Enter to select.\n───\n❯ \n───\n  ⏵⏵ accept edits on"
     assert cu.dialog(talk) is None
     assert cu.dialog(None) is None and cu.dialog("") is None
+
+
+def _framed(tasks: int, box: str = "❯", label: str | None = None,
+            task_text: str = "running", reported: int | None = None) -> str:
+    """A screen with the input box framed by two rules and `tasks` task lines below the lower one.
+
+    Claude Code lists one line per background task under the box, so the box's distance from the
+    bottom grows with the work in flight. The rules are as wide as a real pane's, because the top
+    one carries a label set inside it and a label is only a small share of that width. A screen can
+    report more tasks than it has room to list, which `reported` sets apart from the lines drawn.
+    """
+    width = 234
+    top = "─" * width if label is None else (
+        "─" * 8 + f" {label} " + "─" * (width - 10 - len(label)))
+    out = ["Some earlier output", "more output", top, box, "─" * width,
+           f"  ⏵⏵ bypass permissions on · {reported or tasks} background tasks"]
+    out += [f"  └ task {i} {task_text}" for i in range(tasks)]
+    return "\n".join(out)
+
+
+def test_the_box_is_found_under_any_number_of_task_lines():
+    """(1) (2) (3) The box is read wherever the task list puts it."""
+    for tasks in (0, 5, 14):
+        ok, why = cu.empty_prompt(_framed(tasks))
+        assert ok, f"{tasks} tasks: {why}"
+
+
+def test_the_box_is_found_nine_lines_from_the_bottom():
+    """(4) The live case a fixed eight-line window missed."""
+    # a real screen reports more tasks than it has room to list: 14 reported, 6 lines drawn,
+    # which with the lower rule and the status line puts the box exactly 9 lines up
+    screen = _framed(6, reported=14)
+    lines = [ln for ln in screen.splitlines() if ln.strip()]
+    box = [i for i, ln in enumerate(lines) if ln.strip().startswith("❯")][-1]
+    assert len(lines) - box == 9, f"this shape must put the box 9 lines up, not {len(lines) - box}"
+    assert cu.empty_prompt(screen)[0]
+
+
+def test_a_half_typed_box_under_a_task_list_is_refused_as_typed():
+    """(5) A message joined to half-typed text would send both."""
+    assert cu.empty_prompt(_framed(14, box="❯ git stat")) == (False, cu.TYPED)
+
+
+def test_a_top_rule_carrying_a_session_name_is_still_a_rule():
+    """(6) The top rule has a label set inside it, so a rule-characters-only test misses it."""
+    assert cu.empty_prompt(_framed(14, label="some-session"))[0]
+    assert cu.empty_prompt(_framed(0, label="a-much-longer-session-name"))[0]
+
+
+def test_a_prompt_character_with_a_rule_on_one_side_only_is_not_the_box():
+    """(7) Prose and an answered question's echo have a rule on one side at most."""
+    prose = "\n".join(["I ran ❯ git status for you", "and here is what it said",
+                       "─" * 40, "  ⏵⏵ bypass permissions on · 2 background tasks"])
+    lines = [ln.strip() for ln in prose.splitlines() if ln.strip()]
+    assert cu._input_box(lines) is None
+    assert not cu.empty_prompt(prose)[0]
+
+
+def test_a_task_label_holding_a_dialog_s_words_is_not_a_question():
+    """(8) Below the lower rule a task's label is free text, and nothing is being asked."""
+    screen = _framed(3, task_text="waiting for the user to press enter")
+    ok, why = cu.empty_prompt(screen)
+    assert ok, why
+    assert cu.dialog(screen) is None
