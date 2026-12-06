@@ -114,3 +114,16 @@ def test_annotate_many_asks_once_for_every_text():
     assert len(calls) == 1
     assert out == ["after #12 (merged on 28 Oct 2026)", "no reference here", "rebase #14 (open) onto #12 (merged on 28 Oct 2026)"]
     assert pr_refs.annotate_many(["nothing", "here"], "owner/project", lookup=lambda w: 1 / 0) == ["nothing", "here"]
+
+
+def test_env_reaches_gh(monkeypatch):
+    seen = []
+
+    def run(argv, **kw):
+        seen.append(kw.get("env"))
+        return types.SimpleNamespace(returncode=0, stdout='{"data": {}}', stderr="")
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(pr_refs.states, "__kwdefaults__", {**pr_refs.states.__kwdefaults__, "run": run})
+    pr_refs.annotate("#1", "owner/project", env={"A": "1"})
+    pr_refs.annotate_many(["#2"], "owner/project", env={"B": "2"})
+    assert seen == [{"A": "1"}, {"B": "2"}]

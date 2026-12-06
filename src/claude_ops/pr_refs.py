@@ -111,15 +111,16 @@ def describe(found: dict | None) -> str:
     return found["state"] if found["state"] == "open" else f"{found['state']}{when}"
 
 
-def annotate(text: str, repo: str | None = None, *, lookup: Callable[[list[Ref]], dict] | None = None) -> str:
+def annotate(text: str, repo: str | None = None, *, lookup: Callable[[list[Ref]], dict] | None = None,
+             env: dict | None = None) -> str:
     """`text` with each reference's state in brackets after its first mention. `lookup` takes the list of
-    references and returns `states`' answer (the default asks GitHub). When it raises, every reference
-    reads `(state unknown)`. A mention already followed by such a bracket is left as it is."""
+    references and returns `states`' answer (the default asks GitHub, with `env` for the gh process). When it
+    raises, every reference reads `(state unknown)`. A mention already followed by such a bracket is left as it is."""
     wanted = refs(text, repo)
     if not wanted:
         return text
     try:
-        found = (lookup or states)(wanted)
+        found = (lookup or (lambda w: states(w, env=env)))(wanted)
     except Exception:  # noqa: BLE001 - an unread state is written as unknown, never a failed text
         found = {}
     keyed = {(r.lower(), n): v for (r, n), v in found.items()}
@@ -141,14 +142,14 @@ def annotate(text: str, repo: str | None = None, *, lookup: Callable[[list[Ref]]
 
 
 def annotate_many(texts: list[str], repo: str | None = None, *,
-                  lookup: Callable[[list[Ref]], dict] | None = None) -> list[str]:
+                  lookup: Callable[[list[Ref]], dict] | None = None, env: dict | None = None) -> list[str]:
     """`annotate` over several texts with one lookup for all of them, so a page that quotes twenty notes
     costs one request. A text with no reference comes back as it was, and none at all asks nothing."""
     wanted = list(dict.fromkeys(r for t in texts for r in refs(t, repo)))
     if not wanted:
         return list(texts)
     try:
-        found = (lookup or states)(wanted)
+        found = (lookup or (lambda w: states(w, env=env)))(wanted)
     except Exception:  # noqa: BLE001 - as in annotate, unread states are written as unknown
         found = {}
     return [annotate(t, repo, lookup=lambda _w: found) for t in texts]
