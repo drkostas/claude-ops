@@ -31,23 +31,65 @@ and a release list is one, so a watcher on both that runs every 30 minutes makes
 """
 from __future__ import annotations
 
+import http.client
 import json
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
 
 API = "https://api.github.com"
 USER_AGENT = "claude-ops-github-watch"
+#: how many times a read whose request never completed is sent in all, and the seconds waited before
+#: each new try, times its number
+DROPPED_TRIES = 3
+DROPPED_WAIT = 2.0
+#: the statuses of an answer that came from a front end rather than from the server asked for, so the
+#: request was not served and sending it again is safe
+UNSERVED = (502, 503, 504)
 
 
-def _get(path: str, *, timeout: float = 30.0, token: str | None = None):
-    """The JSON answer of one API path, or an exception (a network error, a rate limit)."""
+def _dropped(e: BaseException) -> bool:
+    """Whether this failure left the read UNSERVED, so that sending it again is safe and may succeed.
+
+    Only a read is sent again here, and a read changes nothing, so there is nothing to undo. The
+    order matters: `HTTPError` is a subclass of `URLError`, so an answer that carries a status is
+    judged on that status first, and only a request that never reached a server falls through to the
+    line below it. A 4xx is left alone on purpose, because a missing path, a bad credential and a
+    refused scope are answers, and sending them again just asks the same question twice.
+    """
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code in UNSERVED
+    if isinstance(e, urllib.error.URLError):
+        return True                    # no name, no route, refused, or the handshake never finished
+    return isinstance(e, (TimeoutError, ConnectionError, http.client.HTTPException,
+                          json.JSONDecodeError))
+
+
+def _get(path: str, *, timeout: float = 30.0, token: str | None = None, sleep=time.sleep):
+    """The JSON answer of one API path, or an exception (a rate limit, a network error that lasted).
+
+    A read whose request never reached a server is sent again, up to `DROPPED_TRIES` times in all,
+    because most such failures are brief and the alternative is losing the whole pass. The failures
+    that actually arrive are below HTTP rather than in it: a name that did not resolve, a connection
+    refused or reset, a handshake or a read that timed out, and a body that ended early. None of
+    them says anything about the request, so a caller that gives up on the first one turns a blip
+    into an outage of its own. What is NOT sent again is an answer: a 4xx stands, since asking the
+    same bad question twice gives the same reply.
+    """
     headers = {"Accept": "application/vnd.github+json", "User-Agent": USER_AGENT}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(API + path, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.load(r)
+    for attempt in range(1, DROPPED_TRIES + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.load(r)
+        except Exception as e:
+            if attempt == DROPPED_TRIES or not _dropped(e):
+                raise
+            sleep(DROPPED_WAIT * attempt)
 
 
 def api_get(token: str | None = None) -> Callable:

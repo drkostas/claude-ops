@@ -80,7 +80,16 @@ UNAVAILABLE_WRITE = re.compile(r"\bHTTP 503\b")
 #: status were retried and 1 was a credential the retry rightly leaves alone.
 DROPPED_READ = re.compile(r"i/o timeout|operation timed out|TLS handshake timeout"
                           r"|unexpected end of JSON input"
-                          r"|Something went wrong while executing your query")
+                          r"|Something went wrong while executing your query"
+                          #: ⭐ AND THE FAILURES THAT NEVER REACHED A SERVER AT ALL, which the three
+                          #: above do not cover because each of those is a request that got somewhere
+                          #: and then stopped. A name that does not resolve and a connection refused
+                          #: or reset carry no status and no partial body, so they are the clearest
+                          #: case of a read worth sending again, and they were the ones falling
+                          #: through: a single one ended a whole pass.
+                          r"|error connecting to|dial tcp|no such host"
+                          r"|connection reset by peer|connection refused"
+                          r"|unexpected EOF|server closed the connection")
 #: how many times a refused or unserved request is sent in all, and the seconds waited before each new
 #: try, times its number
 REFUSED_TRIES = 3
