@@ -214,6 +214,13 @@ HIDDEN = [
     'for p in 7 8; do gh pr checks $p --watch; done',
     'for p in 7 8; do gh pr checks $p --watch; rc=$?; done; exit $rc',
     "printf '7\\n8\\n' | while read p; do gh pr checks $p --watch; done",
+    # several saved statuses, near misses: the last test reads only the green one, `||` lets the red one
+    # through, a sum of only the green one, a test that inverts, and a list that is not the last thing run
+    'gh pr checks 7 --watch; r1=$?; gh pr checks 8 --watch; r2=$?; [ $r2 -eq 0 ]',
+    'gh pr checks 7 --watch; r1=$?; gh pr checks 8 --watch; r2=$?; [ $r1 -ne 0 ] || [ $r2 -eq 0 ]',
+    'gh pr checks 7 --watch; r1=$?; gh pr checks 8 --watch; r2=$?; rc=$((r2 * 1)); exit $rc',
+    'gh pr checks 7 --watch; r1=$?; [ $r1 -ne 0 ]',
+    'gh pr checks 7 --watch; r1=$?; gh pr checks 8 --watch; r2=$?; [ $r1 -eq 0 ] && [ $r2 -eq 0 ]; echo done',
 ]
 REPORTED = [
     'gh pr checks 7 --watch',
@@ -230,6 +237,12 @@ REPORTED = [
     'if [ -n "x" ]; then gh pr checks 7 --watch; else echo none; fi',
     'gh pr checks 7 --watch; s=$?; echo "rc=$s" >> log; exit "$s"',
     'set -e; for p in 7 8; do gh pr checks $p --watch; done; echo all green',
+    # several watches, each status saved straight after it and all of them read at the end
+    'gh pr checks 8 --watch; r1=$?; gh pr checks 7 --watch; r2=$?; echo done; [ $r1 -eq 0 ] && [ $r2 -eq 0 ]',
+    'gh pr checks 7 --watch; r1=$?; gh pr checks 8 --watch; r2=$?; [ "$r2" = 0 ] && [ 0 -eq "$r1" ]',
+    'gh pr checks 7 --watch; r1=$?; gh pr checks 8 --watch; r2=$?; echo done; rc=$((r1 + r2)); exit $rc',
+    'gh pr checks 8 --watch; a=$?; gh pr checks 7 --watch; b=$?; rc=$((a + b)); s=$rc; exit "$s"',
+    'gh pr checks 7 --watch; rc=$?; echo done; test $rc -eq 0',
 ]
 # The command tests the gate's status itself, so the hook leaves it to the command.
 HANDLED = [
