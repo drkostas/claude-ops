@@ -53,6 +53,9 @@ _COMMAND = re.compile(r"<command-name>\s*(/[^<\s]*)\s*</command-name>")
 _ARGS = re.compile(r"<command-args>(.*?)</command-args>", re.S)
 #: copies of one queued message arrive within this many seconds of each other
 QUEUE_WINDOW = 6 * 3600
+#: a plain record holding a slash command's bare text, written this many seconds or less before the
+#: command's own record, is that command stored twice (some Claude Code versions do), not a message
+SHADOW_WINDOW = 5.0
 #: the cheap test a line must pass before it is parsed
 _WANT = (b'"type":"user"', b'"type": "user"', b"queue-operation", b"queued_command")
 #: the search for where a range starts in a transcript ends when the part left is this many bytes
@@ -310,6 +313,25 @@ def _lines_before(fh, offset: int, chunk: int = 8 << 20) -> int:
 DEADLINE_CHECK_LINES = 2000
 
 
+def _fold_shadow(out: list[dict], command: dict) -> None:
+    """Fold into `command` the plain record that stored its bare text just before it, if there is one:
+    a person's record with the same text, not itself a command, at most SHADOW_WINDOW seconds earlier.
+    Its line joins the command's `copies`, so it is listed once, as the command, and still opens its
+    conversation. The look back stops at the first entry older than the window."""
+    want = _norm(command.get("text") or "")
+    if not want or command.get("at") is None:
+        return
+    for i in range(len(out) - 1, -1, -1):
+        e = out[i]
+        if e.get("at") is None or command["at"] - e["at"] > SHADOW_WINDOW:
+            return
+        if (e.get("source") == "user" and e["role"] == "person" and not e.get("command")
+                and _norm(e.get("text") or "") == want):
+            del out[i]
+            command["copies"] = sorted([e["line"], *e.get("copies", ()), *command.get("copies", ())])
+            return
+
+
 def timeline(path: Path | str, *, program_tag: re.Pattern = PROGRAM_TAG,
              only_person: bool = False, since: float | None = None,
              stop_at: float | None = None, clock=time.monotonic,
@@ -366,6 +388,8 @@ def timeline(path: Path | str, *, program_tag: re.Pattern = PROGRAM_TAG,
                     continue
                 if e.get("source") == "queue":
                     pending[key] = e
+            if e.get("command") and e.get("source") == "user":
+                _fold_shadow(out, e)
             out.append(e)
     return [e for e in out if e["role"] == "person"] if only_person else out
 
