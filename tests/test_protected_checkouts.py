@@ -168,6 +168,13 @@ def test_inline_code_that_writes_names_its_files(home, unset, command, refused):
     assert bool(bash(command, home)) == refused, command
 
 
+def test_code_too_deep_for_the_parser_is_read_the_plain_way(home, unset):
+    deep = "1+" * 200000 + "1"          # ast.parse raises RecursionError on this, not SyntaxError
+    command = f"python3 - <<'PY'\nx = {deep}\nopen('~/worktrees/app-live/x', 'w').write('y')\nPY"
+    assert commandline.script_literals(f"x = {deep}\nprint('a')") == ["a"]
+    assert bash(command, home)
+
+
 def test_an_unresolved_start_is_named_in_the_refusal(home, unset):
     why = bash('echo x > "$UNSET/worktrees/app-live/x"', home)
     assert "$UNSET/worktrees/app-live/x" in why and "name the path in full" in why

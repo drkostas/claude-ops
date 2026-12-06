@@ -405,7 +405,9 @@ def script_literals(code: str) -> list[str]:
     f-string's fixed parts included), else every quoted string on one line."""
     try:
         tree = ast.parse(code)
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        # code nested too deeply for the parser (RecursionError) is read the plain way too, so a hook never
+        # stops on odd input
         return [a or b for a, b in QUOTED_LITERAL.findall(code)]
     return [n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
 
