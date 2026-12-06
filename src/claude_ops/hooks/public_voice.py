@@ -76,6 +76,7 @@ import sys
 import tempfile
 import time
 
+from .. import github_remote
 from .commandline import (
     GIT_TIMEOUT_S, PATH_WORD, READ_LIMIT, commit_plan, commit_repos, expand, git_invocations, hidden_commit,
     hidden_commit_dirs, push_plans, push_url, pushed, read_note, recorded, steps, unescape, writes,
@@ -213,13 +214,7 @@ def slug_of(directory: str) -> str | None:
         d = parent
     if not d:
         return None
-    try:
-        r = subprocess.run(["git", "-C", d, "remote", "get-url", "origin"], capture_output=True,
-                           text=True, timeout=4)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    m = re.search(r"github\.com[:/]([^/\s]+)/([^/\s]+?)(\.git)?$", r.stdout.strip())
-    return f"{m.group(1)}/{m.group(2)}" if m else None
+    return github_remote.of_folder(d, timeout_s=4)
 
 
 def repo_visibility(slug: str) -> str | None:
@@ -571,8 +566,7 @@ def _push_hit(command: str, cwd: str, cfg: Config) -> str | None:
                  + [("", -1, m) for m in messages])
         if not any(offending(t, widest, cfg.allow) for _, _, t in items):
             continue
-        m = re.search(r"github\.com[:/]([^/\s]+)/([^/\s]+?)(\.git)?/?$", push_url(plan))
-        slug = f"{m.group(1)}/{m.group(2)}" if m else None
+        slug = github_remote.slug(push_url(plan))
         if not is_public(slug, cfg):
             continue
         terms = cfg.terms_for(cfg.is_personal(slug))

@@ -305,13 +305,25 @@ def _lines_before(fh, offset: int, chunk: int = 8 << 20) -> int:
     return n
 
 
+#: how many lines of a transcript are read between two looks at the clock when a read has a
+#: deadline: a look costs a call to the clock, and these lines take well under a second to read
+DEADLINE_CHECK_LINES = 2000
+
+
 def timeline(path: Path | str, *, program_tag: re.Pattern = PROGRAM_TAG,
-             only_person: bool = False, since: float | None = None) -> list[dict]:
+             only_person: bool = False, since: float | None = None,
+             stop_at: float | None = None, clock=time.monotonic,
+             cut: list[int] | None = None) -> list[dict]:
     """Every entry of one transcript in order, with the copies of each queued message folded into
     the first (its `copies` lists the lines of the others). With `since`, the lines before
     `start_of(path, since)` are counted and not read, so the entries at or after `since` are the
     same (line numbers too), and a transcript of gigabytes costs a read of its range. Earlier
-    entries may then be missing."""
+    entries may then be missing.
+
+    With `stop_at` (a time on `clock`), the read stops once the clock reaches it, looking every
+    DEADLINE_CHECK_LINES lines, and the line it stopped at is appended to `cut` (a list the caller
+    passes). The entries read until then are returned, so a transcript of gigabytes cannot hold a
+    read past its deadline."""
     path = Path(path)
     out: list[dict] = []
     pending: dict[str, dict] = {}   # a queued message's text -> its entry, until its copy arrives
@@ -321,9 +333,14 @@ def timeline(path: Path | str, *, program_tag: re.Pattern = PROGRAM_TAG,
     except OSError:
         return out
     with fh:
-        first = _lines_before(fh, start) + 1 if start else 1
+        top = _lines_before(fh, start) + 1 if start else 1
         fh.seek(start)
-        for line, raw in enumerate(fh, first):
+        for line, raw in enumerate(fh, top):
+            if (stop_at is not None and (line - top) % DEADLINE_CHECK_LINES == DEADLINE_CHECK_LINES - 1
+                    and clock() >= stop_at):
+                if cut is not None:
+                    cut.append(line)
+                break
             if only_person and not any(w in raw for w in _WANT):
                 continue
             try:
@@ -397,9 +414,10 @@ def person_messages(transcripts: Iterable[dict | Path | str], *, since: float | 
     `deadline_s` is the time the whole call may take, counted by `clock` (seconds, monotonic). The
     transcripts are then read newest first, one is started only while time is left, and each one
     not reached is appended to `unread` (a list the caller passes) as {"path", "active_at",
-    "unread"}. Every message newer than the last write of every unread transcript is in the
-    answer, so `complete_after(unread)` says how far back a cut answer is whole. A transcript that
-    was started is read to its end, so the call can pass `deadline_s` by the time one read takes."""
+    "unread"}. A transcript whose read the deadline cut is appended too, after the messages read
+    from it. Every message newer than the last write of every unread transcript is in the answer,
+    so `complete_after(unread)` says how far back a cut answer is whole. The call ends within
+    DEADLINE_CHECK_LINES lines of `deadline_s`, however large a transcript is."""
     rx = re.compile(grep, re.I) if grep else None
     out = []
     metas = [t if isinstance(t, dict) else {"path": str(t)} for t in transcripts]
@@ -413,7 +431,14 @@ def person_messages(transcripts: Iterable[dict | Path | str], *, since: float | 
                 unread.append({"path": meta["path"], "active_at": _active_at(meta),
                                "unread": f"not reached, the {deadline_s:g} s allowed for the whole read ran out"})
             continue
-        for e in timeline(meta["path"], program_tag=program_tag, only_person=True, since=since):
+        cut: list[int] = []
+        read = timeline(meta["path"], program_tag=program_tag, only_person=True, since=since,
+                        stop_at=end, clock=clock, cut=cut)
+        if cut and unread is not None:
+            unread.append({"path": meta["path"], "active_at": _active_at(meta),
+                           "unread": f"read to line {cut[0]}, the {deadline_s:g} s allowed for the whole "
+                                     "read ran out"})
+        for e in read:
             if e.get("command") and not commands:
                 continue
             if since is not None and (e["at"] is None or e["at"] < since):

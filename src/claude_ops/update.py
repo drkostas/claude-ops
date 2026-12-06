@@ -771,6 +771,84 @@ def plain_screen(styled: str) -> str:
     return "\n".join(out)
 
 
+#: the characters Claude Code draws its rules from, box frame included
+RULE_CHARS = frozenset(chr(c) for c in range(0x2500, 0x2580))
+
+
+def _rule_line(ln: str) -> bool:
+    """Whether a line is one of the rules Claude Code frames the input box with.
+
+    The top rule carries a label set inside it, the session's own name, so a test for a line made
+    of nothing but rule characters rejects it and finds only the rule beneath the box. Mostly rule
+    characters is the reading that matches both: on a real screen the top rule is 88 per cent rule
+    characters and the bottom one is 100 per cent.
+    """
+    t = ln.strip()
+    if len(t) < 3:                      # the same minimum the plain-rule pattern has always used
+        return False
+    return sum(c in RULE_CHARS for c in t) >= 0.75 * len(t)
+
+
+def _why_no_box(lines: list[str]) -> str:
+    """Why no input box was found, described by the kind of each line rather than by its text.
+
+    A refusal that quoted the screen would put a session's own words into whatever reads it, so
+    this names only shapes and counts. It still tells the next reader which rule was missing,
+    which is the difference between a session that is busy and one whose frame this reader cannot
+    follow.
+
+    The status area is counted by position, as the lines below the last rule, because the glyphs
+    drawn there are not a reliable mark of it: a screen listing background tasks draws them with a
+    circle that also begins Claude's own messages higher up, and draws no box-drawing branch at
+    all.
+    """
+    at = [i for i, ln in enumerate(lines)
+          if ln.strip().startswith("\u276f") and not OPTION.match(ln.strip())]
+    options = sum(1 for ln in lines if OPTION.match(ln.strip()))
+    rules = [i for i, ln in enumerate(lines) if _rule_line(ln)]
+    status = len(lines) - rules[-1] - 1 if rules else None
+    if not at:
+        what = f"no input line on {len(lines)} lines"
+        if options:
+            what += f", {options} option line(s)"
+    else:
+        i = at[-1]
+        above = i and _rule_line(lines[i - 1])
+        below = i + 1 < len(lines) and _rule_line(lines[i + 1])
+        frame = ("a rule above and none below" if above else
+                 "a rule below and none above" if below else "no rule on either side")
+        what = f"an input line {len(lines) - i} line(s) from the bottom with {frame}"
+    if status:
+        what += f", {status} line(s) below the last rule"
+    elif not rules:
+        what += ", no rule anywhere"
+    return f"Claude's input box is not on its screen ({what})"
+
+
+def _input_box(lines: list[str]) -> int | None:
+    """Where a session's input line is, found by the box's own frame rather than by counting lines.
+
+    Claude Code frames the input line between two drawn rules, and lists a session's background
+    tasks below the lower rule, one line each. So the input line's distance from the bottom of the
+    screen grows with the work the session has in flight, and no fixed count can stand for "the
+    input box": a session with fourteen tasks listed keeps its box nine lines up, where a reader
+    that looked at the last eight lines found no input line at all and refused every message.
+
+    Both rules are required, which is what tells the box from a "\u276f" written in prose or left
+    behind in an answered question's echo: neither of those has a rule on both sides. The top rule
+    carries a label set inside it, the session's own name, so a test for a line of nothing but rule
+    characters would miss it. Everything below the lower rule is the status area and says nothing
+    about whether a message can be sent.
+    """
+    for i in range(len(lines) - 1, -1, -1):
+        ln = lines[i].strip()
+        if not ln.startswith("\u276f") or OPTION.match(ln):
+            continue
+        if i and _rule_line(lines[i - 1]) and i + 1 < len(lines) and _rule_line(lines[i + 1]):
+            return i
+    return None
+
+
 def empty_prompt(screen: str | None) -> tuple[bool, str]:
     """Is Claude showing its empty input line, with nothing asked on screen?
 
@@ -780,30 +858,35 @@ def empty_prompt(screen: str | None) -> tuple[bool, str]:
     if not screen:
         return False, UNREAD
     lines = [ln.rstrip() for ln in screen.splitlines() if ln.strip()]
+    box = _input_box(lines)
     tail = lines[-15:]
     # A dialog's words count only while it is live. A live dialog takes the place of the input line,
     # so an input line below the words means they are text above it: the echo Claude Code leaves of
     # a question that was answered or cancelled ("⎿ · Where do you want to start?"), or its own
     # prose ("Do you want me to ship it?"). Read as a question, such a line held the session until
     # it scrolled away.
-    inputs = [i for i, ln in enumerate(tail) if ln.strip().startswith("❯") and not OPTION.match(ln.strip())]
+    inputs = [box] if box is not None else []
     # A turn the account's usage limit stopped goes on by itself when the limit resets, and says so
     # under the input line ("Continuing automatically at 1:30am · esc to cancel"). That is no
     # question, and the session is not idle either: a restart or a typed message would drop the
     # turn it is about to continue. Only the line under the input line counts; the same words above
     # it are the stopped turn's own message, which stays on screen after it continued.
-    below = tail[inputs[-1] + 1:] if inputs else []
+    below = lines[box + 1:] if box is not None else []
     waits = next((ln for ln in below if CONTINUES in ln.lower()), None)
     if waits is not None:
         return False, f"{LIMITED} ({' '.join(waits.split())})"
-    asked = [i for i, ln in enumerate(tail)
+    # Only the screen above the box can hold a live dialog, because a dialog takes the input
+    # line's place: if a box was found, the dialog is gone. Below the box's lower rule is the
+    # status area, where a background task's own label is free text and can carry a dialog's
+    # words ("waiting for the user to press enter") without anything being asked.
+    scanned = lines[:box] if box is not None else lines
+    asked = [i for i, ln in enumerate(scanned)
              if any(d in ln.lower() for d in DIALOG) and CONTINUES not in ln.lower()]
-    if asked and not (inputs and inputs[-1] > asked[-1]):
+    if asked and box is None:
         return False, ASKING
-    prompts = [ln.strip() for ln in lines[-8:] if ln.strip().startswith("❯")]
-    if not prompts:
-        return False, "Claude's input line is not on its screen"
-    if prompts[-1] != "❯":
+    if box is None:
+        return False, _why_no_box(lines)
+    if lines[box].strip() != "❯":
         return False, TYPED
     if paste_open(screen):
         return False, PASTE_OPEN
@@ -913,6 +996,7 @@ RC_MENU_HINTS = (RC_MENU[1], "esc to close")
 #: "Esc to interrupt" is excluded, since that is a running turn's hint and never this menu's
 RC_MENU_HINT = re.compile(r"\besc to (?!interrupt\b)[a-z]+")
 #: a line drawn only of the box rule that frames the input line
+#: a line drawn only of the box rule that frames the input line
 _RULE = re.compile(r"^[\u2500-\u257f]{3,}$")
 
 
@@ -958,6 +1042,7 @@ def dialog(screen: str | None) -> str | None:
     if not screen:
         return None
     lines = [ln.strip() for ln in screen.splitlines() if ln.strip()]
+    box = _input_box(lines)
     tail = lines[-15:]
     if empty_prompt(screen)[1] == ASKING:
         if rc_menu(screen):
@@ -967,8 +1052,7 @@ def dialog(screen: str | None) -> str | None:
             if any(w in ln for ln in low for w in words):
                 return name
         return "other: " + tail[-1][:80]
-    inputs = [i for i, ln in enumerate(tail) if ln.startswith("❯") and not OPTION.match(ln)]
-    above = tail[:inputs[-1]] if inputs else []
+    above = lines[:box] if box is not None else []
     if any(SURVEY in ln.lower() for ln in above[-6:]):
         return "survey"
     return None
@@ -1157,10 +1241,64 @@ def last_start(path: Path | None) -> str | None:
     return found
 
 
+#: how a background command's own result begins, with its id, and how a stop's result begins
+STARTED = "Command running in background with ID: "
+STOPPED = "Successfully stopped task: "
+_ID = re.compile(r"[A-Za-z0-9]+")
+
+
+def _results(rec: dict) -> list[tuple[str, str]]:
+    """Pure. (tool_use_id, text) of each tool result in one transcript record."""
+    out = []
+    for c in (rec.get("message") or {}).get("content") or []:
+        if isinstance(c, dict) and c.get("type") == "tool_result" and c.get("tool_use_id"):
+            body = c.get("content")
+            if isinstance(body, list):
+                body = " ".join(str(b.get("text", "")) for b in body if isinstance(b, dict))
+            out.append((c["tool_use_id"], str(body or "")))
+    return out
+
+
+def _after(said: str, opening: str) -> str | None:
+    """Pure. The id right after `opening` when `said` begins with it, or None."""
+    if not said.startswith(opening):
+        return None
+    m = _ID.match(said[len(opening):])
+    return m.group(0) if m else None
+
+
+def background_id(told: dict, text: str) -> str | None:
+    """Pure. The id a background command's own tool result gives it (`backgroundTaskId`, or its
+    first words), or None. Text that only mentions the words, such as a search's output, is not one."""
+    return str(told["backgroundTaskId"]) if told.get("backgroundTaskId") else _after(text.lstrip(), STARTED)
+
+
+def stopped_id(told: dict, text: str) -> str | None:
+    """Pure. The background id a stop tool's result says it stopped, or None. Only a result whose own
+    message begins "Successfully stopped task" counts, so a failed stop, or another tool's output that
+    quotes those words, stops nothing."""
+    said = told.get("message")
+    if said is None and text.lstrip().startswith("{"):
+        try:
+            said = (json.loads(text) or {}).get("message")
+        except (ValueError, AttributeError):
+            said = None
+    said = str(text if said is None else said).lstrip()
+    named = _after(said, STOPPED)
+    if named is None:
+        return None
+    return str(told.get("task_id") or named)
+
+
 def unfinished_background(path: Path | None, since: str | None = None) -> list[dict]:
     """Background shell commands a chat started that never finished: a `run_in_background` tool
-    call with no task notification after it. Each is {"tool_use_id", "command", "description",
-    "at"}, oldest first, or [] when the transcript cannot be read.
+    call with no task notification after it, and not stopped by the chat (a stop tool's result
+    "Successfully stopped task: <id>" naming the id its own result gave). Each is {"tool_use_id",
+    "command", "description", "at"}, oldest first, or [] when the transcript cannot be read.
+
+    A command the chat stopped gets no task notification, so without the stop it would be listed
+    as unfinished at every later restart. Both ids are read from tool results only (the structured
+    `backgroundTaskId` and `task_id`, or their words), never from text a person or a chat pasted.
 
     When a chat is stopped (a restart, a crash), its background commands stop with it, and the
     resumed chat is told only that "a background shell command didn't finish", without the
@@ -1173,9 +1311,25 @@ def unfinished_background(path: Path | None, since: str | None = None) -> list[d
         return []
     started: dict[str, dict] = {}
     seen: set[str] = set()
+    background: dict[str, str] = {}     # background id -> the tool_use_id that started it
+    stopped: set[str] = set()
     try:
         with open(path, "rb") as fh:
             for raw in fh:
+                if b'"tool_result"' in raw and (b"backgroundTaskId" in raw or STARTED.encode() in raw
+                                                or STOPPED.encode() in raw):
+                    try:
+                        rec = json.loads(raw)
+                    except ValueError:
+                        continue
+                    told = rec.get("toolUseResult") if isinstance(rec.get("toolUseResult"), dict) else {}
+                    for use_id, text in _results(rec):
+                        bg = background_id(told, text)
+                        if bg:
+                            background[bg] = use_id
+                        ended = stopped_id(told, text)
+                        if ended:
+                            stopped.add(ended)
                 if b"run_in_background" in raw and b'"tool_use"' in raw:
                     try:
                         rec = json.loads(raw)
@@ -1191,6 +1345,7 @@ def unfinished_background(path: Path | None, since: str | None = None) -> list[d
                     seen.update(m.decode() for m in re.findall(rb"<tool-use-id>([^<]+)</tool-use-id>", raw))
     except OSError:
         return []
+    seen.update(background[b] for b in stopped if b in background)
     return [t for k, t in started.items()
             if k not in seen and (since is None or (t["at"] or "") >= since)]
 
@@ -1404,17 +1559,24 @@ def _decorated(node: ast.AST, decorator: str) -> bool:
         for d in node.decorator_list)
 
 
-def tool_digests(source: str, decorator: str = "tool") -> dict[str, str]:
+def tool_digests(source: str, decorator: str = "tool", *, code_only: bool = False) -> dict[str, str]:
     """A digest of each function in a Python module's text that is decorated `@<object>.<decorator>()`
     (an MCP server's tools, as FastMCP declares them), by function name, and under "" a digest of the
     rest of the module, the code every tool shares. Comments and layout do not count: each digest is
     taken over the syntax tree, so two readings differ only for a tool whose code, arguments or
     description changed, and a changed "" means every tool may behave differently. {} for text that
-    is not Python."""
+    is not Python.
+
+    `code_only` leaves every docstring out (the module's, each tool's, which is its description, and
+    each helper's), so two readings differ only where the code or the arguments changed. A client
+    that already loaded a tool keeps the description it loaded, so a new description alone gives a
+    restarted session nothing it can run; this is the reading for deciding whether new code waits."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
         return {}
+    if code_only:
+        tree = _without_docstrings(tree)
     out: dict[str, str] = {}
 
     def digest(node: ast.AST) -> str:
@@ -1432,6 +1594,18 @@ def tool_digests(source: str, decorator: str = "tool") -> dict[str, str]:
 
     out[""] = digest(_Shared().visit(tree))
     return out
+
+def _without_docstrings(tree: ast.Module) -> ast.Module:
+    """`tree` with the docstring of the module, of each class and of each function taken out. A body
+    that held only its docstring keeps a `pass`, so the tree stays a valid module."""
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = node.body
+            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
+                    and isinstance(body[0].value.value, str):
+                node.body = body[1:] or [ast.Pass()]
+    return tree
+
 
 def _whole_file(result) -> str | None:
     """The path a tool result shows the whole content of, or None (a range, an image, an error)."""

@@ -99,7 +99,7 @@ def test_a_held_job_says_a_new_waiting_line_only_when_the_kinds_of_reason_change
     for k in [k for k in os.environ if k.startswith("HEAVY_")]:
         monkeypatch.delenv(k)
     for k, v in {"HEAVY_DIR": str(tmp_path), "HEAVY_MIN_FREE_GB": "6", "HEAVY_MAX_SWAP_GB": "14",
-                 "HEAVY_SWAP_DISK_FACTOR": "3", "HEAVY_MIN_DISK_PCT": "10",
+                 "HEAVY_SWAP_DISK_FACTOR": "3", "HEAVY_MIN_DISK_GB": "20",
                  "HEAVY_FAKE_CAUSE": "4242 bigapp 3G 2.5"}.items():   # its machine is a stand-in, so is the cause
         monkeypatch.setenv(k, v)
     sys.modules.pop("claude_ops.heavy", None)
@@ -614,12 +614,12 @@ def test_heavy_queue(monkeypatch):
           f"each record keeps when it ended and how it failed (read from {h.DONE}): {recs}")
 
     # --- the gate ---------------------------------------------------------------------------------
-    h = module(HEAVY_MIN_FREE_GB="6", HEAVY_MAX_SWAP_GB="14", HEAVY_MIN_DISK_PCT="10")
+    h = module(HEAVY_MIN_FREE_GB="6", HEAVY_MAX_SWAP_GB="14", HEAVY_MIN_DISK_GB="20")
     check(h.short((20, 2, 50, 1, 500)) == "", "a machine with room is not short")
-    why = h.short((3, 18.5, 8, 1, 40))
-    check("memory free" in why and "swap at 18.5" in why and "disk at 8" in why,
+    why = h.short((3, 18.5, 8, 1, 15))
+    check("memory free" in why and "swap at 18.5" in why and "disk at 15 GB free" in why,
           f"a short machine says each reason ({why})")
-    check([k for k, _w in h.reasons((3, 18.5, 8, 4, 40))] == ["memory", "pressure", "swap", "disk"],
+    check([k for k, _w in h.reasons((3, 18.5, 8, 4, 15))] == ["memory", "pressure", "swap", "disk"],
           "and each reason has its kind")
     check(h.short((20, 19, 50, 1, 500)) == "",
           "swap far over its limit with memory free and room on the disk holds nothing: swap is history")
@@ -630,15 +630,19 @@ def test_heavy_queue(monkeypatch):
     why = h.short((20, 19, 30, 1, 50))
     check("swap at 19" in why and "50 GB of disk free" in why and "needs 3 times the swap, 57 GB" in why,
           f"⭐ high swap with the disk under 3 times the swap holds, and says both sizes ({why})")
-    check("disk at 9.9" in h.short((20, 2, 9.9, 1, 400)) and "disk at 9.9" in h.short((20, 19, 9.9, 1, 400)),
-          "⭐ under HEAVY_MIN_DISK_PCT free always holds, whatever the swap and however many GB that is")
+    # ⭐ the floor is in GB for the same reason the swap rule is: 400 GB free of a 4 TB disk is 10%, and
+    # a share of the disk held every job there while no job could write anything like 400 GB
+    check(h.short((20, 2, 9.9, 1, 400)) == "" and h.short((20, 19, 9.9, 1, 400)) == "",
+          "⭐ a small SHARE of a large disk holds nothing, whatever the swap, now the floor is in GB")
+    check("disk at 19 GB free" in h.short((20, 2, 80, 1, 19)) and "disk at 19 GB free" in h.short((20, 19, 80, 1, 19)),
+          "⭐ under HEAVY_MIN_DISK_GB always holds, whatever the swap and whatever share of the disk that is")
     check(h.short((20, 19, 11)) == "" and h.short((20, 19, 11, 1)) == "",
-          "a reading without the disk's GB has nothing to compare the swap with, and holds nothing for swap")
+          "a reading without the disk's GB has nothing for either disk rule to compare, and holds nothing")
     # each limit at its edge: a comparison moved by one (`<` to `<=`) must turn a check red
     check(h.short((6, 2, 50, 1, 500)) == "" and "memory free" in h.short((5.9, 2, 50, 1, 500)),
           "exactly HEAVY_MIN_FREE_GB free is enough, a little under is not")
-    check(h.short((20, 2, 10, 1, 500)) == "" and "disk at 9.9" in h.short((20, 2, 9.9, 1, 500)),
-          "exactly HEAVY_MIN_DISK_PCT free is enough, a little under is not")
+    check(h.short((20, 2, 10, 1, 20)) == "" and "disk at 19.9 GB free" in h.short((20, 2, 10, 1, 19.9)),
+          "exactly HEAVY_MIN_DISK_GB free is enough, a little under is not")
     check(h.short((20, 14, 30, 1, 20)) == "" and "swap at 14.1" in h.short((20, 14.1, 30, 1, 20)),
           "swap exactly at HEAVY_MAX_SWAP_GB beside a short disk is allowed, a little over is not")
     check(h.short((20, 19, 30, 1, 57)) == "" and "swap at 19" in h.short((20, 19, 30, 1, 56.9)),
@@ -655,7 +659,7 @@ def test_heavy_queue(monkeypatch):
               f"the machine's own reading has the data volume's free GB ({m})")
     # ⭐ the note after a long hold names what held the job, in the gate's own words. module() only sets, so the
     # limits the checks above set are taken away first: a setting in the environment is the job's own limit
-    for k in ("HEAVY_MIN_FREE_GB", "HEAVY_MAX_SWAP_GB", "HEAVY_MIN_DISK_PCT", "HEAVY_SWAP_DISK_FACTOR"):
+    for k in ("HEAVY_MIN_FREE_GB", "HEAVY_MAX_SWAP_GB", "HEAVY_MIN_DISK_GB", "HEAVY_SWAP_DISK_FACTOR"):
         monkeypatch.delenv(k, raising=False)
     h = module()
     swap_why = h.short((20, 19, 30, 1, 50))
@@ -1612,3 +1616,137 @@ def test_a_job_inside_a_hold_is_ended_at_its_own_memory_cap(tmp_path):
     finally:
         if stray:
             _kill(stray)
+
+
+def _old_file(path: Path, mb: float, days: float = 2) -> Path:
+    """A file of `mb` MB of real (non-sparse) bytes, last changed `days` days ago."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(os.urandom(int(mb * 1024 * 1024)))
+    then = time.time() - days * 86400
+    os.utime(path, (then, then))
+    return path
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="clones and the private size are APFS's")
+def test_a_delete_is_priced_by_what_it_frees_and_a_clone_frees_nothing(tmp_path):
+    """The size a disk line gives is what a delete would free now. A plain file frees its bytes. A copy made by
+    cloning shares every byte with its original, so deleting either frees nothing, though both still show their
+    full size. A file with a second name keeps its data under the other one, so deleting one name frees nothing."""
+    from claude_ops import heavy as h
+    plain = _old_file(tmp_path / "plain.bin", 4)
+    st = plain.stat()
+    assert h.freed_bytes(str(plain), st) == st.st_blocks * 512 >= 4 * 1024 * 1024, "a plain file frees its bytes"
+    original = _old_file(tmp_path / "original.bin", 4)
+    subprocess.run(["/bin/cp", "-c", str(original), str(tmp_path / "clone.bin")], check=True)
+    for p in (original, tmp_path / "clone.bin"):
+        assert p.stat().st_size == 4 * 1024 * 1024, "a clone still shows its full size"
+        assert h.freed_bytes(str(p), p.stat()) == 0, "and frees nothing while its twin holds the same bytes"
+    linked = _old_file(tmp_path / "linked.bin", 4)
+    os.link(linked, tmp_path / "second-name.bin")
+    assert h.freed_bytes(str(linked), linked.stat()) == 0, "a file with a second name frees nothing"
+
+
+def test_where_the_private_size_cannot_be_read_a_file_is_priced_by_its_blocks(monkeypatch, tmp_path):
+    """Another system, or a file macOS will not describe, is priced by the blocks it holds, never by a guess."""
+    from claude_ops import heavy as h
+    monkeypatch.setattr(h, "_private_size", lambda path: None)
+    f = _old_file(tmp_path / "f.bin", 1)
+    assert h.freed_bytes(str(f), f.stat()) == f.stat().st_blocks * 512
+
+
+def test_the_jobs_own_files_are_the_largest_old_ones_it_could_free(monkeypatch, tmp_path):
+    """own_files names the files a delete would free the most from, largest first and at most OWN_FILES, among
+    those unchanged for OWN_FILES_AGE_H hours and freeing OWN_FILES_MIN_MB. It reads nested folders, never follows
+    a link, and reads a file it meets twice (two folders that overlap) once."""
+    from claude_ops import heavy as h
+    monkeypatch.setattr(h, "OWN_FILES_MIN_MB", 1)
+    monkeypatch.setattr(h, "OWN_FILES", 3)
+    job = tmp_path / "job"
+    for name, mb in (("a.json", 5), ("runs/b.json", 4), ("runs/deep/c.json", 3), ("d.json", 2)):
+        _old_file(job / name, mb)
+    _old_file(job / "fresh.json", 6, days=0)            # still being written: not named
+    _old_file(job / "small.json", 0.5)                  # under the floor: not named
+    elsewhere = _old_file(tmp_path / "elsewhere" / "big.bin", 8)
+    (job / "link.bin").symlink_to(elsewhere)            # a link to a file outside: never followed
+    (job / "linked-dir").symlink_to(elsewhere.parent)
+    alias = tmp_path / "alias"
+    alias.symlink_to(job)                               # the same folder reached by a second path: read once
+    files, complete = h.own_files([str(job), str(alias)])
+    assert complete
+    assert [os.path.relpath(p, job) for p, _ in files] == ["a.json", "runs/b.json", "runs/deep/c.json"], files
+    assert [round(n / 1024 / 1024) for _, n in files] == [5, 4, 3]
+
+
+def test_a_look_that_runs_out_of_time_says_so(monkeypatch, tmp_path):
+    """A look through a large folder stops at its budget, and the words say a larger file may be missed rather
+    than presenting what was read as all there is."""
+    from claude_ops import heavy as h
+    monkeypatch.setattr(h, "OWN_FILES_MIN_MB", 1)
+    _old_file(tmp_path / "job" / "a.json", 2)
+    files, complete = h.own_files([str(tmp_path / "job")], budget_s=-1)
+    assert files == [] and complete is False
+    words = h.own_files_words([str(tmp_path / "job")], (files, complete))
+    assert "the look stopped after" in words and "may be missed" in words, words
+
+
+def test_a_disk_line_names_the_files_and_says_nothing_is_deleted(monkeypatch, tmp_path):
+    """The words give each file's path in the job's folder and what deleting it would free, say that nothing is
+    deleted, name a swap file as the system's own, and say plainly when no file of the job's would free enough."""
+    from claude_ops import heavy as h
+    job = str(tmp_path / "job")
+    found = ([(os.path.join(job, "runs", "a.json"), 2_300_000_000), ("/System/Volumes/VM/swapfile3", 1_073_741_824),
+              ("/path/to/other/c.json", 450_000_000)], True)
+    words = h.own_files_words([job], found)
+    assert words == (f". The job's own files unchanged for 24 hours that would free the most if deleted, in {job}: "
+                     "runs/a.json 2.3 GB, /System/Volumes/VM/swapfile3 1.1 GB (the system's own swap or sleep "
+                     "file, never to remove), /path/to/other/c.json 450 MB. Nothing is deleted"), words
+    assert h.own_files_words([job], ([], True)) == (f". No file in {job} unchanged for 24 hours would free 100 MB or "
+                                                     "more if deleted")
+    assert h.own_files_words([], ([], True)) == "", "no folder to look in says nothing"
+    assert h.is_swap_file("/private/var/vm/sleepimage") and h.is_swap_file("/path/to/swapfile12")
+    assert not h.is_swap_file("/path/to/swapfiles.txt") and not h.is_swap_file("/System/Volumes/VMware/a")
+
+
+def test_only_a_wait_on_the_disk_names_the_files(monkeypatch, tmp_path):
+    """Disk and swap are the reasons a delete would ease. A wait for memory, pressure or a holder names none."""
+    from claude_ops import heavy as h
+    monkeypatch.setattr(h, "own_files_words", lambda folders=None, found=None: ". NAMED")
+    assert h.files_if_disk(["disk"]) == ". NAMED" and h.files_if_disk({"swap", "memory"}) == ". NAMED"
+    assert h.files_if_disk(["memory", "pressure"]) == "" and h.files_if_disk([]) == ""
+
+
+def test_the_jobs_folders_are_where_it_runs_and_what_it_names(monkeypatch, tmp_path):
+    """The job's own folders are the one it runs in and each one HEAVY_OWN_DIRS names, each once, a missing one
+    left out. A stand-in machine reads only the named ones, so a test never looks through the folder it runs from."""
+    from claude_ops import heavy as h
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir(), b.mkdir()
+    monkeypatch.chdir(a)
+    monkeypatch.delenv("HEAVY_FAKE_MACHINE", raising=False)
+    monkeypatch.setenv("HEAVY_OWN_DIRS", os.pathsep.join([str(b), str(a), str(tmp_path / "gone")]))
+    real_a, real_b = os.path.realpath(a), os.path.realpath(b)
+    assert h.own_folders() == [real_a, real_b], "the folder it runs in first, and a named one that is the same once"
+    monkeypatch.setenv("HEAVY_FAKE_MACHINE", "20 2 5 1 10")
+    assert h.own_folders() == [real_b, real_a]
+    monkeypatch.delenv("HEAVY_OWN_DIRS")
+    assert h.own_folders() == []
+
+
+def test_a_job_held_for_disk_is_told_its_own_files_once(tmp_path):
+    """End to end. A job the gate holds for disk names, in its first waiting line, the files of its own that would
+    free the most if deleted, and says it once in the whole wait."""
+    state, job = tmp_path / "heavy", tmp_path / "job"
+    _old_file(job / "results" / "run-1.json", 3)
+    sleeper = subprocess.Popen(["sleep", "60"])
+    try:
+        r = _hold(state, "short of disk", sleeper.pid, "--max-wait", "1", HEAVY_FAKE_MACHINE="20 2 5 1 10",
+                  HEAVY_OWN_DIRS=str(job), HEAVY_OWN_FILES_MIN_MB="1")
+        assert r.returncode == 3, (r.returncode, r.stderr)
+        waiting = [ln for ln in r.stderr.splitlines() if "heavy: waiting, " in ln]
+        assert waiting and "disk at 10 GB free (needs 20 GB)" in waiting[0], r.stderr
+        assert f"would free the most if deleted, in {job}: results/run-1.json 3 MB. Nothing is deleted" in waiting[0], \
+            waiting[0]
+        assert sum("would free the most" in ln for ln in r.stderr.splitlines()) == 1, r.stderr
+    finally:
+        sleeper.kill()
+        sleeper.wait()

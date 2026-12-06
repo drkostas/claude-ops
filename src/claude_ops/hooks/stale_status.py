@@ -42,7 +42,10 @@ command other than a failing exit when it fails. These go through: the watch as 
 command, joined to the next with `&&`, tested in an if, elif, while or until condition or after `!`,
 with `set -e` before it, piped after `set -o pipefail`, followed by `|| exit 1`, and a command whose
 first exit after the watch is `exit "$rc"` of a variable saved with `rc=$?` straight after the watch, or
-an `exit $?` straight after it. A watch in the body of a for, while or until loop is refused unless
+an `exit $?` straight after it. Several watches may each save their own status and the command end with
+`exit $rc` of a variable that is their sum or bitwise or (`rc=$((r1 + r2))`; a product, a difference, a
+comparison or `&&` can be 0 when a watch failed, so it carries nothing), or with tests joined by `&&` that each
+pass only on 0 (`[ $r1 -eq 0 ] && [ $r2 -eq 0 ]`). A watch in the body of a for, while or until loop is refused unless
 `|| exit 1` after it or `set -e` before it ends the loop at the first failure, since a loop gives only
 its last round's status. A command in the foreground is not read, since its output and status are read
 when it ends.
@@ -394,6 +397,18 @@ VARIABLE_NAME = re.compile(r"^\$\{?(\?|[A-Za-z_][A-Za-z0-9_]*)")
 SAVES_STATUS = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=\$(?:\?|\{\?\})$")
 #: words that may stand before such an assignment
 DECLARE = {"local", "export", "declare", "typeset", "readonly"}
+#: an assignment that computes a status from saved ones, read in the command's own text because the
+#: split words no longer tell `$((r1 + r2))` from `$(r1 + r2)`: an arithmetic `rc=$((r1 + r2))`, or a copy
+#: `rc=$r1` / `rc="${r1}"`
+DERIVES_ARITHMETIC = re.compile(r"(?<![\w$])([A-Za-z_][A-Za-z0-9_]*)=\$\(\((.*?)\)\)")
+DERIVES_COPY = re.compile(r"(?<![\w$])([A-Za-z_][A-Za-z0-9_]*)=\"?\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?\"?(?=[\s;&|)]|$)")
+NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+#: ⛔ the only arithmetic that carries a failure: names joined by + or |, each with or without a $. A sum or a
+#: bitwise or of statuses (each 0 to 255) is 0 only when every one is 0, while a product, a difference, a
+#: comparison or && can be 0 when a watch failed (`$((r1 * r2))` is 0 when the other watch passed)
+SUM_OF_NAMES = re.compile(r"^\s*\$?[A-Za-z_][A-Za-z0-9_]*(?:\s*[+|]\s*\$?[A-Za-z_][A-Za-z0-9_]*)*\s*$")
+#: a test that passes only when a variable holds 0: `[ $rc -eq 0 ]`, `[[ "$rc" == 0 ]]`, `test $rc = 0`
+ZERO_OPS = {"-eq", "=", "=="}
 
 
 def leading(words: list[str]) -> tuple[list[str], list[str]]:
@@ -438,6 +453,59 @@ def saved_status(words: list[str]) -> str | None:
     return m.group(1) if m else None
 
 
+def derived_statuses(command: str) -> list[tuple[str, set[str]]]:
+    """(variable, the names its value reads) for each assignment in the command that computes a value
+    from other variables, `rc=$((r1 + r2))` or `rc=$r1`."""
+    out = [(m.group(1), set(NAME.findall(m.group(2)))) for m in DERIVES_ARITHMETIC.finditer(command)
+           if SUM_OF_NAMES.match(m.group(2))]
+    return out + [(m.group(1), {m.group(2)}) for m in DERIVES_COPY.finditer(command)]
+
+
+def carried_by(saved: str | None, derived: list[tuple[str, set[str]]]) -> set[str]:
+    """The variables that hold the gate's status: the one saved straight after it, and any computed from
+    one that does (`rc=$((r1 + r2))` holds both r1 and r2)."""
+    carried = {saved} if saved else set()
+    grew = bool(carried)
+    while grew:
+        grew = False
+        for name, reads in derived:
+            if name not in carried and reads & carried:
+                carried.add(name)
+                grew = True
+    return carried
+
+
+def zero_test(words: list[str]) -> str | None:
+    """The variable a test checks for 0 (`[ $rc -eq 0 ]`, `[[ 0 == "$rc" ]]`, `test $rc = 0`), or None
+    for any other command."""
+    _, w = leading(words)
+    if w[:1] == ["["] and w[-1:] == ["]"] or w[:1] == ["[["] and w[-1:] == ["]]"]:
+        w = w[1:-1]
+    elif w[:1] == ["test"]:
+        w = w[1:]
+    else:
+        return None
+    if len(w) != 3 or w[1] not in ZERO_OPS:
+        return None
+    for a, b in ((w[0], w[2]), (w[2], w[0])):
+        var = VARIABLE_NAME.match(a) if ONE_VARIABLE.match(a) else None
+        if var and b == "0":
+            return var.group(1)
+    return None
+
+
+def ends_testing(rest: list[dict], carried: set[str]) -> bool:
+    """Whether the command ends with tests that each pass only on 0, joined by `&&`, one of them of a
+    variable that holds the gate's status: `[ $r1 -eq 0 ] && [ $r2 -eq 0 ]` fails when either gate did."""
+    i = len(rest) - 1
+    while i > 0 and rest[i - 1]["after"] == "&&":
+        i -= 1
+    if i > 0 and rest[i - 1]["after"] not in (";", "\n"):
+        return False
+    tested = [zero_test(st["words"]) for st in rest[i:]]
+    return None not in tested and bool(set(tested) & carried)
+
+
 def shown(words: list[str], limit: int = 40) -> str:
     text = " ".join(leading(words)[1])
     return text if len(text) <= limit else text[:limit - 3] + "..."
@@ -461,9 +529,11 @@ def after_list(steps: list[dict], j: int) -> list[dict]:
     return out
 
 
-def hides(steps: list[dict], g: int, errexit: bool, pipefail: bool, in_loop: bool = False) -> str | None:
+def hides(steps: list[dict], g: int, errexit: bool, pipefail: bool, in_loop: bool = False,
+          derived: list[tuple[str, set[str]]] | None = None) -> str | None:
     """How the command hides the status of the gate at step g, or None when its exit still reports it.
-    `in_loop`: the gate is in the body of a for, while or until loop, whose status is its last round's."""
+    `in_loop`: the gate is in the body of a for, while or until loop, whose status is its last round's.
+    `derived`: the command's assignments that compute a value from other variables (derived_statuses)."""
     name = gate_name(steps[g]["words"])
     j = g
     while steps[j]["after"] == "|":
@@ -487,14 +557,18 @@ def hides(steps: list[dict], g: int, errexit: bool, pipefail: bool, in_loop: boo
     if not rest or stops:
         return None                                    # the gate's list is the last thing the command runs
     saved = saved_status(rest[0]["words"])             # `rc=$?` straight after the gate
+    carried = carried_by(saved, derived or [])
     for k, st in enumerate(rest):
         arg = exits_with(st["words"])
         if arg is None:
             continue
         var = VARIABLE_NAME.match(arg) if ONE_VARIABLE.match(arg) else None
-        if var and (var.group(1) == "?" and k == 0 or var.group(1) == saved):
+        if var and (var.group(1) == "?" and k == 0 or var.group(1) in carried):
             return None                                # `exit $?` straight after the gate, or exit "$rc" of rc=$?
         break
+    else:
+        if carried and ends_testing(rest, carried):
+            return None                                # `[ $r1 -eq 0 ] && [ $r2 -eq 0 ]` as the last list
     return f"then runs `{shown(rest[-1]['words'])}`, whose status the command ends with"
 
 
@@ -503,6 +577,7 @@ def hidden_gate(command: str) -> str | None:
     or None. A gate in a condition (if, elif, while, until) or after `!` is tested by the command itself,
     and passes."""
     steps = commandline.parse(command)
+    derived = derived_statuses(command)
     condition = errexit = pipefail = False
     loops = 0                                          # loop bodies the step is in (do ... done)
     for g, st in enumerate(steps):
@@ -516,10 +591,119 @@ def hidden_gate(command: str) -> str | None:
         errexit, pipefail = errexit or e, pipefail or p
         if condition or "!" in keys or not gate_name(words):
             continue
-        how = hides(steps, g, errexit, pipefail, in_loop=loops > 0)
+        how = hides(steps, g, errexit, pipefail, in_loop=loops > 0, derived=derived)
         if how:
             return how
     return None
+
+
+#: how a status is USED rather than thrown away. 39 of the 2,098 piped reads in a measured corpus of 20,885
+#: transcripts discard it (`$? > /dev/null`, a bare `$?` word), and the other 2,059 use it: 1,825 print it,
+#: which is the form that turns a wrong number into a sentence a later reader believes.
+_STATUS_USED = re.compile(
+    r"""(?x)
+    (?: \b(?:echo|print|printf|logger|say)\b [^\n;|&]* \$\? )   # printed
+  | (?: \b[A-Za-z_][A-Za-z_0-9]* = "? \$\? )                    # assigned, rc=$? or rc="$?"
+  | (?: \[\[? [^\n]* \$\? )                                     # tested, [ $? -ne 0 ]
+  | (?: \b(?:if|while|until|test|exit|return)\b [^\n]* \$\? )   # tested or passed on
+    """)
+#: a pipe that is not `||`, and not inside quotes: the shape that makes `$?` the LAST program's status
+_PIPE = re.compile(r"(?<!\|)\|(?!\|)")
+
+
+def _masked(text: str) -> str:
+    """`text` with quoted content neutralised IN PLACE, same length, so statement structure survives.
+
+    ⛔ THE TWO QUOTES ARE NOT THE SAME, AND TREATING THEM ALIKE WAS A REAL BUG CAUGHT BY ITS OWN TESTS.
+    A first version split the command at every quote and read the pieces, which lost three of the commonest
+    true shapes: `cmd | grep -c "pass"` then `rc=$?` put the pipe and the read in different pieces, and
+    `echo "rc $?"` hid the read altogether. The canonical form of this whole fault is double-quoted.
+    - Single quotes stop expansion AND syntax, so their content is blanked.
+    - Double quotes stop SYNTAX ONLY: `$?` inside them is expanded by the shell, so it is kept and only
+      `|`, `;` and `&` are blanked, which is exactly the distinction the shell itself makes.
+    """
+    out, i, quote, n = [], 0, "", len(text)
+    while i < n:
+        c = text[i]
+        if quote == "'":
+            out.append(" " if c != "'" else "'")
+            if c == "'":
+                quote = ""
+        elif quote == '"':
+            if c == "\\" and i + 1 < n:
+                out.append("  ")
+                i += 2
+                continue
+            out.append(" " if c in "|;&" else c)      # $? survives: the shell expands it here
+            if c == '"':
+                quote = ""
+        else:
+            if c == "\\" and i + 1 < n:
+                out.append("  ")
+                i += 2
+                continue
+            out.append(c)
+            if c in "'\"":
+                quote = c
+        i += 1
+    return "".join(out)
+
+
+def piped_status(command: str) -> str | None:
+    """The SHAPE of a status read after a pipe in `command`, or None. ⛔ NEVER any text from `command`.
+
+    ⛔⛔ THE RETURN VALUE IS A SHAPE AND NEVER A LINE, AND THAT IS A SAFETY PROPERTY RATHER THAN A STYLE.
+    This is the only check here that reads a plain typed command, which makes it the single place most likely
+    to meet a secret: a password piped into `sudo -S`, a token in a URL, a key in an environment assignment.
+    A refusal is printed where a command is not, so echoing the line would publish exactly what the command
+    was careful to keep out of its own output. The other checks in this module quote the offending line
+    because they read FILES a person chose to write; this one must not, and the difference is the input.
+
+    The fault: `$?` is the exit status of the LAST program of a pipeline, so after `cmd | grep x` it is
+    grep's, never cmd's. A grep that matches nothing exits 1 while cmd succeeded, and a grep that matches
+    exits 0 while cmd failed, which is the direction that reports success for a check that did not pass.
+
+    Only a status that is USED is refused. One thrown away decides nothing, and refusing it would be noise:
+    in a corpus of 20,885 transcripts the ratio is 2,059 used against 39 discarded, 53 to 1.
+    """
+    masked = _masked(command)
+    # ⛔ COMMENTS ARE NOT COMMANDS. A `#` outside quotes runs to the end of its line, so `# rc=$?` reads a
+    # status nowhere. Masking quotes first is what makes this safe to do by position.
+    masked = re.sub(r"#[^\n]*", "", masked)
+    # ⛔ A SEMICOLON IS A STATEMENT BREAK AND NOT A PIPELINE BREAK, which is the distinction that matters.
+    # In `make test | tail -5; echo "rc $?"` the `$?` after the `;` is still the PIPELINE's status, so it is
+    # tail's and not make's: the fault, on one line, with no newline anywhere. So the statements are ordered
+    # and each one that holds a pipeline is read against its own tail AND against the one after it.
+    stmts = [x for x in re.split(r";|\n|&&|\|\|", masked)]
+    for i, stmt in enumerate(stmts):
+        if not (m := _PIPE.search(stmt)):
+            continue
+        if _STATUS_USED.search(stmt[m.end():]):
+            return "a pipeline, and then $? used in the same statement"
+        if i + 1 < len(stmts) and _STATUS_USED.search(stmts[i + 1]):
+            return "a pipeline, and then $? used in the statement after it"
+    return None
+
+
+#: ⛔ THE REFUSAL NAMES THE SHAPE AND THE FIX, AND QUOTES NOTHING. The advice is deliberately not
+#: ${PIPESTATUS[0]}, which is right in a bash script and reads EMPTY WITH NO ERROR in zsh, where the form is
+#: $pipestatus[1]. A reader cannot always tell which shell they are in, and a silently empty status is the
+#: same class of fault as the one being refused. Capturing before any pipe exists is correct in both and
+#: needs no knowledge of either.
+#: ⛔ AND IT IS A FUNCTION RATHER THAN A FORMAT TEMPLATE ON PURPOSE: this text contains ${PIPESTATUS[0]},
+#: and str.format reads those braces as a replacement field, so a template here raises KeyError('PIPESTATUS')
+#: at the moment of a refusal. A hook that raises refuses nothing, so the trap would have switched the whole
+#: check off silently, which is the same shape as the fault it exists to catch.
+def piped_status_why(shape: str) -> str:
+    return (
+    "this command has " + shape + ". $? is the exit status of the LAST program of a pipeline, so after "
+    "`cmd | grep x` it is grep's status and not cmd's: a grep that matches nothing exits 1 when cmd "
+    "succeeded, and one that matches exits 0 when cmd failed, which reports success for a check that did "
+    "not pass. Capture the status before any pipe exists: run the command, then `rc=$?` on the next line, "
+    "and only then pipe or filter, using $rc. That form is correct in bash and in zsh alike, where "
+    "${PIPESTATUS[0]} reads empty with no error. (This refusal names only the shape it found, never any "
+    "text from the command.)"
+    )
 
 
 def background_refusal(payload: dict) -> str | None:
@@ -549,6 +733,14 @@ def check(payload: dict) -> str | None:
     """Why this tool call is refused, or None."""
     hits = findings(payload)
     if not hits:
+        # ⛔ A STATUS READ AFTER A PIPE IN A PLAIN TYPED COMMAND. This is the one check here that reads a
+        # foreground Bash command line, and it was switched on deliberately after a case where a gate was
+        # checked with a piped command, its status read on the next line, and the check reported success for
+        # a command that had failed. The other checks read files, so they may quote the line; this one reads
+        # whatever anybody types, so piped_status returns a SHAPE and the reason quotes nothing.
+        if (payload.get("tool_name") or "") == "Bash" and not payload.get("tool_input", {}).get("run_in_background"):
+            if (shape := piped_status(payload.get("tool_input", {}).get("command") or "")):
+                return piped_status_why(shape)
         return background_refusal(payload)
     path, n, line = hits[0]
     shown = line.strip()

@@ -46,6 +46,11 @@ from datetime import datetime, timedelta, timezone
 
 #: the first line of every issue body this writes, so an issue can be found by its record's key
 MARKER = "<!-- board-key: {key} -->"
+#: the longest issue body GitHub takes. A longer one is refused ("Body is too long (maximum is 65536
+#: characters)"), and since a refused record ends a pass, every record after it waited too.
+BODY_LIMIT = 65536
+#: the line that ends a body cut to fit BODY_LIMIT, with the number of characters left out
+CUT_NOTE = "\n\n({n} characters left out here, because GitHub keeps at most 65,536 in an issue body.)"
 #: the most writes one `put` can make (issue, title or body, state, parent, project item, fields, labels)
 PUT_WRITES = 8
 #: issues one `find` asks GitHub's search for. Search matches words, so a key that starts another key
@@ -117,8 +122,30 @@ def _gh(args: list[str], stdin: str | None = None, env: dict | None = None) -> s
 
 
 def body_with_marker(key: str, body: str) -> str:
-    """Pure. The issue body as written: the marker line, then the caller's text."""
-    return MARKER.format(key=key) + "\n" + body
+    """Pure. The issue body as written: the marker line, then the caller's text, cut to fit (fit_body)."""
+    return fit_body(MARKER.format(key=key) + "\n" + body)
+
+
+def fit_body(text: str, limit: int = BODY_LIMIT) -> str:
+    """Pure. `text` when it fits in `limit`, else its start and CUT_NOTE with the number of characters left out.
+
+    The start ends at its last line break, or else its last space, when one falls in the second half of what fits,
+    so a cut does not split a word when it can help it. The marker line comes first, so a cut never removes it and
+    the issue is still found by its key. The size is measured in UTF-8 bytes, which is never less than the count in
+    characters or in UTF-16 units, so the cut fits whichever unit GitHub counts. The answer depends only on `text`,
+    so the same long body gives the same digest on every pass and is not written again."""
+    if len(text.encode("utf-8")) <= limit:
+        return text
+    # the note for the whole text is at least as long as the note for any part of it, so its room is enough
+    room = limit - len(CUT_NOTE.format(n=f"{len(text):,}").encode("utf-8"))
+    head = text.encode("utf-8")[:room].decode("utf-8", "ignore")
+    for sep in ("\n", " "):
+        at = head.rfind(sep)
+        if at > len(head) // 2:
+            head = head[:at]
+            break
+    head = head.rstrip()
+    return head + CUT_NOTE.format(n=f"{len(text) - len(head):,}")
 
 
 def digest(text: str) -> str:
@@ -141,6 +168,9 @@ class Board:
     write budget does. A record that put() has started is always finished,
     so the bound is checked before each record and before each write outside one. A pass whose calls
     are slow then stops on time and leaves the rest for the next run, instead of running long.
+    prune() also checks the bound before each page it reads, because a large project's listing can
+    take longer than its writes. When it stops there, `prune_after` holds the cursor to begin from
+    the next time, and it is None once a listing has reached its last page.
     """
 
     def __init__(self, repo: str, title: str, *, selects: dict[str, list[str]] | None = None,
@@ -162,6 +192,8 @@ class Board:
         self.repository_id: str | None = None
         self.fields: dict[str, dict] = {}
         self._labels: dict[tuple[str, str], str] = {}
+        self.prune_after: str | None = None
+        self.prune_complete = False
 
     # -- talking to GitHub ---------------------------------------------------------------------
 
@@ -176,7 +208,7 @@ class Board:
         if self.seconds is not None:
             spent = self.clock() - self.started
             if spent >= self.seconds:
-                raise OutOfBudget(f"{spent:.0f} s spent writing, the bound is {self.seconds:g} s")
+                raise OutOfBudget(f"{spent:.0f} s spent, the bound is {self.seconds:g} s")
 
     def graphql(self, query: str, variables: dict | None = None, *, write: bool = False) -> dict:
         """Run one GraphQL query or mutation and return its `data`. A write counts against the
@@ -591,13 +623,22 @@ class Board:
 
     # -- keeping the board small ---------------------------------------------------------------
 
-    def prune(self, days: float, now: datetime | None = None) -> int:
+    def prune(self, days: float, now: datetime | None = None, *, after: str | None = None) -> int:
         """Take off the project every issue and pull request closed more than `days` ago. The
         issues and pull requests themselves stay. Returns how many items it took off; stops
-        quietly when the budget is spent, and the next run takes off the rest."""
+        quietly when the write budget or the seconds bound is spent, and the next run takes off the
+        rest. `after` begins the listing at that cursor (a `prune_after` an earlier call left).
+        Afterwards `prune_after` is the cursor to begin from next time (None for the start), and
+        `prune_complete` says whether this call read the listing to its last page."""
         cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=days)
-        removed, after = 0, None
+        removed = 0
+        self.prune_after, self.prune_complete = after, False
         while True:
+            try:
+                self._check_time()                 # a listing of many pages is bounded too, not only its writes
+            except OutOfBudget:
+                self.prune_after = after
+                return removed
             data = self.graphql(
                 """query($id: ID!, $after: String) { node(id: $id) { ... on ProjectV2 {
                      items(first: 100, after: $after) {
@@ -616,9 +657,32 @@ class Board:
                                  deleteProjectV2Item(input: {projectId: $project, itemId: $item}) { deletedItemId } }""",
                             {"project": self.project["id"], "item": it["id"]}, write=True)
                     except OutOfBudget:
+                        self.prune_after = after           # this page again, for the items it did not take off
                         return removed
                     removed += 1
             page = items.get("pageInfo") or {}
             if not page.get("hasNextPage"):
+                self.prune_after, self.prune_complete = None, True
                 return removed
             after = page.get("endCursor")
+
+    def remove(self, items) -> list[str]:
+        """Take the named project items off the project, each one a write. Returns the ids taken
+        off, with any the project no longer holds counted as taken off, in the order given. It
+        stops quietly when the write budget or the seconds bound is spent, so the ids it did not
+        reach are left for the next run. For a caller that already knows which items to take off,
+        so it need not list the project."""
+        done: list[str] = []
+        for item in items:
+            try:
+                self.graphql(
+                    """mutation($project: ID!, $item: ID!) {
+                         deleteProjectV2Item(input: {projectId: $project, itemId: $item}) { deletedItemId } }""",
+                    {"project": self.project["id"], "item": item}, write=True)
+            except OutOfBudget:
+                break
+            except BoardError as e:
+                if "could not resolve to a node" not in str(e).lower():
+                    raise
+            done.append(item)
+        return done

@@ -264,3 +264,48 @@ def test_index_names_takes_one_name_several_or_none():
     assert mn.index_names(["a.md", "", "b.md"]) == ("a.md", "b.md")
     assert mn.index_names(None) == ()
     assert mn.index_names("") == ()
+
+
+def _index(tmp_path, project, *, lines, width=10, name="MEMORY.md"):
+    folder = tmp_path / project / "memory"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text("".join(("x" * width) + "\n" for _ in range(lines)))
+    return folder
+
+
+def test_an_index_near_its_byte_cap_is_found_and_one_over_is_marked_over(tmp_path):
+    _index(tmp_path, "-near", lines=100, width=204)      # 20,500 bytes, 82 % of 25,000
+    _index(tmp_path, "-over", lines=100, width=251)      # 25,200 bytes
+    _index(tmp_path, "-fine", lines=100, width=150)      # 15,100 bytes, 100 lines
+    got = {i.folder.parent.name: i for i in mn.full_indexes(tmp_path)}
+    assert set(got) == {"-near", "-over"}
+    assert not got["-near"].over and got["-near"].dimension == "bytes" and got["-near"].size == 20_500
+    assert got["-over"].over and round(got["-over"].fraction, 3) == 1.008
+
+
+def test_an_index_near_its_line_cap_is_found_by_its_lines(tmp_path):
+    _index(tmp_path, "-many", lines=161, width=10)        # 1,771 bytes, 161 of 200 lines
+    _index(tmp_path, "-just-under", lines=159, width=10)
+    (got,) = mn.full_indexes(tmp_path)
+    assert got.folder.parent.name == "-many" and got.dimension == "lines" and got.lines == 161
+    assert not got.over
+
+
+def test_the_caps_and_the_index_name_are_the_callers(tmp_path):
+    _index(tmp_path, "-a", lines=10, width=99, name="INDEX.md")   # 1,000 bytes
+    assert mn.full_indexes(tmp_path) == []
+    (got,) = mn.full_indexes(tmp_path, index_name="INDEX.md", max_bytes=1_000, max_lines=50)
+    assert got.fraction == 1.0 and not got.over
+    (got,) = mn.full_indexes(tmp_path, index_name="INDEX.md", max_bytes=999, max_lines=50)
+    assert got.over
+
+
+def test_a_folder_reached_through_a_link_is_read_once(tmp_path):
+    folder = _index(tmp_path, "-real", lines=100, width=251)
+    (tmp_path / "-alias").mkdir()
+    os.symlink(folder, tmp_path / "-alias" / "memory")
+    assert [i.folder.parent.name for i in mn.full_indexes(tmp_path)] == ["-real"]
+
+
+def test_no_projects_folder_answers_nothing(tmp_path):
+    assert mn.full_indexes(tmp_path / "missing") == []

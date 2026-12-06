@@ -90,3 +90,10 @@ def test_cli(repo, capsys):
     first = json.loads(capsys.readouterr().out)[0]
     assert first["title"] == "Add the export" and changelog.ISO_TIME.match(first["committed"])
     assert changelog.main(["nope", "HEAD", "--repo", str(repo)]) == 2
+
+
+def test_web_url_reads_every_form_github_remote_reads():
+    assert changelog.web_url("git://github.com/owner/app.git") == "https://github.com/owner/app"
+    assert changelog.web_url("https://x-access-token@github.com/owner/app.git") == "https://github.com/owner/app"
+    assert changelog.web_url("https://github.com/Owner/App.git/") == "https://github.com/Owner/App"
+    assert changelog.web_url("https://notgithub.com/owner/app.git") is None

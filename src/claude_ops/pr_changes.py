@@ -58,6 +58,8 @@ import sys
 import time
 from pathlib import Path
 
+from . import github_remote
+
 #: how long a listing is kept before the open pull requests are read again
 CACHE_S = 600
 #: the cache file, unless one is given
@@ -106,15 +108,25 @@ Range = tuple[int, int]
 
 # --- what a pull request changes --------------------------------------------------------------
 
-def open_prs(repo: str | None, *, run=subprocess.run) -> list[dict]:
+def open_prs(repo: str | None, *, git_dir: str | None = None, run=subprocess.run) -> list[dict]:
     """The open pull requests, [{number, branch, base, title}], from gh. `repo` is owner/name, or
-    None for the repository of the working folder. [] when gh failed (`list_prs` says why)."""
-    return list_prs(repo, run=run)[0]
+    None for the repository `git_dir`'s origin names (`list_prs`). [] when gh failed (`list_prs`
+    says why)."""
+    return list_prs(repo, git_dir=git_dir, run=run)[0]
 
 
-def list_prs(repo: str | None, *, run=subprocess.run) -> tuple[list[dict], str | None]:
+def list_prs(repo: str | None, *, git_dir: str | None = None, run=subprocess.run) -> tuple[list[dict], str | None]:
     """(`open_prs`, None), or ([], why) when gh could not list them: it is not there, it failed
-    (no login, no network, no such repository) or answered something that is not a listing."""
+    (no login, no network, no such repository) or answered something that is not a listing.
+
+    With no `repo`, the repository is the one `git_dir`'s origin names (github_remote.read), so the
+    listing is of the folder the caller named, and ([], why) when that origin names none. gh asked
+    with no repository answers for the process's own working folder, which is a different
+    repository whenever `git_dir` points elsewhere. With neither, gh asks the working folder."""
+    if not repo and git_dir is not None:
+        repo, why = github_remote.read(git_dir, run=run, timeout_s=TIMEOUT_S)
+        if not repo:
+            return [], why
     argv = ["gh", "pr", "list", "--state", "open", "--limit", "200",
             "--json", "number,headRefName,baseRefName,title,headRefOid"]
     if repo:
@@ -326,7 +338,7 @@ def changes(repo: str | None, git_dir: str = ".", *, run=subprocess.run, prs: li
         run, left = within(run, deadline_s, clock=clock)
     top, common, why = folder_of(git_dir, run=run)
     if top is None:
-        rows, failed = list_prs(repo, run=run) if prs is None else (prs, None)
+        rows, failed = list_prs(repo, git_dir=git_dir, run=run) if prs is None else (prs, None)
         if failed and unread is not None:
             unread.append(f"the open pull requests {UNREAD}: {failed}")
         return [{**pr, "files": {}, "unread": why} for pr in rows if pr.get("branch")]
@@ -342,7 +354,7 @@ def changes(repo: str | None, git_dir: str = ".", *, run=subprocess.run, prs: li
                 return rows
     fresh = rows is None
     if fresh:
-        listed, failed = list_prs(repo, run=run) if prs is None else (prs, None)
+        listed, failed = list_prs(repo, git_dir=git_dir, run=run) if prs is None else (prs, None)
         if failed:
             if unread is not None:
                 unread.append(f"the open pull requests {UNREAD}: {failed}")
@@ -479,7 +491,14 @@ def warnings(text: str, *, repo: str | None = None, git_dir: str = ".", exclude=
              with_unread: bool = True, **kw) -> list[str]:
     """One line per overlap: "open pull request #12 (A title) already changes spawn_helpers in
     src/pkg/dispatch.py", then `unread_lines` for what could not be read (`with_unread=False` leaves
-    those out). `listing` stands in for `changes` (a test's, or one already in hand)."""
+    those out). `listing` stands in for `changes` (a test's, or one already in hand).
+    A text that names no file and no function (`names_in`) can match no pull request, so with no
+    `listing` it returns [] before anything is read: no reading could name an overlap, and a line
+    about a pull request that could not be read says nothing about such a text. A `listing` already
+    in hand still gives its unread lines."""
+    named = names_in(text)
+    if listing is None and not named["files"] and not named["functions"]:
+        return []
     problems: list[str] = []
     rows = changes(repo, git_dir, unread=problems, **kw) if listing is None else listing
     out = []
@@ -494,7 +513,7 @@ def warnings(text: str, *, repo: str | None = None, git_dir: str = ".", exclude=
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="claude-ops pr-changes", description=__doc__.split("\n")[0])
-    ap.add_argument("--repo", help="owner/name; the working folder's repository when absent")
+    ap.add_argument("--repo", help="owner/name; the repository --git-dir's origin names when absent")
     ap.add_argument("--git-dir", default=".", help="a checkout whose origin/<branch> refs are fetched")
     ap.add_argument("--fetch", action="store_true", help="fetch the branches the checkout lacks first")
     ap.add_argument("--text", help="a brief, a work item or a thing to claim: print what open pull requests already change in it")

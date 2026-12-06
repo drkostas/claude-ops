@@ -129,15 +129,18 @@ def check_bash(command: str, cwd: str, patterns: list[re.Pattern]) -> str | None
         if sub == "symbolic-ref" and symbolic_ref_reads(args):
             continue
         return f"`git {sub}` in {where}"
-    for here, target, _text in commandline.write_targets(command, cwd):
+    targets = [(here, target, "inline code that writes") for here, target in
+               commandline.script_write_targets(command, cwd)]
+    targets += [(here, target, "a write into") for here, target, _text in commandline.write_targets(command, cwd)]
+    for here, target, what in targets:
         if not commandline.unknown_start(target):
             path = os.path.normpath(os.path.join(here, target))
             if protected(path, patterns):
-                return f"a write into {path}"
+                return f"{what} {path}"
             continue
         rest = commandline.after_unknown(target)
         if rest and any(p.search(os.path.normpath(rest) + "/") for p in patterns):
-            return (f"a write into {target}. The hook cannot resolve the start of that path and the rest "
+            return (f"{what} {target}. The hook cannot resolve the start of that path and the rest "
                     "of it names a protected folder, so name the path in full")
     return None
 

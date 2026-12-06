@@ -214,6 +214,18 @@ HIDDEN = [
     'for p in 7 8; do gh pr checks $p --watch; done',
     'for p in 7 8; do gh pr checks $p --watch; rc=$?; done; exit $rc',
     "printf '7\\n8\\n' | while read p; do gh pr checks $p --watch; done",
+    # several saved statuses, near misses: the last test reads only the green one, `||` lets the red one
+    # through, a sum of only the green one, a test that inverts, and a list that is not the last thing run
+    'gh pr checks 7 --watch; r1=$?; gh pr checks 8 --watch; r2=$?; [ $r2 -eq 0 ]',
+    'gh pr checks 7 --watch; r1=$?; gh pr checks 8 --watch; r2=$?; [ $r1 -ne 0 ] || [ $r2 -eq 0 ]',
+    'gh pr checks 7 --watch; r1=$?; gh pr checks 8 --watch; r2=$?; rc=$((r2 * 1)); exit $rc',
+    'gh pr checks 7 --watch; r1=$?; [ $r1 -ne 0 ]',
+    'gh pr checks 7 --watch; r1=$?; gh pr checks 8 --watch; r2=$?; [ $r1 -eq 0 ] && [ $r2 -eq 0 ]; echo done',
+    # arithmetic that reads the red watch's status and still comes to 0: only a sum or an or carries it
+    'gh pr checks 7 --watch; r1=$?; gh pr checks 8 --watch; r2=$?; rc=$((r1 * r2)); exit $rc',
+    'gh pr checks 7 --watch; r1=$?; gh pr checks 7 --watch; r2=$?; rc=$((r1 - r2)); exit $rc',
+    'gh pr checks 7 --watch; r1=$?; rc=$((r1 > 5)); exit $rc',
+    'gh pr checks 7 --watch; r1=$?; rc=$((r1 && 0)); exit $rc',
 ]
 REPORTED = [
     'gh pr checks 7 --watch',
@@ -230,6 +242,13 @@ REPORTED = [
     'if [ -n "x" ]; then gh pr checks 7 --watch; else echo none; fi',
     'gh pr checks 7 --watch; s=$?; echo "rc=$s" >> log; exit "$s"',
     'set -e; for p in 7 8; do gh pr checks $p --watch; done; echo all green',
+    # several watches, each status saved straight after it and all of them read at the end
+    'gh pr checks 8 --watch; r1=$?; gh pr checks 7 --watch; r2=$?; echo done; [ $r1 -eq 0 ] && [ $r2 -eq 0 ]',
+    'gh pr checks 7 --watch; r1=$?; gh pr checks 8 --watch; r2=$?; [ "$r2" = 0 ] && [ 0 -eq "$r1" ]',
+    'gh pr checks 7 --watch; r1=$?; gh pr checks 8 --watch; r2=$?; echo done; rc=$((r1 + r2)); exit $rc',
+    'gh pr checks 8 --watch; a=$?; gh pr checks 7 --watch; b=$?; rc=$((a + b)); s=$rc; exit "$s"',
+    'gh pr checks 7 --watch; rc=$?; echo done; test $rc -eq 0',
+    'gh pr checks 8 --watch; r1=$?; gh pr checks 7 --watch; r2=$?; rc=$(( $r1 | $r2 )); exit $rc',
 ]
 # The command tests the gate's status itself, so the hook leaves it to the command.
 HANDLED = [
@@ -317,3 +336,110 @@ def test_main_refuses_a_hidden_background_gate(monkeypatch, capsys):
     assert capsys.readouterr().err.startswith("Blocked: this background command then runs")
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(background("gh pr checks 7 --watch"))))
     assert ss.main([]) == 0
+
+
+# ⭐⭐⭐ A STATUS READ AFTER A PIPE, IN A PLAIN TYPED COMMAND. `$?` is the exit status of the LAST program of
+# a pipeline, so after `cmd | grep x` it is grep's and never cmd's. A grep that matches nothing exits 1 when
+# cmd succeeded, and one that matches exits 0 when cmd failed, which reports success for a check that did
+# not pass. The case that switched this on was a gate checked with a piped command whose status was read on
+# the next line, where the check reported success for a command that had failed.
+def _bash(command, background=False):
+    one = {"command": command}
+    if background:
+        one["run_in_background"] = True
+    return {"tool_name": "Bash", "tool_input": one}
+
+
+PIPED_WRONG = [
+    "cmd | grep -q ok\nrc=$?\necho $rc",                     # the next line, assigned
+    "cmd | grep ok\nif [ $? -eq 0 ]; then echo yes; fi",     # the next line, tested
+    'make check | tail -5; echo "rc $?"',                    # one line, after a semicolon, double quoted
+    "cmd | grep ok\nexit $?",                                # passed straight to exit
+    "curl -s https://example.org | jq .ok\nSTATUS=$?",       # assigned, upper case
+    'ls | wc -l\nprintf "%d\\n" $?',                         # printf
+    'tool check 1 --repo owner/name | grep -c "pass"\nrc=$?\n[ $rc -eq 0 ] && echo gate',
+    'cmd | grep ok\nrc="$?"',                                # a quoted assignment
+    "cmd | grep ok; rc=$?",                                  # a semicolon, then assigned
+    "cmd | grep ok\nwhile [ $? -ne 0 ]; do sleep 1; done",   # a loop condition
+    "cmd | grep ok\nreturn $?",                              # passed to return
+]
+
+# ⛔ EACH OF THESE MUST GO THROUGH. A status thrown away decides nothing, and refusing it would be noise:
+# over a large corpus of real sessions the shapes that USE a piped status outnumber the ones that discard it
+# by about fifty to one, so the discarding ones are the whole false-positive set and they stay silent.
+PIPED_RIGHT = [
+    "make check\nrc=$?\necho $rc",                           # ⭐ the form the refusal recommends
+    "cmd | grep ok\nsomething_else",                         # a pipe with no status read
+    "cmd | grep ok; echo done",                              # a pipe and no $? at all
+    "echo 'cmd | grep ok then rc=$?'",                       # the whole shape inside single quotes
+    "cmd && other\nrc=$?",                                   # && is not a pipe
+    "cmd || other\nrc=$?",                                   # || is not a pipe
+    "cmd; rc=$?; other | grep ok",                           # the pipe comes after the read
+    "cmd | grep ok\n# rc=$? is only a comment",              # a commented read
+    "cmd | grep ok > /dev/null",                             # a redirection, no read
+    "tool diff A B | wc -l",                                 # a plain piped count, which is correct
+    "echo one | tr a b | tr b c",                            # a longer pipeline, no read
+]
+
+
+@pytest.mark.parametrize("command", PIPED_WRONG)
+def test_a_typed_command_that_reads_a_status_after_a_pipe_is_refused(command):
+    why = ss.check(_bash(command))
+    assert why is not None, command
+    assert "LAST program of a pipeline" in why
+    assert "rc=$?" in why, "the refusal has to say what to write instead"
+
+
+@pytest.mark.parametrize("command", PIPED_RIGHT)
+def test_a_typed_command_that_does_not_use_a_piped_status_goes_through(command):
+    assert ss.check(_bash(command)) is None, command
+
+
+def test_the_advice_is_capture_before_the_pipe_and_not_pipestatus_alone():
+    """⛔ ${PIPESTATUS[0]} is right in a bash script and reads EMPTY WITH NO ERROR in zsh, where the form is
+    $pipestatus[1]. A reader cannot always tell which shell they are in, and a silently empty status is the
+    same class of fault as the one being refused, so the advice is the one habit correct in both."""
+    why = ss.check(_bash("cmd | grep ok\nrc=$?\necho $rc"))
+    assert "before any pipe exists" in why
+    assert "correct in bash and in zsh alike" in why
+
+
+def test_a_background_call_is_still_judged_by_its_own_rule_and_not_this_one():
+    why = ss.check(_bash("cmd | grep ok\nrc=$?", background=True)) or ""
+    assert "LAST program of a pipeline" not in why
+
+
+def test_the_refusal_names_the_shape_and_quotes_nothing_from_the_command():
+    """⛔⛔ THE SAFETY PROPERTY, AND THE REASON THIS CHECK IS WORDED DIFFERENTLY FROM EVERY OTHER ONE HERE.
+    This is the only check that reads a plain typed command, which makes it the single place most likely to
+    meet a secret: a password piped into `sudo -S`, a token in a URL, a key in an environment assignment. A
+    refusal is printed where a command is not, so quoting the line would publish exactly what the command
+    was careful to keep out of its own output. The other checks quote the offending line because they read
+    files somebody chose to write. The difference is the input, not the taste."""
+    secret = "not-a-real-password-aaaa"
+    why = ss.check(_bash(f"echo {secret} | sudo -S restart svc | grep ok\nrc=$?\necho \"$rc\""))
+    assert why is not None, "a command carrying a secret is still refused"
+    for token in (secret, "sudo", "restart", "svc"):
+        assert token not in why, f"the refusal leaked {token!r} from the command"
+
+
+def test_a_double_quoted_status_counts_and_a_single_quoted_one_does_not():
+    """⛔ THE TWO QUOTES ARE NOT THE SAME, and a first version treated them alike and lost three true shapes.
+    Single quotes stop expansion and syntax; double quotes stop syntax only, so `$?` inside them is expanded
+    by the shell. The canonical form of this whole fault is double quoted."""
+    assert ss.check(_bash('cmd | grep ok\necho "rc $?"')) is not None
+    assert ss.check(_bash("cmd | grep ok\necho 'rc $?'")) is None
+
+
+def test_a_semicolon_breaks_a_statement_and_not_a_pipeline():
+    """In `make check | tail -5; echo "rc $?"` the `$?` after the semicolon is still the PIPELINE's status, so
+    it is tail's and not make's: the fault on one line, with no newline anywhere."""
+    assert ss.check(_bash('make check | tail -5; echo "rc $?"')) is not None
+    assert ss.check(_bash('make check; echo "rc $?"')) is None, "no pipe, so nothing is wrong with it"
+
+
+def test_masking_keeps_the_statement_structure():
+    """_masked replaces quoted content IN PLACE, same length, so a quoted argument between the pipe and the
+    read cannot hide either of them. A first version split the command at every quote and lost the pair."""
+    assert len(ss._masked('a "b c" d')) == len('a "b c" d')
+    assert ss.piped_status('cmd | grep -c "pass"\nrc=$?') is not None
