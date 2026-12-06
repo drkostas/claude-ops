@@ -104,3 +104,13 @@ def test_describe_dates_and_states():
     assert pr_refs.describe(None) == "state unknown"
     assert pr_refs.describe({"kind": "pr", "state": "open", "on": None}) == "open"
     assert pr_refs.describe({"kind": "pr", "state": "merged", "on": dt.date(2026, 10, 28)}) == "merged on 28 Oct 2026"
+
+
+def test_annotate_many_asks_once_for_every_text():
+    calls = []
+    run = _gh({("owner/project", 12): MERGED, ("owner/project", 14): OPEN}, calls)
+    out = pr_refs.annotate_many(["after #12", "no reference here", "rebase #14 onto #12"], "owner/project",
+                                lookup=lambda w: pr_refs.states(w, run=run))
+    assert len(calls) == 1
+    assert out == ["after #12 (merged on 28 Oct 2026)", "no reference here", "rebase #14 (open) onto #12 (merged on 28 Oct 2026)"]
+    assert pr_refs.annotate_many(["nothing", "here"], "owner/project", lookup=lambda w: 1 / 0) == ["nothing", "here"]

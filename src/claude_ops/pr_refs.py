@@ -138,3 +138,17 @@ def annotate(text: str, repo: str | None = None, *, lookup: Callable[[list[Ref]]
         pieces += [text[last:m.end()], f" ({describe(keyed.get(key))})"]
         last = m.end()
     return "".join(pieces) + text[last:]
+
+
+def annotate_many(texts: list[str], repo: str | None = None, *,
+                  lookup: Callable[[list[Ref]], dict] | None = None) -> list[str]:
+    """`annotate` over several texts with one lookup for all of them, so a page that quotes twenty notes
+    costs one request. A text with no reference comes back as it was, and none at all asks nothing."""
+    wanted = list(dict.fromkeys(r for t in texts for r in refs(t, repo)))
+    if not wanted:
+        return list(texts)
+    try:
+        found = (lookup or states)(wanted)
+    except Exception:  # noqa: BLE001 - as in annotate, unread states are written as unknown
+        found = {}
+    return [annotate(t, repo, lookup=lambda _w: found) for t in texts]
