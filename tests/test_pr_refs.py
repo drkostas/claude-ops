@@ -127,3 +127,11 @@ def test_env_reaches_gh(monkeypatch):
     pr_refs.annotate("#1", "owner/project", env={"A": "1"})
     pr_refs.annotate_many(["#2"], "owner/project", env={"B": "2"})
     assert seen == [{"A": "1"}, {"B": "2"}]
+
+
+def test_clip_never_splits_a_reference():
+    assert pr_refs.clip("after #3002 merges", 9) == "after"
+    assert pr_refs.clip("after #3002 merges", 11) == "after #3002"
+    assert pr_refs.clip("short", 200) == "short"
+    assert pr_refs.clip("owner/project#12 is next", 15) == ""
+    assert pr_refs.clip("plain words only here", 8) == "plain wo"

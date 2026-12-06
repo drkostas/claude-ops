@@ -153,3 +153,16 @@ def annotate_many(texts: list[str], repo: str | None = None, *,
     except Exception:  # noqa: BLE001 - as in annotate, unread states are written as unknown
         found = {}
     return [annotate(t, repo, lookup=lambda _w: found) for t in texts]
+
+
+def clip(text: str, limit: int) -> str:
+    """`text` cut to at most `limit` characters, moved back before any reference the cut would split, so
+    `#3002` is never quoted as `#30`, which names another pull request. A text that fits is returned whole."""
+    if len(text) <= limit:
+        return text
+    cut = limit
+    for m in REF.finditer(text):
+        if m.start() < limit < m.end():
+            cut = m.start()
+            break
+    return text[:cut].rstrip()
