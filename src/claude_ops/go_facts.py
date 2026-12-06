@@ -8,8 +8,10 @@ rests on a few facts about the pair, and each of them is easy to state wrongly b
   merge base) of both commits, against each base the reader may mean. A change id depends on the base
   it is read against, so the answer for the wrong base is a confident wrong answer, and this prints it
   for every base given and says whether they agree.
-- **Are the files the same?** Every file the branch changes, with its content hash at each commit, and
-  the paths where the two commits differ.
+- **Is each file's change the same?** Every file the branch changes, with the id of the branch's own change
+  to that file at each commit (the patch id of the file's diff from the commit's own merge base), and the
+  paths where the two differ. A file's whole content is printed too, for reference only, because it
+  legitimately differs after a clean rebase whenever the base also changed that file.
 - **Did the rebase touch only what the base moved?** The files that differ between the two commits,
   against the files the base itself changed between the two merge bases. A path in only one list is a
   file the rebase changed by hand, or one the base moved that the rebase left alone.
@@ -78,6 +80,20 @@ def _hashes(root: Path, commit: str, paths: list[str], *, env=None) -> Optional[
     return found
 
 
+def _own_change(root: Path, start: str, commit: str, path: str, *, env=None) -> Optional[str]:
+    """The patch id of the branch's own change to one file, from `start` (the commit's merge base). It is
+    `none` when the branch does not change the file, and None when it cannot be read. The diff has no context
+    lines, so a line the base changed next to the branch's own edit is not part of it."""
+    d = _out(root, "--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "-U0", start, commit, "--", path, env=env)
+    if d is None:
+        return None
+    if not d.strip():
+        return "none"
+    ids = _out(root, "patch-id", "--stable", env=env, stdin=d)
+    words = ids.decode(errors="replace").split() if ids else []
+    return words[0] if words else None
+
+
 def facts(root: Path, tested: str, rebased: str, bases: list[str], *, env=None) -> dict:
     """Every fact about the pair, as plain data. `unknown` stands for a fact that could not be read, and
     a comparison that needs one is `None` rather than true or false."""
@@ -109,10 +125,16 @@ def facts(root: Path, tested: str, rebased: str, bases: list[str], *, env=None) 
             paths = sorted(set(own_t) | set(own_r))
             ht, hr = _hashes(root, t, paths, env=env), _hashes(root, r, paths, env=env)
             if paths and ht is not None and hr is not None:   # no changed file at all is nothing to compare
-                differ = [p for p in paths if ht[p] != hr[p]]
-                out["files"] = [{"path": p, "tested": ht[p], "rebased": hr[p]} for p in paths]
-                out["files_agree"] = not differ
-                out["files_differ"] = differ
+                rows = []
+                for p in paths:
+                    ct, cr = _own_change(root, mb_t, t, p, env=env), _own_change(root, mb_r, r, p, env=env)
+                    rows.append({"path": p, "tested": ht[p], "rebased": hr[p], "tested_change": ct or UNKNOWN,
+                                 "rebased_change": cr or UNKNOWN,
+                                 "same_change": None if ct is None or cr is None else ct == cr})
+                flags = [row["same_change"] for row in rows]
+                out["files"] = rows
+                out["files_agree"] = False if False in flags else None if None in flags else True
+                out["files_differ"] = [row["path"] for row in rows if row["same_change"] is False]
         between, moved = _paths(root, t, r, env=env), _paths(root, mb_t, mb_r, env=env)
         if between is not None and moved is not None:
             out["between"] = {"changed_between_the_commits": between, "changed_by_the_base": moved,
@@ -144,10 +166,11 @@ def render(f: dict) -> str:
     if f["files"] == UNKNOWN:
         lines.append("Files the branch changes, at each commit: unknown")
     else:
-        lines.append(f"Files the branch changes: {len(f['files'])}. Same content at both commits? {_word(f['files_agree'])}")
+        lines.append(f"Files the branch changes: {len(f['files'])}. Same change to each file at both commits? {_word(f['files_agree'])}")
         for row in f["files"]:
-            mark = "  " if row["tested"] == row["rebased"] else "!="
-            lines.append(f"  {mark} {row['path']}  tested {row['tested']}  rebased {row['rebased']}")
+            mark = {True: "  ", False: "!=", None: "??"}[row["same_change"]]
+            lines.append(f"  {mark} {row['path']}  change {row['tested_change']} / {row['rebased_change']}"
+                         f"  (content {row['tested']} / {row['rebased']}, for reference)")
     lines.append("")
     b = f["between"]
     if b == UNKNOWN:

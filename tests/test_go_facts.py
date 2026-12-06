@@ -101,6 +101,51 @@ def test_an_empty_change_is_unknown(repo):
     assert f["bases"][0]["tested_id"] == "unknown" and f["change_ids_agree"] is None
 
 
+def _shared(repo):
+    write(repo, "shared.txt", "".join(f"{c}\n" for c in "abcdefgh"))
+
+
+def _branch_and_base(repo, base_line_edit):
+    _shared(repo)
+    topic(repo)
+    (repo / "shared.txt").write_text("".join(f"{'B' if c == 'b' else c}\n" for c in "abcdefgh"))
+    git(repo, "add", "shared.txt")
+    git(repo, "commit", "-qm", "branch edits b")
+    tested = write(repo, "own.txt", "own\n")
+    git(repo, "checkout", "-q", "main")
+    lines = base_line_edit.upper()
+    write(repo, "shared.txt", "".join(f"{lines if c == base_line_edit else c}\n" for c in "abcdefgh"))
+    return tested
+
+
+def test_a_clean_rebase_over_a_file_the_base_also_changed_agrees(repo):
+    tested = _branch_and_base(repo, "g")
+    rebased = rebase(repo)
+    f = gf.facts(repo, tested, rebased, ["main"])
+    row = {r["path"]: r for r in f["files"]}["shared.txt"]
+    assert row["tested"] != row["rebased"]                      # the whole file differs, legitimately
+    assert row["same_change"] is True and f["files_agree"] is True and f["change_ids_agree"] is True
+    assert gf.status(f) == 0
+
+
+def test_a_hand_edit_to_the_shared_file_during_that_rebase_disagrees(repo):
+    tested = _branch_and_base(repo, "g")
+    rebase(repo)
+    (repo / "shared.txt").write_text((repo / "shared.txt").read_text().replace("d\n", "D by hand\n"))
+    git(repo, "add", "shared.txt")
+    git(repo, "commit", "-qm", "edit during the rebase")
+    rebased = git(repo, "rev-parse", "HEAD")
+    f = gf.facts(repo, tested, rebased, ["main"])
+    assert f["files_agree"] is False and f["files_differ"] == ["shared.txt"] and gf.status(f) == 1
+
+
+def test_a_base_edit_two_lines_from_the_branch_edit_still_agrees(repo):
+    tested = _branch_and_base(repo, "d")                        # d is two lines below b, inside git's usual context
+    rebased = rebase(repo)
+    f = gf.facts(repo, tested, rebased, ["main"])
+    assert f["change_ids_agree"] is True and f["files_agree"] is True and gf.status(f) == 0
+
+
 def test_a_branch_that_changes_no_file_has_no_file_comparison(repo):
     f = gf.facts(repo, "main", "main", ["main"])
     assert f["files"] == "unknown" and f["files_agree"] is None and gf.status(f) == 3
