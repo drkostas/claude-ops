@@ -15,6 +15,8 @@ Rules this module enforces, each learned from a watcher that went wrong:
 
 `remind` is the same discipline for a job that fires on a calendar and has no source to read: one
 message per period, and the period counts as done only after the message was handed over.
+`remind_until_confirmed` is for an obligation such as a payment: the period stays open, and is asked
+about again every two days, until `confirm` records what shows it was done.
 
 `stall` is the other kind of watch: it waits on a session's transcript (often a subagent's) and
 says whether the session finished its turn, stopped on an error, or stalled, so whoever started it
@@ -152,6 +154,92 @@ def remind(state_file: Path, period: str, text: str, target: str, *, transport: 
         tmp.write_text(json.dumps({"done": period, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}))
         os.replace(tmp, path)
     return {"period": period, "result": result}
+
+
+def _read_json(path: Path) -> dict:
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_json(path: Path, data: dict) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1, sort_keys=True))
+    os.replace(tmp, path)
+
+
+def _stamp(t: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(t))
+
+
+def remind_until_confirmed(state_file: Path, key: str, period: str, text: str, target: str, *,
+                           every_s: float = 2 * 86400, now: float | None = None,
+                           transport: str = "iterm", send=inject) -> dict:
+    """Remind about one thing in one period until somebody confirms it was done.
+
+    `remind` ends a period once the message is handed over, which suits a nudge. It does not suit an
+    obligation such as a payment, where a delivered reminder says nothing about whether it was paid,
+    and a reminder that counts as done the moment it is sent lets a missed payment go quiet. This one
+    keeps the period open until `confirm` records it, and sends again every `every_s` seconds (two
+    days by default) while it is open.
+
+    One state file holds many keys, so a list of obligations shares it, each kept as
+    "<key>|<period>". The message opens with "[<key> <period>]" and says which ask it is, so a queue
+    keeps each ask apart. Only a delivered ask starts the wait for the next, so a closed chat is
+    tried again at the next shot.
+
+    Returns {"key", "period", "result", "asks"}. The result is "confirmed", "waiting" (asked less
+    than `every_s` ago), "sent", or what `send` said instead. A state file that cannot be read counts
+    as no state, since one ask too many costs less than a missed one.
+    """
+    now = time.time() if now is None else now
+    path = Path(state_file)
+    data = _read_json(path)
+    slot = data.get(f"{key}|{period}") if isinstance(data.get(f"{key}|{period}"), dict) else {}
+    asks = [a for a in slot.get("asks", []) if isinstance(a, (int, float))]
+    out = {"key": key, "period": period, "asks": len(asks)}
+    if slot.get("confirmed"):
+        return {**out, "result": "confirmed"}
+    if asks and now - max(asks) < every_s:
+        return {**out, "result": "waiting"}
+    nth = "" if not asks else f" (ask {len(asks) + 1}, not confirmed yet)"
+    result = send(target, f"[{key} {period}] {text}{nth}", transport=transport).get("result")
+    if result == "sent":
+        data = _read_json(path)  # read again, so a confirm written meanwhile is kept
+        slot = data.setdefault(f"{key}|{period}", {})
+        slot["asks"] = asks + [now]
+        _write_json(path, data)
+        out["asks"] = len(asks) + 1
+    return {**out, "result": result}
+
+
+def confirm(state_file: Path, key: str, period: str, evidence: str, *,
+            now: float | None = None) -> dict:
+    """Record that `key` was done for `period`, with what shows it, and stop its reminders.
+
+    Refuses an empty `evidence`, because a confirmation nobody can check later is the same as none.
+    Confirming twice keeps the first record. Returns the record.
+    """
+    if not str(evidence).strip():
+        raise ValueError("confirm needs evidence: what shows it was done")
+    now = time.time() if now is None else now
+    path = Path(state_file)
+    data = _read_json(path)
+    slot = data.setdefault(f"{key}|{period}", {})
+    if not slot.get("confirmed"):
+        slot["confirmed"] = {"at": _stamp(now), "evidence": str(evidence).strip()}
+        _write_json(path, data)
+    return {"key": key, "period": period, **slot["confirmed"]}
+
+
+def confirmation(state_file: Path, key: str, period: str) -> dict | None:
+    """The record `confirm` wrote for `key` in `period`, or None while it is open."""
+    slot = _read_json(Path(state_file)).get(f"{key}|{period}")
+    return slot.get("confirmed") if isinstance(slot, dict) else None
 
 
 def _content(d: dict) -> list:

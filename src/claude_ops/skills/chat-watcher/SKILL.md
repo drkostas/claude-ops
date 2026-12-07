@@ -116,6 +116,11 @@ period so a queue keeps a new week apart from last week's open message, and coun
 only after the message was handed over. Schedule two shots a period, and write its result to a log, so
 a run that delivered nothing says why.
 
+For an obligation (a payment, a renewal), a delivered reminder is not the end. Use
+`remind_until_confirmed(state_file, key, period, text, target)`, which asks again every two days
+until `confirm(state_file, key, period, evidence)` records what shows it was done. A chat that
+closes a payment reminder because it sent it lets a missed payment go quiet.
+
 ## A launchd job (macOS)
 
 `~/Library/LaunchAgents/<label>.plist` with `ProgramArguments` set to the interpreter and the
