@@ -469,6 +469,13 @@ the action runs once the chat ends a turn after the notice or the interrupt (or 
 the key could not be pressed, for example while a person types in that chat). The caller does each
 step and records it.
 
+A notice need not be a message at all. A supervisor that can show the chat a line while it works (a
+hook that adds context beside a tool result, say) passes `skip_after=None`: nothing is pushed, and
+`delivered` is when the chat was shown the line. A chat that waits at its prompt has no step to park,
+so a caller that can tell passes `Seen(between_turns=True)` and the action runs at once instead of
+starting a turn only to deliver the notice. Only the interrupt then reaches a chat as a message, and
+only a chat that is still working at `interrupt_at`.
+
 ## The MCP server containers a chat left behind
 
 ```bash
