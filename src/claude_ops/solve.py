@@ -24,7 +24,8 @@ WHICH SOLVER. It tries them in this order and says in the answer which one ran.
      problems of whole numbers.
   3. HiGHS, for everything else (linear programs and mixed problems with continuous variables).
 A solver that refuses the model (CP-SAT needs whole-number coefficients, for one) is skipped and the
-next one tries. `allow` limits the choice, for a caller that must not use one of them.
+next one tries. `allow` limits the choice, for a caller that must not use one of them, and the environment variable
+CLAUDE_OPS_SOLVE_ALLOW does the same for a whole process.
 
 WHAT IT NEEDS. Only the Python standard library to import. ortools (which brings CP-SAT and HiGHS) is
 imported when `solve` runs, and Gurobi is used only when gurobipy imports and a full licence exists.
@@ -40,6 +41,10 @@ from pathlib import Path
 #: names accepted by `allow` and reported in Answer.solver
 GUROBI, CPSAT, HIGHS = "gurobi", "cpsat", "highs"
 ORDER = (GUROBI, CPSAT, HIGHS)
+#: names the solvers a process may use, separated by commas, for example "cpsat,highs". A licence can
+#: forbid some uses (an academic licence forbids commercial work), so the one who starts a process
+#: leaves a solver out here and no caller in it can use that solver by accident. Unset means all.
+ALLOW_ENV = "CLAUDE_OPS_SOLVE_ALLOW"
 
 #: environment names and files in which Gurobi looks for a licence, in the order it looks
 LICENCE_ENV = ("GRB_LICENSE_FILE", "GRB_WLSACCESSID")
@@ -100,8 +105,21 @@ def licensed_gurobi() -> bool:
     return ok
 
 
+def allowed(allow: tuple[str, ...] = ORDER, env: dict | None = None) -> tuple[str, ...]:
+    """`allow` narrowed by the CLAUDE_OPS_SOLVE_ALLOW environment variable. A caller can leave a solver
+    out but never put back one the environment left out. A name nobody knows is ignored, so a typo
+    leaves fewer solvers and never more."""
+    e = os.environ if env is None else env
+    raw = e.get(ALLOW_ENV)
+    if raw is None:
+        return tuple(allow)
+    named = {n.strip().lower() for n in raw.split(",") if n.strip()}
+    return tuple(s for s in allow if s in named)
+
+
 def available(allow: tuple[str, ...] = ORDER) -> list[str]:
-    """The solvers that can run now, best first."""
+    """The solvers that can run now, best first, within what the environment allows."""
+    allow = allowed(allow)
     out: list[str] = []
     for s in ORDER:
         if s not in allow:
