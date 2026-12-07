@@ -17,8 +17,8 @@ to read its status. This is one function. The model is an OR-Tools MathOpt model
 every solver below reads. The answer is one small record.
 
 WHICH SOLVER. It tries them in this order and says in the answer which one ran.
-  1. Gurobi, only when a full licence is present (see licensed_gurobi). The free licence that ships with
-     the gurobipy wheel is limited to 2000 variables and 2000 constraints, and a model that size is
+  1. Gurobi, only when MathOpt can run it on a model of 2001 variables (see licensed_gurobi). The free
+     licence that ships with the gurobipy wheel is limited to 2000 variables and 2000 constraints, and a model that size is
      not real work, so it is never used here.
   2. CP-SAT, when every variable is integer. It is the strongest free solver for scheduling and other
      problems of whole numbers.
@@ -51,6 +51,7 @@ _licence_cache: dict[str, bool] = {}
 @dataclass
 class Answer:
     """status is one of optimal, feasible (a solution without proof it is best), infeasible, unbounded,
+    infeasible_or_unbounded (the solver proved only that it is one of the two),
     time_limit (no solution found in time), error. values maps each variable's name to its value, and is
     empty when there is no solution. skipped lists the solvers that were tried and refused, with why."""
     status: str
@@ -77,21 +78,22 @@ def licence_present(env: dict | None = None) -> bool:
 
 
 def licensed_gurobi() -> bool:
-    """True only when gurobipy imports, a licence is present, and Gurobi solves a model larger than the
-    free licence allows (2001 variables). The answer is kept for the life of the process."""
+    """True only when MathOpt can run Gurobi on a model larger than the free licence allows (2001
+    variables). It asks through the same path solve() uses (mathopt.SolverType.GUROBI), so Gurobi is
+    reported unavailable until that path really works, whatever gurobipy alone can do. The answer is
+    kept for the life of the process."""
     if "gurobi" in _licence_cache:
         return _licence_cache["gurobi"]
     ok = False
     if licence_present():
         try:
-            import gurobipy
-            with gurobipy.Env(empty=True) as e:
-                e.setParam("OutputFlag", 0)
-                e.start()
-                with gurobipy.Model(env=e) as m:
-                    m.addVars(2001, vtype=gurobipy.GRB.BINARY)
-                    m.optimize()
-                    ok = m.Status == gurobipy.GRB.OPTIMAL
+            from ortools.math_opt.python import mathopt
+            m = mathopt.Model(name="licence_probe")
+            for i in range(2001):
+                m.add_binary_variable(name=f"b{i}")
+            m.minimize(0)
+            r = mathopt.solve(m, mathopt.SolverType.GUROBI)
+            ok = r.termination.reason == mathopt.TerminationReason.OPTIMAL
         except Exception:
             ok = False
     _licence_cache["gurobi"] = ok
@@ -123,7 +125,7 @@ def _all_integer(model) -> bool:
 def _status(reason) -> str:
     name = getattr(reason, "name", str(reason)).lower()
     return {"optimal": "optimal", "feasible": "feasible", "infeasible": "infeasible",
-            "unbounded": "unbounded", "infeasible_or_unbounded": "infeasible",
+            "unbounded": "unbounded", "infeasible_or_unbounded": "infeasible_or_unbounded",
             "no_solution_found": "time_limit"}.get(name, "error")
 
 

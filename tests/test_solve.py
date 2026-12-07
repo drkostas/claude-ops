@@ -86,13 +86,43 @@ def test_free_gurobi_licence_is_refused_when_no_licence_file(monkeypatch):
     solve._licence_cache.clear()
 
 
-def test_the_limited_licence_that_ships_with_gurobipy_is_not_a_full_licence(monkeypatch):
-    # A licence is "present" here, but the real gurobipy only has its free size-limited one, so the
-    # 2001-variable probe must fail and the answer must stay False.
-    pytest.importorskip("gurobipy")
+def test_probe_and_solve_agree_on_gurobi(monkeypatch):
+    # The probe must use the path solve() uses, so a Gurobi that MathOpt cannot run is never offered.
+    from ortools.math_opt.python import mathopt
+    monkeypatch.setattr(solve, "licence_present", lambda env=None: True)
+    solve._licence_cache.clear()
+    try:
+        offered = solve.licensed_gurobi()
+        try:
+            r = mathopt.solve(knapsack(), mathopt.SolverType.GUROBI)
+            runs = r.termination.reason == mathopt.TerminationReason.OPTIMAL
+        except Exception:
+            runs = False
+        if offered:
+            assert runs
+        a = solve.solve(knapsack(), allow=("gurobi", "cpsat", "highs"))
+        assert a.status == "optimal" and (a.solver == "gurobi") == offered
+        if not offered:
+            assert a.solver != "gurobi"
+    finally:
+        solve._licence_cache.clear()
+
+
+def test_probe_fails_when_mathopt_cannot_run_gurobi(monkeypatch):
+    from ortools.math_opt.python import mathopt
+
+    def refuse(*a, **k):
+        raise RuntimeError("std::exception")
+    monkeypatch.setattr(mathopt, "solve", refuse)
     monkeypatch.setattr(solve, "licence_present", lambda env=None: True)
     solve._licence_cache.clear()
     try:
         assert solve.licensed_gurobi() is False
     finally:
         solve._licence_cache.clear()
+
+
+def test_infeasible_or_unbounded_is_its_own_status():
+    from ortools.math_opt.python import mathopt
+    assert solve._status(mathopt.TerminationReason.INFEASIBLE_OR_UNBOUNDED) == "infeasible_or_unbounded"
+    assert solve._status(mathopt.TerminationReason.INFEASIBLE) == "infeasible"
