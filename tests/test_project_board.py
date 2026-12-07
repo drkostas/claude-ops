@@ -42,6 +42,7 @@ class FakeGitHub:
         # a listing in pages of page_size (None: one page), its cursor the last item it gave, as
         # GitHub's is stable while items are taken off; on_list runs before each page is answered
         self.order, self.page_size, self.on_list = [], None, None
+        self.pulls, self.deny_delete = set(), False   # node ids that are pull requests; deleteIssue refused
 
     def _id(self, prefix):
         self.n += 1
@@ -70,6 +71,8 @@ class FakeGitHub:
         except NotFound as e:
             return run(1, json.dumps({"errors": [{"type": "NOT_FOUND",
                                                   "message": f"Could not resolve to a node with the global id of '{e}'."}]}))
+        except PermissionError as e:
+            return run(1, json.dumps({"errors": [{"type": "FORBIDDEN", "message": str(e)}]}))
 
     # queries
     def repository(self, v):
@@ -224,6 +227,26 @@ class FakeGitHub:
             raise NotFound(v["item"])
         self.items.pop(v["item"])
         return {"deleteProjectV2Item": {"deletedItemId": v["item"]}}
+
+    def issue(self, v):
+        """node(id:) read as an issue: its type, and for an issue its number, body and repository."""
+        if v["id"] in self.issues:
+            i = self.issues[v["id"]]
+            return {"issue": {"__typename": "Issue", "number": i["number"], "body": i["body"],
+                              "repository": {"nameWithOwner": i.get("repo", "o/r")}}}
+        if v["id"] in self.pulls:
+            return {"issue": {"__typename": "PullRequest"}}
+        raise NotFound(v["id"])
+
+    def deleteIssue(self, v):
+        if self.deny_delete:
+            raise PermissionError("Viewer does not have permission to delete this issue")
+        if v["id"] not in self.issues:
+            raise NotFound(v["id"])
+        self.issues.pop(v["id"])
+        for item in [i for i, c in self.items.items() if c == v["id"]]:
+            self.items.pop(item)                   # GitHub takes a deleted issue off every project
+        return {"deleteIssue": {"clientMutationId": None}}
 
 
 def board(gh, **kw):
@@ -923,3 +946,129 @@ def test_remove_lets_any_other_refusal_through():
     b.ensure()
     with pytest.raises(BoardError, match="refused"):
         b.remove(["T1"])
+
+
+# -- delete: an issue goes for good only when the Board can prove it wrote it for that key ---------
+
+def test_delete_reads_each_issue_then_deletes_it_and_it_leaves_the_project():
+    gh = FakeGitHub()
+    b = board(gh)
+    b.ensure()
+    a, c = b.put("a", title="t", body="b"), b.put("c", title="t", body="b")
+    keep = b.put("k", title="t", body="b")
+    before = len(gh.ops)
+    out = b.delete([("a", a), ("c", c)])
+    assert [(x["key"], x["number"], x["outcome"]) for x in out] == [("a", a["number"], "deleted"),
+                                                                       ("c", c["number"], "deleted")]
+    assert a["node"] not in gh.issues and c["node"] not in gh.issues and keep["node"] in gh.issues
+    assert a["item"] not in gh.items and keep["item"] in gh.items
+    assert gh.ops[before:] == ["issue", "deleteIssue"] * 2    # a read before every write, one write each
+
+
+def test_delete_refuses_an_issue_written_for_a_key_that_only_starts_the_same():
+    gh = FakeGitHub()
+    b = board(gh)
+    b.ensure()
+    k10 = b.put("k10", title="t", body="b")
+    before = len(gh.ops)
+    out = b.delete([("k1", k10)])                  # the state of k10 kept against k1 by mistake
+    assert out[0]["outcome"] == "refused" and "marker" in out[0]["why"]
+    assert k10["node"] in gh.issues and "deleteIssue" not in gh.ops[before:]
+
+
+def test_delete_refuses_an_issue_whose_marker_line_a_person_removed():
+    gh = FakeGitHub()
+    b = board(gh)
+    b.ensure()
+    a = b.put("a", title="t", body="b")
+    gh.issues[a["node"]]["body"] = "Rewritten by hand, and the issue is theirs now."
+    assert b.delete([("a", a)])[0]["outcome"] == "refused"
+    assert a["node"] in gh.issues and "deleteIssue" not in gh.ops
+
+
+def test_delete_refuses_an_issue_now_in_another_repository():
+    gh = FakeGitHub()
+    b = board(gh)
+    b.ensure()
+    a = b.put("a", title="t", body="b")
+    gh.issues[a["node"]]["repo"] = "o/elsewhere"   # moved, and its node id kept
+    out = b.delete([("a", a)])
+    assert out[0]["outcome"] == "refused" and "o/elsewhere" in out[0]["why"]
+    assert a["node"] in gh.issues
+
+
+def test_delete_refuses_when_the_number_is_not_the_one_kept():
+    gh = FakeGitHub()
+    b = board(gh)
+    b.ensure()
+    a = b.put("a", title="t", body="b")
+    out = b.delete([("a", {**a, "number": a["number"] + 1})])
+    assert out[0]["outcome"] == "refused" and f"#{a['number']}" in out[0]["why"]
+    assert a["node"] in gh.issues
+
+
+def test_delete_refuses_a_pull_request_and_a_state_with_no_node():
+    gh = FakeGitHub()
+    b = board(gh)
+    b.ensure()
+    gh.pulls.add("PR7")
+    before = len(gh.ops)
+    out = b.delete([("p", {"node": "PR7", "number": 7}), ("n", {}), ("m", None)])
+    assert [x["outcome"] for x in out] == ["refused", "refused", "refused"]
+    assert "PullRequest" in out[0]["why"]
+    assert gh.ops[before:] == ["issue"]            # nothing kept, nothing read
+
+
+def test_delete_counts_an_issue_github_no_longer_knows_as_gone_with_no_write():
+    gh = FakeGitHub()
+    b = board(gh)
+    b.ensure()
+    out = b.delete([("a", {"node": "I-gone", "number": 4})])
+    assert out == [{"key": "a", "number": 4, "outcome": "gone", "why": "GitHub no longer knows this node"}]
+    assert "deleteIssue" not in gh.ops
+
+
+def test_delete_stops_quietly_at_the_write_budget_and_leaves_the_rest():
+    gh = FakeGitHub()
+    b = board(gh)
+    b.ensure()
+    had = [(k, b.put(k, title="t", body="b")) for k in ("a", "c", "d")]
+    b.budget = b.writes + 2
+    out = b.delete(had)
+    assert [x["key"] for x in out] == ["a", "c"]
+    assert had[2][1]["node"] in gh.issues and gh.ops[-1] == "deleteIssue"   # no read past the budget
+
+
+def test_delete_stops_quietly_at_the_seconds_bound():
+    gh = FakeGitHub()
+    now = [0.0]
+    b = board(gh, seconds=90, clock=lambda: now[0])
+    b.ensure()
+    a, c = b.put("a", title="t", body="b"), b.put("c", title="t", body="b")
+    assert [x["outcome"] for x in b.delete([("a", a)])] == ["deleted"]
+    now[0] = 91.0
+    assert b.delete([("c", c)]) == []
+    assert c["node"] in gh.issues                  # left for the next run
+
+
+def test_delete_lets_a_refused_delete_through_so_a_run_without_rights_stops_at_once():
+    gh = FakeGitHub()
+    b = board(gh)
+    b.ensure()
+    a = b.put("a", title="t", body="b")
+    gh.deny_delete = True
+    with pytest.raises(BoardError, match="permission"):
+        b.delete([("a", a)])
+    assert a["node"] in gh.issues
+
+
+def test_not_written_here_names_each_reason_and_passes_only_the_exact_issue():
+    from claude_ops.project_board import MARKER, not_written_here
+    ok = {"__typename": "Issue", "number": 3, "body": MARKER.format(key="k1") + "\ntext",
+          "repository": {"nameWithOwner": "O/R"}}
+    assert not_written_here("k1", 3, "o/r", ok) is None          # the owner's case is GitHub's own
+    assert "marker" in not_written_here("k10", 3, "o/r", ok)
+    assert "marker" in not_written_here("k1", 3, "o/r", {**ok, "body": "x\n" + MARKER.format(key="k1")})
+    assert "#3" in not_written_here("k1", 4, "o/r", ok)
+    assert not_written_here("k1", 3, "o/x", ok) == "the issue is in O/R, not o/x"
+    assert "not an issue" in not_written_here("k1", 3, "o/r", {"__typename": "PullRequest"})
