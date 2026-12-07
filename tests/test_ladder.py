@@ -63,3 +63,40 @@ def test_interrupt_at_takes_a_deadline_less_its_margin_but_never_before_the_floo
     assert L.interrupt_at(T0, deadline=T0 + 100, margin=120) == T0 + 180
     with pytest.raises(ValueError):
         L.interrupt_at(T0)
+
+
+SHOWN = L.Timing(skip_after=None, interrupt_at=T0 + 600, grace=120)
+
+
+def shown(now, may=(True, ""), **kw):
+    return L.next_step(L.Seen(started=T0, now=T0 + now, **kw), SHOWN, may)
+
+
+def test_a_notice_shown_where_the_chat_reads_it_is_never_pushed():
+    for t in (119, 120, 300, 599):
+        s = shown(t)
+        assert s.name == L.WAIT and "shown" in s.why, (t, s)
+    assert shown(600).name == L.INTERRUPT
+
+
+def test_a_shown_notice_still_acts_once_the_turn_ends_after_the_chat_saw_it():
+    assert shown(90, delivered=T0 + 40, turn_ended=T0 + 80).name == L.ACT
+    assert shown(90, delivered=T0 + 40, turn_ended=T0 + 10).name == L.WAIT
+
+
+def test_a_chat_between_turns_is_acted_on_at_once_since_it_has_no_step_to_park():
+    for timing in (TIMING, SHOWN):
+        s = L.next_step(L.Seen(started=T0, now=T0 + 5, between_turns=True), timing)
+        assert s.name == L.ACT and "between turns" in s.why
+    assert L.next_step(L.Seen(started=T0, now=T0 + 5, between_turns=True, acted=True), SHOWN).name == L.DONE
+
+
+def test_a_chat_in_a_turn_or_of_unknown_state_climbs_as_before():
+    assert at(30, between_turns=False).name == L.WAIT
+    assert at(120, between_turns=False).name == L.SKIP
+    assert at(120).name == L.SKIP
+
+
+def test_the_interrupt_floor_counts_from_the_start_when_nothing_is_pushed():
+    assert L.interrupt_at(T0, deadline=T0 + 100, margin=120, skip_after=None) == T0 + 60
+    assert L.interrupt_at(T0, after=600, skip_after=None) == T0 + 600
