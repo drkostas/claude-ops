@@ -43,6 +43,7 @@ class FakeGitHub:
         # GitHub's is stable while items are taken off; on_list runs before each page is answered
         self.order, self.page_size, self.on_list = [], None, None
         self.pulls, self.deny_delete = set(), False   # node ids that are pull requests; deleteIssue refused
+        self.hidden = False                           # True: the repository is not shown to this account
 
     def _id(self, prefix):
         self.n += 1
@@ -76,6 +77,17 @@ class FakeGitHub:
 
     # queries
     def repository(self, v):
+        if "first" in v:                           # the repository's own issues, newest first, in pages
+            if self.hidden:
+                return {"repository": None}
+            mine = sorted((nid for nid, i in self.issues.items() if i.get("repo", "o/r") == "o/r"),
+                          key=lambda nid: -self.issues[nid]["number"])
+            start = mine.index(v["after"]) + 1 if v.get("after") else 0
+            page = mine[start:start + v["first"]]
+            return {"repository": {"issues": {
+                "pageInfo": {"hasNextPage": start + v["first"] < len(mine), "endCursor": page[-1] if page else None},
+                "nodes": [{"id": nid, "number": self.issues[nid]["number"], "body": self.issues[nid]["body"]}
+                          for nid in page]}}}
         nodes = [self.project] if self.project else []
         label = {"id": self.labels[v["label"]]} if v.get("label") in self.labels else None
         return {"repository": {"id": "R1", "label": label, "owner": {"id": "U1", "projectsV2": {"nodes": nodes}}}}
@@ -1072,3 +1084,93 @@ def test_not_written_here_names_each_reason_and_passes_only_the_exact_issue():
     assert "#3" in not_written_here("k1", 4, "o/r", ok)
     assert not_written_here("k1", 3, "o/x", ok) == "the issue is in O/R, not o/x"
     assert "not an issue" in not_written_here("k1", 3, "o/r", {"__typename": "PullRequest"})
+
+
+
+# -- marked: the issues the Board wrote, read from GitHub rather than from the caller's record ----------
+
+def test_marked_lists_each_issue_the_board_wrote_newest_first_with_its_key():
+    gh = FakeGitHub()
+    b = board(gh)
+    b.ensure()
+    a, c = b.put("a", title="t", body="b"), b.put("topic:c", title="t", body="b")
+    assert list(b.marked()) == [{"key": "topic:c", "node": c["node"], "number": c["number"]},
+                                {"key": "a", "node": a["node"], "number": a["number"]}]
+
+
+def test_marked_leaves_out_an_issue_whose_first_line_is_not_a_marker_line():
+    from claude_ops.project_board import MARKER
+    gh = FakeGitHub()
+    b = board(gh)
+    b.ensure()
+    a = b.put("a", title="t", body="b")
+    for body in ("A person's own issue.", "text\n" + MARKER.format(key="late"), "<!-- board-keys: x -->",
+                 "<!-- board-key:  -->", "<!-- board-key: x --> and more"):
+        gh.issues[gh._id("I")] = {"title": "t", "body": body, "closed": False, "number": len(gh.issues) + 1}
+    assert [m["key"] for m in b.marked()] == ["a"] and a["node"] in gh.issues
+
+
+def test_marked_reads_page_by_page_and_only_as_far_as_the_caller_goes():
+    gh = FakeGitHub()
+    b = board(gh)
+    b.ensure()
+    for k in "abcde":
+        b.put(k, title="t", body="b")
+    before = len(gh.ops)
+    assert [m["key"] for m in b.marked(page=2)] == list("edcba")
+    assert gh.ops[before:] == ["repository"] * 3
+    before = len(gh.ops)
+    first = next(iter(b.marked(page=2)))
+    assert first["key"] == "e" and gh.ops[before:] == ["repository"]
+
+
+def test_marked_writes_nothing_and_uses_none_of_the_write_budget():
+    gh = FakeGitHub()
+    b = board(gh)
+    b.ensure()
+    b.put("a", title="t", body="b")
+    writes, before = b.writes, len(gh.ops)
+    list(b.marked())
+    assert b.writes == writes and set(gh.ops[before:]) == {"repository"}
+
+
+def test_marked_raises_at_the_seconds_bound_rather_than_ending_short():
+    gh = FakeGitHub()
+    now = [0.0]
+    b = board(gh, seconds=90, clock=lambda: now[0])
+    b.ensure()
+    for k in "abc":
+        b.put(k, title="t", body="b")
+    listing = b.marked(page=2)
+    assert next(listing)["key"] == "c"
+    now[0] = 91.0
+    assert next(listing)["key"] == "b"             # the page already read is given whole
+    with pytest.raises(OutOfBudget):
+        next(listing)                              # and the next page is not read, and says so
+
+
+def test_marked_says_so_when_github_shows_no_repository():
+    gh = FakeGitHub()
+    b = board(gh)
+    gh.hidden = True
+    with pytest.raises(BoardError, match="no repository o/r"):
+        list(b.marked())
+
+
+def test_an_issue_marked_finds_can_be_deleted_when_the_caller_kept_nothing_of_it():
+    gh = FakeGitHub()
+    b = board(gh)
+    b.ensure()
+    lost, kept = b.put("lost", title="t", body="b"), b.put("kept", title="t", body="b")
+    out = b.delete([(m["key"], m) for m in b.marked() if m["key"] == "lost"])
+    assert [x["outcome"] for x in out] == ["deleted"]
+    assert lost["node"] not in gh.issues and kept["node"] in gh.issues
+
+
+def test_marker_key_reads_back_the_key_body_with_marker_wrote():
+    from claude_ops.project_board import body_with_marker, marker_key
+    for key in ("a", "topic:x", "goal://g/1", "3f1c2a7e-0d0e-4f10-8111-422233334444"):
+        assert marker_key(body_with_marker(key, "text")) == key
+        assert marker_key(body_with_marker(key, "x" * 70000)) == key     # a cut body keeps its first line
+    for body in (None, "", "text", "<!-- board-key: -->", " <!-- board-key: k --> x"):
+        assert marker_key(body) is None

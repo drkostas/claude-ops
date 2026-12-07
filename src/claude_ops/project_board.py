@@ -57,6 +57,11 @@ PUT_WRITES = 8
 #: issues one `find` asks GitHub's search for. Search matches words, so a key that starts another key
 #: (k1 and k10) finds both, and only an issue whose first line is the exact marker is taken
 FIND_PAGE = 20
+#: issues one page of `marked` reads. Each comes with its whole body, which can be 64 KB, so a page is
+#: smaller than the 100 GitHub allows
+MARKED_PAGE = 50
+#: MARKER as a pattern of one whole line, giving back the key
+MARKER_LINE = re.compile("^" + re.escape(MARKER).replace(re.escape("{key}"), "(.+)") + "$")
 #: the colour a new single-select option gets
 COLOR = "GRAY"
 #: the colour a label gets when this makes it
@@ -163,6 +168,14 @@ def not_written_here(key: str, number: int, repo: str, issue: dict) -> str | Non
     if first != MARKER.format(key=key):
         return "its body does not start with this key's marker line, so this Board did not write it for this key"
     return None
+
+
+def marker_key(body: str | None) -> str | None:
+    """Pure. The key whose marker line (MARKER) is the first line of `body`, as body_with_marker writes it, or None
+    when the first line is not a marker line. It reads the line not_written_here compares, in the same way."""
+    first = ((body or "").splitlines() or [""])[0].strip()
+    found = MARKER_LINE.match(first)
+    return found.group(1) if found else None
 
 
 def digest(text: str) -> str:
@@ -473,6 +486,40 @@ class Board:
                 "body": digest(issue.get("body") or ""), "closed": bool(issue.get("closed")),
                 "parent": (issue.get("parent") or {}).get("id"),
                 "labels": [n["name"] for n in ((issue.get("labels") or {}).get("nodes") or []) if n.get("name")]}
+
+    def marked(self, *, page: int = MARKED_PAGE):
+        """Every issue of this repository whose body starts with a marker line, newest first, each as
+        {"key", "node", "number"}. These are the issues `put` wrote, whatever the caller's record still holds of
+        them, so a caller whose record has lost a key (a second issue made before `find` existed, a row taken off
+        by hand) can still reach that issue, for example to hand it to `delete`, which reads it again first.
+
+        It only reads, one page of `page` issues at a time, and yields as it goes, so a caller that needs a few
+        stops after the first page and reads no more. Pull requests are never listed. The seconds bound is checked
+        before each page, and OutOfBudget is raised there rather than the listing ending quietly, because a
+        listing cut short reads as a repository that holds fewer issues. A repository GitHub does not show this
+        account is a BoardError, never an empty listing."""
+        after = None
+        while True:
+            self._check_time()
+            data = self.graphql(
+                """query($owner: String!, $name: String!, $first: Int!, $after: String) {
+                     repository(owner: $owner, name: $name) {
+                       issues(first: $first, after: $after, orderBy: {field: CREATED_AT, direction: DESC}) {
+                         pageInfo { hasNextPage endCursor } nodes { id number body } } } }""",
+                {"owner": self.owner, "name": self.name, "first": page, "after": after})
+            if data.get("repository") is None:
+                raise BoardError(f"GitHub showed no repository {self.repo} to this account")
+            issues = data["repository"].get("issues") or {}
+            for issue in issues.get("nodes") or []:
+                key = marker_key(issue.get("body"))
+                if key is not None and issue.get("id") and isinstance(issue.get("number"), int):
+                    yield {"key": key, "node": issue["id"], "number": issue["number"]}
+            info = issues.get("pageInfo") or {}
+            if not info.get("hasNextPage"):
+                return
+            if not info.get("endCursor"):
+                raise BoardError(f"GitHub said more issues of {self.repo} follow and gave no cursor to read them")
+            after = info["endCursor"]
 
     # -- labels and parents of anything the account can write ------------------------------------
 
