@@ -112,6 +112,18 @@ def test_unnamed_variables_keep_their_own_values():
 
 
 # The translation for gurobipy, on models small enough for any licence the package comes with.
+# Those licences expire, and an old Python gets an old package, so a test that needs Gurobi to run is
+# skipped, saying why, when it cannot start.
+
+@pytest.fixture
+def gurobi_runs():
+    gp = pytest.importorskip("gurobipy")
+    try:
+        with gp.Env(empty=True) as env:
+            env.setParam("OutputFlag", 0)
+            env.start()
+    except gp.GurobiError as exc:
+        pytest.skip(f"gurobipy cannot start here: {exc}")
 
 def mixed():
     m = mathopt.Model()
@@ -125,8 +137,7 @@ def mixed():
     return m
 
 
-def test_gurobi_translation_agrees_with_highs():
-    pytest.importorskip("gurobipy")
+def test_gurobi_translation_agrees_with_highs(gurobi_runs):
     want = solve.solve(mixed(), allow=("highs",))
     status, objective, by_id = solve._gurobi(mixed())
     assert (status, want.status) == ("optimal", "optimal")
@@ -134,8 +145,7 @@ def test_gurobi_translation_agrees_with_highs():
     assert [by_id[i] for i in range(3)] == pytest.approx([want.values[n] for n in "xyz"])
 
 
-def test_gurobi_translation_infeasible_and_quadratic():
-    gp = pytest.importorskip("gurobipy")  # noqa: F841
+def test_gurobi_translation_infeasible_and_quadratic(gurobi_runs):
     m = mathopt.Model()
     x = m.add_integer_variable(lb=0, ub=3)
     m.add_linear_constraint(x >= 5)
