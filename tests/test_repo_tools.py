@@ -1,8 +1,12 @@
 """The repository tools: union, secret-shapes, mutate and plan-apply."""
 import json
 import os
+import re
+import signal
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -303,6 +307,180 @@ def test_mutate_refuses_a_run_that_needs_a_shell(tmp_path, capsys):
     assert mutate.needs_shell(["python3", "-m", "pytest", "-k", "a and b"]) is None
     assert mutate.main([str(root), "--run", f"bash -c 'cd {{copy}} && {check}'",
                         "--function", "lib.py:grade"]) == 0, "the same command through bash runs the test"
+
+
+#: runs the named check files of the copy, and notes which ones in the file RAN names
+RUNNER = """import os, runpy, sys
+copy, names = sys.argv[1], sys.argv[2:]
+sys.path.insert(0, copy)
+with open(os.environ.get("RAN", os.devnull), "a") as f:
+    f.write(" ".join(names) + "\\n")
+for name in names:
+    runpy.run_path(os.path.join(copy, name), run_name="__main__")
+"""
+CHECK_EDGE = """import lib
+if lib.grade(50) != "pass" or lib.grade(49) != "fail":
+    print("FAIL the edge")
+    raise SystemExit(1)
+"""
+CHECK_TOP = 'import lib\nassert lib.grade(90) == "pass"\n'
+
+
+def with_checks(tmp_path, faults):
+    root = tmp_path / "project"
+    root.mkdir()
+    for name, text in (("lib.py", LIB), ("run.py", RUNNER), ("check_edge.py", CHECK_EDGE),
+                       ("check_top.py", CHECK_TOP)):
+        (root / name).write_text(text)
+    listed = tmp_path / "faults.json"
+    listed.write_text(json.dumps(faults))
+    run = f"{sys.executable} {{copy}}/run.py {{copy}} {{tests}}"
+    return root, [str(root), "--run", run, "--mutations", str(listed)]
+
+
+def fault(old, new, *tests):
+    return {"file": "lib.py", "old": old, "new": new, "suites": list(tests)}
+
+
+def test_mutate_each_mutation_runs_its_own_tests_and_each_baseline_once(tmp_path, monkeypatch, capsys):
+    ran = tmp_path / "ran"
+    monkeypatch.setenv("RAN", str(ran))
+    root, args = with_checks(tmp_path, {
+        "edge": fault("score >= 50", "score > 50", "check_edge.py"),
+        "word": fault('return "pass"', 'return "ok"', "check_top.py"),
+        "other-word": fault('return "fail"', 'return "no"', "check_edge.py")})
+    out = tmp_path / "r.jsonl"
+    assert mutate.main(args + ["--out", str(out)]) == 0
+    assert ran.read_text().split() == ["check_edge.py", "check_top.py",
+                                       "check_edge.py", "check_top.py", "check_edge.py"]
+    assert [json.loads(x)["verdict"] for x in out.read_text().splitlines()] == ["red"] * 3
+    said = capsys.readouterr().out.splitlines()
+    assert next(ln for ln in said if ln.startswith("RED edge")).endswith(": FAIL the edge")
+    assert (root / "lib.py").read_text() == LIB
+
+
+def test_mutate_refuses_a_bad_mutation_by_name_and_tries_the_others(tmp_path, capsys):
+    root, args = with_checks(tmp_path, {
+        "twice": fault("return", "x", "check_edge.py"),
+        "absent": fault("not in the file", "x", "check_edge.py"),
+        "no-new": {"file": "lib.py", "old": "score >= 50"},
+        "outside": {"file": "../faults.json", "old": "twice", "new": "x"},
+        "no-tests": {"file": "lib.py", "old": "score >= 50", "new": "score > 50"},
+        "good": fault("score >= 50", "score > 50", "check_edge.py")})
+    assert mutate.main(args) == 2, "everything tried was caught, so the refusals decide"
+    out = capsys.readouterr().out
+    assert "REFUSED twice: lib.py has its old text 2 times, not once" in out
+    assert "REFUSED absent: lib.py has its old text 0 times, not once" in out
+    assert "REFUSED no-new: it has no 'new' that is text" in out
+    assert "REFUSED outside: ../faults.json is not a file inside the worktree" in out
+    assert "REFUSED no-tests: the command has {tests} and it names none" in out
+    assert "RED good" in out and "1 of 6 mutation(s) were caught, 0 stayed green, 0 crashed, 5 refused" in out
+
+
+def test_mutate_a_mutation_that_stays_green_outranks_a_refused_one(tmp_path, capsys):
+    root, args = with_checks(tmp_path, {
+        "unseen": fault("score >= 50", "score > 50", "check_top.py"),
+        "absent": fault("not in the file", "x", "check_top.py")})
+    assert mutate.main(args) == 1
+    assert "STAYED GREEN unseen" in capsys.readouterr().out
+
+
+def test_mutate_a_run_that_crashed_is_not_a_catch(tmp_path, capsys):
+    faults = {"typo": fault("score >= 50", "score >= undefined_name", "check_edge.py"),
+              "assertion": fault('return "pass"', 'return "ok"', "check_top.py")}
+    root, args = with_checks(tmp_path, faults)
+    assert mutate.main(args) == 1
+    out = capsys.readouterr().out
+    assert "CRASHED typo" in out and "NameError" in out
+    assert "RED assertion" in out, "an assertion is a check that failed"
+    assert mutate.main(args + ["--failed", "^FAIL", "--only", "assertion"]) == 1
+    assert "CRASHED assertion" in capsys.readouterr().out, "with a pattern, only its line is a check"
+
+
+def test_crash_reason():
+    trace = 'Traceback (most recent call last):\n  File "t.py", line 1, in <module>\n    x\n{}\n'
+    assert mutate.crash_reason("") is None
+    assert mutate.crash_reason(trace.format("NameError: no x")) == "NameError: no x"
+    assert mutate.crash_reason(trace.format("AssertionError: 1 != 2")) is None
+    assert mutate.crash_reason("FAIL one check\n" + trace.format("KeyError: 'a'")) is None
+    assert mutate.crash_reason('  File "t.py", line 1\nSyntaxError: bad') == "SyntaxError: bad"
+    assert mutate.crash_reason("quiet", re.compile("not ok")) == "no line shows a failed check"
+    assert mutate.crash_reason("not ok 3", re.compile("not ok")) is None
+
+
+def test_command_for_puts_the_tests_where_the_command_says():
+    m = {"tests": ["a.py", "b c.py"]}
+    assert mutate.command_for(m, ["t", "{copy}/{tests}"]) == ["t", "{copy}/a.py", "{copy}/b c.py"]
+    assert mutate.command_for(m, ["bash", "-c", "cd {copy} && t {tests}"])[2] == "cd {copy} && t a.py 'b c.py'"
+    assert mutate.command_for({"run": "t {copy}"}, None) == ["t", "{copy}"]
+    for bad, run in ((m, ["t", "{copy}"]), ({}, ["t", "{copy}", "{tests}"]), ({}, None),
+                     ({"run": "t"}, None), ({"run": "cd {copy} && t"}, None)):
+        with pytest.raises(ValueError):
+            mutate.command_for(bad, run)
+
+
+# caught, the run itself broke, stayed green
+@pytest.mark.parametrize("wrong, code", [("1", 0), ("3", 2), ("0", 1)])
+def test_mutate_removes_its_copy_however_the_run_ends(tmp_path, monkeypatch, wrong, code):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    root = project(tmp_path, "True")
+    (root / "check.py").write_text(
+        "import sys\nsys.path.insert(0, sys.argv[1])\nimport lib\n"
+        f"raise SystemExit(0 if lib.grade(50) == 'pass' else {wrong})\n")
+    listed = tmp_path / "faults.json"
+    listed.write_text(json.dumps({"edge": {"file": "lib.py", "old": ">= 50", "new": "> 50"}}))
+    run = f"{sys.executable} {{copy}}/check.py {{copy}}"
+    assert mutate.main([str(root), "--run", run, "--mutations", str(listed),
+                        "--out", str(tmp_path / "r.jsonl")]) == code
+    assert list(scratch.iterdir()) == []
+    assert mutate.main([str(root), "--run", "false {copy}", "--mutations", str(listed)]) == 2
+    assert list(scratch.glob("*/wt")) == [], "a baseline that fails leaves no copy either"
+
+
+def test_mutate_stopped_by_term_removes_its_copy_and_ends_what_it_started(tmp_path):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    root = project(tmp_path, "True")
+    started, release = tmp_path / "pid", tmp_path / "release"
+    waits = "import os, sys, time\nwhile not os.path.exists(sys.argv[1]):\n    time.sleep(0.05)"
+    (root / "slow.py").write_text(
+        "import subprocess, sys\nsys.path.insert(0, sys.argv[1])\nimport lib\n"
+        "if lib.grade(50) != 'pass':\n"
+        f"    child = subprocess.Popen([sys.executable, '-c', {waits!r}, sys.argv[3]])\n"
+        "    open(sys.argv[2], 'w').write(str(child.pid))\n"
+        "    child.wait()\n")
+    listed = tmp_path / "faults.json"
+    listed.write_text(json.dumps({"edge": {"file": "lib.py", "old": ">= 50", "new": "> 50"}}))
+    env = dict(os.environ, TMPDIR=str(scratch), PYTHONPATH=str(Path(mutate.__file__).parents[1]))
+    proc = subprocess.Popen([sys.executable, "-m", "claude_ops.mutate", str(root), "--run",
+                             f"{sys.executable} {{copy}}/slow.py {{copy}} {started} {release}",
+                             "--mutations", str(listed)], env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        for _ in range(600):
+            if started.exists() and started.read_text():
+                break
+            time.sleep(0.05)
+        grandchild = int(started.read_text())
+        assert list(scratch.glob("*/wt")), "the copy exists while the run goes on"
+        proc.send_signal(signal.SIGTERM)
+        _, err = proc.communicate(timeout=30)
+    finally:
+        proc.kill()
+    assert proc.returncode == 128 + signal.SIGTERM, err
+    assert "STOPPED by signal" in err
+    assert list(scratch.glob("*/wt")) == []
+    for _ in range(200):
+        try:
+            os.kill(grandchild, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        release.touch()  # let it end by itself
+        raise AssertionError("what the command started was left running")
 
 
 PLAN = """# Plan

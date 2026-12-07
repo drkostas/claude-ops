@@ -423,7 +423,23 @@ claude-ops pr-changes --repo owner/name --text "fix spawn_helpers"     # which o
 - `mutate` changes a function on purpose (negated tests, moved boundaries, removed calls, None
   returns) in a copy of the worktree, runs the command there, and lists every change the tests let
   through. `--run` is run with no shell, so a command that needs one (`cd`, `&&`, a redirect) is
-  refused, and goes in `bash -c "..."` instead.
+  refused, and goes in `bash -c "..."` instead. You can also write the faults yourself, each with the
+  tests that should catch it (see below).
+  A fault file for `--mutations` maps a name to the change and to the tests that should notice it,
+  and the tests go where the command says `{tests}`:
+
+  ```json
+  {"edge": {"file": "src/pkg/mod.py", "old": "score >= 50", "new": "score > 50",
+            "tests": ["tests/test_mod.py"]}}
+  ```
+
+  ```bash
+  claude-ops mutate <worktree> --run "pytest -q {copy}/{tests}" --mutations faults.json
+  ```
+
+  Each fault ends as RED (a test failed), STAYED GREEN (nothing noticed), CRASHED (the run failed but
+  no check did, which proves nothing) or REFUSED (the old text is not in the file exactly once). The
+  copy is removed however the run ends.
 - `restack <base> <worktree>...` rebuilds a stack of branches on a new base, bottom first, moving every
   commit of each branch's own, settling add-only conflicts with `union`, and stops at the first one
   that needs a person. `--upstream COMMIT` moves only the commits after COMMIT for a bottom branch that
