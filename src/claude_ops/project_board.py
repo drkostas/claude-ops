@@ -19,6 +19,7 @@ that state (a row, a JSON file) beside its record.
     board.prune(days=14)                 # closed items leave the board (the issues stay)
     board.set_labels(node, ["kind:bug"], repo="owner/other")   # a missing label is made first
     board.attach(parent_node, child_node)                      # across repositories of one owner
+    board.delete([("task-17", had)])     # for good, only an issue it can prove it wrote for that key
     board.ensure_views([{"name": "Goals", "layout": "TABLE_LAYOUT", "filter": "label:goal",
                          "fields": ["Title", "Sub-issues progress"]}], remove=("View 1",))
 
@@ -146,6 +147,22 @@ def fit_body(text: str, limit: int = BODY_LIMIT) -> str:
             break
     head = head.rstrip()
     return head + CUT_NOTE.format(n=f"{len(text) - len(head):,}")
+
+
+def not_written_here(key: str, number: int, repo: str, issue: dict) -> str | None:
+    """Pure. Why `issue` (a node as GitHub answers it, with __typename, number, body and repository) is not the issue a
+    Board on `repo` wrote for `key` with that number, or None when it is. Board.delete deletes only on None."""
+    if issue.get("__typename") != "Issue":
+        return f"the node is a {issue.get('__typename') or 'thing GitHub did not name'}, not an issue"
+    where = ((issue.get("repository") or {}).get("nameWithOwner") or "")
+    if where.lower() != repo.lower():
+        return f"the issue is in {where or 'a repository GitHub did not name'}, not {repo}"
+    if issue.get("number") != number:
+        return f"the node is issue #{issue.get('number')}, not #{number}"
+    first = ((issue.get("body") or "").splitlines() or [""])[0].strip()
+    if first != MARKER.format(key=key):
+        return "its body does not start with this key's marker line, so this Board did not write it for this key"
+    return None
 
 
 def digest(text: str) -> str:
@@ -685,4 +702,58 @@ class Board:
                 if "could not resolve to a node" not in str(e).lower():
                     raise
             done.append(item)
+        return done
+
+    def delete(self, issues) -> list[dict]:
+        """Delete issues this Board wrote, for good. `issues` is a list of (key, had) pairs, each `had` as `put`
+        returned it for that key. Deleting an issue cannot be undone, so each one is read first, and it is deleted
+        only when GitHub answers, at that moment, that its node is an issue (never a pull request) of this Board's
+        repository, with the number `had` names, whose body starts with `put`'s marker line for that key. Anything
+        else is refused and left exactly as it is, so a key kept against the wrong issue never deletes other work.
+
+        Returns one answer per issue reached, in the order given: {"key", "number", "outcome", "why"}, where the
+        outcome is "deleted", "gone" (GitHub no longer knows the node, which a caller counts as deleted) or "refused"
+        (with why). Each deletion is one write, so it stops quietly when the write budget or the seconds bound is
+        spent, and the issues it did not reach are left for the next run. Any other refusal from GitHub is raised,
+        so a token without admin rights on the repository stops the run on its first issue."""
+        done: list[dict] = []
+        for key, had in issues:
+            had = had or {}
+            node, number = had.get("node"), had.get("number")
+            try:
+                self._check_time()
+            except OutOfBudget:
+                break
+            if self.writes >= self.budget:
+                break
+            answer = {"key": key, "number": number}
+            if not node or not isinstance(number, int):
+                done.append({**answer, "outcome": "refused", "why": "no node and number were kept for this key"})
+                continue
+            try:
+                found = self.graphql(
+                    """query($id: ID!) { issue: node(id: $id) { __typename
+                         ... on Issue { number body repository { nameWithOwner } } } }""", {"id": node}).get("issue")
+            except BoardError as e:
+                if "could not resolve to a node" not in str(e).lower():
+                    raise
+                found = None
+            if found is None:
+                done.append({**answer, "outcome": "gone", "why": "GitHub no longer knows this node"})
+                continue
+            why = not_written_here(key, number, self.repo, found)
+            if why:
+                done.append({**answer, "outcome": "refused", "why": why})
+                continue
+            try:
+                self.graphql("""mutation($id: ID!) { deleteIssue(input: {issueId: $id}) { clientMutationId } }""",
+                             {"id": node}, write=True)
+            except OutOfBudget:
+                break
+            except BoardError as e:
+                if "could not resolve to a node" not in str(e).lower():
+                    raise
+                done.append({**answer, "outcome": "gone", "why": "GitHub no longer knows this node"})
+                continue
+            done.append({**answer, "outcome": "deleted", "why": ""})
         return done
