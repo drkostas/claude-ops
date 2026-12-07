@@ -671,6 +671,19 @@ result = remind(Path.home() / ".local/state/rent/state.json", "2026-11", "Please
 
 The message opens with its period, so a queue that joins identical open messages keeps a new month apart from last month's. The result is "sent", "already-done" or what the send said instead, which belongs in the job's log.
 
+A reminder about something that has to be done, such as a payment, should not end when it is delivered, because a delivered reminder says nothing about whether the payment was made. `remind_until_confirmed` keeps the period open and asks again every two days (`every_s`) until `confirm` records it with its evidence. One state file holds many keys, so a whole list of payments can share it.
+
+```python
+from claude_ops.watch import confirm, remind_until_confirmed
+
+state = Path.home() / ".local/state/payments.json"
+remind_until_confirmed(state, "rent", "2026-11", "Please pay the rent.", "my-chat")
+# later, when the person says it is paid or a bank notice shows it
+confirm(state, "rent", "2026-11", "bank notice of 2 Nov, 950.00")
+```
+
+The result is "confirmed", "waiting", "sent" or what the send said instead. `confirm` refuses an empty evidence, and `confirmation` reads the record back.
+
 For a mailbox, `claude_ops.gmail.Mailbox` answers the search with the token file and OAuth client file a Google sign-in leaves on disk, so the job needs no browser and no Google client library:
 
 ```python
