@@ -76,6 +76,32 @@ def test_person_messages_keep_only_what_was_typed(tmp_path):
     assert with_commands[-1]["text"] == "/clear" and with_commands[-1]["how"] == "command"
 
 
+def test_a_plain_record_that_shadows_a_command_is_that_command(tmp_path):
+    # Some Claude Code versions store a slash command twice, a plain user record with its bare
+    # text and then the <command-name> record, milliseconds apart. The plain one is the command,
+    # not something the person typed.
+    root, p = _chat(tmp_path, [
+        _u("2026-01-01T10:00:00Z", "start", origin={"kind": "human"}),
+        _u("2026-01-01T10:01:00.775Z", "/compact"),
+        {"type": "file-history-snapshot", "timestamp": "2026-01-01T10:01:00.780Z"},
+        _u("2026-01-01T10:01:00.789Z",
+           "<command-name>/compact</command-name>\n<command-message>compact</command-message>"),
+        # near misses: a path typed with no command after it, and the same words typed later
+        _u("2026-01-01T10:05:00Z", "/tmp is full", origin={"kind": "human"}),
+        _u("2026-01-01T11:00:00Z", "/compact", origin={"kind": "human"}),
+    ])
+    got = messages.person_messages([p])
+    assert [e["text"] for e in got] == ["start", "/tmp is full", "/compact"]
+    assert got[-1]["at"] == messages._at("2026-01-01T11:00:00Z")
+    with_commands = messages.person_messages([p], commands=True)
+    assert [(e["text"], e["how"]) for e in with_commands] == [
+        ("start", "typed"), ("/compact", "command"), ("/tmp is full", "typed"), ("/compact", "typed")]
+    assert with_commands[1]["copies"] == [3]
+    # the folded line still opens its conversation, at the command it belongs to
+    here = [e for e in messages.around(p, 3) if e.get("here")]
+    assert here and here[0]["line"] == 5
+
+
 def test_a_queued_message_is_found_once_whichever_shape_holds_it(tmp_path):
     root, p = _chat(tmp_path, [
         _u("2026-01-01T10:00:00Z", "start", origin={"kind": "human"}),
