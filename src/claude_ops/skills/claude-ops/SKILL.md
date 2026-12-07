@@ -538,6 +538,13 @@ whose environment name contains it.
   --function <file>:<name>`. Every mutation the command lets pass is a gap in the tests. `--list`
   shows the mutations without running anything; `--caught` names the exit codes that mean a test
   failed when the runner uses more than 1.
+- **To prove one particular test notices one particular break**, write the fault yourself instead of
+  generating them. `--mutations faults.json` maps a name to `{"file", "old", "new", "tests"}`, and
+  `--run "pytest -q {copy}/{tests}"` runs only that fault's tests, so many faults cost little more
+  than one. Read each line. Only RED is a proof. CRASHED means the break stopped the run before any
+  check (name the line a failed check prints with `--failed` to make that strict), and STAYED GREEN
+  means the test cannot see the break. Do not build this loop by hand, because a hand-built one
+  tends to leave its copy of the code behind when it is stopped.
 - **To execute a written plan's file steps**: `claude-ops plan-apply PLAN.md '<words from the step
   header>'`. Name steps by words rather than line numbers when the plan may still change.
 
