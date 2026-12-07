@@ -270,6 +270,25 @@ the button was not drawn at its place, or left it out) is listed apart as not co
 could not have found it. `look.look`, `look.look_page`, `look.sheet`, `look.compare`, `look.new_findings`,
 `look.not_compared`, `look.by_kind` and `look.answers_from` are the parts.
 
+## Solve a planning problem
+
+`claude_ops.solve` takes an OR-Tools MathOpt model (a schedule, an assignment, a packing, a mix) and returns one plain answer from the best free solver on the machine. It tries Gurobi only when a full licence is present, then CP-SAT for models of whole numbers, then HiGHS for the rest.
+
+```python
+from ortools.math_opt.python import mathopt
+from claude_ops import solve
+
+model = mathopt.Model(name="plan")
+x = model.add_integer_variable(lb=0, ub=10, name="x")
+y = model.add_integer_variable(lb=0, ub=10, name="y")
+model.add_linear_constraint(x + 2 * y <= 14)
+model.maximize(3 * x + 2 * y)
+answer = solve.solve(model, time_limit_s=30)
+print(answer.status, answer.objective, answer.values, answer.solver)
+```
+
+The status is `optimal`, `feasible` (a solution that is not proved best), `infeasible`, `unbounded` or `time_limit`. Read the status before the values, because a model with no solution is a status and not an error. Install it with `pip install 'claude-ops[solve]'`.
+
 ## Find general code in a private project
 
 A private project built over public packages tends to grow general code of its own, because that is
