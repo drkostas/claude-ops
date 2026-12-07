@@ -272,7 +272,7 @@ could not have found it. `look.look`, `look.look_page`, `look.sheet`, `look.comp
 
 ## Solve a planning problem
 
-`claude_ops.solve` takes an OR-Tools MathOpt model (a schedule, an assignment, a packing, a mix) and returns one plain answer from the best free solver on the machine. It tries Gurobi only when a full licence is present, then CP-SAT for models of whole numbers, then HiGHS for the rest.
+`claude_ops.solve` takes an OR-Tools MathOpt model (a schedule, an assignment, a packing, a mix) and returns one plain answer from the best free solver on the machine. It tries Gurobi only when a full licence is present, then CP-SAT for models of whole numbers, then HiGHS for the rest. Gurobi receives the model through its own `gurobipy` package (`pip install gurobipy`), which takes linear constraints and a linear or quadratic objective. If a licence is present but Gurobi cannot run, `Answer.skipped` says why.
 
 ```python
 from ortools.math_opt.python import mathopt

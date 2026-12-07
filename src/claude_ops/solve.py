@@ -14,15 +14,18 @@
 WHY. Planning problems (a schedule, an assignment, a packing, a mix) come up one at a time, and each
 time the same questions cost an hour: which solver, how to install it, which modelling language, how
 to read its status. This is one function. The model is an OR-Tools MathOpt model, the common form that
-every solver below reads. The answer is one small record.
+every solver below can take. The answer is one small record.
 
 WHICH SOLVER. It tries them in this order and says in the answer which one ran.
-  1. Gurobi, only when MathOpt can run it on a model of 2001 variables (see licensed_gurobi). The free
+  1. Gurobi, only when it solves a model of 2001 variables (see licensed_gurobi). The free
      licence that ships with the gurobipy wheel is limited to 2000 variables and 2000 constraints, and a model that size is
      not real work, so it is never used here.
   2. CP-SAT, when every variable is integer. It is the strongest free solver for scheduling and other
      problems of whole numbers.
   3. HiGHS, for everything else (linear programs and mixed problems with continuous variables).
+Gurobi gets the model through its own Python package, gurobipy, and not through MathOpt, so the Gurobi
+version does not depend on what OR-Tools can load. That path takes linear constraints and a linear or
+quadratic objective. A model with other parts goes on to the next solver.
 A solver that refuses the model (CP-SAT needs whole-number coefficients, for one) is skipped and the
 next one tries. `allow` limits the choice, for a caller that must not use one of them, and the environment variable
 CLAUDE_OPS_SOLVE_ALLOW does the same for a whole process.
@@ -51,14 +54,19 @@ LICENCE_ENV = ("GRB_LICENSE_FILE", "GRB_WLSACCESSID")
 LICENCE_FILES = ("~/gurobi.lic", "/opt/gurobi/gurobi.lic", "/Library/gurobi/gurobi.lic")
 
 _licence_cache: dict[str, bool] = {}
+_licence_why: dict[str, str] = {}  # why a present licence could not be used
+
+#: parts of a MathOpt model that the gurobipy path does not translate
+_UNTRANSLATED = ("quadratic_constraints", "second_order_cone_constraints", "sos1_constraints",
+                 "sos2_constraints", "indicator_constraints", "auxiliary_objectives")
 
 
 @dataclass
 class Answer:
     """status is one of optimal, feasible (a solution without proof it is best), infeasible, unbounded,
     infeasible_or_unbounded (the solver proved only that it is one of the two),
-    time_limit (no solution found in time), error. values maps each variable's name to its value, and is
-    empty when there is no solution. skipped lists the solvers that were tried and refused, with why."""
+    time_limit (no solution found in time), error. values maps each variable's name (_<id> for an unnamed one)
+    to its value, and is empty when there is no solution. skipped lists the solvers that were tried and refused, with why."""
     status: str
     objective: float | None
     values: dict[str, float]
@@ -82,14 +90,73 @@ def licence_present(env: dict | None = None) -> bool:
     return any(Path(p).expanduser().is_file() for p in LICENCE_FILES)
 
 
+def _gurobi(model, time_limit_s: float | None = None, threads: int | None = None):
+    """Solve a MathOpt model with gurobipy. Returns (status, objective, {variable id: value}). The
+    environment is closed before returning, which gives a floating licence its session back."""
+    import gurobipy as gp
+
+    proto = model.export_model()
+    unsupported = [name for name in _UNTRANSLATED if len(getattr(proto, name))]
+    if unsupported:
+        raise ValueError("not translated for gurobipy: " + ", ".join(unsupported))
+    inf = float("inf")
+    with gp.Env(empty=True) as env:
+        env.setParam("OutputFlag", 0)  # before start(), so the licence banner is not printed
+        env.start()
+        with gp.Model(env=env) as g:
+            if time_limit_s is not None:
+                g.Params.TimeLimit = time_limit_s
+            if threads is not None:
+                g.Params.Threads = threads
+            v = proto.variables
+            x = {i: g.addVar(lb=lo, ub=hi, vtype=gp.GRB.INTEGER if whole else gp.GRB.CONTINUOUS)
+                 for i, lo, hi, whole in zip(v.ids, v.lower_bounds, v.upper_bounds, v.integers)}
+            rows: dict[int, list] = {}
+            mx = proto.linear_constraint_matrix
+            for row, col, coef in zip(mx.row_ids, mx.column_ids, mx.coefficients):
+                rows.setdefault(row, []).append((coef, x[col]))
+            c = proto.linear_constraints
+            for i, lo, hi in zip(c.ids, c.lower_bounds, c.upper_bounds):
+                terms = rows.get(i, [])
+                expr = gp.LinExpr([k for k, _ in terms], [var for _, var in terms])
+                if lo == hi:
+                    g.addConstr(expr == lo)
+                    continue
+                if lo > -inf:
+                    g.addConstr(expr >= lo)
+                if hi < inf:
+                    g.addConstr(expr <= hi)
+            o = proto.objective
+            goal = gp.QuadExpr(o.offset)
+            for i, k in zip(o.linear_coefficients.ids, o.linear_coefficients.values):
+                goal.add(x[i], k)
+            q = o.quadratic_coefficients
+            for row, col, k in zip(q.row_ids, q.column_ids, q.coefficients):
+                goal.add(x[row] * x[col], k)
+            g.setObjective(goal, gp.GRB.MAXIMIZE if o.maximize else gp.GRB.MINIMIZE)
+            g.optimize()
+            proven = {gp.GRB.INFEASIBLE: "infeasible", gp.GRB.UNBOUNDED: "unbounded",
+                      gp.GRB.INF_OR_UNBD: "infeasible_or_unbounded"}
+            if g.Status in proven:
+                return proven[g.Status], None, {}
+            if g.SolCount:
+                status = "optimal" if g.Status == gp.GRB.OPTIMAL else "feasible"
+                return status, g.ObjVal, {i: var.X for i, var in x.items()}
+            return ("time_limit" if g.Status == gp.GRB.TIME_LIMIT else "error"), None, {}
+
+
+def _why(exc: Exception) -> str:
+    return str(exc).splitlines()[0][:160] if str(exc) else type(exc).__name__
+
+
 def licensed_gurobi() -> bool:
-    """True only when MathOpt can run Gurobi on a model larger than the free licence allows (2001
-    variables). It asks through the same path solve() uses (mathopt.SolverType.GUROBI), so Gurobi is
-    reported unavailable until that path really works, whatever gurobipy alone can do. The answer is
-    kept for the life of the process."""
+    """True only when Gurobi solves a model larger than the free licence allows (2001 variables). It
+    asks through the same function solve() uses, so Gurobi is reported unavailable until that path
+    really works. The answer is kept for the life of the process."""
     if "gurobi" in _licence_cache:
         return _licence_cache["gurobi"]
     ok = False
+    _licence_why.clear()
     if licence_present():
         try:
             from ortools.math_opt.python import mathopt
@@ -97,10 +164,12 @@ def licensed_gurobi() -> bool:
             for i in range(2001):
                 m.add_binary_variable(name=f"b{i}")
             m.minimize(0)
-            r = mathopt.solve(m, mathopt.SolverType.GUROBI)
-            ok = r.termination.reason == mathopt.TerminationReason.OPTIMAL
-        except Exception:
-            ok = False
+            status = _gurobi(m)[0]
+            ok = status == "optimal"
+            if not ok:
+                _licence_why["gurobi"] = "the licence probe ended " + status
+        except Exception as exc:
+            _licence_why["gurobi"] = _why(exc)
     _licence_cache["gurobi"] = ok
     return ok
 
@@ -162,27 +231,30 @@ def solve(model, time_limit_s: float | None = None, allow: tuple[str, ...] = ORD
     if not pick:
         raise RuntimeError("no solver can run: allowed " + ", ".join(allow) +
                            "; install ortools with: pip install 'claude-ops[solve]'")
-    kind = {GUROBI: mathopt.SolverType.GUROBI, CPSAT: mathopt.SolverType.CP_SAT,
-            HIGHS: mathopt.SolverType.HIGHS}
+    kind = {CPSAT: mathopt.SolverType.CP_SAT, HIGHS: mathopt.SolverType.HIGHS}
     skipped: list[str] = []
+    if GUROBI in allowed(allow) and GUROBI not in pick and _licence_why:
+        skipped.append("gurobi: " + _licence_why["gurobi"])
     for s in pick:
-        params = mathopt.SolveParameters()
-        if time_limit_s is not None:
-            params.time_limit = datetime.timedelta(seconds=time_limit_s)
-        if threads is not None:
-            params.threads = threads
         t0 = time.monotonic()
         try:
-            result = mathopt.solve(model, kind[s], params=params)
+            if s == GUROBI:
+                status, objective, by_id = _gurobi(model, time_limit_s, threads)
+            else:
+                params = mathopt.SolveParameters()
+                if time_limit_s is not None:
+                    params.time_limit = datetime.timedelta(seconds=time_limit_s)
+                if threads is not None:
+                    params.threads = threads
+                result = mathopt.solve(model, kind[s], params=params)
+                status, objective, by_id = _status(result.termination.reason), None, {}
+                if status in ("optimal", "feasible"):
+                    objective = result.objective_value()
+                    by_id = {v.id: x for v, x in result.variable_values().items()}
         except Exception as exc:  # a solver refusing this model, such as CP-SAT with fractional coefficients
-            skipped.append(f"{s}: {str(exc).splitlines()[0][:160] if str(exc) else type(exc).__name__}")
+            skipped.append(f"{s}: {_why(exc)}")
             continue
         seconds = time.monotonic() - t0
-        status = _status(result.termination.reason)
-        values: dict[str, float] = {}
-        objective = None
-        if status in ("optimal", "feasible"):
-            objective = result.objective_value()
-            values = {v.name: x for v, x in result.variable_values().items()}
+        values = {v.name or f"_{v.id}": by_id[v.id] for v in model.variables() if v.id in by_id}
         return Answer(status, objective, values, s, round(seconds, 4), skipped)
     raise RuntimeError("every solver refused the model: " + "; ".join(skipped))
