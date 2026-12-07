@@ -237,6 +237,13 @@ MAX_GB = _num("HEAVY_MAX_GB", 8)
 POLL = _num("HEAVY_POLL", 5)
 CHECK = _num("HEAVY_CHECK", 10)
 STOP_GRACE = _num("HEAVY_STOP_GRACE", 10)
+#: How long the leftover-process list may keep growing before it is named anyway. A job that starts a
+#: background process and then exits can leave the system still creating it, so one reading of the
+#: process table taken at that moment names fewer processes than the job really left, silently. The
+#: list is read until two readings agree or this bound passes, and the line that names the processes
+#: says which of the two happened, so a short count can never read as a complete one.
+STRAY_SETTLE = _num("HEAVY_STRAY_SETTLE", 2)
+STRAY_SETTLE_STEP = 0.05
 KEEP_STRAYS = os.environ.get("HEAVY_KEEP_STRAYS", "").strip()
 #: how much of a script heavy reads for the names of HEAVY_SELF_QUEUED (queues_itself)
 SELF_QUEUED_READ = 262144
@@ -1619,12 +1626,37 @@ def run(chat: str, what: str, cmd: list[str], max_hold: float | None = None,
         if left:
             say(f"ended {len(left)} of {what}'s processes outside its group that outlived SIGTERM: {left}")
 
+    def settled_tree(bound: float):
+        """The job's leftover processes, read until the set stops growing or `bound` seconds pass.
+
+        ⛔ ONE READING OF THE PROCESS TABLE CANNOT BE TRUSTED FOR A COUNT. A job that starts a
+        background process and then exits can leave the system still creating that process when its
+        own exit is noticed, so a single reading taken at that moment is short, and the count below
+        then names fewer processes than the job really left. The shortfall is silent and looks like a
+        job that left nothing, which is the wrong direction for a reader to be misled in: a process
+        that is never named is never ended, and it keeps its memory after the slot is free.
+
+        ⭐ So the set is read again until two readings agree, which is what "waiting for the
+        processes it names" means in practice. The wait is bounded and the caller states the bound in
+        its own line, because an unbounded wait would hold a slot on a system that is merely busy.
+        """
+        deadline, table, seen = time.time() + bound, {}, None
+        while True:
+            table = killguard.process_table() or {}
+            members, outside = job_tree(job.pid, table)
+            now = set(members) | set(outside)
+            if seen is not None and now <= seen:
+                return table, members, outside, False
+            seen = now if seen is None else seen | now
+            if time.time() >= deadline:
+                return table, members, outside, True
+            time.sleep(STRAY_SETTLE_STEP)
+
     def end_leftovers():
         """after the job's own process exits: what it left running (its group's other members, and its
         processes outside the group) still holds memory once the slot is free, so it is named and ended
         like a job over the cap, SIGTERM and then SIGKILL, except what HEAVY_KEEP_STRAYS keeps"""
-        table = killguard.process_table() or {}
-        members, outside = job_tree(job.pid, table)
+        table, members, outside, hit_bound = settled_tree(STRAY_SETTLE)
         strays.update(outside)
         group_of = {**{pid: job.pid for pid in members}, **strays}
         left = sorted(set(members) | set(still_running(strays, table)))
@@ -1635,8 +1667,15 @@ def run(chat: str, what: str, cmd: list[str], max_hold: float | None = None,
         ending = {pid: group_of[pid] for pid in left if pid not in keep}
         if not ending:
             return
+        # ⭐ THE LINE SAYS HOW THE SET WAS SETTLED, so a reader can tell a complete count from one cut
+        # short by a busy system. Without it, a count taken at the bound is indistinguishable from a
+        # count two readings agreed on, and only the first can be short.
+        how = (f"the list stopped growing within {STRAY_SETTLE:g} s"
+               if not hit_bound else
+               f"⚠️ still growing after {STRAY_SETTLE:g} s (HEAVY_STRAY_SETTLE), so there may be more")
         say(f"{what} left {len(ending)} process(es) running when it ended, so they are ended too "
-            f"(HEAVY_KEEP_STRAYS=1, or a list of program names, keeps them): {named(sorted(ending), table)}")
+            f"(HEAVY_KEEP_STRAYS=1, or a list of program names, keeps them; {how}): "
+            f"{named(sorted(ending), table)}")
         signal_strays(ending, signal.SIGTERM)
         end = time.time() + STOP_GRACE
         while time.time() < end and signal_strays(ending, 0):

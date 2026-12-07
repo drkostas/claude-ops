@@ -1237,7 +1237,18 @@ def test_what_a_job_leaves_running_is_named_and_ended_unless_it_asks_to_keep_it(
     stray = _pid_in(pidfile, timeout=1)
     try:
         assert r.returncode == 0, r.stdout + r.stderr
-        line = next((x for x in r.stderr.splitlines() if "left 2 process(es) running when it ended" in x), "")
+        # ⛔ ASSERT THE LINE WAS FOUND BEFORE ASSERTING WHAT IS IN IT. Searching with a default of "" turns
+        # "no such line was printed" into "the line's content is wrong": the failure then reads as a process
+        # id missing from an empty string, with an unrelated line shown beside it, and a reader is sent after
+        # the wrong cause. The count is what actually varies here, so the failure has to name the counts that
+        # WERE printed.
+        want = "left 2 process(es) running when it ended"
+        found = [x for x in r.stderr.splitlines() if want in x]
+        counts = re.findall(r"left (\d+) process\(es\) running when it ended", r.stderr)
+        assert found, (f"no line saying {want!r} was printed; the counts printed were "
+                       f"{counts or 'none'}, so the job left a different number of processes than this test "
+                       f"expects rather than printing a wrong line.\n{r.stderr}")
+        line = found[0]
         assert f"{stray} python" in line.lower() and " sleep 30" in line and "HEAVY_KEEP_STRAYS=1" in line, \
             r.stderr
         assert "and SIGKILL for what outlived SIGTERM by 1 s" in r.stderr, r.stderr
