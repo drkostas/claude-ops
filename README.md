@@ -684,6 +684,8 @@ confirm(state, "rent", "2026-11", "bank notice of 2 Nov, 950.00")
 
 The result is "confirmed", "waiting", "sent" or what the send said instead. `confirm` refuses an empty evidence, and `confirmation` reads the record back.
 
+To index a mailbox without keeping a copy of it, `claude_ops.mail_facts.facts_of` turns one message into references: the people, the organisations, the amounts, the topics and the message's place, and never its text. `matches(record, "example")` then finds every receipt, failed payment and card decline that names a company, from the records alone. Pass the start of the body as the preview when a snippet is too short to name the company, and list the companies you care about in `known=` so a bank's notice that names one only in its text is found too.
+
 For a mailbox, `claude_ops.gmail.Mailbox` answers the search with the token file and OAuth client file a Google sign-in leaves on disk, so the job needs no browser and no Google client library:
 
 ```python
