@@ -87,39 +87,75 @@ def test_free_gurobi_licence_is_refused_when_no_licence_file(monkeypatch):
 
 
 def test_probe_and_solve_agree_on_gurobi(monkeypatch):
-    # The probe must use the path solve() uses, so a Gurobi that MathOpt cannot run is never offered.
-    from ortools.math_opt.python import mathopt
-    monkeypatch.setattr(solve, "licence_present", lambda env=None: True)
-    solve._licence_cache.clear()
-    try:
-        offered = solve.licensed_gurobi()
-        try:
-            r = mathopt.solve(knapsack(), mathopt.SolverType.GUROBI)
-            runs = r.termination.reason == mathopt.TerminationReason.OPTIMAL
-        except Exception:
-            runs = False
-        if offered:
-            assert runs
-        a = solve.solve(knapsack(), allow=("gurobi", "cpsat", "highs"))
-        assert a.status == "optimal" and (a.solver == "gurobi") == offered
-        if not offered:
-            assert a.solver != "gurobi"
-    finally:
-        solve._licence_cache.clear()
-
-
-def test_probe_fails_when_mathopt_cannot_run_gurobi(monkeypatch):
-    from ortools.math_opt.python import mathopt
-
+    # The probe uses the function solve() uses, so a Gurobi that cannot run is never offered, and the
+    # answer says why a licence that is present was not used.
     def refuse(*a, **k):
-        raise RuntimeError("std::exception")
-    monkeypatch.setattr(mathopt, "solve", refuse)
+        raise RuntimeError("no session free")
+    monkeypatch.setattr(solve, "_gurobi", refuse)
     monkeypatch.setattr(solve, "licence_present", lambda env=None: True)
+    monkeypatch.delenv(solve.ALLOW_ENV, raising=False)
     solve._licence_cache.clear()
     try:
-        assert solve.licensed_gurobi() is False
+        a = solve.solve(knapsack())
+        assert a.solver == "cpsat" and a.skipped == ["gurobi: no session free"]
+        assert solve.solve(knapsack(), allow=("cpsat",)).skipped == []
     finally:
         solve._licence_cache.clear()
+        solve._licence_why.clear()
+
+
+def test_unnamed_variables_keep_their_own_values():
+    m = mathopt.Model()
+    x, y = m.add_integer_variable(lb=0, ub=2), m.add_integer_variable(lb=0, ub=5)
+    m.maximize(x + y)
+    assert sorted(solve.solve(m, allow=("cpsat",)).values.values()) == [2.0, 5.0]
+
+
+# The translation for gurobipy, on models small enough for any licence the package comes with.
+
+def mixed():
+    m = mathopt.Model()
+    x = m.add_integer_variable(lb=0, ub=10, name="x")
+    y = m.add_variable(lb=-5, name="y")
+    z = m.add_variable(lb=0, ub=10, name="z")
+    m.add_linear_constraint(lb=2, ub=8, expr=x + y)
+    m.add_linear_constraint(x - z == 1)
+    m.add_linear_constraint(y >= -3)
+    m.minimize(2 * y - 3 * x + z + 7)
+    return m
+
+
+def test_gurobi_translation_agrees_with_highs():
+    pytest.importorskip("gurobipy")
+    want = solve.solve(mixed(), allow=("highs",))
+    status, objective, by_id = solve._gurobi(mixed())
+    assert (status, want.status) == ("optimal", "optimal")
+    assert objective == pytest.approx(want.objective)
+    assert [by_id[i] for i in range(3)] == pytest.approx([want.values[n] for n in "xyz"])
+
+
+def test_gurobi_translation_infeasible_and_quadratic():
+    gp = pytest.importorskip("gurobipy")  # noqa: F841
+    m = mathopt.Model()
+    x = m.add_integer_variable(lb=0, ub=3)
+    m.add_linear_constraint(x >= 5)
+    m.maximize(x)
+    assert solve._gurobi(m) == ("infeasible", None, {})
+    q = mathopt.Model()
+    y = q.add_variable(lb=-10, ub=10)
+    q.minimize(y * y - 4 * y)
+    status, objective, by_id = solve._gurobi(q)
+    assert status == "optimal" and objective == pytest.approx(-4) and by_id[0] == pytest.approx(2)
+
+
+def test_gurobi_translation_refuses_what_it_does_not_translate():
+    pytest.importorskip("gurobipy")
+    m = mathopt.Model()
+    x, b = m.add_variable(lb=0, ub=5), m.add_binary_variable()
+    m.add_indicator_constraint(indicator=b, implied_constraint=x <= 1)
+    m.maximize(x)
+    with pytest.raises(ValueError, match="indicator_constraints"):
+        solve._gurobi(m)
 
 
 def test_infeasible_or_unbounded_is_its_own_status():
