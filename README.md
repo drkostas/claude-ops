@@ -806,6 +806,19 @@ It checks once a minute and prints one line when it ends.
 
 Run it as a background command next to the work, and the end of that command tells the session that started it. A stall line says what the session was waiting on, for example a tool call with no result. In Python it is `claude_ops.watch.stall(...)`, which takes the clock and the sleep as arguments, and `stall_check(...)` looks once.
 
+## What each kind of token costs your weekly limit
+
+```
+claude-ops meter fit
+```
+
+The subscription's usage meter publishes no formula. This works the weights out from what the meter's store
+already holds, the percentage your status lines reported and the tokens Claude Code's telemetry counted (see
+`claude-ops meter statusline`, `serve` and `on`). `weights` is in points (1% of the weekly limit) per million
+tokens. `weeks` shows, for each week, how far off the weights fitted on earlier weeks were, beside the client's
+fixed ratios scaled on the same data. Use the weights only while they are the closer of the two. `weights` is
+null until there is enough to fit.
+
 ## Two Claude accounts on one Mac
 
 Every Claude Code chat on a Mac reads one login, a keychain item. With two accounts, `claude_ops.accounts` lets a program keep a copy of each account's login and move the chats from one to the other when the one in use runs out, without a browser.
