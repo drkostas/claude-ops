@@ -616,6 +616,10 @@ When something you run moves a checkout to a new commit (a deploy, an update of 
 
 When something on the machine "works but misbehaves", or before saying a service is healthy, read its log's tracebacks rather than the last few lines: `claude-ops tracebacks <log> --prefer "*/<your package>/*" --ignore BrokenPipeError`. The groups say which code fails and how often. A watcher that runs on a schedule keeps `read_new`'s next offset between passes and starts a new log at its end (the history is not news). Client disconnects (`BrokenPipeError`, `ConnectionResetError`) are a peer going away, not a bug in the service.
 
+## End a group of database reads after a time
+
+When one group of reads on a shared Postgres connection must end after a few seconds, wrap it in `claude_ops.bounded.bounded(conn, seconds)` and do not set `statement_timeout` by hand. The helper keeps the smaller of its limit and the one the connection holds, writes the old limit back before the block ends, and runs inside a savepoint, so a cancelled read leaves the caller's transaction usable. Catch `QueryCanceled` outside the block, never inside it.
+
 ## Traps
 
 - iTerm2 consent. The first time a new program (a launchd job, a fresh Python) scripts iTerm2,

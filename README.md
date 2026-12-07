@@ -744,6 +744,27 @@ when = cron.due("0 10 * * sat", last_run, now, zone="Europe/Berlin")   # None, o
 The wall time stays the same across a clock change: Saturday 10:00 in Berlin is 09:00 UTC in
 winter and 08:00 UTC in summer. `cron.parse` raises ValueError for a schedule that is not one.
 
+## End a block of database reads after a time
+
+`claude_ops.bounded.bounded(conn, seconds)` runs a group of reads under a Postgres statement time limit
+and gives the connection back exactly as it was. It never loosens a limit the connection already holds,
+it writes the old limit back before the block ends, and a read it cancels leaves the caller's
+transaction usable, because the block runs inside a savepoint.
+
+```python
+from claude_ops.bounded import bounded
+try:
+    with bounded(conn, 40):                     # a psycopg 3 connection
+        rows = conn.execute("SELECT ... FROM a_slow_view").fetchall()
+except psycopg.errors.QueryCanceled:
+    rows = None                                 # the read was ended; the transaction goes on
+```
+
+Let the error leave the block, because one caught inside it leaves the savepoint failed. Only
+`statement_timeout` is touched, and blocks nest. The package imports nothing, so a connection only
+needs a `transaction()` method. The tests that use a real database run when `CLAUDE_OPS_TEST_PG` names a
+throwaway one.
+
 ## Know when a session finished or stalled
 
 A background agent or a chat you handed work to can stop moving without saying so. A tool call that never returns and a usage limit both look like work in progress. `claude-ops stall` waits on the session's transcript and exits when something happened.

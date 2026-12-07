@@ -1,0 +1,234 @@
+"""Tests for claude_ops.bounded.
+
+The first group uses a stand-in connection that records every statement, so it needs no database. The
+second group runs against a real Postgres when CLAUDE_OPS_TEST_PG names a throwaway database (a
+connection string), and is skipped otherwise.
+"""
+import os
+
+import pytest
+
+from claude_ops.bounded import bounded, limit_ms
+
+
+class FakeCursor:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, params=None):
+        self.conn.log.append(("sql", sql, params))
+
+    def fetchone(self):
+        return (self.conn.held,)
+
+
+class FakeTransaction:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def __enter__(self):
+        self.conn.log.append(("begin",))
+        return self
+
+    def __exit__(self, kind, value, tb):
+        self.conn.log.append(("rollback",) if kind else ("release",))
+        return False
+
+
+class FakeConn:
+    """Answers the limit read with `held` (milliseconds) and notes everything it is asked."""
+
+    def __init__(self, held=0):
+        self.held = held
+        self.log = []
+
+    def transaction(self):
+        return FakeTransaction(self)
+
+    def cursor(self):
+        return FakeCursor(self)
+
+    def sets(self):
+        return [p[0] for kind, sql, p in (e for e in self.log if e[0] == "sql") if p]
+
+
+def test_the_statements_come_in_the_order_that_keeps_the_old_limit_safe():
+    conn = FakeConn(held=1234)
+    with bounded(conn, 40):
+        conn.log.append(("body",))
+    kinds = [e[0] if e[0] != "sql" else ("read" if "pg_settings" in e[1] else "set") for e in conn.log]
+    assert kinds == ["begin", "read", "set", "body", "set", "release"]
+
+
+@pytest.mark.parametrize("held, seconds, applied", [
+    (0, 40, "40000ms"),         # nothing held: the block's limit applies
+    (20000, 40, "20000ms"),     # a smaller limit is held: it stays, the block never loosens it
+    (100000, 40, "40000ms"),    # a larger one is held: the block tightens it
+    (40000, 40, "40000ms"),     # an equal one
+])
+def test_the_smaller_of_the_two_limits_applies(held, seconds, applied):
+    conn = FakeConn(held=held)
+    with bounded(conn, seconds):
+        pass
+    assert conn.sets()[0] == applied
+
+
+@pytest.mark.parametrize("held", [0, 1234, 72000, 3600000])
+def test_what_the_connection_held_is_written_back_before_the_block_ends(held):
+    conn = FakeConn(held=held)
+    with bounded(conn, 40):
+        pass
+    assert conn.sets()[-1] == f"{held}ms"
+    assert conn.log[-1] == ("release",)          # and it was the last thing before the savepoint went
+
+
+def test_an_error_leaves_the_block_unchanged_and_rolls_the_savepoint_back():
+    conn = FakeConn(held=1234)
+    with pytest.raises(KeyError):
+        with bounded(conn, 40):
+            raise KeyError("from the body")
+    assert conn.log[-1] == ("rollback",)
+    assert len(conn.sets()) == 1                 # no write-back statement: the rollback puts it back
+
+
+def test_only_statement_timeout_is_touched():
+    conn = FakeConn(held=5000)
+    with bounded(conn, 1):
+        pass
+    statements = [e[1] for e in conn.log if e[0] == "sql"]
+    assert len(statements) == 3
+    assert all("statement_timeout" in s for s in statements)
+    assert not any(word in s for s in statements for word in ("lock_timeout", "idle_in_transaction"))
+
+
+def test_a_connection_with_no_transaction_method_is_refused_by_name():
+    class Bare:
+        pass
+    with pytest.raises(TypeError, match=r"transaction\(\).*Bare"):
+        with bounded(Bare(), 5):
+            pass
+
+
+@pytest.mark.parametrize("seconds", [0, -1, 0.0004, float("nan"), float("inf"), 2147484, "5", None, True])
+def test_a_limit_that_is_not_a_positive_number_postgres_accepts_is_refused(seconds):
+    with pytest.raises(ValueError, match="seconds"):
+        limit_ms(seconds)
+    with pytest.raises(ValueError):
+        with bounded(FakeConn(), seconds):
+            pass
+
+
+@pytest.mark.parametrize("seconds, ms", [(0.001, 1), (0.0006, 1), (1, 1000), (1.5, 1500), (2147483.647, 2147483647)])
+def test_the_edges_that_are_accepted(seconds, ms):
+    assert limit_ms(seconds) == ms
+
+
+# ---- against a real Postgres -------------------------------------------------------------------
+
+DSN = os.environ.get("CLAUDE_OPS_TEST_PG")
+needs_pg = pytest.mark.skipif(not DSN, reason="set CLAUDE_OPS_TEST_PG to a throwaway database to run these")
+
+
+@pytest.fixture
+def pg():
+    psycopg = pytest.importorskip("psycopg")
+    conn = psycopg.connect(DSN, autocommit=True)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def held_ms(conn):
+    return conn.execute("SELECT setting::bigint FROM pg_settings WHERE name = 'statement_timeout'").fetchone()[0]
+
+
+@needs_pg
+def test_a_slow_read_is_ended_on_an_autocommit_connection_and_the_limit_comes_back(pg):
+    import psycopg
+    with pytest.raises(psycopg.errors.QueryCanceled):
+        with bounded(pg, 0.3):
+            pg.execute("SELECT pg_sleep(2)")
+    assert held_ms(pg) == 0
+    assert pg.execute("SELECT 1").fetchone() == (1,)
+
+
+@needs_pg
+def test_a_later_statement_is_not_held_to_the_blocks_limit(pg):
+    with bounded(pg, 0.2):
+        pass
+    pg.execute("SELECT pg_sleep(0.6)")           # longer than the block's limit, and it finishes
+
+
+@needs_pg
+@pytest.mark.parametrize("held, block, inside", [(1234, 40, 1234), (72000, 40, 40000), (72000, 100, 72000), (0, 40, 40000)])
+def test_the_limit_inside_is_the_smaller_and_the_one_held_is_back_after(pg, held, block, inside):
+    pg.execute(f"SET statement_timeout = {held}")
+    with bounded(pg, block):
+        assert held_ms(pg) == inside
+    assert held_ms(pg) == held
+
+
+@needs_pg
+def test_blocks_nest_and_each_end_restores_what_it_found(pg):
+    seen = []
+    with bounded(pg, 40):
+        seen.append(held_ms(pg))
+        with bounded(pg, 10):
+            seen.append(held_ms(pg))
+        seen.append(held_ms(pg))
+        with bounded(pg, 100):                   # an inner block never loosens the outer one
+            seen.append(held_ms(pg))
+    seen.append(held_ms(pg))
+    assert seen == [40000, 10000, 40000, 40000, 0]
+
+
+@needs_pg
+def test_a_cancelled_read_leaves_the_callers_transaction_usable(pg):
+    import psycopg
+    pg.execute("CREATE TEMP TABLE kept (n int)")
+    with pg.transaction():
+        pg.execute("INSERT INTO kept VALUES (1)")
+        with pytest.raises(psycopg.errors.QueryCanceled):
+            with bounded(pg, 0.2):
+                pg.execute("SELECT pg_sleep(2)")
+        pg.execute("INSERT INTO kept VALUES (2)")      # the transaction went on
+    assert pg.execute("SELECT count(*) FROM kept").fetchone() == (2,)
+    assert held_ms(pg) == 0
+
+
+@needs_pg
+def test_an_error_from_the_body_puts_the_limit_back(pg):
+    pg.execute("SET statement_timeout = 1234")
+    with pytest.raises(ZeroDivisionError):
+        with bounded(pg, 40):
+            1 / 0
+    assert held_ms(pg) == 1234
+
+
+@needs_pg
+def test_the_idle_limit_is_not_touched(pg):
+    pg.execute("SET idle_in_transaction_session_timeout = 120000")
+    with bounded(pg, 5):
+        inside = pg.execute("SELECT setting::bigint FROM pg_settings "
+                            "WHERE name = 'idle_in_transaction_session_timeout'").fetchone()[0]
+    assert inside == 120000
+
+
+@needs_pg
+def test_an_error_caught_inside_the_block_is_reported_when_the_block_ends(pg):
+    """The case the docstring names: catching the cancelled read inside leaves the savepoint failed."""
+    import psycopg
+    with pytest.raises(psycopg.errors.InFailedSqlTransaction):
+        with bounded(pg, 0.2):
+            try:
+                pg.execute("SELECT pg_sleep(2)")
+            except psycopg.errors.QueryCanceled:
+                pass
+    assert held_ms(pg) == 0
