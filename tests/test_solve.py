@@ -126,3 +126,22 @@ def test_infeasible_or_unbounded_is_its_own_status():
     from ortools.math_opt.python import mathopt
     assert solve._status(mathopt.TerminationReason.INFEASIBLE_OR_UNBOUNDED) == "infeasible_or_unbounded"
     assert solve._status(mathopt.TerminationReason.INFEASIBLE) == "infeasible"
+
+
+def test_environment_narrows_the_solvers_and_a_caller_cannot_widen_it(monkeypatch):
+    monkeypatch.setenv(solve.ALLOW_ENV, "cpsat, highs")
+    assert solve.allowed() == ("cpsat", "highs")
+    assert solve.allowed(("gurobi", "cpsat")) == ("cpsat",)
+    monkeypatch.setattr(solve, "licensed_gurobi", lambda: True)
+    assert solve.GUROBI not in solve.available(("gurobi", "cpsat", "highs"))
+    monkeypatch.setenv(solve.ALLOW_ENV, "")
+    assert solve.allowed() == ()
+    with pytest.raises(RuntimeError, match="no solver can run"):
+        solve.solve(knapsack())
+
+
+def test_environment_unset_allows_everything_and_a_typo_leaves_fewer(monkeypatch):
+    monkeypatch.delenv(solve.ALLOW_ENV, raising=False)
+    assert solve.allowed() == solve.ORDER
+    monkeypatch.setenv(solve.ALLOW_ENV, "cpsatt,highs")
+    assert solve.allowed() == ("highs",)
