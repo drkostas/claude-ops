@@ -1,4 +1,5 @@
-"""Which GitHub repository a remote address names, and which one a folder's remote names.
+"""Which GitHub repository a remote address names, which one a folder's remote names, and which
+repositories a free text links to.
 
 A tool that works on a checkout often needs its repository as `owner/name`, to pass to `gh` or to
 compare with a list. Each tool used to read the remote address with its own regular expression,
@@ -11,6 +12,7 @@ address. This module is the one reading, and its tests hold every form.
     slug(address)                -> "owner/name" or None, the pure reading of one address
     read(folder, remote="origin") -> ("owner/name", "") or (None, why), from git
     of_folder(folder)             -> "owner/name" or None, the same without the reason
+    named_in(text)                -> ["owner/name", ...], every repository a text links, each once
 
 The rule. An address is either a URL (`https://`, `http://`, `ssh://`, `git://`, `git+ssh://`,
 `git+https://`, with any user name, password or port) or git's short ssh form `[user@]host:path`.
@@ -76,6 +78,41 @@ def slug(address: str | None, *, host: str = HOST) -> str | None:
     if not name or name in (".", "..") or not _PART.match(owner) or not _PART.match(name):
         return None
     return f"{owner}/{name}"
+
+
+#: first path parts of github.com that are GitHub's own pages, never an owner
+RESERVED = frozenset({
+    "about", "account", "apps", "blog", "codespaces", "collections", "contact", "customer-stories",
+    "dashboard", "education", "enterprise", "events", "explore", "features", "issues", "join", "login",
+    "logout", "marketplace", "mobile", "new", "nonprofit", "notifications", "organizations", "orgs",
+    "pricing", "pulls", "readme", "search", "security", "settings", "signup", "site", "sponsors", "stars",
+    "team", "topics", "trending", "users", "watching",
+})
+#: a link to github.com in free text: the host must start a word, so notgithub.com and gist.github.com
+#: are not read, and the two path parts after it are the owner and the name
+_IN_TEXT = re.compile(r"(?<![A-Za-z0-9.-])(?:[A-Za-z+]+://)?(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)",
+                      re.IGNORECASE)
+
+
+def named_in(text: str | None) -> list[str]:
+    """Every repository a free text links to on github.com, as `owner/name` with its case kept, in the
+    order of its first mention, each once (names that differ only in case are one repository).
+
+    A link to a page inside a repository names that repository (`github.com/owner/name/pull/3` reads
+    `owner/name`), a scheme and `www.` are optional, a `.git` and the full stops that end a sentence are
+    dropped, and a link whose first part is one of GitHub's own pages (`github.com/orgs/x/people`,
+    `github.com/settings/keys`) is skipped. Another host, a subdomain such as gist.github.com or
+    api.github.com, and a profile link with no second part name no repository. Unlike `slug`, which reads
+    one remote address, this reads text such as an email or a comment."""
+    found: dict[str, str] = {}
+    for m in _IN_TEXT.finditer(text or ""):
+        owner, name = m.group(1), m.group(2).removesuffix(".git").rstrip(".")
+        name = name.removesuffix(".git")
+        if owner.lower() in RESERVED or owner in (".", "..") or not name or not _PART.match(owner) \
+                or not _PART.match(name):
+            continue
+        found.setdefault(f"{owner}/{name}".lower(), f"{owner}/{name}")
+    return list(found.values())
 
 
 def read(folder: str, remote: str = "origin", *, env: dict | None = None, run=subprocess.run,
