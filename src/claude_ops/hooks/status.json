@@ -84,6 +84,9 @@
     },
     "wide_kill": {
       "status": "in_use"
+    },
+    "zulu_time": {
+      "status": "in_use"
     }
   }
 }
