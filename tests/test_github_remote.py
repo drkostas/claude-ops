@@ -126,3 +126,41 @@ def test_read_turns_a_git_that_cannot_run_into_a_reason():
 
     found, why = gr.read("/x", run=run)
     assert found is None and "git could not read the remote origin of /x" in why
+
+
+#: links in free text, and the repositories they name, in order and each once
+TEXTS = [
+    ("see https://github.com/example-owner/app for it", ["example-owner/app"]),
+    ("github.com/example-owner/app/pull/3 and www.github.com/other/tool/issues", ["example-owner/app", "other/tool"]),
+    ("clone http://github.com/example-owner/app.git.", ["example-owner/app"]),
+    ("Built on github.com/example-owner/app.v2.", ["example-owner/app.v2"]),
+    ("(https://github.com/Example-Owner/Mixed_Case) then github.com/example-owner/mixed_case",
+     ["Example-Owner/Mixed_Case"]),
+    ("one https://github.com/a-b/c?tab=readme-ov-file#install two", ["a-b/c"]),
+    ("https://x-access-token@github.com/example-owner/app", ["example-owner/app"]),
+]
+
+#: text that mentions GitHub and names no repository: each must read as an empty list
+NO_REPO = [
+    "https://notgithub.com/example-owner/app",
+    "https://gist.github.com/example-owner/0123abcd",
+    "https://api.github.com/repos/example-owner/app",
+    "https://github.com/example-owner",
+    "https://github.com/orgs/example-org/people",
+    "https://github.com/settings/keys",
+    "https://github.com/example-owner/...",
+    "https://gitlab.com/example-owner/app",
+    "example-owner/app on GitHub",
+    "",
+    None,
+]
+
+
+@pytest.mark.parametrize("text,want", TEXTS)
+def test_named_in_reads_every_link(text, want):
+    assert gr.named_in(text) == want
+
+
+@pytest.mark.parametrize("text", NO_REPO)
+def test_named_in_reads_no_repository_where_there_is_none(text):
+    assert gr.named_in(text) == []
