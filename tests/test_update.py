@@ -1109,6 +1109,27 @@ def test_forgotten_shells_names_an_old_shell_under_an_idle_prompt():
     assert cu.forgotten_shells(100, waiting, PROMPT, NOW, commands=wait) == []
 
 
+# the shell Claude Code keeps under a chat for its own git, as ps shows it
+HELPER = (cu.CLAUDE_CODE_HELPER + "sh /usr/local/bin/git -c protocol.ext.allow=never -c core.fsmonitor=false "
+          "fsmonitor--daemon run")
+
+
+def test_claude_codes_own_helper_is_not_the_chats_command():
+    procs = {**MCP_ONLY, 103: {"ppid": 100, "comm": "/bin/sh", "started": ago(5 * 3600)},
+             104: {"ppid": 103, "comm": "git", "started": ago(5 * 3600)}}
+    assert cu.own_helpers([103], {103: HELPER}) == [103]
+    assert cu.idle(100, procs, ago(120), ago(110), NOW, commands={103: HELPER})[0]
+    assert cu.forgotten_shells(100, procs, PROMPT, NOW, commands={103: HELPER}) == []
+    # the near miss: the chat running git itself is a command, through its own shell
+    mine = {103: "/bin/zsh -c source /tmp/snapshot.sh 2>/dev/null || true && eval 'git -c protocol.ext.allow=never "
+                 "fetch origin' < /dev/null && pwd -P >| /tmp/claude-cwd"}
+    assert cu.own_helpers([103], mine) == []
+    assert not cu.idle(100, procs, ago(120), ago(110), NOW, commands=mine)[0]
+    assert [f["pid"] for f in cu.forgotten_shells(100, procs, PROMPT, NOW, commands=mine)] == [103]
+    # and with no command lines nothing is known, so the shell still counts
+    assert not cu.idle(100, procs, ago(120), ago(110), NOW)[0]
+
+
 def test_idle_names_the_shell_it_waits_for():
     procs = {**MCP_ONLY, 103: {"ppid": 100, "comm": "/bin/zsh", "started": ago(4 * 3600 + 47 * 60)}}
     ok, why = cu.idle(100, procs, ago(120), ago(110), NOW)
