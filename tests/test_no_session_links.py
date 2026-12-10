@@ -479,3 +479,66 @@ def test_a_link_in_a_file_the_command_names_says_the_file_is_read_before_the_com
     err = capsys.readouterr().err
     assert err.rstrip().endswith("Remove it. That text was read from body.md as it is now, before the command "
                                  "runs. Change body.md in a call of its own, then send the command again.")
+
+
+# --- a path that only names a file the command sends is not text that is sent ------------------------
+
+API = "gh api repos/example-owner/thing/issues/1/comments"
+ISSUE = "gh issue comment 1 -R example-owner/thing"
+
+
+@pytest.fixture
+def sent(tmp_path):
+    """A folder named for an id that holds a clean file, and a plain folder whose file holds the id."""
+    named = tmp_path / f"scratch-{FAKE_ID}"
+    named.mkdir()
+    (named / "clean.md").write_text("A plain reply.\n")
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "with-id.md").write_text(f"see {FAKE_ID}\n")
+    return named, plain
+
+
+@pytest.mark.parametrize("template", [
+    API + " -F body=@{named}/clean.md",                       # a field read from a file
+    ISSUE + " --body-file {named}/clean.md",                  # a body file
+    ISSUE + " --body-file={named}/clean.md",
+    "gh release create v1 -R example-owner/thing --notes-file {named}/clean.md",
+    API + " --input {named}/clean.md",                        # a request body file
+])
+def test_an_id_only_in_the_path_of_a_sent_file_is_not_refused(sent, tmp_path, template):
+    named, _plain = sent
+    assert nsl.check(bash(template.format(named=named), tmp_path)) is None
+
+
+@pytest.mark.parametrize("template", [
+    API + " -F body=@{plain}/with-id.md",
+    ISSUE + " --body-file {plain}/with-id.md",
+    ISSUE + " --body-file={plain}/with-id.md",
+    "gh release create v1 -R example-owner/thing --notes-file {plain}/with-id.md",
+    API + " --input {plain}/with-id.md",
+    ISSUE + " -F {plain}/with-id.md",
+])
+def test_an_id_inside_any_file_the_command_sends_is_refused(sent, tmp_path, template):
+    _named, plain = sent
+    assert nsl.check(bash(template.format(plain=plain), tmp_path)) is not None
+
+
+@pytest.mark.parametrize("template", [
+    API + " -f body={named}/clean.md",                        # -f sends the path itself as text
+    API + " -f body=@{named}/clean.md",                       # raw text, so the @ and the path go as typed
+    API + " -f body=" + FAKE_ID,
+    API + " -F body=" + FAKE_ID,                              # no @, so it is text too
+    "bash -c \"" + API + " -f body={named}/clean.md\"",       # hidden in a shell string, nothing is left out
+])
+def test_an_id_typed_as_text_is_still_refused(sent, tmp_path, template):
+    named, _plain = sent
+    assert nsl.check(bash(template.format(named=named), tmp_path)) is not None
+
+
+def test_a_path_named_by_cd_is_still_allowed_and_the_same_name_as_text_is_not(sent, tmp_path):
+    named, _plain = sent
+    assert nsl.check(bash(f"cd {named} && {ISSUE} --body-file clean.md", tmp_path)) is None
+    # the same path typed as a file and as a field: only the file's place is left out
+    both = f"{API} -F body=@{named}/clean.md -f note={named}/clean.md"
+    assert nsl.check(bash(both, tmp_path)) is not None

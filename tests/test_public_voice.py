@@ -626,3 +626,67 @@ def test_a_term_in_a_file_the_command_names_says_the_file_is_read_before_the_com
     assert ("Rewrite it for a reader outside the private projects. That text was read from body.md as it is now, "
             "before the command runs. Change body.md in a call of its own, then send the command again. "
             "Use invented examples.") in err
+
+
+# --- a path that only names a file the command sends is not text that is sent ------------------------
+
+API = "gh api repos/example-owner/thing/issues/1/comments"
+ISSUE = "gh issue comment 1 -R example-owner/thing"
+
+
+@pytest.fixture
+def sent(tmp_path):
+    """A folder named for a private word that holds a clean file, and a plain folder whose file holds it."""
+    named = tmp_path / "scratch-zorblax"
+    named.mkdir()
+    (named / "clean.md").write_text("A plain reply.\n")
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "with-term.md").write_text("ask zorblax\n")
+    return named, plain
+
+
+def refused(cfg, command, cwd):
+    return pv.check({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(cwd)}, cfg)
+
+
+@pytest.mark.parametrize("template", [
+    API + " -F body=@{named}/clean.md",
+    ISSUE + " --body-file {named}/clean.md",
+    ISSUE + " --body-file={named}/clean.md",
+    "gh release create v1 -R example-owner/thing --notes-file {named}/clean.md",
+    API + " --input {named}/clean.md",
+])
+def test_a_word_only_in_the_path_of_a_sent_file_is_not_refused(cfg, sent, tmp_path, template):
+    named, _plain = sent
+    assert refused(cfg, template.format(named=named), tmp_path) is None
+
+
+@pytest.mark.parametrize("template", [
+    API + " -F body=@{plain}/with-term.md",
+    ISSUE + " --body-file {plain}/with-term.md",
+    "gh release create v1 -R example-owner/thing --notes-file {plain}/with-term.md",
+    API + " --input {plain}/with-term.md",
+])
+def test_a_word_inside_any_file_the_command_sends_is_refused(cfg, sent, tmp_path, template):
+    _named, plain = sent
+    assert refused(cfg, template.format(plain=plain), tmp_path) is not None
+
+
+@pytest.mark.parametrize("template", [
+    API + " -f body={named}/clean.md",
+    API + " -f body=@{named}/clean.md",
+    API + " -f body=zorblax",
+    API + " -F body=zorblax",
+    API + " -F body=@{named}/clean.md -f note={named}/clean.md",
+])
+def test_a_word_typed_as_text_is_still_refused(cfg, sent, tmp_path, template):
+    named, _plain = sent
+    assert refused(cfg, template.format(named=named), tmp_path) is not None
+
+
+def test_the_one_reading_of_what_a_command_sends_lives_in_commandline():
+    assert pv.published_from is commandline.published_from
+    names = commandline.sent_file_words(f"{API} -F body=@/x/y.md -f note=/x/y.md", "/")
+    assert [bool(n.search(f"{API} -F body=@/x/y.md -f note=/x/y.md")) for n in names] == [True]
+    assert commandline.without_sent_files(f"{API} -F body=@/x/y.md -f note=/x/y.md", "/").endswith("note=/x/y.md")
