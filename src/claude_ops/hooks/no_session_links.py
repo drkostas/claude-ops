@@ -55,7 +55,7 @@ from .commandline import (  # noqa: F401 - the parser's names stay importable fr
     ADD_SWEEPING, ADD_WITH_VALUE, ASSIGNMENT, COMMIT_SHORT_ATTACHED, COMMIT_SHORT_REQUIRED,
     COMMIT_WITH_VALUE, CONTINUATION, DIFF_LIMIT, GIT_GLOBAL_DROPPED, GIT_GLOBAL_WITH_VALUE,
     GIT_PUBLISHING, GIT_TIMEOUT_S, HEREDOC, MAX_FILES, PATH_WORD, READ_LIMIT, REDIRECT, SEPARATORS,
-    SHELLS, push_plans, pushed, unescape,
+    SHELLS, push_plans, published_from, pushed, unescape, without_sent_files,
     WRAPPERS, Git, Row, add_plan, added_lines, change_dir, commit_lines, commit_plan, diff_rows,
     expand, folder, git_invocations, hidden_commit_dirs, parse_git, read_note, recorded, simple_commands,
     untracked_rows, unwrap, walk,
@@ -66,8 +66,6 @@ from .commandline import (  # noqa: F401 - the parser's names stay importable fr
 LINK = re.compile(r"claude\.ai/code/sess" r"ion_[A-Za-z0-9]{6,}")
 TRAILER = re.compile(r"(?m)^\s*Claude-Session:\s*\S+")
 UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
-#: options that name a message or body file, whose content is checked as well
-FILE_FLAGS = {"-F", "--file", "--body-file", "--message-file"}
 #: a gh command that publishes text (a git command that does is found by parsing, below)
 GH_PUBLISHING = re.compile(r"\bgh\s+(pr|issue|release|api)\b")
 #: what a refusal shows in place of any uuid in a path
@@ -200,25 +198,6 @@ def push_content(command: str, cwd: str) -> str | None:
 
 # --- the tool call ------------------------------------------------------------------------------
 
-def named_files(command: str, cwd: str) -> list[str]:
-    """The message and body files the command line names, as absolute paths, each relative to the
-    folder its command runs in."""
-    out = []
-    for words, here in walk(command, cwd):
-        base = here
-        if os.path.basename(words[0]) == "git":
-            inv = parse_git(words[1:], here)
-            if inv:
-                base = inv["dir"]
-        for i, a in enumerate(words):
-            if a in FILE_FLAGS and i + 1 < len(words):
-                out.append(os.path.join(base, expand(words[i + 1])))
-            for f in FILE_FLAGS:
-                if a.startswith(f + "="):
-                    out.append(os.path.join(base, expand(a.split("=", 1)[1])))
-    return out
-
-
 def strings(obj) -> list[str]:
     if isinstance(obj, str):
         return [obj]
@@ -251,19 +230,24 @@ def _why(payload: dict) -> str | tuple[str, str] | None:
         in_text = GIT_PUBLISHING.search(cmd)
         publishing = bool(GH_PUBLISHING.search(cmd)) or bool(in_text) or any(
             inv["sub"] in ("commit", "tag", "notes") for inv in invs)
-        why = offending(cmd) or (real_session(cmd, paths_ok=True) if publishing else None)
+        # a file the command sends is read and checked on its own below, so the place that names it
+        # (`-F key=@file`, `--body-file file`) is left out of this whole-command reading
+        sent_texts = published_from(cmd, cwd)
+        whole = without_sent_files(cmd, cwd) if publishing else cmd
+        # a gh call the parser cannot read (inside a shell given a string) has no sent file to leave out,
+        # and no path word is left out of it either: a path there may be text that is sent
+        unread = bool(GH_PUBLISHING.search(cmd)) and not sent_texts and not any(
+            inv["sub"] in ("commit", "tag", "notes") for inv in invs)
+        why = offending(cmd) or (real_session(whole, paths_ok=not unread) if publishing else None)
         if why:
             return f"this would put {why} into git, GitHub or a file"
-        for path in named_files(cmd, cwd):
-            try:
-                with open(path, errors="replace") as fh:
-                    body = fh.read(READ_LIMIT)
-            except OSError:
-                continue
-            why = why_not(body, publishing)
+        # every text and every file the command sends, as the one reading of it gives them
+        for where, _target, text, source in sent_texts:
+            why = why_not(text, True)
             if why:
-                return (f"this would put {why} from {os.path.basename(path)} into git or GitHub",
-                        read_note(path, cmd, cwd))
+                at = f"from {os.path.basename(source)}" if source else f"in {where}"
+                return (f"this would put {why} {at} into git or GitHub",
+                        read_note(source, cmd, cwd) if source else "")
         if any(inv["sub"] == "commit" for inv in invs):
             hits = commit_content(cmd, cwd)
         else:
