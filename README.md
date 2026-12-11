@@ -385,6 +385,93 @@ few third party actions that act on the repository through their own inputs (`ac
 `go_public.add_fork_guard` installs this workflow into a repository through a merged pull request,
 the way `go_public` installs the private-terms check.
 
+## Keep a project using what its own packages offer
+
+A project built over packages of its own drifts from them quietly. A package gains a function the
+project never wires in, or publishes a version the project does not run, and no test fails for
+either. `package-coverage` reads both from the files.
+
+```bash
+claude-ops package-coverage exports     # exit 1 when an export is neither used nor reviewed
+claude-ops package-coverage versions    # exit 1 when a pin is behind the newest published version
+claude-ops package-coverage versions --markdown   # the same as a summary and a table, for an issue
+```
+
+Both read `.package-coverage.json` in the project's root (or the file `--config` names).
+
+```json
+{
+  "packages": ["my-engine", "my-client"],
+  "manifests": ["web/package.json", "app/package.json"],
+  "search": ["web", "app"],
+  "exclude": ["*.test.ts", "web/tests/*"],
+  "unneeded": {
+    "my-engine": {
+      "debugDump": "a developer tool, the project has no debug screen",
+      "parseLegacy": "used inside parse, which the project calls"
+    }
+  }
+}
+```
+
+`exports` reads each package's exported names from the type files of its installed copy beside each
+manifest (`exports`, `types` or `main` in its package.json, following `export ... from` and
+`export *` through its .d.ts files), and searches the project's source for each name in the files
+that import the package. A file that imports a project file which re-exports all of the package
+(`export * from "my-engine"`) counts too, through relative imports and the `paths` of the nearest
+tsconfig.json. A value export that no such file names and `unneeded` does not list fails the run.
+Types are counted and left out unless `"types": true`. An entry of `unneeded` whose export is gone,
+or which a file uses now, fails the run too, so the list only shrinks. The output says what it read
+before what it found.
+
+```
+searched 412 source files under web, app, checking values (types counted, not checked)
+my-engine (1.4.0 at web/node_modules/my-engine): 120 exports, 80 values, 40 types; 23 files import it, 61 used, 19 reviewed as not needed
+```
+
+The package must be installed with the version its lockfile names (`npm ci --ignore-scripts` is
+enough, since only the type files are read), and a copy of another version is refused rather than
+read. A name is matched as a whole word in code with its comments removed, so a name mentioned only
+in a comment is not a use, and a local variable that happens to share an export's name in a file
+importing the package is.
+
+`versions` compares each pin of a named package in the manifests with the newest published version,
+through the npm registry for a semver range and through the newest GitHub release with the same tag
+prefix for a release tarball URL (`.../releases/download/core-v1.2.0/core-1.2.0.tgz` is compared
+with the newest `core-v*` release, skipping drafts and pre-releases). The version run is the one the
+lockfile beside the manifest names, else the pin's own. For an npm pin it also says whether the range
+already admits the newest version, in which case only the lockfile is behind. A pin of another kind,
+or an answer that could not be read, is unknown and exits 3 when nothing is behind. A request to the
+GitHub API carries `GITHUB_TOKEN` or `GH_TOKEN` when one is set.
+
+A scheduled workflow can keep one issue open while a pin is behind.
+
+```yaml
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+jobs:
+  versions:
+    if: github.repository == 'owner/name'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install claude-ops
+      - run: |
+          rc=0
+          claude-ops package-coverage versions --markdown > versions.md || rc=$?
+          echo "rc=$rc" >> "$GITHUB_ENV"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      # then open or edit one issue with versions.md when rc is 1, and close it when rc is 0
+```
+
 ## Check a test's fake against the real function
 
 ```python
