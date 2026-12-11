@@ -610,6 +610,8 @@ TOOLS = {"union": ("union", "settle a rebase conflict where both sides only adde
          "go-facts": ("go_facts", "the checkable facts of a branch tested at one commit and merged at another"),
          "pr-changes": ("pr_changes", "what the open pull requests change, by file and function, against a text"),
          "fork-guard": ("fork_guard", "scheduled workflows that act on the repository without a fork guard"),
+         "package-coverage": ("package_coverage", "whether a project uses what its packages export, and runs "
+                                                  "their newest versions"),
          "email-reply": ("mail_reply", "show the reply to a Gmail thread, and send it only with --send")}
 
 
