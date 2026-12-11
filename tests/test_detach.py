@@ -71,12 +71,24 @@ def test_it_outlives_a_kill_of_the_starters_group(tmp_path):
 
 
 def test_the_job_lives_on_after_its_parent_is_ended_and_writes_its_end_line(tmp_path):
+    # The job waits for a file instead of sleeping for a fixed time, so the check below that it is
+    # still alive cannot lose a race against it. With a timed job the test asserted two things at
+    # once, that the job survives its parent AND that it is slower than the test's own bookkeeping,
+    # and only the first is the behaviour under test. A job that finished early was read as a job
+    # that had been killed, so the test failed hardest exactly when the code worked fastest.
     log = tmp_path / "job.log"
+    go = tmp_path / "go"
+    job = tmp_path / "job.py"
+    job.write_text(
+        "import os, sys, time\n"
+        "while not os.path.exists(sys.argv[1]):\n"
+        "    time.sleep(0.02)\n"
+        "print('finished')\n")
     starter = tmp_path / "starter.py"
     starter.write_text(
         "import sys\n"
         "from claude_ops import detach\n"
-        f"print(detach.detach([sys.executable, '-c', 'import time; time.sleep(1.5); print(\\'finished\\')'], {str(log)!r}),"
+        f"print(detach.detach([sys.executable, {str(job)!r}, {str(go)!r}], {str(log)!r}),"
         " flush=True)\n"
         "import time; time.sleep(30)\n")
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
@@ -85,7 +97,8 @@ def test_the_job_lives_on_after_its_parent_is_ended_and_writes_its_end_line(tmp_
     child = int(parent.stdout.readline())
     os.killpg(parent.pid, signal.SIGTERM)
     assert parent.wait(timeout=10) == -signal.SIGTERM
-    assert _alive(child)
+    assert _alive(child)          # it waits for `go`, so this cannot race its own exit
+    go.write_text("")             # only now may it finish, and it exits 0 of its own accord
     assert _wait_for(log, detach.END)
     text = log.read_text()
     assert "finished" in text
