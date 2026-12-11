@@ -333,7 +333,7 @@ def test_versions_exit_codes_and_markdown(tmp_path, capsys):
     current["https://registry.npmjs.org/pinned/latest"] = urllib.error.HTTPError(
         "https://registry.npmjs.org/pinned/latest", 503, "unavailable", {}, None)
     assert pc.main(["versions", "--config", str(cfg)], fetch=fake_fetch(current)) == 3
-    assert "unknown, HTTP 503" in capsys.readouterr().out
+    assert "unknown, HTTP 503 from https://registry.npmjs.org/pinned/latest" in capsys.readouterr().out
 
 
 def test_a_release_listing_that_is_not_read_whole_is_unknown(tmp_path):

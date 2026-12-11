@@ -925,7 +925,19 @@ def newest_release(owner: str, repo: str, prefix: str, fetch: Fetch) -> Tuple[Op
     raise ValueError(f"{owner}/{repo} has more than {MAX_RELEASE_PAGES * 100} releases, not all were read")
 
 
+def _naming_url(fetch: Fetch) -> Fetch:
+    """`fetch`, with an HTTP error turned into one that names the address it was for. The address
+    comes from the call, because an HTTPError built without a body has no `url` on Python 3.9."""
+    def get(url: str) -> Any:
+        try:
+            return fetch(url)
+        except urllib.error.HTTPError as e:
+            raise ValueError(f"HTTP {e.code} from {url}") from None
+    return get
+
+
 def check_versions(root: Path, cfg: Dict[str, Any], fetch: Fetch = default_fetch) -> Dict[str, Any]:
+    fetch = _naming_url(fetch)
     pins = []
     npm_cache: Dict[str, Any] = {}
     gh_cache: Dict[Tuple[str, str, str], Any] = {}
@@ -980,8 +992,6 @@ def check_versions(root: Path, cfg: Dict[str, Any], fetch: Fetch = default_fetch
                 if not runs or semver_key(runs) is None or semver_key(row["newest"]) is None:
                     raise ValueError(f"the version run ({runs}) or the newest ({row['newest']}) is not a version")
                 row["status"] = "behind" if semver_key(runs) < semver_key(row["newest"]) else "current"
-            except urllib.error.HTTPError as e:
-                row.update(status="unknown", reason=f"HTTP {e.code} from {e.url}")
             except Exception as e:   # noqa: BLE001
                 row.update(status="unknown", reason=str(e) or type(e).__name__)
             pins.append(row)
