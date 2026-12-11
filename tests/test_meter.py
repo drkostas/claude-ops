@@ -74,8 +74,10 @@ def test_the_status_line_command_prints_nothing_and_never_fails(tmp_path, monkey
     assert meter.statusline_main(io.StringIO(json.dumps(PAYLOAD)), out) == 0 and "102k context" in out.getvalue()
 
 
-def line(mid, output, *, sid="s-1", model="claude-opus-9", at="2027-01-15T08:00:00Z", read=1000, write=10, side=False):
+def line(mid, output, *, sid="s-1", model="claude-opus-9", at="2027-01-15T08:00:00Z", read=1000, write=10, side=False,
+         effort=None):
     return (json.dumps({"type": "assistant", "sessionId": sid, "timestamp": at, "cwd": "/tmp/project", "isSidechain": side,
+                        **({"effort": effort} if effort else {}),
                         "message": {"id": mid, "model": model, "content": [{"type": "text", "text": "words"}],
                                     "usage": {"input_tokens": 2, "output_tokens": output, "cache_read_input_tokens": read,
                                               "cache_creation_input_tokens": write}}}) + "\n").encode()
@@ -108,6 +110,29 @@ def test_a_transcript_is_read_from_its_position_and_again_when_replaced(tmp_path
     assert meter.read_file(conn, f) == 1, "a file replaced by another is read from its start"
     assert conn.execute("SELECT count(*) FROM responses").fetchone()[0] == 4
     conn.close()
+
+
+def test_the_effort_level_of_a_response_is_kept_and_a_record_without_one_stays_unknown(tmp_path):
+    root, db = tmp_path / "projects", tmp_path / "m.sqlite3"
+    (root / "p1").mkdir(parents=True)
+    # m1 is written on two lines and only the first names the level, m2 names none, m3 names another level
+    (root / "p1" / "s-1.jsonl").write_bytes(
+        line("m1", 5, effort="high") + line("m1", 9) + line("m2", 3, at="2027-01-15T08:01:00Z")
+        + line("m3", 4, at="2027-01-15T08:02:00Z", effort="low"))
+    meter.read_all(root=root, db=db)
+    assert rows(db, "SELECT message_id, output, effort FROM responses ORDER BY 1") == [
+        ("m1", 9, "high"), ("m2", 3, None), ("m3", 4, "low")]
+    # a second read from the start changes nothing, and a later line without a level never erases one
+    conn = meter.connect(db)
+    conn.execute("DELETE FROM positions")
+    conn.commit()
+    conn.close()
+    meter.read_all(root=root, db=db)
+    assert rows(db, "SELECT message_id, effort FROM responses ORDER BY 1") == [("m1", "high"), ("m2", None), ("m3", "low")]
+    got = meter.assignments("s-1", since=0, until=4e9, db=db)
+    assert [(r["message_id"], r["effort"]) for r in got] == [("m1", "high"), ("m2", None), ("m3", "low")]
+    # a level that is not a word is not kept
+    assert meter._effort({"effort": 3}) is None and meter._effort({"effort": ""}) is None
 
 
 def test_every_chat_and_its_subagents_are_read_and_a_moved_copy_counts_once(tmp_path):
@@ -537,6 +562,31 @@ def test_a_compaction_is_read_from_its_own_row_however_little_it_took(tmp_path):
     conn.close()
 
 
+def test_a_store_from_before_the_effort_level_gains_it_and_reads_each_transcript_again(tmp_path):
+    db = tmp_path / "m.sqlite3"
+    conn = sqlite3.connect(db)
+    conn.executescript("""CREATE TABLE responses(message_id TEXT PRIMARY KEY, session_id TEXT, at REAL, model TEXT, input INTEGER,
+        output INTEGER, cache_read INTEGER, cache_write INTEGER, subagent INTEGER NOT NULL DEFAULT 0, cwd TEXT,
+        shown INTEGER NOT NULL DEFAULT 0, agent TEXT);
+        CREATE TABLE positions(path TEXT PRIMARY KEY, read_to INTEGER NOT NULL, seam TEXT, size INTEGER);
+        CREATE TABLE compactions(session_id TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY(session_id, at));
+        CREATE TABLE prompts(session_id TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY(session_id, at));""")
+    conn.execute("INSERT INTO responses(message_id, session_id, at, input, output, cache_read, cache_write, shown) "
+                 "VALUES ('a', 's', 1, 1, 2, 3, 4, 7)")
+    conn.execute("INSERT INTO positions VALUES ('/x', 10, 'seam', 10)")
+    conn.commit()
+    conn.close()
+    conn = meter.connect(db)
+    assert conn.execute("SELECT output, shown, effort FROM responses").fetchone() == (2, 7, None), "the counts stay"
+    assert conn.execute("SELECT count(*) FROM positions").fetchone() == (0,), "each transcript is read once more"
+    conn.execute("INSERT INTO positions VALUES ('/y', 1, 's', 1)")
+    conn.commit()
+    conn.close()
+    conn = meter.connect(db)
+    assert conn.execute("SELECT count(*) FROM positions").fetchone() == (1,), "and only once"
+    conn.close()
+
+
 def test_an_older_store_gains_the_columns_and_reads_each_transcript_again(tmp_path):
     db = tmp_path / "m.sqlite3"
     conn = sqlite3.connect(db)
@@ -548,7 +598,7 @@ def test_an_older_store_gains_the_columns_and_reads_each_transcript_again(tmp_pa
     conn.commit()
     conn.close()
     conn = meter.connect(db)
-    assert conn.execute("SELECT output, shown FROM responses").fetchone() == (2, 0), "the counts stay"
+    assert conn.execute("SELECT output, shown, effort FROM responses").fetchone() == (2, 0, None), "the counts stay"
     assert conn.execute("SELECT count(*) FROM positions").fetchone() == (0,)
     conn.close()
     conn = meter.connect(db)

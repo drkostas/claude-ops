@@ -55,7 +55,7 @@ CREATE INDEX IF NOT EXISTS statusline_at ON statusline(at);
 CREATE TABLE IF NOT EXISTS responses(
   message_id TEXT PRIMARY KEY, session_id TEXT, at REAL, model TEXT, input INTEGER, output INTEGER,
   cache_read INTEGER, cache_write INTEGER, subagent INTEGER NOT NULL DEFAULT 0, cwd TEXT,
-  shown INTEGER NOT NULL DEFAULT 0, agent TEXT);
+  shown INTEGER NOT NULL DEFAULT 0, agent TEXT, effort TEXT);
 CREATE INDEX IF NOT EXISTS responses_at ON responses(at);
 CREATE INDEX IF NOT EXISTS responses_session ON responses(session_id, at);
 CREATE TABLE IF NOT EXISTS prompts(session_id TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY(session_id, at));
@@ -190,6 +190,9 @@ def connect(db: "Path | str | None" = None, *, timeout: float = 5) -> sqlite3.Co
         older = True
     if "agent" not in columns:
         conn.execute("ALTER TABLE responses ADD COLUMN agent TEXT")
+        older = True
+    if "effort" not in columns:
+        conn.execute("ALTER TABLE responses ADD COLUMN effort TEXT")
         older = True
     if older:
         # A store from before these figures: each transcript is read once more to fill them, and the counts stay.
@@ -330,6 +333,13 @@ def _parse(raw: bytes) -> "dict | None":
     return d if isinstance(d, dict) else None
 
 
+def _effort(d: dict) -> "str | None":
+    """The effort level a response ran at, which Claude Code writes on each assistant record, or None when the
+    record names none (an older version, a synthetic message). None means unknown, never a default level."""
+    v = d.get("effort")
+    return v if isinstance(v, str) and v else None
+
+
 def _response(d: dict, subagent: bool = False, agent: "str | None" = None) -> "dict | None":
     m = d.get("message")
     use = m.get("usage") if isinstance(m, dict) else None
@@ -341,7 +351,8 @@ def _response(d: dict, subagent: bool = False, agent: "str | None" = None) -> "d
             "model": m.get("model"), "cwd": d.get("cwd"), "subagent": int(subagent or bool(d.get("isSidechain"))),
             "input": int(use.get("input_tokens") or 0), "output": int(use.get("output_tokens") or 0),
             "cache_read": int(use.get("cache_read_input_tokens") or 0),
-            "cache_write": int(use.get("cache_creation_input_tokens") or 0), "agent": agent}
+            "cache_write": int(use.get("cache_creation_input_tokens") or 0), "agent": agent,
+            "effort": _effort(d)}
 
 
 def _keep(out: dict, new: dict) -> None:
@@ -352,6 +363,7 @@ def _keep(out: dict, new: dict) -> None:
             new[k] = max(new[k], old[k])
         new["at"] = old["at"] or new["at"]
         new["shown"] += old["shown"]
+        new["effort"] = new.get("effort") or old.get("effort")
     out[new["message_id"]] = new
 
 
@@ -376,6 +388,7 @@ _SAVE = ("INSERT INTO responses(message_id, session_id, at, model, input, output
 
 _SHOWN = "UPDATE responses SET shown = max(shown, ?) WHERE message_id = ?"
 _AGENT = "UPDATE responses SET agent = coalesce(agent, ?) WHERE message_id = ?"
+_EFFORT = "UPDATE responses SET effort = coalesce(effort, ?) WHERE message_id = ?"
 
 
 def _reload(d: dict) -> "tuple | None":
@@ -559,6 +572,7 @@ def _save_piece(conn: sqlite3.Connection, path: Path, piece: _Piece, read_to: in
                 conn.executemany(_SAVE, list(found.values()))
                 conn.executemany(_SHOWN, [(r["shown"], r["message_id"]) for r in found.values()])
                 conn.executemany(_AGENT, [(r["agent"], r["message_id"]) for r in found.values() if r["agent"]])
+                conn.executemany(_EFFORT, [(r["effort"], r["message_id"]) for r in found.values() if r.get("effort")])
             conn.executemany("INSERT OR REPLACE INTO reloads(session_id, at, chars) VALUES (?, ?, ?)", piece.reloads)
             conn.executemany("INSERT OR REPLACE INTO compactions(session_id, at) VALUES (?, ?)", piece.cuts)
             conn.executemany("INSERT OR IGNORE INTO prompts(session_id, at) VALUES (?, ?)", piece.prompts)
@@ -1389,7 +1403,8 @@ def assignments(session_id: str, *, since: "float | None" = None, until: "float 
     a skipped window (`Marks.skip`), which starts a turn of its own. A subagent's responses are placed where the
     call that started it was made. `key` maps a matched id to the one it stands for, for a scheme
     with short forms, and is the identity by default. Each answer gives the response's time, its turn (the prompt's
-    time, None before the first), model, the four counts, whether a subagent made it, its items and its kind."""
+    time, None before the first), model, effort level (None when its record named none), the four counts, whether a
+    subagent made it, its items and its kind."""
     since, until = _window(since, until, now)
     key = key or (lambda tag: tag)
     conn = connect(db)
@@ -1398,17 +1413,18 @@ def assignments(session_id: str, *, since: "float | None" = None, until: "float 
         agents = dict(conn.execute("SELECT agent_id, tool_use_id FROM agents WHERE session_id = ?", (session_id,)))
         firsts = dict(conn.execute("SELECT agent, min(at) FROM responses WHERE session_id = ? AND agent IS NOT NULL "
                                    "GROUP BY agent", (session_id,)))
-        rows = conn.execute("SELECT message_id, at, model, input, output, cache_read, cache_write, subagent, agent FROM responses "
+        rows = conn.execute("SELECT message_id, at, model, input, output, cache_read, cache_write, subagent, agent, effort FROM responses "
                             "WHERE session_id = ? AND at >= ? AND at < ? ORDER BY at", (session_id, since, until)).fetchall()
     finally:
         conn.close()
     out = []
-    for mid, at, model, input_, output, read, write, sub, agent in rows:
+    for mid, at, model, input_, output, read, write, sub, agent, effort in rows:
         # a subagent's spend goes where the call that started it was made, or failing that where it first answered
         where = turns.started.get(agents.get(agent), firsts.get(agent, at)) if agent else at
         items, kind = turns.at(where)
         turn = turns.turn(where)
         out.append({"message_id": mid, "at": at, "turn": turns.starts[turn] if turn >= 0 else None, "model": model,
+                    "effort": effort,
                     "input": input_, "output": output, "cache_read": read, "cache_write": write, "subagent": bool(sub),
                     "items": list(items), "kind": kind})
     return out
