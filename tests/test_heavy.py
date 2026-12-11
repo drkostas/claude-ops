@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1182,6 +1183,29 @@ def test_the_memory_cap_counts_and_ends_a_child_in_a_session_of_its_own(tmp_path
         assert _gone(stray), f"the child in its own session outlived the cap: {stray}"
     finally:
         _kill(stray)
+
+
+def test_a_forwarded_signal_ends_the_tree_before_the_slot_is_released(tmp_path):
+    """SIGTERM to heavy itself ends the job's whole tree, including a child in its own session that ignores
+    SIGTERM, before heavy exits. The signal path used to send one SIGTERM and exit at once, so the slot was
+    released with the tree still alive: on a real job all five descendants were still running four seconds
+    later, one of them hung in a filesystem call. The child here is deaf on purpose, so only the escalation
+    to SIGKILL can end it and a path that merely forwards SIGTERM cannot pass."""
+    pidfile = tmp_path / "child.pid"
+    p = subprocess.Popen([sys.executable, "-m", "claude_ops.heavy", "t-chat", "worker build", "--",
+                          *_job_with_own_session_child(pidfile, deaf="deaf")],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         env=_heavy_env(tmp_path / "heavy", HEAVY_STOP_GRACE="2"))
+    stray = _pid_in(pidfile)
+    try:
+        p.send_signal(signal.SIGTERM)
+        out = p.communicate(timeout=90)[1]
+        assert p.returncode == 128 + signal.SIGTERM, out
+        assert _gone(stray), f"the deaf child outlived a forwarded signal: {stray}"
+    finally:
+        _kill(stray)
+        if p.poll() is None:
+            p.kill()
 
 
 def test_a_child_whose_parent_in_the_group_ended_is_still_ended_with_the_job(tmp_path):

@@ -1618,7 +1618,16 @@ def run(chat: str, what: str, cmd: list[str], max_hold: float | None = None,
             job.wait(timeout=STOP_GRACE)
         except subprocess.TimeoutExpired:
             stop(signal.SIGKILL)
-            job.wait()
+            # ⛔ BOUNDED, BECAUSE SIGKILL IS NOT ALWAYS ENOUGH. A process in uninterruptible sleep, in a
+            # filesystem call on a slow or stuck disk, stays until that call returns, and an unbounded
+            # wait here holds the slot for as long as that takes with nothing said. The bound is the same
+            # grace again, and a lapse is reported rather than hidden: the slot is worth more than the
+            # certainty, and a named survivor can be dealt with, where a silent hang cannot.
+            try:
+                job.wait(timeout=STOP_GRACE)
+            except subprocess.TimeoutExpired:
+                say(f"{what} did not end within {STOP_GRACE:g} s of SIGKILL, which means a process of its "
+                    f"own is in a system call that cannot be interrupted; the slot is released anyway")
         end = time.time() + STOP_GRACE
         while time.time() < end and signal_strays(strays, 0):
             time.sleep(0.2)
@@ -1684,7 +1693,21 @@ def run(chat: str, what: str, cmd: list[str], max_hold: float | None = None,
             say(f"and SIGKILL for what outlived SIGTERM by {STOP_GRACE:g} s")
 
     def forward(signum, _frame):
-        stop()
+        """A signal to this process ends the job the same way the cap does, through end_job().
+
+        ⛔ IT USED TO SEND SIGTERM AND EXIT AT ONCE, so the slot was released while the job's tree was
+        still alive. Measured on a real job: SIGTERM to this process left all five of its descendants
+        running four seconds later, one of them hung in a filesystem call, and the slot had to be
+        freed by ending that leaf by hand. A process in uninterruptible sleep does not answer SIGTERM
+        at all, so a stop with no escalation and no wait cannot end a tree, and the caller is told the
+        job stopped either way.
+
+        ⭐ The escalation is not written again here. end_job() already is it, and it covers the group,
+        the processes outside the group, and SIGKILL after the grace. One procedure for the cap, for
+        --max-hold and for a forwarded signal, which is the point: three stop paths that each decide
+        for themselves are three different answers to the same question.
+        """
+        end_job()
         release(os.getpid())
         raise SystemExit(128 + signum)
 
