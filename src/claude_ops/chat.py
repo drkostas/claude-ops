@@ -24,6 +24,7 @@ import time
 from collections.abc import Mapping
 from pathlib import Path
 
+from . import frame as _frame
 from .inject import TMUX, tmux_sessions
 
 from .paths import PROJECTS, project_names  # noqa: E402
@@ -82,11 +83,14 @@ QUESTION_LINES = 12
 
 
 def input_box(text: str) -> bool:
-    """Claude Code's own input box is at the bottom of the screen: a line opening with ❯ between two
-    rules of ─. A screen that ends with it is waiting for a message, not on a start-up question."""
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()][-8:]
-    return any(lines[i].startswith("❯") and lines[i - 1].startswith("─") and lines[i + 1].startswith("─")
-               for i in range(1, len(lines) - 1))
+    """Whether Claude Code's own input box is on the screen: a line opening with ❯ between the two
+    rules of its frame (`frame.input_line`). A screen that shows it is waiting for a message, not on
+    a start-up question.
+
+    This used to look for a "─" at the start of the lines on both sides, in the last eight lines.
+    A session whose title is longer than the pane draws the rule above the input line starting
+    with the cut title, so that reading found no box under it and saw a question that was not there."""
+    return _frame.input_line([ln.strip() for ln in text.splitlines() if ln.strip()]) is not None
 
 
 def question(text: str) -> str | None:
