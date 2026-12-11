@@ -800,6 +800,24 @@ Let the error leave the block, because one caught inside it leaves the savepoint
 needs a `transaction()` method. The tests that use a real database run when `CLAUDE_OPS_TEST_PG` names a
 throwaway one.
 
+## One line of JSON under a length
+
+A job that logs each run as one line of JSON often keeps the line short with a slice,
+`json.dumps(record)[:4000]`. The slice cuts the text where the limit falls, so a long line no longer
+parses, and its end, usually the reason and the error, is lost. `fit` shortens the content instead and
+always returns JSON no longer than the limit:
+
+```python
+from claude_ops.json_line import fit
+print(fit({"status": "held", "copied": 120, "files": paths, "reason": why}, 4000))
+```
+
+Numbers, true, false and null are kept, so counts survive. A list keeps its first entries and ends with
+`"(N more left out)"`, a long text keeps its start and says how many characters it left out, and the
+fields in `whole` (by default `reason` and `error`) keep their whole text unless nothing else fits. A
+shortened record gains `shortened_from`, the length of its full text. `indent` and `default` are
+`json.dumps`' own.
+
 ## Know when a session finished or stalled
 
 A background agent or a chat you handed work to can stop moving without saying so. A tool call that never returns and a usage limit both look like work in progress. `claude-ops stall` waits on the session's transcript and exits when something happened.
