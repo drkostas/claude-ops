@@ -177,6 +177,22 @@ def waiting_shells(shells: list[int], procs: dict[int, dict], commands: Mapping[
     return out
 
 
+#: how Claude Code starts a helper of its own (it runs git this way): a shell that runs the program and ends it
+#: when Claude Code's end of its standard input closes. A command the chat runs is `<shell> -c source <snapshot>
+#: ... eval '<command>'`, never this, so this shape is never a command the chat started
+CLAUDE_CODE_HELPER = ('/bin/sh -c exec 3<&0; "$@" & watcher=$!; (read -r _ <&3; kill 0) & stopper=$!; '
+                      'wait $watcher; kill $stopper ')
+
+
+def own_helpers(shells: list[int], commands: Mapping[int, str]) -> list[int]:
+    """The shells among `shells` that Claude Code started for itself (`CLAUDE_CODE_HELPER`), not the chat.
+
+    Claude Code keeps one under every chat (a git it runs), so counting it as the chat's command made every
+    chat with one look as if it were running a command, and named it as a background command the chat had
+    forgotten. A shell whose command line is unknown is not one of these."""
+    return [s for s in shells if commands.get(s, "").startswith(CLAUDE_CODE_HELPER)]
+
+
 def command_lines(pids: list[int], *, run=subprocess.run,
                   env: Mapping[str, str] | None = None) -> dict[int, str]:
     """{pid: its full command line} for the given processes, from one `ps`. `env` is the
@@ -222,8 +238,9 @@ def forgotten_shells(pid: int, procs: dict[int, dict], screen: str | None, now: 
     if commands is None:
         commands = command_lines(shells)
     out = []
+    helpers = own_helpers(shells, commands)
     for s in shells:
-        if s in waiting_shells(shells, procs, commands):
+        if s in helpers or s in waiting_shells(shells, procs, commands):
             continue
         started = procs[s].get("started")
         if started is None:
@@ -325,7 +342,8 @@ def idle(pid: int, procs: dict[int, dict], transcript_at: dt.datetime | None,
     background ones. With no recorded end they still hold it, since nothing tells the two apart."""
     shells = shell_children(pid, procs)
     if commands is not None:
-        shells = [s for s in shells if s not in waiting_shells(shells, procs, commands)]
+        skip = set(waiting_shells(shells, procs, commands)) | set(own_helpers(shells, commands))
+        shells = [s for s in shells if s not in skip]
     if shells and background_ok and turn_ended_at is not None and transcript_at is not None \
             and turn_ended_at >= transcript_at - dt.timedelta(seconds=5) \
             and (now - transcript_at).total_seconds() >= quiet_s:
