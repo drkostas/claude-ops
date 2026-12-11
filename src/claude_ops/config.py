@@ -269,8 +269,20 @@ def _run(argv: list[str], env: Mapping[str, str] | None) -> str | None:
 
 
 def processes(*, env: Mapping[str, str] | None = None) -> dict[int, dict]:
-    """Every process, from ps: {pid: {ppid, started, comm}}."""
-    return parse_ps(_run(["/bin/ps", "-A", "-o", "pid=,ppid=,lstart=,comm="], env) or "")
+    """Every process, from ps: {pid: {ppid, started, comm}}. Empty when ps could not be read; a caller
+    that concludes anything from a pid being absent uses `processes_read`."""
+    return processes_read(env=env) or {}
+
+
+def processes_read(*, env: Mapping[str, str] | None = None) -> dict[int, dict] | None:
+    """Every process, as `processes`, or None when ps could not be read (it failed, or did not answer
+    within its time on a loaded machine).
+
+    An unread table and a table without some pid are different answers. A check that asks whether a
+    process is still running, or whether a caller descends from it, reads "absent" from an empty
+    table, so when ps cannot be read it has to say it cannot tell rather than no."""
+    out = _run(["/bin/ps", "-A", "-o", "pid=,ppid=,lstart=,comm="], env)
+    return None if out is None else parse_ps(out)
 
 
 def descendants(pid: int, procs: dict[int, dict]) -> set[int]:

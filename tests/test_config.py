@@ -112,6 +112,29 @@ def test_processes_and_running_version_carry_the_env(monkeypatch):
     assert seen == [env, env]
 
 
+def test_an_unread_ps_is_none_never_an_empty_table(monkeypatch):
+    def slow(argv, **k):
+        raise subprocess.TimeoutExpired(argv, 10)
+
+    monkeypatch.setattr(subprocess, "run", slow)
+    assert cc.processes_read() is None
+    assert cc.processes() == {}
+
+    def failed(argv, **k):
+        return subprocess.CompletedProcess(argv, 1, "", "ps: cannot read")
+
+    monkeypatch.setattr(subprocess, "run", failed)
+    assert cc.processes_read() is None
+
+
+def test_a_read_table_without_a_pid_is_a_table(monkeypatch):
+    monkeypatch.setattr(subprocess, "run", lambda argv, **k: subprocess.CompletedProcess(
+        argv, 0, "  100     1 Thu Oct  9 12:00:00 2026 claude\n", ""))
+    got = cc.processes_read()
+    assert got is not None and 100 in got and 200 not in got
+    assert cc.processes() == got
+
+
 def test_descendants_are_every_process_under_one():
     procs = {1: {"ppid": 0, "comm": "launchd"}, 10: {"ppid": 1, "comm": "claude"},
              11: {"ppid": 10, "comm": "node"}, 12: {"ppid": 11, "comm": "Google Chrome for Testing"},

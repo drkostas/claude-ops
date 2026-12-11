@@ -18,7 +18,9 @@ SKILLS = ("claude-ops", "chat-watcher", "mentor", "rover")
 
 HOOKS = {
     "Stop": [{"hooks": [{"type": "command", "command": "claude-ops hook ask-what-you-need"}]}],
-    "PostToolUse": [{"hooks": [{"type": "command", "command": "claude-ops hook context-check"}]}],
+    "PostToolUse": [{"hooks": [{"type": "command", "command": "claude-ops hook context-check"}]},
+                    {"matcher": "Bash",
+                     "hooks": [{"type": "command", "command": "claude-ops hook zulu-time"}]}],
     "PostCompact": [{"hooks": [{"type": "command", "command": "claude-ops hook context-mark"}]}],
     "PreToolUse": [{"matcher": "Bash|Write|Edit|MultiEdit|mcp__github__.*",
                     "hooks": [{"type": "command", "command": "claude-ops hook no-session-links"}]},
@@ -202,6 +204,9 @@ def cmd_hook(a) -> int:
     if a.name == "raise-gate":
         from .hooks import raise_gate
         return raise_gate.main([])
+    if a.name == "zulu-time":
+        from .hooks import zulu_time
+        return zulu_time.main([])
     if a.name == "ask-what-you-need":
         from .hooks import ask_what_you_need
         return ask_what_you_need.main()
@@ -556,7 +561,7 @@ def build_parser() -> argparse.ArgumentParser:
                                     "public-voice", "protected-checkouts", "plain-voice", "open-question",
                                     "merge-gate", "held-worktrees", "conflict-markers", "guarded-labels", "kept-out", "no-restore", "mail-guard", "wide-kill",
                                     "clock-ahead", "relative-time", "stale-status", "stray-refs", "raise-gate",
-                                    "rtk-rewrite", "chain"))
+                                    "rtk-rewrite", "chain", "zulu-time"))
     s.set_defaults(func=cmd_hook)
 
     s = sub.add_parser("unwrap-github", help="join the broken paragraphs in what you posted on GitHub")

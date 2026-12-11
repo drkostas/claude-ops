@@ -25,7 +25,7 @@ def test_install_hooks_merges_and_keeps_existing(tmp_path):
     assert data["model"] == "x"
     stop = [h["hooks"][0]["command"] for h in data["hooks"]["Stop"]]
     assert stop == ["mine", "claude-ops hook ask-what-you-need"]
-    assert len(data["hooks"]["PostToolUse"]) == 1 and len(data["hooks"]["PostCompact"]) == 1
+    assert len(data["hooks"]["PostToolUse"]) == 2 and len(data["hooks"]["PostCompact"]) == 1
     assert list(tmp_path.glob("settings.json.bak-*"))
 
 
