@@ -4,6 +4,8 @@ The shape that made it needed: several pull requests each raise the same depende
 the first conflicts in package.json and package-lock.json when it is rebuilt on the base the first one
 moved. The lock files below are written by a function from a version number, so the result of a merge is
 compared with what the same function writes for the version that should win, and no npm runs."""
+from __future__ import annotations
+
 import json
 import os
 import subprocess
