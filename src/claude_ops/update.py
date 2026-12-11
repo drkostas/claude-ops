@@ -36,6 +36,7 @@ from pathlib import Path
 
 from . import chat as _chat
 from . import config as _config
+from . import frame as _frame
 from . import inject as _inject
 
 SHELLS = {"zsh", "bash", "sh", "fish"}
@@ -732,7 +733,7 @@ DIALOG = ("enter to confirm", "esc to cancel", "esc to discard", "do you want", 
 
 ASKING = "Claude is asking something on its screen"
 #: a dialog's choice under its cursor ("❯ 1. Yes"), which is not the input line
-OPTION = re.compile(r"^❯\s*\d+\.\s")
+OPTION = _frame.OPTION
 TYPED = "something is typed in its input line"
 #: and when the screen itself could not be read, so nothing about it is known
 UNREAD = "its screen could not be read"
@@ -789,22 +790,11 @@ def plain_screen(styled: str) -> str:
     return "\n".join(out)
 
 
-#: the characters Claude Code draws its rules from, box frame included
-RULE_CHARS = frozenset(chr(c) for c in range(0x2500, 0x2580))
-
-
-def _rule_line(ln: str) -> bool:
-    """Whether a line is one of the rules Claude Code frames the input box with.
-
-    The top rule carries a label set inside it, the session's own name, so a test for a line made
-    of nothing but rule characters rejects it and finds only the rule beneath the box. Mostly rule
-    characters is the reading that matches both: on a real screen the top rule is 88 per cent rule
-    characters and the bottom one is 100 per cent.
-    """
-    t = ln.strip()
-    if len(t) < 3:                      # the same minimum the plain-rule pattern has always used
-        return False
-    return sum(c in RULE_CHARS for c in t) >= 0.75 * len(t)
+#: the frame around the input line is read in one place, `frame`, and kept here under its old names
+RULE_CHARS = _frame.RULE_CHARS
+_rule_line = _frame.rule_line
+_top_rule = _frame.top_rule
+_input_box = _frame.input_line
 
 
 def _why_no_box(lines: list[str]) -> str:
@@ -831,7 +821,7 @@ def _why_no_box(lines: list[str]) -> str:
             what += f", {options} option line(s)"
     else:
         i = at[-1]
-        above = i and _rule_line(lines[i - 1])
+        above = i and _top_rule(lines[i - 1])
         below = i + 1 < len(lines) and _rule_line(lines[i + 1])
         frame = ("a rule above and none below" if above else
                  "a rule below and none above" if below else "no rule on either side")
@@ -841,30 +831,6 @@ def _why_no_box(lines: list[str]) -> str:
     elif not rules:
         what += ", no rule anywhere"
     return f"Claude's input box is not on its screen ({what})"
-
-
-def _input_box(lines: list[str]) -> int | None:
-    """Where a session's input line is, found by the box's own frame rather than by counting lines.
-
-    Claude Code frames the input line between two drawn rules, and lists a session's background
-    tasks below the lower rule, one line each. So the input line's distance from the bottom of the
-    screen grows with the work the session has in flight, and no fixed count can stand for "the
-    input box": a session with fourteen tasks listed keeps its box nine lines up, where a reader
-    that looked at the last eight lines found no input line at all and refused every message.
-
-    Both rules are required, which is what tells the box from a "\u276f" written in prose or left
-    behind in an answered question's echo: neither of those has a rule on both sides. The top rule
-    carries a label set inside it, the session's own name, so a test for a line of nothing but rule
-    characters would miss it. Everything below the lower rule is the status area and says nothing
-    about whether a message can be sent.
-    """
-    for i in range(len(lines) - 1, -1, -1):
-        ln = lines[i].strip()
-        if not ln.startswith("\u276f") or OPTION.match(ln):
-            continue
-        if i and _rule_line(lines[i - 1]) and i + 1 < len(lines) and _rule_line(lines[i + 1]):
-            return i
-    return None
 
 
 def empty_prompt(screen: str | None) -> tuple[bool, str]:
@@ -1035,13 +1001,183 @@ def rc_menu(screen: str | None) -> bool:
     return bool(at) and not any(_RULE.match(ln) for ln in window[at[-1] + 1:])
 
 
+#: the menu Claude Code shows when a session started under one account is sent a message while another
+#: account is signed in. Its first choice, with the cursor on it, is "Exit Claude Code"
+ACCOUNT_MENU = "this session belongs to another account"
+#: the choice that copies the conversation to the account signed in now and goes on with it
+COPY_CHOICE = re.compile(r"^Copy to (\S+) and continue$")
+#: the screen that asks again after that choice. Its cursor starts on "Go Back"
+COPY_CONFIRM = re.compile(r"^Copy this session to (\S+)\?$")
+#: the choice on that screen that goes on with the copy
+COPY_GO = "Continue"
+#: the last line of both screens, read loosely, as "enter to confirm" with any word after
+_CONFIRM_HINT = re.compile(r"^enter to confirm\b")
+
+
+def _choices(raw: list[str], start: int) -> tuple[list[str], int | None, int]:
+    """(the choices listed below line `start`, which one the cursor is on, the line after them).
+
+    A choice is the line the cursor ("❯") stands on, or a line indented two more than the cursor's
+    own indent, which is where Claude Code puts the others. A line at the menu's own indent is its
+    text (a heading, an explanation that wraps), so it is never read as a choice."""
+    marks = [i for i in range(start, len(raw)) if raw[i].lstrip().startswith("❯")]
+    if not marks:
+        return [], None, start
+    indent = len(raw[marks[0]]) - len(raw[marks[0]].lstrip())
+    choices, cursor, i = [], None, start
+    for i in range(start, len(raw)):
+        ln = raw[i]
+        lead = len(ln) - len(ln.lstrip())
+        text = ln.strip()
+        if _CONFIRM_HINT.match(text.lower()):
+            break
+        if text.startswith("❯") and lead == indent:
+            cursor = len(choices)
+            choices.append(text[1:].strip())
+        elif lead == indent + 2 and text:
+            choices.append(text)
+    return choices, cursor, i
+
+
+def live_session(pid: int | str | None, *, folder: Path | None = None) -> str | None:
+    """The conversation id a running Claude Code process holds now, from the file Claude Code keeps for
+    that process (`paths.SESSIONS`/<pid>.json), or None when there is no such file or it names none.
+
+    A conversation copied to another account (`answer_account_menu`) goes on under a new id in the
+    same process, so an id taken before the copy names a transcript nothing writes any more. This file
+    is Claude Code's own statement of which conversation the process is on, and it changes with the
+    copy. It is read only, never written, and a process that has ended can leave its file behind, so a
+    caller checks the process is alive when that matters."""
+    if pid in (None, ""):
+        return None
+    from .paths import SESSIONS   # noqa: PLC0415
+    try:
+        data = json.loads(((folder or SESSIONS) / f"{int(pid)}.json").read_text())
+    except (OSError, ValueError, TypeError):
+        return None
+    sid = data.get("sessionId") if isinstance(data, dict) else None
+    return sid if isinstance(sid, str) and sid else None
+
+
+def account_menu(screen: str | None) -> dict | None:
+    """The account dialog on a session's screen, or None when there is none.
+
+    Two screens are read. The menu ("This session belongs to another account") comes when a session
+    begun under one account is sent a message after another account signed in, and nothing is sent
+    until it is answered. Its choices are "Exit Claude Code" (with the cursor on it), "Change login",
+    "Copy to <account> and continue", and on some versions a "Continue, and don't ask again" line.
+    Choosing the copy brings a second screen ("Copy this session to <account>?") whose cursor starts
+    on "Go Back".
+
+    The answer is a dict: `screen` ("menu" or "confirm"), `choices` (their text, top to bottom),
+    `cursor` (the index the cursor is on, None when none was seen), `go` (the index of the choice
+    that goes on with the copy, None when the screen has none) and `to` (the account named).
+
+    A dialog counts only while it is live, the same rule as `dialog`: an input box drawn below its
+    words means they are the conversation's text, not a question."""
+    raw = [ln for ln in (screen or "").splitlines() if ln.strip()]
+    if not raw:
+        return None
+    tail = len(raw) - 20
+    heads = [i for i in range(max(0, tail), len(raw))
+             if raw[i].strip().lower() == ACCOUNT_MENU or COPY_CONFIRM.match(raw[i].strip())]
+    if not heads:
+        return None
+    head = heads[-1]
+    box = _frame.input_line([ln.strip() for ln in raw])
+    if box is not None and box > head:
+        return None
+    choices, cursor, end = _choices(raw, head + 1)
+    if not choices or end >= len(raw) or not _CONFIRM_HINT.match(raw[end].strip().lower()):
+        return None
+    confirm = COPY_CONFIRM.match(raw[head].strip())
+    if confirm:
+        go = next((i for i, c in enumerate(choices) if c == COPY_GO), None)
+        return {"screen": "confirm", "choices": choices, "cursor": cursor, "go": go, "to": confirm.group(1)}
+    copy = [(i, COPY_CHOICE.match(c)) for i, c in enumerate(choices)]
+    copy = [(i, m) for i, m in copy if m]
+    return {"screen": "menu", "choices": choices, "cursor": cursor,
+            "go": copy[0][0] if copy else None, "to": copy[0][1].group(1) if copy else None}
+
+
+def account_keys(screen: str | None) -> list[str] | None:
+    """The keys that move the account dialog's cursor to the choice that copies the conversation and
+    goes on, then confirm it. None when no account dialog is on screen, its cursor was not seen, or it
+    offers no such choice. Pure: nothing is pressed."""
+    menu = account_menu(screen)
+    if not menu or menu["cursor"] is None or menu["go"] is None:
+        return None
+    step = menu["go"] - menu["cursor"]
+    return (["Down"] * step if step > 0 else ["Up"] * -step) + ["Enter"]
+
+
+def answer_account_menu(target: str, *, transport: str = "tmux", env: Mapping[str, str] | None = None,
+                        screen: Callable[[], str | None] | None = None,
+                        press: Callable[[str], tuple[bool, str]] | None = None,
+                        sleep: Callable[[float], None] = time.sleep, tries: int = 20,
+                        gap: float = 0.3) -> tuple[bool, str]:
+    """Answer Claude Code's account dialog in a tmux session by copying the conversation to the
+    account signed in now and going on with it: (done, what happened, or why not).
+
+    The menu's cursor starts on "Exit Claude Code" and the confirm screen's on "Go Back", so a bare
+    Enter on either ends the session or undoes the choice. Each screen is therefore answered the
+    same careful way. The cursor is moved with Up or Down, the screen is read again until the cursor
+    stands on the copy choice, and only then is Enter pressed. A cursor that does not get there in
+    `tries` reads gets no Enter at all. After the confirm screen the session's input box has to come
+    back for the answer to count. In iTerm2 no key is pressed, because `inject.press` reaches tmux
+    sessions only, and the dialog is named instead."""
+    if transport != "tmux":
+        return False, "its account menu is open in iTerm2, where no key is pressed"
+    screen = screen or (lambda: screen_of(transport, target, env=env))
+    press = press or (lambda key: _inject.press(target, key, transport=transport, env=env))
+    to = None
+    for stage in range(3):
+        seen = screen()
+        menu = account_menu(seen)
+        if menu is None:
+            if stage and seen is not None and _frame.input_line([ln.strip() for ln in seen.splitlines()
+                                                                  if ln.strip()]) is not None:
+                return True, f"copied the conversation to {to} and went on"
+            if stage:
+                return False, "the account menu closed, but the input box did not come back"
+            return False, "no account menu on its screen"
+        to = menu["to"] or to
+        keys = account_keys(seen)
+        if keys is None:
+            return False, (f"its {menu['screen']} screen offers no choice that copies the conversation"
+                           if menu["go"] is None else f"the cursor on its {menu['screen']} screen was not seen")
+        for key in keys[:-1]:
+            ok, why = press(key)
+            if not ok:
+                return False, f"{key} did not reach it ({why})"
+        for _ in range(tries):
+            if account_keys(seen) == ["Enter"]:
+                break
+            sleep(gap)
+            seen = screen()
+        else:
+            return False, f"the cursor did not reach the copy choice on its {menu['screen']} screen"
+        ok, why = press("Enter")
+        if not ok:
+            return False, f"Enter did not reach it ({why})"
+        for _ in range(tries):
+            sleep(gap)
+            after = account_menu(screen())
+            if after is None or after["screen"] != menu["screen"]:
+                break
+        else:
+            return False, f"its {menu['screen']} screen stayed after Enter"
+    return False, "the account menu came back after it was answered"
+
+
 #: the rating question Claude Code shows above the input line now and then. It does not take the place of
 #: the input line, but while it shows, a digit typed first is read as a rating
 SURVEY = "how is claude doing this session"
 #: the dialogs `dialog` names, each by words its own lines carry, in the order they are tried: the
 #: Remote Control menu first, then the folder trust prompt, the exit dialog that offers unsent
 #: feedback, a permission question, and a list to pick from (a question asked of the user)
-DIALOG_NAMES = (("trust_folder", ("trust this folder",)),
+DIALOG_NAMES = (("account_menu", (ACCOUNT_MENU, "copy this session to")),
+                ("trust_folder", ("trust this folder",)),
                 ("exit_feedback", ("enter to review", "esc to discard")),
                 ("permission", ("do you want",)),
                 ("question", ("enter to select", "esc to cancel")))
@@ -1054,8 +1190,9 @@ def dialog(screen: str | None) -> str | None:
     rule `empty_prompt` reads as ASKING. That is how a session waiting on a dialog differs from one
     busy with a turn: a running turn keeps its input line under the spinner, and a dialog takes its
     place. The rating question (`SURVEY`) is the one exception, since it sits above the input line,
-    and it is named while it shows. Names are "remote_control_menu", "trust_folder", "exit_feedback",
-    "permission", "question" and "survey". A dialog none of them matches is "other: " and its last
+    and it is named while it shows. Names are "remote_control_menu", "account_menu" (the menu of
+    `account_menu` or its confirm screen), "trust_folder", "exit_feedback", "permission", "question" and
+    "survey". A dialog none of them matches is "other: " and its last
     line, so a new one is still seen and can be told apart. Reading presses nothing."""
     if not screen:
         return None
