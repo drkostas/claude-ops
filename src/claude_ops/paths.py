@@ -110,3 +110,43 @@ def conversation_folder(cwd: os.PathLike | str | None,
                       f"{len(cut)} of the folders from {here} up, so the working folder is used as it is")
     return here, (f"the transcript's folder {stored} is not a project folder name of {here} "
                   "or of any folder above it, so the working folder is used as it is")
+
+
+def usage(folder: os.PathLike | str) -> tuple[int, int] | None:
+    """How much disk `folder` takes and how many files it holds, as (bytes, files).
+
+    The bytes are the space allocated to every file and folder below it, as `du` counts them, so a
+    sparse file counts for what it holds and an APFS clone counts in full. A file or folder that is
+    removed while the walk runs is passed over, since a conversation folder changes all the time.
+    Anything else that cannot be read (a folder without permission, `folder` itself missing) answers
+    None, because a total that left part of the folder out would read as a real, smaller number.
+    Symbolic links are counted as the link, never followed.
+    """
+    total, files = 0, 0
+    stack = [os.fspath(folder)]
+    try:
+        top = os.stat(stack[0], follow_symlinks=False)
+    except OSError:
+        return None
+    total += top.st_blocks * 512
+    while stack:
+        here = stack.pop()
+        try:
+            entries = list(os.scandir(here))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+        for entry in entries:
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return None
+            total += st.st_blocks * 512
+            if entry.is_dir(follow_symlinks=False):
+                stack.append(entry.path)
+            elif entry.is_file(follow_symlinks=False):
+                files += 1
+    return total, files
