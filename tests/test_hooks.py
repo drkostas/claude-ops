@@ -115,3 +115,114 @@ def test_another_configured_ask_tool_counts_and_is_named_in_the_words():
     why = ask.check(turn(REPORT), tools=tools)
     assert why and "call mcp__tickets__ask this turn" in why and "Call mcp__tickets__ask now" in why
     assert ask.check(asked_with(REPORT, "mcp__tickets__ask")) is not None, "by default only AskUserQuestion counts"
+
+
+# A "Nothing" section that says a question waits must name that question's id.
+def nothing_report(line):
+    return f"### What I did\nstuff\n\n### What I need from you\n{line}\n\n### What's next\nmore"
+
+
+def script(tmp_path, text, code=0):
+    f = tmp_path / "open.sh"
+    f.write_text(f"#!/bin/sh\nprintf '%s' '{text}'\nexit {code}\n")
+    f.chmod(0o755)
+    return str(f)
+
+
+def test_waiting_line_with_no_id_is_held(monkeypatch):
+    monkeypatch.delenv("CLAUDE_OPS_ASK_OPEN_COMMAND", raising=False)
+    why = ask.check(turn(nothing_report("Nothing new. Your question is on your phone.")))
+    assert why and "names no question id" in why
+    for phrase in ("Nothing new. The three idea questions are on your list.",
+                   "Nothing new. A question is awaiting your answer.",
+                   "None. It waits for you."):
+        assert ask.check(turn(nothing_report(phrase))), phrase
+
+
+def test_waiting_line_with_an_id_passes_when_no_command_is_set(monkeypatch):
+    monkeypatch.delenv("CLAUDE_OPS_ASK_OPEN_COMMAND", raising=False)
+    assert ask.check(turn(nothing_report("Nothing new. Your question 253265f8 is on your phone."))) is None
+
+
+def test_near_misses_that_say_nothing_is_waiting_stay_untouched(monkeypatch):
+    monkeypatch.delenv("CLAUDE_OPS_ASK_OPEN_COMMAND", raising=False)
+    for line in ("Nothing new. The team will put the plan to you.",
+                 "Nothing. Going on with the build.",
+                 "Nothing new. Phone support has been called."):
+        assert ask.check(turn(nothing_report(line))) is None, line
+
+
+def test_an_id_must_be_eight_hex_with_a_digit(monkeypatch):
+    monkeypatch.delenv("CLAUDE_OPS_ASK_OPEN_COMMAND", raising=False)
+    # a plain word of eight hex letters, a 7-character token and a 9-character token are not ids
+    for line in ("Nothing new. The question deadbeef is on your phone.",
+                 "Nothing new. The question 253265f is on your phone.",
+                 "Nothing new. The question 253265f81 is on your phone."):
+        assert ask.check(turn(nothing_report(line))), line
+
+
+def test_an_id_that_is_not_open_is_held(monkeypatch, tmp_path):
+    monkeypatch.setenv("CLAUDE_OPS_ASK_OPEN_COMMAND", script(tmp_path, "921f9119\n0a1b2c3d4"))
+    why = ask.check(turn(nothing_report("Nothing new. Question 253265f8 is on your phone.")))
+    assert why and "253265f8" in why and "not among the open" in why
+    assert ask.check(turn(nothing_report("Nothing new. Question 921f9119 is on your phone."))) is None
+
+
+def test_a_full_length_id_in_the_list_matches_the_short_one(monkeypatch, tmp_path):
+    full = "253265f8-7c13-48dc-a9b9-67b40748eb47"
+    monkeypatch.setenv("CLAUDE_OPS_ASK_OPEN_COMMAND", script(tmp_path, full))
+    assert "253265f8" in ask.open_ids()
+    assert ask.check(turn(nothing_report("Nothing new. Question 253265f8 is on your phone."))) is None
+
+
+def test_two_ids_pass_when_one_is_open(monkeypatch, tmp_path):
+    monkeypatch.setenv("CLAUDE_OPS_ASK_OPEN_COMMAND", script(tmp_path, "921f9119"))
+    assert ask.check(turn(nothing_report("Nothing new. 253265f8 and 921f9119 are on your phone."))) is None
+
+
+def test_a_command_that_cannot_answer_lets_the_turn_end(monkeypatch, tmp_path):
+    line = "Nothing new. Question 253265f8 is on your phone."
+    for cmd in (script(tmp_path, "921f9119", code=3), script(tmp_path, "no ids here"),
+                str(tmp_path / "missing-command"), "   "):
+        monkeypatch.setenv("CLAUDE_OPS_ASK_OPEN_COMMAND", cmd)
+        assert ask.open_ids() is None
+        assert ask.check(turn(nothing_report(line))) is None, cmd
+
+
+def test_a_slow_command_lets_the_turn_end(monkeypatch, tmp_path):
+    f = tmp_path / "slow.sh"
+    f.write_text("#!/bin/sh\nsleep 5\nprintf 921f9119\n")
+    f.chmod(0o755)
+    monkeypatch.setattr(ask, "OPEN_COMMAND_SECONDS", 0.2)
+    monkeypatch.setenv("CLAUDE_OPS_ASK_OPEN_COMMAND", str(f))
+    assert ask.open_ids() is None
+
+
+def test_the_check_can_be_turned_off_or_reworded(monkeypatch):
+    monkeypatch.delenv("CLAUDE_OPS_ASK_OPEN_COMMAND", raising=False)
+    line = "Nothing new. Your question is on your phone."
+    monkeypatch.setenv("CLAUDE_OPS_ASK_WAITING", "off")
+    assert ask.check(turn(nothing_report(line))) is None
+    monkeypatch.setenv("CLAUDE_OPS_ASK_WAITING", r"in your inbox")
+    assert ask.check(turn(nothing_report(line))) is None
+    assert ask.check(turn(nothing_report("Nothing new. It sits in your inbox."))) is not None
+    monkeypatch.setenv("CLAUDE_OPS_ASK_WAITING", "(")  # a broken pattern checks nothing
+    assert ask.check(turn(nothing_report(line))) is None
+
+
+def test_a_waiting_line_is_not_held_when_the_question_was_asked_this_turn(monkeypatch):
+    monkeypatch.delenv("CLAUDE_OPS_ASK_OPEN_COMMAND", raising=False)
+    assert ask.check(turn(nothing_report("Nothing new. Your question is on your phone."), asked=True)) is None
+
+
+def test_main_holds_a_waiting_line_once(monkeypatch, tmp_path, capsys):
+    import io
+    monkeypatch.delenv("CLAUDE_OPS_ASK_OPEN_COMMAND", raising=False)
+    t = tmp_path / "t.jsonl"
+    t.write_text("".join(json.dumps(r) + "\n" for r in turn(nothing_report("Nothing new. It is on your phone."))))
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"transcript_path": str(t)})))
+    assert ask.main() == 0
+    assert "names no question id" in json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"transcript_path": str(t), "stop_hook_active": True})))
+    assert ask.main() == 0
+    assert capsys.readouterr().out == ""
