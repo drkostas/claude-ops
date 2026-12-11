@@ -62,6 +62,9 @@ CREATE TABLE IF NOT EXISTS prompts(session_id TEXT NOT NULL, at REAL NOT NULL, P
 CREATE TABLE IF NOT EXISTS marks(
   session_id TEXT NOT NULL, at REAL NOT NULL, place TEXT NOT NULL, tag TEXT NOT NULL, message_id TEXT NOT NULL DEFAULT '',
   PRIMARY KEY(session_id, at, place, tag));
+CREATE TABLE IF NOT EXISTS tools(
+  tool_use_id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT, name TEXT NOT NULL, label TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS tools_session ON tools(session_id);
 CREATE TABLE IF NOT EXISTS agents(
   session_id TEXT NOT NULL, agent_id TEXT NOT NULL, tool_use_id TEXT NOT NULL, PRIMARY KEY(session_id, agent_id));
 CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY, value TEXT);
@@ -183,7 +186,7 @@ def connect(db: "Path | str | None" = None, *, timeout: float = 5) -> sqlite3.Co
     conn.execute("PRAGMA journal_mode=WAL")
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     conn.executescript(SCHEMA)
-    older = bool(tables) and ("compactions" not in tables or "prompts" not in tables)
+    older = bool(tables) and ("compactions" not in tables or "prompts" not in tables or "tools" not in tables)
     columns = [r[1] for r in conn.execute("PRAGMA table_info(responses)")]
     if "shown" not in columns:
         conn.execute("ALTER TABLE responses ADD COLUMN shown INTEGER NOT NULL DEFAULT 0")
@@ -440,12 +443,15 @@ class Marks:
 
     `prompt` is a regular expression looked for in the text of each prompt, whose first group is an id (a pasted
     ticket that starts with "Ticket ABC-12", say). `calls` maps a tool's name to the fields of its input that hold
-    an id. An id is kept only when the whole of it matches `id`. `skip` lists windows of a conversation, each
+    an id. An id is kept only when the whole of it matches `id`. `labels` maps a tool's name to the fields of its
+    input to look at, and each field to its labels, {label: regular expression}: a call whose field matches is kept
+    with that label beside the tool's name (see `tools_of`), and the field's text itself is never kept. `skip` lists windows of a conversation, each
     {"session", "from", "to"} with ISO times, where nothing is marked, no prompt is kept and every response is
     unattributed. With no prompt and no
     calls, the reader still keeps the turns and the work started in the background, which name no item."""
 
-    def __init__(self, prompt: str = "", calls: "dict | None" = None, id: str = ID, skip=()) -> None:  # noqa: A002
+    def __init__(self, prompt: str = "", calls: "dict | None" = None, id: str = ID, skip=(),  # noqa: A002
+                 labels: "dict | None" = None) -> None:
         self.prompt = re.compile(prompt) if prompt else None
         if self.prompt is not None and self.prompt.groups < 1:
             raise ValueError("the prompt pattern needs a group around the id")
@@ -457,8 +463,17 @@ class Marks:
             if start is None or end is None or not s.get("session"):
                 raise ValueError(f"a skipped window needs a session, a from and a to: {s!r}")
             self.skip.append((str(s["session"]), start, end))
-        self.fingerprint = json.dumps({"prompt": prompt, "calls": {k: list(v) for k, v in self.calls.items()}, "id": id,
-                                       "skip": [list(s) for s in self.skip]}, sort_keys=True)
+        self.labels: dict = {}
+        for name, fields in (labels or {}).items():
+            if not isinstance(fields, dict) or not all(isinstance(v, dict) for v in fields.values()):
+                raise ValueError(f"the labels of {name!r} need {{field: {{label: pattern}}}}")
+            self.labels[str(name)] = {str(f): [(str(label), re.compile(rx)) for label, rx in v.items()] for f, v in fields.items()}
+        shape = {"prompt": prompt, "calls": {k: list(v) for k, v in self.calls.items()}, "id": id,
+                 "skip": [list(s) for s in self.skip]}
+        if labels:
+            # only a configuration that has labels names them, so one without reads as it did before they existed
+            shape["labels"] = labels
+        self.fingerprint = json.dumps(shape, sort_keys=True)
 
     @classmethod
     def load(cls, path: "Path | str | None" = None) -> "Marks":
@@ -471,7 +486,17 @@ class Marks:
             return cls()
         if not isinstance(d, dict):
             raise ValueError(f"{p} does not hold an object")
-        return cls(prompt=d.get("prompt") or "", calls=d.get("calls") or {}, id=d.get("id") or ID, skip=d.get("skip") or ())
+        return cls(prompt=d.get("prompt") or "", calls=d.get("calls") or {}, id=d.get("id") or ID, skip=d.get("skip") or (),
+                   labels=d.get("labels") or {})
+
+    def label(self, name: str, given: dict) -> str:
+        """The labels a call's input matches, joined by a comma in the configuration's order, or "" for none."""
+        got = []
+        for field, patterns in self.labels.get(name, {}).items():
+            value = given.get(field)
+            if isinstance(value, str):
+                got += [label for label, rx in patterns if label not in got and rx.search(value)]
+        return ",".join(got)
 
     def skipped(self, session_id: str, at: float) -> bool:
         return any(s == session_id and start <= at < end for s, start, end in self.skip)
@@ -531,6 +556,27 @@ def marks_of(d: dict, marks: Marks) -> tuple[bool, list[tuple[str, str, str]]]:
     return False, out
 
 
+#: a tool's name is a short token. Anything longer is not a name and is not kept.
+_TOOL_NAME = re.compile(r"[A-Za-z0-9_.:/-]{1,200}")
+
+
+def tools_of(d: dict, marks: Marks) -> list[tuple[str, str, str, str]]:
+    """The tools one assistant line calls, as (call id, message id, tool name, label). Only the tool's name is kept,
+    with the labels the configuration gives its input (`Marks.label`). The input itself is never kept, since a
+    command or a file's text can hold a secret. A subagent's calls are kept too, as the work its task needed."""
+    m = d.get("message") if d.get("type") == "assistant" else None
+    out = []
+    for b in (m.get("content") or []) if isinstance(m, dict) else []:
+        if not isinstance(b, dict) or b.get("type") != "tool_use" or not b.get("id") or not m.get("id"):
+            continue
+        name = b.get("name")
+        if not isinstance(name, str) or not _TOOL_NAME.fullmatch(name):
+            continue
+        given = b.get("input") if isinstance(b.get("input"), dict) else {}
+        out.append((str(b["id"]), str(m["id"]), name, marks.label(name, given)))
+    return out
+
+
 def _wants(raw: bytes) -> bool:
     """Whether a line can hold anything the reader keeps. A tool's result never does, and results are most of the bytes."""
     return (_USAGE in raw or _RELOAD in raw or _COMPACTED in raw or _QUEUED in raw
@@ -552,10 +598,11 @@ class _Piece:
 
     def __init__(self):
         self.found: dict = {}
-        self.reloads, self.cuts, self.prompts, self.kept = [], [], [], []
+        self.reloads, self.cuts, self.prompts, self.kept, self.tools = [], [], [], [], []
 
     def rows(self) -> int:
-        return len(self.found) + len(self.reloads) + len(self.cuts) + len(self.prompts) + len(self.kept)
+        return (len(self.found) + len(self.reloads) + len(self.cuts) + len(self.prompts) + len(self.kept)
+                + len(self.tools))
 
 
 def _save_piece(conn: sqlite3.Connection, path: Path, piece: _Piece, read_to: int, seam: str, size: "int | None",
@@ -578,6 +625,8 @@ def _save_piece(conn: sqlite3.Connection, path: Path, piece: _Piece, read_to: in
             conn.executemany("INSERT OR IGNORE INTO prompts(session_id, at) VALUES (?, ?)", piece.prompts)
             conn.executemany("INSERT OR IGNORE INTO marks(session_id, at, place, tag, message_id) "
                              "VALUES (?, ?, ?, ?, ?)", piece.kept)
+            conn.executemany("INSERT OR REPLACE INTO tools(tool_use_id, message_id, session_id, name, label) "
+                             "VALUES (?, ?, ?, ?, ?)", piece.tools)
             if agent_row:
                 conn.execute("INSERT OR REPLACE INTO agents(session_id, agent_id, tool_use_id) VALUES (?, ?, ?)",
                              agent_row)
@@ -637,7 +686,10 @@ def read_file(conn: sqlite3.Connection, path: Path, marks: "Marks | None" = None
                 if got:
                     into.append(got)
             sid, at = d.get("sessionId"), _when(d.get("timestamp"))
-            if side or not sid or at is None or marks.skipped(sid, at):
+            if not sid or at is None or marks.skipped(sid, at):
+                continue
+            piece.tools.extend((use, mid, sid, name, label) for use, mid, name, label in tools_of(d, marks))
+            if side:
                 continue
             prompt, named = marks_of(d, marks)
             if prompt:
@@ -1404,7 +1456,7 @@ def assignments(session_id: str, *, since: "float | None" = None, until: "float 
     call that started it was made. `key` maps a matched id to the one it stands for, for a scheme
     with short forms, and is the identity by default. Each answer gives the response's time, its turn (the prompt's
     time, None before the first), model, effort level (None when its record named none), the four counts, whether a
-    subagent made it, its items and its kind."""
+    subagent made it, its items, its kind and the tools it called, each as [name, label] (`tools_of`)."""
     since, until = _window(since, until, now)
     key = key or (lambda tag: tag)
     conn = connect(db)
@@ -1413,6 +1465,10 @@ def assignments(session_id: str, *, since: "float | None" = None, until: "float 
         agents = dict(conn.execute("SELECT agent_id, tool_use_id FROM agents WHERE session_id = ?", (session_id,)))
         firsts = dict(conn.execute("SELECT agent, min(at) FROM responses WHERE session_id = ? AND agent IS NOT NULL "
                                    "GROUP BY agent", (session_id,)))
+        called: dict[str, list] = {}
+        for mid, name, label in conn.execute("SELECT message_id, name, label FROM tools WHERE session_id = ? "
+                                             "ORDER BY rowid", (session_id,)):
+            called.setdefault(mid, []).append([name, label])
         rows = conn.execute("SELECT message_id, at, model, input, output, cache_read, cache_write, subagent, agent, effort FROM responses "
                             "WHERE session_id = ? AND at >= ? AND at < ? ORDER BY at", (session_id, since, until)).fetchall()
     finally:
@@ -1426,7 +1482,7 @@ def assignments(session_id: str, *, since: "float | None" = None, until: "float 
         out.append({"message_id": mid, "at": at, "turn": turns.starts[turn] if turn >= 0 else None, "model": model,
                     "effort": effort,
                     "input": input_, "output": output, "cache_read": read, "cache_write": write, "subagent": bool(sub),
-                    "items": list(items), "kind": kind})
+                    "items": list(items), "kind": kind, "tools": called.get(mid, [])})
     return out
 
 
