@@ -37,6 +37,11 @@ def bash(command, cwd):
     "gh api --method PUT /repos/example-org/service/pulls/12/merge",
     "env GH_TOKEN=x claude-ops merge 12 --repo example-org/service",
     "echo start; claude-ops merge 12 --repo example-org/service && echo done",
+    # the same tool run as a module is the same merge, however the interpreter is named or flagged
+    "/opt/homebrew/bin/python3 -m claude_ops.cli merge 12 --repo example-org/service",
+    "python3 -P -m claude_ops merge 12 --repo example-org/service",
+    "python3.13 -X utf8 -mclaude_ops.cli merge 12 --repo example-org/service",
+    "env GH_TOKEN=x python3 -m claude_ops.cli merge 12 --repo example-org/service",
 ])
 def test_a_hand_merge_in_a_gated_repository_is_refused(clones, command):
     why = bash(command, clones["library"])
@@ -298,3 +303,25 @@ def test_repo_of_reads_through_github_remote_and_lowers_for_its_lists(clones):
     """The reading keeps case (github_remote), and this hook lowers it, since its lists are in lower case."""
     assert mg.repo_of(str(clones["service"])) == "example-org/service"
     assert mg.repo_of(str(clones["library"])) == "example-org/library"
+
+
+@pytest.mark.parametrize("command", [
+    "python3 -m claude_ops.cli merge 7 --repo example-org/library",
+    "python3 -m claude_ops.cli union 12 --repo example-org/service",
+    "python3 -m other_tool merge 12 --repo example-org/service",
+    "python3 -c 'print(1)' -m claude_ops.cli merge 12 --repo example-org/service",
+    "python3 script.py -m claude_ops.cli merge 12 --repo example-org/service",
+])
+def test_a_module_run_that_is_not_a_gated_merge_passes(clones, command):
+    assert bash(command, clones["library"]) is None
+
+
+def test_module_run_reads_the_module_and_its_arguments():
+    from claude_ops.hooks import commandline
+    assert commandline.module_run(["python3", "-P", "-m", "pkg.cli", "merge", "7"]) == ("pkg.cli", ["merge", "7"])
+    assert commandline.module_run(["/usr/bin/python3.12", "-mpkg", "x"]) == ("pkg", ["x"])
+    assert commandline.module_run(["python3", "-W", "ignore", "-m", "pkg"]) == ("pkg", [])
+    assert commandline.module_run(["python3", "script.py", "-m", "pkg"]) is None
+    assert commandline.module_run(["python3", "-c", "code", "-m", "pkg"]) is None
+    assert commandline.module_run(["node", "-m", "pkg"]) is None
+    assert commandline.module_run(["python3", "-m"]) is None

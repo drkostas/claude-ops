@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `merge-gate` knows a merge by what it runs, not by how it is spelled. `claude-ops merge` run as a Python module (`python3 -m claude_ops.cli merge 7`, with any interpreter path or flags) was not read as a merge, so the approval check was never asked. `commandline.module_run(words)` reads the module and its arguments from a `python -m` run, and the gate writes a listed module as its program.
 - `pr_list.read(fields, repo, state=, base=, head=)` and `claude-ops pr-list` read every pull request `gh pr list` matches. gh stops at `--limit` (30 when none is given) and does not say what it left out, so a reader with a fixed limit drops the oldest pull requests once more are open. `read` asks again with a larger limit while an answer fills its limit, and answers no rows and a reason when gh fails, answers something that is not a listing, or fills even the ceiling (20,000), so part of the list is never returned as all of it. `pr_changes.list_prs` (which read the newest 200) and `rescan` (which read gh's default 30 pull requests based on a branch) use it.
 - `accounts.decide` takes `not_yet`, the accounts it must not switch to now even when their usage reads as room (for example one the chats were just moved off because it refused them). Their reset still counts when the wait is chosen: the time the account has room again, or, for one that already reads as room, its soonest reset ahead. Leaving such an account out of the usage instead dropped its reset, so a pause could name a reset days later than the one that actually ended it.
 
