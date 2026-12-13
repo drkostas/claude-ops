@@ -27,7 +27,7 @@ import json
 import re
 import time
 
-from . import merge
+from . import merge, pr_list
 
 #: a check run's title that says the app could not finish, matched without regard to case
 INCOMPLETE = r"\bcould not complete\b"
@@ -75,11 +75,12 @@ def plan(rollup: list[dict], runs: list[dict], pattern: str = INCOMPLETE) -> tup
 
 def based_on(branch: str, repo: str, gh) -> list[int] | None:
     """The open pull requests whose base is `branch`, by number, or None when gh cannot list them."""
-    r = gh(["pr", "list", "--repo", repo, "--state", "open", "--base", branch, "--json", "number"])
-    if r.returncode != 0:
+    # every one, never the newest page only (pr_list.read); gh here takes its arguments without "gh"
+    rows, why = pr_list.read("number", repo, base=branch, run=lambda argv, **_kw: gh(argv[1:]))
+    if why:
         return None
     try:
-        return sorted(int(p["number"]) for p in json.loads(r.stdout or "[]"))
+        return sorted(int(p["number"]) for p in rows)
     except (ValueError, TypeError, KeyError):
         return None
 

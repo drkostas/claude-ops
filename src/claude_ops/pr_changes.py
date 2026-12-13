@@ -58,7 +58,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import github_remote
+from . import github_remote, pr_list
 
 #: how long a listing is kept before the open pull requests are read again
 CACHE_S = 600
@@ -127,27 +127,14 @@ def list_prs(repo: str | None, *, git_dir: str | None = None, run=subprocess.run
         repo, why = github_remote.read(git_dir, run=run, timeout_s=TIMEOUT_S)
         if not repo:
             return [], why
-    argv = ["gh", "pr", "list", "--state", "open", "--limit", "200",
-            "--json", "number,headRefName,baseRefName,title,headRefOid"]
-    if repo:
-        argv += ["--repo", repo]
-    try:
-        p = run(argv, capture_output=True, text=True, timeout=TIMEOUT_S)
-    except (OSError, subprocess.SubprocessError) as e:
-        return [], f"gh could not run: {e}"
-    if p.returncode != 0:
-        err = (p.stderr or "").strip().splitlines()
-        return [], f"gh exited {p.returncode}" + (f": {err[0]}" if err else "")
-    try:
-        rows = json.loads(p.stdout or "[]")
-    except ValueError:
-        return [], "gh answered something that is not a listing"
-    if not isinstance(rows, list):
-        return [], "gh answered something that is not a listing"
+    # every open pull request, never the newest page only (pr_list.read)
+    rows, why = pr_list.read("number,headRefName,baseRefName,title,headRefOid", repo, run=run, timeout_s=TIMEOUT_S)
+    if why:
+        return [], why
     return [{"number": int(r["number"]), "branch": r.get("headRefName") or "",
              "base": r.get("baseRefName") or "", "title": r.get("title") or "",
              **({"head": r["headRefOid"]} if r.get("headRefOid") else {})}
-            for r in rows if isinstance(r, dict) and "number" in r], None
+            for r in rows if "number" in r], None
 
 
 def diff_ranges(diff: str) -> dict[str, list[Range]]:

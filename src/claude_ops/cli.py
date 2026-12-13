@@ -613,6 +613,7 @@ TOOLS = {"union": ("union", "settle a rebase conflict where both sides only adde
          "instructions": ("instruction_history", "what changed in the instruction files a chat loaded, from kept copies"),
          "go-facts": ("go_facts", "the checkable facts of a branch tested at one commit and merged at another"),
          "pr-changes": ("pr_changes", "what the open pull requests change, by file and function, against a text"),
+         "pr-list": ("pr_list", "every pull request gh lists, never only the newest page, or a reason"),
          "fork-guard": ("fork_guard", "scheduled workflows that act on the repository without a fork guard"),
          "package-coverage": ("package_coverage", "whether a project uses what its packages export, and runs "
                                                   "their newest versions"),
