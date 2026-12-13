@@ -631,3 +631,33 @@ def test_decide_stops_an_account_at_its_own_share():
     assert ac.decide("south", {"north": north60, "south": blocked}, NOW).account == "north"
     d = ac.decide("south", {"north": north60, "south": blocked}, NOW, limits={"north": {"session": 50.0}})
     assert (d.action, d.account, d.until) == ("pause", "north", NOW + 3 * H)
+
+
+def test_decide_counts_the_reset_of_an_account_it_may_not_switch_to_yet():
+    # the chats were moved off "east" when it refused them; both accounts are now at their weekly limit,
+    # and east resets two days before the account in use. Left out of the usage, east's reset is lost and
+    # the pause names north's; named in not_yet, the pause ends at east's reset, and it is not switched to
+    north = {"session": (30.0, NOW + 3 * H), "weekly": (100.0, NOW + 100 * H)}
+    east = {"session": (0.0, NOW + 3 * H), "weekly": (100.0, NOW + 45 * H)}
+    lost = ac.decide("north", {"north": north, "east": None}, NOW)
+    assert (lost.action, lost.account, lost.until) == ("pause", "north", NOW + 100 * H)
+    d = ac.decide("north", {"north": north, "east": east}, NOW, not_yet=["east"])
+    assert (d.action, d.account, d.until) == ("pause", "east", NOW + 45 * H)
+
+
+def test_decide_never_switches_to_a_not_yet_account_that_reads_as_room():
+    # it refused the chats while it read under its limits, so it waits for its next reset, and an account
+    # with real room is still the one switched to
+    north = {"session": (99.0, NOW + 4 * H), "weekly": (99.0, NOW + 100 * H)}
+    east = {"session": (20.0, NOW + 3 * H), "weekly": (40.0, NOW + 60 * H)}
+    d = ac.decide("north", {"north": north, "east": east}, NOW, not_yet=["east"])
+    assert (d.action, d.account, d.until) == ("pause", "east", NOW + 3 * H)
+    south = {"session": (10.0, NOW + 4 * H), "weekly": (50.0, NOW + 70 * H)}
+    d = ac.decide("north", {"north": north, "east": east, "south": south}, NOW, not_yet=["east"])
+    assert (d.action, d.account) == ("switch", "south")
+    # with no reset ahead known for it, it gives the wait nothing, and the account in use is waited for
+    blank = {"session": (20.0, None), "weekly": (40.0, None)}
+    d = ac.decide("north", {"north": north, "east": blank}, NOW, not_yet=["east"])
+    assert (d.action, d.account, d.until) == ("pause", "north", NOW + 100 * H)
+    # a name not in the usage changes nothing
+    assert ac.decide("north", {"north": north, "south": south}, NOW, not_yet=["nobody"]).account == "south"
