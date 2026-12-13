@@ -57,6 +57,12 @@ def test_windows_are_parsed_with_their_frames():
     assert [w["id"] for w in got] == [5, 6] and iterm.parse_windows(None) is None
 
 
+def test_a_dead_window_iterm_calls_not_visible_is_left_out():
+    """A tmux -CC attach keeps hidden windows with no readable tabs; they are on no screen, so not dead frames."""
+    assert iterm.dead_windows("42\ttrue\n335\tfalse\n353\tfalse\n") == {42}
+    assert iterm.dead_windows("42\t\n7\n") == {42, 7}
+
+
 def test_dead_windows_are_the_unreadable_ones_and_unknown_is_none(monkeypatch):
     assert iterm.dead_windows("12\n34\n") == {12, 34}
     monkeypatch.setattr(iterm, "_osa", lambda *a, **k: None)
