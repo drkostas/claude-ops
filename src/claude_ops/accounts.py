@@ -31,7 +31,7 @@ import urllib.error
 import urllib.request
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Mapping
+from typing import Iterable, Mapping
 
 from . import __version__
 from .config import CLAUDE_JSON
@@ -447,9 +447,16 @@ def _clock(at: dt.datetime | None) -> str:
     return at.strftime("%H:%M") if at else "an unknown time"
 
 
+def _next_reset(u: dict, now: dt.datetime) -> dt.datetime | None:
+    """The soonest reset still ahead among an account's limits, or None when none is known."""
+    ahead = [r for _name, (_pct, r) in wide_rows(u).items() if r is not None and r > now]
+    return min(ahead) if ahead else None
+
+
 def decide(current: str, usages: dict[str, dict | None], now: dt.datetime, *, hit: "bool | str" = False,
            threshold: float = THRESHOLD, floor: float = FLOOR,
-           short_wait: dt.timedelta = SHORT_WAIT, limits: "Limits | None" = None) -> Decision:
+           short_wait: dt.timedelta = SHORT_WAIT, limits: "Limits | None" = None,
+           not_yet: "Iterable[str]" = ()) -> Decision:
     """The action for the account in use, decided against every account's usage, never from its own
     alone. It is spent when a limit of its is at `threshold`, or a chat hit its limit (`hit`: True,
     or the limit's name, "session" or "weekly", when the stop said which). `limits` gives an account
@@ -461,7 +468,15 @@ def decide(current: str, usages: dict[str, dict | None], now: dt.datetime, *, hi
     under `threshold`) is switched to, the one with the most weekly room first; with none, the wait is for the earliest time any account has
     room again, and that account is the one to switch to then. An account whose usage is unknown
     is never switched to, and one in use whose usage is unknown is left alone unless a chat hit
-    its limit."""
+    its limit.
+
+    `not_yet` names accounts that are not switched to now even when their usage reads as room, for
+    example one the chats were just moved off because it refused them while it still read under its
+    limits. Their reset still counts when the wait is chosen: the time an account reads as having room
+    again, or for one that already reads as room, its soonest reset ahead, since that is the first time a
+    new reading can show the refusal is over. Leaving such an account out of `usages` instead drops its
+    reset from the wait, so a pause can name a later reset than the one that actually ends it."""
+    not_yet = set(not_yet or ())
     mine = usages.get(current)
     if mine is None and not hit:
         return Decision("stay", reason=f"{current}'s usage is unknown")
@@ -474,7 +489,8 @@ def decide(current: str, usages: dict[str, dict | None], now: dt.datetime, *, hi
         return Decision("stay", reason=f"{current} has room")
     blocked = ", ".join(f"{k} limit" for k in spent)
     others = {n: u for n, u in usages.items() if n != current and u is not None}
-    room = sorted((n for n, u in others.items() if _room(u, now, floor, threshold, (limits or {}).get(n))),
+    room = sorted((n for n, u in others.items()
+                   if n not in not_yet and _room(u, now, floor, threshold, (limits or {}).get(n))),
                   key=lambda n: (_share(*_wide(others[n], "weekly"), now), _share(*_wide(others[n], "session"), now)))
     session_only = set(spent) == {"session"}
     reset = spent.get("session")
@@ -492,6 +508,8 @@ def decide(current: str, usages: dict[str, dict | None], now: dt.datetime, *, hi
         waits[current] = own
     for n, u in others.items():
         at = _room_at(u, now, floor, threshold, (limits or {}).get(n))
+        if n in not_yet and (at is None or at <= now):
+            at = _next_reset(u, now)
         if at is not None:
             waits[n] = at
     if not waits:
