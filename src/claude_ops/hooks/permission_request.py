@@ -8,14 +8,20 @@ and a session cannot tell in advance which.
 
 With this hook, each prompt is answered at once instead:
 
-- a one-time approval for exactly this call (the session, the tool and a hash of its input) that is
-  not used yet and has not expired lets it run. The hook marks the approval used, so one approval
-  lets one call through;
+- the configured `verify` command is asked first, with the request on its standard input. When it
+  exits 0 and its first line is exactly `allow`, the call runs. It is the verifier's job to say
+  whether the person approved exactly this call (the session, the tool and a hash of its input), and
+  to let one approval through once;
 - anything else is declined, with a message telling the session the call went to the person and to
   carry on with other work, and the configured `forward` command is started (it is not waited for)
   with the request on its standard input, so it can ask the person (a task on a phone, a ticket, a
-  chat message). Whatever the person approves with writes the approval record and tells the session
-  to run the call again.
+  chat message). When the person approves, the session is told to run the call again, and `verify`
+  then says yes.
+
+⛔ The approval is never something the hook reads from a place the session can write. A file in a
+folder, an environment variable or a flag would be written by the session itself, which runs as the
+same user, and it would approve its own prompt. So the hook only asks `verify`, and the verifier asks
+whatever only the person can change (a record that only their own device can write, for example).
 
 Every prompt is one line in the log: its time, the request id, the session, its folder, the tool, the
 input and the decision.
@@ -24,18 +30,15 @@ The configuration is a JSON file (`--config`, else `CLAUDE_OPS_PERMISSION_REQUES
 
     {
       "log": "~/.local/state/claude-ops/permission-requests.jsonl",
-      "approvals": "~/.local/state/claude-ops/permission-approvals",
+      "verify": ["/path/to/did-they-approve"],
       "forward": ["/path/to/ask-the-person", "--quiet"],
       "message": "Optional words added to the decline."
     }
 
-An approval record is a JSON file in the approvals folder, for example:
-
-    {"session_id": "<the session>", "tool_name": "Bash", "input_sha256": "<input_sha256(tool_input)>",
-     "expires": "2026-01-01T12:30:00+00:00", "request": "<the request id it answers>"}
-
-The request on `forward`'s standard input is one JSON object: the request id, its time, the session,
-its folder and transcript, the permission mode, the tool, its input and the input's hash.
+The request on `verify`'s and `forward`'s standard input is one JSON object: the request id, its time,
+the session, its folder and transcript, the permission mode, the tool, its input and the input's hash
+(`input_sha256(tool_input)`, SHA-256 of the input as canonical JSON). `verify` has VERIFY_S seconds to
+answer; one that does not, fails or prints anything else is a no, and the call is declined.
 
 With no readable configuration the hook says nothing, and Claude Code shows its own prompt as it would
 without the hook: a broken hook must never be worse than no hook.
@@ -56,6 +59,8 @@ from pathlib import Path
 CONFIG_ENV = "CLAUDE_OPS_PERMISSION_REQUEST_CONFIG"
 #: how much of a tool's input one log line keeps, so a pasted file cannot grow the log without bound
 LOG_INPUT_CHARS = 4000
+#: how long `verify` may take; the session waits for it, so it must be a quick question
+VERIFY_S = 15.0
 
 
 def load_config(argv: list[str]) -> dict | None:
@@ -81,31 +86,33 @@ def input_sha256(tool_input) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def use_approval(cfg: dict, session: str, tool: str, digest: str, now: datetime) -> str | None:
-    """The file name of an unused, unexpired approval for exactly this call, marked used; or None."""
-    folder = cfg.get("approvals")
-    if not folder or not session:
+def _words(cmd) -> list[str] | None:
+    """A configured command as a list of words, or None when it is not one."""
+    if isinstance(cmd, str):
+        cmd = [cmd]
+    if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) and x for x in cmd):
         return None
-    root = Path(os.path.expanduser(str(folder)))
-    if not root.is_dir():
-        return None
-    for f in sorted(root.glob("*.json")):
-        try:
-            rec = json.loads(f.read_text())
-            if not isinstance(rec, dict) or rec.get("used"):
-                continue
-            if datetime.fromisoformat(str(rec["expires"])) <= now:
-                continue
-            if rec.get("session_id") != session or rec.get("tool_name") != tool or rec.get("input_sha256") != digest:
-                continue
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-        rec["used"] = now.isoformat()
-        tmp = f.with_suffix(".tmp")
-        tmp.write_text(json.dumps(rec, indent=1))
-        os.replace(tmp, f)
-        return f.name
-    return None
+    return [os.path.expanduser(cmd[0]), *cmd[1:]]
+
+
+def verified(cfg: dict, req: dict) -> tuple[bool, str]:
+    """(whether `verify` said yes, what it said). Yes only on exit 0 with `allow` as the first line."""
+    cmd = _words(cfg.get("verify"))
+    if cmd is None:
+        return False, "no verify command is configured"
+    try:
+        out = subprocess.run(cmd, input=json.dumps(req, ensure_ascii=False), capture_output=True, text=True,
+                             timeout=VERIFY_S)
+    except subprocess.TimeoutExpired:
+        return False, f"verify did not answer within {VERIFY_S:g}s"
+    except (OSError, ValueError) as e:
+        return False, f"verify did not start ({type(e).__name__}: {e})"
+    first = (out.stdout or "").strip().splitlines()[:1]
+    if out.returncode == 0 and first == ["allow"]:
+        return True, "verify said allow"
+    err = (out.stderr or "").strip().splitlines()
+    said = first[0] if first else (err[-1] if err else "")
+    return False, f"verify said no (exit {out.returncode}{', ' + said[:200] if said else ''})"
 
 
 def request_of(payload: dict, now: datetime) -> dict:
@@ -140,15 +147,13 @@ def log_line(cfg: dict, req: dict, decision: str, detail: str = "") -> None:
 def start_forward(cfg: dict, req: dict) -> str:
     """Start the forward command with the request on its standard input, without waiting for it.
     Returns "" when it started, else why it did not."""
-    cmd = cfg.get("forward")
-    if not cmd:
+    if not cfg.get("forward"):
         return "no forward command is configured"
-    if isinstance(cmd, str):
-        cmd = [cmd]
-    if not isinstance(cmd, list) or not all(isinstance(x, str) and x for x in cmd):
+    cmd = _words(cfg.get("forward"))
+    if cmd is None:
         return "forward is not a list of words"
     try:
-        proc = subprocess.Popen([os.path.expanduser(cmd[0]), *cmd[1:]], stdin=subprocess.PIPE,
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         assert proc.stdin is not None
         proc.stdin.write(json.dumps(req, ensure_ascii=False).encode("utf-8"))
@@ -159,15 +164,16 @@ def start_forward(cfg: dict, req: dict) -> str:
 
 
 def decide(payload: dict, cfg: dict, now: datetime | None = None) -> dict:
-    """The hook's answer for one prompt: allow on a matching approval, else decline and forward."""
+    """The hook's answer for one prompt: allow when `verify` says the person approved it, else decline and
+    forward."""
     now = now or datetime.now(timezone.utc)
     req = request_of(payload, now)
-    used = use_approval(cfg, req["session_id"], req["tool_name"], req["input_sha256"], now)
-    if used:
-        log_line(cfg, req, "allowed", f"approval {used}")
+    ok, said = verified(cfg, req)
+    if ok:
+        log_line(cfg, req, "allowed", said)
         return {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"}}}
     why = start_forward(cfg, req)
-    log_line(cfg, req, "declined", why or "forwarded")
+    log_line(cfg, req, "declined", f"{said}; " + (why or "forwarded"))
     sent = ("It was sent to the person as request " + req["request"] + ". If they allow it, you will be told to "
             "run it again, and the same call will then go through.") if not why else (
            "It could not be sent to the person (" + why + "), so ask them another way if you need it.")

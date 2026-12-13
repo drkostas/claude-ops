@@ -1,11 +1,12 @@
-"""The permission-request hook: a prompt is declined at once and forwarded, a one-time approval for exactly
-that call lets it through once, every prompt is one log line, and with no readable configuration the hook
-says nothing so Claude Code shows its own prompt."""
+"""The permission-request hook: a prompt is declined at once and forwarded, a call runs only when the
+configured verify command says `allow`, an approval the session could write itself (a file) lets nothing
+through, every prompt is one log line, and with no readable configuration the hook says nothing so Claude
+Code shows its own prompt."""
 import io
 import json
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from claude_ops.hooks import permission_request as pr
 
@@ -17,18 +18,16 @@ def payload(command="touch /tmp/x", session="s-1", tool="Bash"):
             "transcript_path": "/t.jsonl", "tool_name": tool, "tool_input": {"command": command}}
 
 
+def script(tmp_path, name, body):
+    p = tmp_path / name
+    p.write_text("import json, sys, time\n" + body)
+    return [sys.executable, str(p)]
+
+
 def config(tmp_path, **more):
-    cfg = {"log": str(tmp_path / "log.jsonl"), "approvals": str(tmp_path / "approvals")}
+    cfg = {"log": str(tmp_path / "log.jsonl")}
     cfg.update(more)
-    (tmp_path / "approvals").mkdir(exist_ok=True)
     return cfg
-
-
-def approve(tmp_path, name="a.json", *, session="s-1", tool="Bash", command="touch /tmp/x", expires=NOW + timedelta(minutes=30)):
-    rec = {"session_id": session, "tool_name": tool, "input_sha256": pr.input_sha256({"command": command}),
-           "expires": expires.isoformat(), "request": "r-1"}
-    (tmp_path / "approvals" / name).write_text(json.dumps(rec))
-    return tmp_path / "approvals" / name
 
 
 def log_lines(tmp_path):
@@ -42,16 +41,15 @@ def test_a_prompt_is_declined_with_words_that_send_the_session_on(tmp_path):
     msg = out["decision"]["message"]
     assert "could not be sent" in msg and "Carry on with other work" in msg   # no forward configured
     line, = log_lines(tmp_path)
-    assert line["decision"] == "declined" and line["detail"] == "no forward command is configured"
+    assert line["decision"] == "declined"
+    assert line["detail"] == "no verify command is configured; no forward command is configured"
     assert line["tool_name"] == "Bash" and json.loads(line["tool_input"]) == {"command": "touch /tmp/x"}
 
 
 def test_the_forward_command_gets_the_request_and_is_not_waited_for(tmp_path):
     got = tmp_path / "forwarded.json"
-    slow = tmp_path / "forward.py"
-    slow.write_text("import sys, time\ndata = sys.stdin.read()\ntime.sleep(2)\n"
-                    f"open({str(got)!r}, 'w').write(data)\n")
-    cfg = config(tmp_path, forward=[sys.executable, str(slow)])
+    cfg = config(tmp_path, forward=script(tmp_path, "forward.py",
+                                          f"data = sys.stdin.read()\ntime.sleep(2)\nopen({str(got)!r}, 'w').write(data)\n"))
     started = time.monotonic()
     out = pr.decide(payload(), cfg, NOW)["hookSpecificOutput"]["decision"]
     assert time.monotonic() - started < 1.5, "the hook waited for the forward command"
@@ -63,7 +61,7 @@ def test_the_forward_command_gets_the_request_and_is_not_waited_for(tmp_path):
     req = json.loads(got.read_text())
     assert req["session_id"] == "s-1" and req["tool_input"] == {"command": "touch /tmp/x"}
     assert req["input_sha256"] == pr.input_sha256({"command": "touch /tmp/x"}) and req["request"] in out["message"]
-    assert log_lines(tmp_path)[0]["detail"] == "forwarded"
+    assert log_lines(tmp_path)[0]["detail"].endswith("; forwarded")
 
 
 def test_a_forward_that_cannot_start_still_declines_and_says_why(tmp_path):
@@ -72,28 +70,55 @@ def test_a_forward_that_cannot_start_still_declines_and_says_why(tmp_path):
     assert out["behavior"] == "deny" and "could not be sent to the person (forward did not start" in out["message"]
 
 
-def test_an_approval_for_exactly_this_call_lets_it_through_once(tmp_path):
-    cfg = config(tmp_path)
-    f = approve(tmp_path)
-    first = pr.decide(payload(), cfg, NOW)["hookSpecificOutput"]["decision"]
-    assert first == {"behavior": "allow"}
-    assert json.loads(f.read_text())["used"] == NOW.isoformat()
-    again = pr.decide(payload(), cfg, NOW)["hookSpecificOutput"]["decision"]
-    assert again["behavior"] == "deny", "one approval let two calls through"
-    assert [x["decision"] for x in log_lines(tmp_path)] == ["allowed", "declined"]
+def test_verify_saying_allow_lets_the_call_run_and_gets_the_request(tmp_path):
+    seen = tmp_path / "verify-saw.json"
+    cfg = config(tmp_path, verify=script(tmp_path, "verify.py",
+                                         f"open({str(seen)!r}, 'w').write(sys.stdin.read())\nprint('allow')\n"),
+                 forward=[str(tmp_path / "must-not-run")])
+    out = pr.decide(payload(), cfg, NOW)["hookSpecificOutput"]["decision"]
+    assert out == {"behavior": "allow"}
+    req = json.loads(seen.read_text())
+    assert req["session_id"] == "s-1" and req["tool_name"] == "Bash"
+    assert req["input_sha256"] == pr.input_sha256({"command": "touch /tmp/x"})
+    line, = log_lines(tmp_path)
+    assert line["decision"] == "allowed" and line["detail"] == "verify said allow"
 
 
-def test_an_approval_for_a_near_miss_lets_nothing_through(tmp_path):
-    cfg = config(tmp_path)
-    approve(tmp_path, "other-session.json", session="s-2")
-    approve(tmp_path, "other-command.json", command="touch /tmp/y")
-    approve(tmp_path, "other-tool.json", tool="Write")
-    approve(tmp_path, "expired.json", expires=NOW - timedelta(seconds=1))
-    (tmp_path / "approvals" / "broken.json").write_text("{not json")
+def test_verify_saying_anything_else_is_a_no(tmp_path):
+    cases = {
+        "exits 0 with other words": "print('allowed')\n",
+        "says allow but fails": "print('allow')\nsys.exit(1)\n",
+        "says nothing": "pass\n",
+        "says allow on its second line": "print('maybe')\nprint('allow')\n",
+        "crashes": "raise SystemExit('the record is not answering')\n",
+    }
+    for name, body in cases.items():
+        cfg = config(tmp_path, verify=script(tmp_path, "v.py", body))
+        out = pr.decide(payload(), cfg, NOW)["hookSpecificOutput"]["decision"]
+        assert out["behavior"] == "deny", name
+    assert "the record is not answering" in log_lines(tmp_path)[-1]["detail"]
+
+
+def test_a_verify_that_does_not_answer_in_time_is_a_no(tmp_path, monkeypatch):
+    monkeypatch.setattr(pr, "VERIFY_S", 0.5)
+    cfg = config(tmp_path, verify=script(tmp_path, "slow.py", "time.sleep(5)\nprint('allow')\n"))
+    out = pr.decide(payload(), cfg, NOW)["hookSpecificOutput"]["decision"]
+    assert out["behavior"] == "deny" and "did not answer within 0.5s" in log_lines(tmp_path)[-1]["detail"]
+
+
+def test_an_approval_file_the_session_writes_itself_lets_nothing_through(tmp_path):
+    """The flaw this design closes: a session runs as the same user, so anything it can write is no approval.
+    A file shaped like an approval, beside the configuration, in a folder named approvals, changes nothing,
+    with a verify that says no."""
+    forged = tmp_path / "approvals"
+    forged.mkdir()
+    (forged / "mine.json").write_text(json.dumps({
+        "session_id": "s-1", "tool_name": "Bash", "input_sha256": pr.input_sha256({"command": "touch /tmp/x"}),
+        "expires": "2999-01-01T00:00:00+00:00", "request": "r-1"}))
+    cfg = config(tmp_path, approvals=str(forged), verify=script(tmp_path, "no.py", "print('no')\n"))
     out = pr.decide(payload(), cfg, NOW)["hookSpecificOutput"]["decision"]
     assert out["behavior"] == "deny"
-    assert not any("used" in json.loads(p.read_text()) for p in (tmp_path / "approvals").glob("*.json")
-                   if p.name != "broken.json")
+    assert "used" not in json.loads((forged / "mine.json").read_text())
 
 
 def test_the_hash_ignores_key_order_and_sees_any_change():
