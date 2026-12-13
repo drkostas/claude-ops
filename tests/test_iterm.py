@@ -493,6 +493,41 @@ def test_only_the_chat_tabs_get_the_keys_once_and_keep_their_own(monkeypatch):
     assert iterm.bind_chat_keys({"cmd+f": [0x0f, 0x2f]}) == [], "the second pass changes nothing"
 
 
+def test_a_tab_that_closes_mid_read_is_skipped_and_the_rest_are_read(monkeypatch):
+    """SESSION_NOT_FOUND for one tab used to end the whole reading, which then read as iTerm2 not answering."""
+    import asyncio
+    import sys
+    import types
+
+    class RPCException(Exception):
+        pass
+
+    class Session:
+        def __init__(self, tty, sid, gone=False):
+            self.tty, self.session_id, self.gone = tty, sid, gone
+
+        async def async_get_variable(self, name):
+            if self.gone:
+                raise RPCException("SESSION_NOT_FOUND")
+            return self.tty
+
+        async def async_get_profile(self):
+            return types.SimpleNamespace(use_tab_color=False, tab_color=None)
+
+    a, gone, b = Session("/dev/ttys1", "A"), Session("/dev/ttys2", "G", gone=True), Session("/dev/ttys3", "B")
+    app = types.SimpleNamespace(terminal_windows=[types.SimpleNamespace(tabs=[
+        types.SimpleNamespace(current_session=x, sessions=[x]) for x in (a, gone, b)])])
+
+    async def get_app(connection):
+        return app
+    fake = types.SimpleNamespace(rpc=types.SimpleNamespace(RPCException=RPCException), async_get_app=get_app,
+                                 run_until_complete=lambda main, retry=False: asyncio.run(main(None)))
+    monkeypatch.setitem(sys.modules, "iterm2", fake)
+    monkeypatch.setattr(iterm, "tmux_by_tty", lambda **k: {"/dev/ttys1": "claude-a", "/dev/ttys2": "claude-g",
+                                                            "/dev/ttys3": "claude-b"})
+    assert iterm.chat_tabs() == [[("claude-a", None, "A"), ("claude-b", None, "B")]]
+
+
 def test_selecting_a_terminals_tab_answers_its_window(monkeypatch):
     asked = []
     monkeypatch.setattr(iterm, "_osa", lambda script, timeout=5, env=None: asked.append(script) or "10275\n")
