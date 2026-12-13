@@ -94,6 +94,15 @@ def tmux_by_tty(*, tmux: str = "tmux", env: Mapping[str, str] | None = None) -> 
     return dict(line.split(" ", 1) for line in r.stdout.splitlines() if " " in line)
 
 
+def _gone(iterm2) -> tuple:
+    """The error the `iterm2` package raises when a session closes between being listed and being
+    asked about (SESSION_NOT_FOUND), as a tuple for an except clause; empty when the package has no
+    such class. A loop over every session skips that one session and reads the rest, because one
+    tab closing mid-read used to lose the whole reading."""
+    exc = getattr(getattr(iterm2, "rpc", None), "RPCException", None)
+    return (exc,) if isinstance(exc, type) else ()
+
+
 def chat_tabs(*, prefix: str = "claude-", tmux: str = "tmux",
               env: Mapping[str, str] | None = None) -> list[list[tuple[str, Color | None, str]]] | None:
     """Per iTerm2 window, (tmux session, tab color or None, iTerm2 session id) for each tab that
@@ -112,10 +121,13 @@ def chat_tabs(*, prefix: str = "claude-", tmux: str = "tmux",
             row = []
             for t in w.tabs:
                 s = t.current_session
-                name = names.get(await s.async_get_variable("tty") or "")
-                if not name or not name.startswith(prefix):
-                    continue
-                p = await s.async_get_profile()
+                try:
+                    name = names.get(await s.async_get_variable("tty") or "")
+                    if not name or not name.startswith(prefix):
+                        continue
+                    p = await s.async_get_profile()
+                except _gone(iterm2):
+                    continue                     # the tab closed while it was being read
                 c = p.tab_color if p.use_tab_color else None
                 row.append((name, _key((c.red, c.green, c.blue)) if c is not None else None, s.session_id))
             out.append(row)
@@ -955,10 +967,13 @@ def bind_chat_keys(send_hex: Mapping[str, Sequence[int]], *, prefix: str = "clau
         for w in app.terminal_windows:
             for t in w.tabs:
                 for s in t.sessions:
-                    name = names.get(await s.async_get_variable("tty") or "")
-                    if not name or not name.startswith(prefix):
-                        continue
-                    have = dict((await s.async_get_profile()).key_mappings or {})
+                    try:
+                        name = names.get(await s.async_get_variable("tty") or "")
+                        if not name or not name.startswith(prefix):
+                            continue
+                        have = dict((await s.async_get_profile()).key_mappings or {})
+                    except _gone(iterm2):
+                        continue                 # the session closed while it was being read
                     if all(have.get(k) == v for k, v in want.items()):
                         continue
                     if not apply:
