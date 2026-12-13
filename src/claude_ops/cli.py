@@ -22,6 +22,7 @@ HOOKS = {
                     {"matcher": "Bash",
                      "hooks": [{"type": "command", "command": "claude-ops hook zulu-time"}]}],
     "PostCompact": [{"hooks": [{"type": "command", "command": "claude-ops hook context-mark"}]}],
+    "PermissionRequest": [{"hooks": [{"type": "command", "command": "claude-ops hook permission-request"}]}],
     "PreToolUse": [{"matcher": "Bash|Write|Edit|MultiEdit|mcp__github__.*",
                     "hooks": [{"type": "command", "command": "claude-ops hook no-session-links"}]},
                    {"matcher": "Bash|Write|Edit|MultiEdit|mcp__github__.*",
@@ -150,6 +151,9 @@ def cmd_hook(a) -> int:
     if a.name == "no-session-links":
         from .hooks import no_session_links
         return no_session_links.main()
+    if a.name == "permission-request":
+        from .hooks import permission_request
+        return permission_request.main([])
     if a.name == "public-voice":
         from .hooks import public_voice
         return public_voice.main([])
@@ -561,7 +565,7 @@ def build_parser() -> argparse.ArgumentParser:
                                     "public-voice", "protected-checkouts", "plain-voice", "open-question",
                                     "merge-gate", "held-worktrees", "conflict-markers", "guarded-labels", "kept-out", "no-restore", "mail-guard", "wide-kill",
                                     "clock-ahead", "relative-time", "stale-status", "stray-refs", "raise-gate",
-                                    "rtk-rewrite", "chain", "zulu-time"))
+                                    "rtk-rewrite", "chain", "zulu-time", "permission-request"))
     s.set_defaults(func=cmd_hook)
 
     s = sub.add_parser("unwrap-github", help="join the broken paragraphs in what you posted on GitHub")

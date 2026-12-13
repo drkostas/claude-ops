@@ -52,6 +52,9 @@
     "open_question": {
       "status": "in_use"
     },
+    "permission_request": {
+      "status": "in_use"
+    },
     "plain_voice": {
       "status": "in_use"
     },
