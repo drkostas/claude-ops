@@ -12,6 +12,8 @@ import time
 
 import pytest
 
+from claude_ops.stand_in import stand_in
+
 
 def _fresh(monkeypatch, tmp_path, **extra):
     """claude_ops.heavy imported again with its own state folder and these settings, and nothing else of
@@ -45,8 +47,8 @@ def _run(h, monkeypatch, tmp_path, resident: list[float], swap: list[float], sec
     said, samples = [], []
     monkeypatch.setattr(h, "say", said.append)
     res, sw, foot = list(resident), list(swap), list(footprint or [3.0])
-    monkeypatch.setattr(h, "group_memory", lambda _pgid, _seen=None: (
-        foot.pop(0) if len(foot) > 1 else foot[0], res.pop(0) if len(res) > 1 else res[0]))
+    monkeypatch.setattr(h, "group_memory", stand_in(h.group_memory, lambda pgid, seen=None: (
+        foot.pop(0) if len(foot) > 1 else foot[0], res.pop(0) if len(res) > 1 else res[0])))
     monkeypatch.setattr(h, "swap_gb", lambda: sw.pop(0) if len(sw) > 1 else sw[0])
     monkeypatch.setattr(h, "peak_of_children", lambda: 3.0)
     real_taking = h.taking
