@@ -74,8 +74,10 @@ def test_the_status_line_command_prints_nothing_and_never_fails(tmp_path, monkey
     assert meter.statusline_main(io.StringIO(json.dumps(PAYLOAD)), out) == 0 and "102k context" in out.getvalue()
 
 
-def line(mid, output, *, sid="s-1", model="claude-opus-9", at="2027-01-15T08:00:00Z", read=1000, write=10, side=False):
+def line(mid, output, *, sid="s-1", model="claude-opus-9", at="2027-01-15T08:00:00Z", read=1000, write=10, side=False,
+         effort=None):
     return (json.dumps({"type": "assistant", "sessionId": sid, "timestamp": at, "cwd": "/tmp/project", "isSidechain": side,
+                        **({"effort": effort} if effort else {}),
                         "message": {"id": mid, "model": model, "content": [{"type": "text", "text": "words"}],
                                     "usage": {"input_tokens": 2, "output_tokens": output, "cache_read_input_tokens": read,
                                               "cache_creation_input_tokens": write}}}) + "\n").encode()
@@ -107,6 +109,99 @@ def test_a_transcript_is_read_from_its_position_and_again_when_replaced(tmp_path
     f.write_bytes(line("m9", 1) + b"x" * 5000 + b"\n")
     assert meter.read_file(conn, f) == 1, "a file replaced by another is read from its start"
     assert conn.execute("SELECT count(*) FROM responses").fetchone()[0] == 4
+    conn.close()
+
+
+def test_the_effort_level_of_a_response_is_kept_and_a_record_without_one_stays_unknown(tmp_path):
+    root, db = tmp_path / "projects", tmp_path / "m.sqlite3"
+    (root / "p1").mkdir(parents=True)
+    # m1 is written on two lines and only the first names the level, m2 names none, m3 names another level
+    (root / "p1" / "s-1.jsonl").write_bytes(
+        line("m1", 5, effort="high") + line("m1", 9) + line("m2", 3, at="2027-01-15T08:01:00Z")
+        + line("m3", 4, at="2027-01-15T08:02:00Z", effort="low"))
+    meter.read_all(root=root, db=db)
+    assert rows(db, "SELECT message_id, output, effort FROM responses ORDER BY 1") == [
+        ("m1", 9, "high"), ("m2", 3, None), ("m3", 4, "low")]
+    # a second read from the start changes nothing, and a later line without a level never erases one
+    conn = meter.connect(db)
+    conn.execute("DELETE FROM positions")
+    conn.commit()
+    conn.close()
+    meter.read_all(root=root, db=db)
+    assert rows(db, "SELECT message_id, effort FROM responses ORDER BY 1") == [("m1", "high"), ("m2", None), ("m3", "low")]
+    got = meter.assignments("s-1", since=0, until=4e9, db=db)
+    assert [(r["message_id"], r["effort"]) for r in got] == [("m1", "high"), ("m2", None), ("m3", "low")]
+    # a level that is not a word is not kept
+    assert meter._effort({"effort": 3}) is None and meter._effort({"effort": ""}) is None
+
+
+def call_line(mid, uses, *, sid="s-1", at="2027-01-15T08:00:00Z", side=False):
+    """An assistant line that calls tools: `uses` is (call id, tool name, input)."""
+    content = [{"type": "tool_use", "id": use, "name": name, "input": given} for use, name, given in uses]
+    return (json.dumps({"type": "assistant", "sessionId": sid, "timestamp": at, "isSidechain": side,
+                        "message": {"id": mid, "model": "claude-opus-9", "content": content,
+                                    "usage": {"input_tokens": 2, "output_tokens": 5, "cache_read_input_tokens": 0,
+                                              "cache_creation_input_tokens": 0}}}) + "\n").encode()
+
+
+def test_the_tools_a_response_calls_are_kept_by_name_and_label_and_never_their_input(tmp_path):
+    root, db = tmp_path / "projects", tmp_path / "m.sqlite3"
+    (root / "-p" / "s-1" / "subagents").mkdir(parents=True)
+    hidden = "word-nobody-may-keep"
+    marks = meter.Marks(labels={"Bash": {"command": {"commit": r"\bgit commit\b", "pull request": r"\bgh pr create\b"}}})
+    (root / "-p" / "s-1.jsonl").write_bytes(
+        call_line("m1", [("u1", "Edit", {"file_path": "/x", "new_string": hidden}),
+                         ("u2", "Bash", {"command": f"TOKEN={hidden} git commit -m x && gh pr create"})])
+        + call_line("m1", [("u3", "Bash", {"command": f"echo {hidden}"})])
+        + call_line("m2", [("u4", "a name that is not a name, " + hidden, {}), ("", "Read", {}), ("u5", "Read", "not an object")]))
+    (root / "-p" / "s-1" / "subagents" / "agent-a1.jsonl").write_bytes(call_line("m3", [("u6", "Grep", {"pattern": hidden})], side=True))
+    meter.read_all(root=root, db=db, marks=marks)
+    conn = meter.connect(db)
+    kept = conn.execute("SELECT tool_use_id, message_id, session_id, name, label FROM tools ORDER BY tool_use_id").fetchall()
+    assert kept == [("u1", "m1", "s-1", "Edit", ""), ("u2", "m1", "s-1", "Bash", "commit,pull request"),
+                    ("u3", "m1", "s-1", "Bash", ""), ("u5", "m2", "s-1", "Read", ""), ("u6", "m3", "s-1", "Grep", "")], kept
+    dump = "\n".join(conn.iterdump())
+    assert hidden not in dump, "no input of a tool reaches the store, in any table"
+    conn.execute("DELETE FROM positions")
+    conn.commit()
+    conn.close()
+    meter.read_all(root=root, db=db, marks=marks)
+    conn = meter.connect(db)
+    assert conn.execute("SELECT count(*) FROM tools").fetchone()[0] == 5, "a second read from the start counts each call once"
+    conn.close()
+    by = {r["message_id"]: r["tools"] for r in meter.assignments("s-1", since=0, until=4e9, db=db)}
+    assert by["m1"] == [["Edit", ""], ["Bash", "commit,pull request"], ["Bash", ""]] and by["m3"] == [["Grep", ""]]
+    other = meter.Marks(labels={"Bash": {"command": {"echo": r"\becho\b"}}})
+    meter.read_all(root=root, db=db, marks=other)
+    conn = meter.connect(db)
+    assert dict(conn.execute("SELECT tool_use_id, label FROM tools WHERE name = 'Bash'")) == {"u2": "", "u3": "echo"}, \
+        "changed labels are read again over the old ones"
+    conn.close()
+
+
+def test_labels_are_part_of_the_configuration_only_when_given():
+    assert meter.Marks().fingerprint == meter.Marks(labels={}).fingerprint, "a configuration without labels reads as before"
+    assert meter.Marks(labels={"Bash": {"command": {"a": "a"}}}).fingerprint != meter.Marks().fingerprint
+    assert meter.Marks().label("Bash", {"command": "git commit"}) == ""
+    with pytest.raises(ValueError):
+        meter.Marks(labels={"Bash": {"command": "not a mapping"}})
+
+
+def test_a_store_from_before_the_tools_gains_them_and_reads_each_transcript_again(tmp_path):
+    db = tmp_path / "m.sqlite3"
+    conn = meter.connect(db)
+    conn.execute("DROP TABLE tools")
+    conn.execute("INSERT INTO positions(path, read_to, seam, size) VALUES ('/x.jsonl', 5, 's', 5)")
+    conn.commit()
+    conn.close()
+    conn = meter.connect(db)
+    assert conn.execute("SELECT count(*) FROM tools").fetchone()[0] == 0
+    assert conn.execute("SELECT count(*) FROM positions").fetchone()[0] == 0, "each transcript is read once more"
+    conn.execute("INSERT INTO positions(path, read_to, seam, size) VALUES ('/x.jsonl', 5, 's', 5)")
+    conn.commit()
+    conn.close()
+    conn = meter.connect(db)
+    assert conn.execute("SELECT count(*) FROM positions").fetchone()[0] == 1, "and only once"
     conn.close()
 
 
@@ -537,6 +632,31 @@ def test_a_compaction_is_read_from_its_own_row_however_little_it_took(tmp_path):
     conn.close()
 
 
+def test_a_store_from_before_the_effort_level_gains_it_and_reads_each_transcript_again(tmp_path):
+    db = tmp_path / "m.sqlite3"
+    conn = sqlite3.connect(db)
+    conn.executescript("""CREATE TABLE responses(message_id TEXT PRIMARY KEY, session_id TEXT, at REAL, model TEXT, input INTEGER,
+        output INTEGER, cache_read INTEGER, cache_write INTEGER, subagent INTEGER NOT NULL DEFAULT 0, cwd TEXT,
+        shown INTEGER NOT NULL DEFAULT 0, agent TEXT);
+        CREATE TABLE positions(path TEXT PRIMARY KEY, read_to INTEGER NOT NULL, seam TEXT, size INTEGER);
+        CREATE TABLE compactions(session_id TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY(session_id, at));
+        CREATE TABLE prompts(session_id TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY(session_id, at));""")
+    conn.execute("INSERT INTO responses(message_id, session_id, at, input, output, cache_read, cache_write, shown) "
+                 "VALUES ('a', 's', 1, 1, 2, 3, 4, 7)")
+    conn.execute("INSERT INTO positions VALUES ('/x', 10, 'seam', 10)")
+    conn.commit()
+    conn.close()
+    conn = meter.connect(db)
+    assert conn.execute("SELECT output, shown, effort FROM responses").fetchone() == (2, 7, None), "the counts stay"
+    assert conn.execute("SELECT count(*) FROM positions").fetchone() == (0,), "each transcript is read once more"
+    conn.execute("INSERT INTO positions VALUES ('/y', 1, 's', 1)")
+    conn.commit()
+    conn.close()
+    conn = meter.connect(db)
+    assert conn.execute("SELECT count(*) FROM positions").fetchone() == (1,), "and only once"
+    conn.close()
+
+
 def test_an_older_store_gains_the_columns_and_reads_each_transcript_again(tmp_path):
     db = tmp_path / "m.sqlite3"
     conn = sqlite3.connect(db)
@@ -548,7 +668,7 @@ def test_an_older_store_gains_the_columns_and_reads_each_transcript_again(tmp_pa
     conn.commit()
     conn.close()
     conn = meter.connect(db)
-    assert conn.execute("SELECT output, shown FROM responses").fetchone() == (2, 0), "the counts stay"
+    assert conn.execute("SELECT output, shown, effort FROM responses").fetchone() == (2, 0, None), "the counts stay"
     assert conn.execute("SELECT count(*) FROM positions").fetchone() == (0,)
     conn.close()
     conn = meter.connect(db)
