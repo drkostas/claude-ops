@@ -179,11 +179,26 @@ def positionals(words: list[str], prog: str) -> list[str]:
     return out
 
 
+#: modules that are a program of this list when run with python -m, by the name the program has
+MODULE_PROGRAMS = {"claude_ops": "claude-ops", "claude_ops.cli": "claude-ops"}
+
+
+def as_program(words: list[str]) -> list[str]:
+    """The words with a `python -m <module>` run of a listed module written as its program
+    (`python3 -m claude_ops.cli merge 7` reads as `claude-ops merge 7`), so a merge is known by what it
+    runs and not by how it is spelled. Any other words come back as they are."""
+    run = commandline.module_run(words)
+    if run and run[0] in MODULE_PROGRAMS:
+        return [MODULE_PROGRAMS[run[0]], *run[1]]
+    return words
+
+
 def merge_target(words: list[str], here: str) -> tuple[str | None, list[int]]:
     """(the repository a simple command merges a pull request in, the numbers it merges), with no
     repository when it merges none and no numbers when they cannot be read from the command."""
     if not words or "-h" in words or "--help" in words:   # asking how to merge merges nothing
         return None, []
+    words = as_program(words)
     prog = os.path.basename(words[0])
     if prog == "claude-ops" and words[1:2] == ["merge"]:
         repo = option(words[2:], "--repo")
@@ -229,7 +244,7 @@ def merge_calls(payload: dict) -> list[tuple[str, list[int], str, list[str]]]:
         for words, here in commandline.walk(str(ti.get("command", "")), payload.get("cwd") or os.getcwd()):
             repo, numbers = merge_target(words, here)
             if repo:
-                later = LATER_HEAD.get(os.path.basename(words[0]), ())
+                later = LATER_HEAD.get(os.path.basename(as_program(words)[0]), ())
                 flags = [w for w in words if w in later or any(w.startswith(f + "=") for f in later)]
                 out.append((repo, numbers, f"`{' '.join(words[:4])}`", flags))
     elif MCP_MERGE.match(tool):

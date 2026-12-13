@@ -235,6 +235,31 @@ def simple_commands(command: str) -> list[list[str]]:
     return [c["words"] for c in parse(command)]
 
 
+#: an interpreter that runs a module with -m
+PYTHON = re.compile(r"^python[0-9.]*$")
+#: the interpreter's own options that take a value, so the word after one is not the module
+PYTHON_WITH_VALUE = {"-W", "-X", "--check-hash-based-pycs"}
+
+
+def module_run(words: list[str]) -> tuple[str, list[str]] | None:
+    """(the module, its own arguments) when the words run a Python module (`python3 -P -m pkg.cli merge 7`,
+    `/opt/homebrew/bin/python3 -mpkg merge 7`), else None. A guard that knows a tool by its program name
+    reads this too, so the same tool run as a module is the same command, never a way past it."""
+    if not words or not PYTHON.match(os.path.basename(words[0])):
+        return None
+    i = 1
+    while i < len(words) and words[i].startswith("-"):
+        w = words[i]
+        if w == "-m":
+            return (words[i + 1], words[i + 2:]) if i + 1 < len(words) else None
+        if w.startswith("-m") and len(w) > 2:
+            return w[2:], words[i + 1:]
+        if w in ("-c", "-", "--"):
+            return None
+        i += 2 if w in PYTHON_WITH_VALUE else 1
+    return None
+
+
 def unwrap(words: list[str]) -> list[str]:
     """The command without the assignments and wrappers in front of it (`VAR=x env nohup git`)."""
     i = 0
