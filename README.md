@@ -496,6 +496,7 @@ claude-ops secret-shapes <worktree> origin/main --shapes shapes.json   # or --pr
 claude-ops mutate <worktree> --run "pytest -q {copy}/tests" --function src/pkg/mod.py:name
 claude-ops plan-apply PLAN.md 'Step 1' 'Step 2'                       # --steps lists them
 claude-ops pr-changes --repo owner/name --text "fix spawn_helpers"     # which open PR changes it
+claude-ops pr-list --json number,headRefName --lines                    # every open PR, or exit 1 and why
 ```
 
 - `union` settles a rebase conflict where both sides only added lines, by keeping both, the
