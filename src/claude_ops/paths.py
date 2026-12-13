@@ -16,6 +16,10 @@ from pathlib import Path
 #: the folder holding one subfolder of transcripts per project
 PROJECTS = Path(os.environ.get("CLAUDE_OPS_PROJECTS") or Path.home() / ".claude" / "projects")
 
+#: the folder where Claude Code keeps one file for each running process, "<pid>.json", naming the
+#: conversation that process holds now
+SESSIONS = Path(os.environ.get("CLAUDE_OPS_SESSIONS") or Path.home() / ".claude" / "sessions")
+
 #: the longest name the newest spelling keeps whole. A longer one is cut to this length and given
 #: "-" and a hash of the folder, so the first LONG + 1 characters are what identifies it
 LONG = 200

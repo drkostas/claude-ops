@@ -297,14 +297,16 @@ def input_age(name: str, *, now: float | None = None, env: Mapping[str, str] | N
 
 
 #: the keys `press` sends, by their tmux names, and PasteEnd, the bracketed-paste end marker
-KEYS = ("Escape", "Enter", "PasteEnd")
+#: Up and Down move a menu's cursor, which `update.answer_account_menu` does before it reads the
+#: cursor again and presses Enter. No key that types text is here
+KEYS = ("Escape", "Enter", "PasteEnd", "Up", "Down")
 #: what PasteEnd types: the sequence a terminal sends at the end of a bracketed paste
 PASTE_END = "\x1b[201~"
 
 
 def press(target: str, key: str, *, transport: str = "tmux",
           env: Mapping[str, str] | None = None) -> tuple[bool, str]:
-    """Press one key in a tmux session: Escape, to close a menu without choosing anything in it
+    """Press one key in a tmux session: Up or Down, to move a menu's cursor, Escape, to close a menu without choosing anything in it
     (`update.rc_menu`), or Enter, to send a paste of your own that the session still holds in its
     input line (`update.held_paste`), or PasteEnd, to close a bracketed paste the session is still
     inside. A paste whose end marker never arrived keeps the session reading every later key as part
