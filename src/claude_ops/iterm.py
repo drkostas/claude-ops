@@ -234,7 +234,12 @@ end try
 try
 set n to count of (get tabs of w)
 on error
-if wid is not "" then set out to out & wid & linefeed
+try
+set vis to (visible of w) as text
+on error
+set vis to ""
+end try
+if wid is not "" then set out to out & wid & (ASCII character 9) & vis & linefeed
 end try
 end repeat
 end tell
@@ -244,11 +249,22 @@ return out'''
 def dead_windows(raw: str | None = None, *, env: Mapping[str, str] | None = None) -> set[int] | None:
     """The ids of windows iTerm2 still lists but whose tabs cannot be read: frames iTerm2 closed
     that stayed on screen, blank. Only the window's own close button removes one (through yabai,
-    claude_human.desktops.close_window). None when iTerm2 did not answer."""
+    claude_human.desktops.close_window). None when iTerm2 did not answer.
+
+    A window iTerm2 itself calls not visible is left out. A `tmux -CC` attach keeps such windows
+    for the tmux session, with no tabs it will show, and they are on no screen at all, so there is
+    nothing to close and the window manager cannot find them to try. Each line of the script's
+    answer is an id and, after a tab, iTerm2's visible flag; a line with an id alone, whose flag
+    could not be read, is kept as before."""
     out = _osa(_DEAD, 8, env=env) if raw is None else raw
     if out is None:
         return None
-    return {int(x) for x in out.split() if x.strip().isdigit()}
+    dead = set()
+    for line in out.splitlines():
+        wid, _, vis = line.strip().partition("\t")
+        if wid.strip().isdigit() and vis.strip().lower() != "false":
+            dead.add(int(wid))
+    return dead
 
 
 def set_bounds(window_id: int, target: dict, *, wait: float = 2.0,
