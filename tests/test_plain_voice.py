@@ -219,3 +219,55 @@ def test_a_body_of_one_line_paragraphs_after_a_short_line_is_sent_as_written(tmp
     body.write_text(f"**Entry 12. A pass builds only what it sends.**\n{dated}\n{long_line}\n{long_line}\n")
     why, new, note = pv.review(bash(f"gh pr create --title T --body-file {body}", tmp_path), pv.Config())
     assert why is None and new is None and note == ""
+
+
+COLON = {"regex": r"[A-Za-z)\"']: ", "why": "a colon in prose"}
+
+
+def quoting(**extra):
+    return pv.Config([{**COLON, "quoted_ok": 80}], **extra)
+
+
+@pytest.mark.parametrize("text", [
+    'The build stopped with "OutOfMemoryError: Metaspace" again.',
+    'The button reads "Source: example" on that page.',
+    'It printed “result: 2 green, 1 red” and ended.',
+    'Both "error: one" and "warning: two" came from the compiler.',
+])
+def test_a_colon_in_a_short_quotation_is_copied_text(text):
+    assert pv.phrase_hit(text, quoting()) is None
+    assert pv.phrase_hit(text, pv.Config([COLON])) is not None
+
+
+@pytest.mark.parametrize("text", [
+    'The problem was mine: the engine never had it.',
+    'He wrote "The problem was mine: the engine never had it."',
+    'It said "' + "a long copied line " * 5 + 'and then: more" at the end.',
+    'The cause "is known" but the fix: not yet, so "wait".',
+    'A 5" pipe and one note: it is a 6" one.',
+    'The label "Name": it is wrong.',
+    'One "error: x" line, and our own point: it matters.',
+])
+def test_a_colon_in_our_own_prose_is_still_refused(text):
+    assert pv.phrase_hit(text, quoting()) is not None
+
+
+def test_a_pattern_without_quoted_ok_reads_inside_quotations():
+    cfg = pv.Config([{**COLON, "quoted_ok": 80}, {"regex": "—", "why": "an em-dash"}])
+    assert pv.phrase_hit('It printed "a — b" once.', cfg) is not None
+
+
+def test_what_is_let_through_is_logged_only_when_the_call_goes_on(tmp_path, monkeypatch, capsys):
+    log = tmp_path / "quoted.jsonl"
+    conf = tmp_path / "plain.json"
+    conf.write_text(json.dumps({"patterns": [{**COLON, "quoted_ok": 80}], "quoted_log": str(log)}))
+
+    def run(body):
+        call = bash(f"gh pr create --title T --body {shlex.quote(body)}", tmp_path)
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(call)))
+        return pv.main(["--config", str(conf)])
+
+    assert run('It said "error: x" once.\n\nMy own point: refused.') == 2
+    assert not log.exists()
+    assert run('It said "error: x" once.') == 0
+    assert [json.loads(line)["span"] for line in log.read_text().splitlines()] == ['"error: x"']

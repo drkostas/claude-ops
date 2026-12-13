@@ -26,6 +26,14 @@ rows are left out first, and `allow` patterns are removed before matching.
       "allow": ["\\b\\d{1,2}:\\d{2}\\b"]
     }
 
+Text in double quotes is often copied data, such as an error message or a button's label, which a
+rewrite would misquote. A pattern with `"quoted_ok": 80` does not refuse a match inside a
+double-quoted span of up to 80 characters. A longer span, and a span that reads as a whole sentence (a
+capital letter, five words or more, a closing full stop, question mark or exclamation mark), is still
+judged as the writer's own prose. With `"quoted_log": "/path/to/quoted.jsonl"` in the configuration,
+each span let through this way is appended there when the call goes on (the time and the span), so the
+person can read a sample later and see whether any of them was their own wording put in quotes.
+
 It reads the text of `gh pr|issue|release|repo` commands that write (title, body, notes, and their
 files or here-documents), `gh api` calls to a repository, and the text arguments of GitHub MCP calls
 that write, with the command-line reading the public-voice hook uses. A `gh api --input` file or
@@ -52,6 +60,7 @@ import os
 import re
 import sys
 import tempfile
+from datetime import datetime, timezone
 
 from claude_ops import markdown
 from claude_ops.hooks.commandline import read_note
@@ -70,12 +79,21 @@ _LINK_TARGET = re.compile(r"\]\([^)\s]*\)")
 _URL = re.compile(r"\b[a-z][a-z0-9+.-]*://\S+")
 _COMMENT = re.compile(r"<!--.*?-->", re.S)
 _TABLE = re.compile(r"^\s*\|.*$", re.M)
+#: a span in straight or curly double quotes on one line. A straight quote opens before a character
+#: and closes after one, so an inch mark never pairs with a later quotation
+_QUOTED = re.compile(r'''(?<![\w"])"(?=[^\s"])[^"\n]*?(?<=[^\s"])"(?![\w"])|“[^“”\n]*”''')
 
 
 class Config:
-    def __init__(self, patterns=(), allow=()):
-        self.patterns = [(re.compile(p["regex"]), str(p.get("why") or "a phrase on the list"))
-                         for p in patterns if isinstance(p, dict) and p.get("regex")]
+    def __init__(self, patterns=(), allow=(), quoted_log=None):
+        listed = [p for p in patterns if isinstance(p, dict) and p.get("regex")]
+        self.patterns = [(re.compile(p["regex"]), str(p.get("why") or "a phrase on the list")) for p in listed]
+        #: per pattern that lets a quotation through, the longest span it lets through
+        self.quoted_ok = {re.compile(p["regex"]): p["quoted_ok"] for p in listed
+                          if isinstance(p.get("quoted_ok"), int)}
+        self.quoted_log = str(quoted_log) if quoted_log else None
+        #: the quoted spans a pattern was let through in, for `quoted_log`
+        self.passed: list[str] = []
         self.allow = [re.compile(a) for a in allow if a]
         #: the file the list was read from, and the one that was tried when none could be read
         self.read_from: str | None = None
@@ -90,7 +108,7 @@ def load(argv: list[str]) -> Config:
     try:
         with open(path) as f:
             data = json.load(f)
-        cfg = Config(data.get("patterns") or [], data.get("allow") or [])
+        cfg = Config(data.get("patterns") or [], data.get("allow") or [], data.get("quoted_log"))
     except (OSError, ValueError, AttributeError):
         cfg = Config()
         cfg.tried = path
@@ -106,6 +124,26 @@ def prose(text: str) -> str:
     return text
 
 
+def is_sentence(words: str) -> bool:
+    """Whether the words inside a quotation read as a whole sentence rather than a copied string."""
+    return words[:1].isupper() and words.rstrip(")")[-1:] in (".", "!", "?") and len(words.split()) >= 5
+
+
+def refused_match(pattern: re.Pattern, line: str, limit: int | None) -> tuple[bool, list[str]]:
+    """(whether `pattern` matches `line` outside what may be quoted, the quoted spans it matched in)."""
+    if limit is None:
+        return pattern.search(line) is not None, []
+    spans = [m.span() for m in _QUOTED.finditer(line)
+             if len(m.group()) - 2 <= limit and not is_sentence(m.group()[1:-1])]
+    passed = []
+    for m in pattern.finditer(line):
+        inside = next(((a, b) for a, b in spans if a < m.start() and m.end() <= b), None)
+        if inside is None:
+            return True, []
+        passed.append(line[inside[0]:inside[1]])
+    return False, passed
+
+
 def phrase_hit(text: str, cfg: Config) -> tuple[str, str] | None:
     """(the line, why) for the first listed phrase in the prose of `text`, or None."""
     if not cfg.patterns:
@@ -115,9 +153,24 @@ def phrase_hit(text: str, cfg: Config) -> tuple[str, str] | None:
         for a in cfg.allow:
             cleaned = a.sub(" ", cleaned)
         for pattern, why in cfg.patterns:
-            if pattern.search(cleaned):
+            hit, passed = refused_match(pattern, cleaned, cfg.quoted_ok.get(pattern))
+            if hit:
                 return line.strip(), why
+            cfg.passed += passed
     return None
+
+
+def log_quoted(cfg: Config) -> None:
+    """Append the quoted spans this call let through to `cfg.quoted_log`. A log that cannot be written
+    never stops the call."""
+    if not cfg.quoted_log or not cfg.passed:
+        return
+    at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    try:
+        with open(os.path.expanduser(cfg.quoted_log), "a", encoding="utf-8") as f:
+            f.writelines(json.dumps({"at": at, "span": span}) + "\n" for span in dict.fromkeys(cfg.passed))
+    except OSError:
+        pass
 
 
 def save(text: str) -> str:
@@ -427,6 +480,7 @@ def main(argv: list[str] | None = None) -> int:
         if why:
             print(f"Blocked: {why}.", file=sys.stderr)
             return 2
+        log_quoted(cfg)
         return 0
     try:
         cfg = load(argv)
@@ -437,6 +491,7 @@ def main(argv: list[str] | None = None) -> int:
     if why:
         print(f"Blocked: {why}.", file=sys.stderr)
         return 2
+    log_quoted(cfg)
     if updated is not None:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": updated,
                                                  "additionalContext": note}}))
