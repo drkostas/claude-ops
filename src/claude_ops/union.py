@@ -23,7 +23,11 @@ without a person, and a real conflict still stops it:
   side added or changed and the other left alone is taken, so two branches that each add an entry to
   the same object both land. Both sides changing one value differently, a list both sides changed,
   or a file not in the layout json.dumps writes (a merge would rewrite lines nobody changed) is
-  refused.
+  refused. The one value it settles is a dependency's version: when both sides raised the same
+  dependency in a package.json, the newer range is kept, and in a package-lock.json the newer entry
+  of a package is kept whole. It is refused, naming the versions, when one cannot be compared (a git
+  address, a tag), when neither version is inside the range the other side asks for, or when the
+  two carry one number but differ. It never runs npm, so run the install after the rebase.
 - in a Python file, a union that defines a top-level name twice (def, class, or NAME =) where
   neither side did is refused: the later copy would silently win. Each side is the measure, not
   zero, so a file that defines a name twice on purpose still settles. The same holds for a key a
@@ -167,11 +171,75 @@ def repeated_keys(result: str, ours: str | None, theirs: str | None) -> list[str
 
 _GONE = object()          # a key one side does not have
 
+#: the maps of a package.json (and of a lock file's package entries) whose values are version ranges
+DEPENDENCY_MAPS = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
+_VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?")
+_RANGE = re.compile(r"([\^~]?)(" + _VERSION.pattern + r")")
 
-def merge_json(base, ours, theirs):
+
+def parse_version(text) -> tuple | None:
+    """A semantic version `1.2.3`, `1.2.3-rc.1` or `1.2.3+build` as a key that sorts by precedence, or
+    None for anything else (a git address, a tag, a range). A release sorts after its own pre-releases."""
+    m = _VERSION.fullmatch(text) if isinstance(text, str) else None
+    if not m:
+        return None
+    pre = m.group(4)
+    ident = ((1,),) if pre is None else tuple((0, 0, int(i)) if i.isdigit() else (0, 1, i) for i in pre.split("."))
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), ident)
+
+
+def parse_range(text) -> tuple | None:
+    """`1.2.3`, `^1.2.3` or `~1.2.3` as (operator, version key), or None for any other range."""
+    m = _RANGE.fullmatch(text) if isinstance(text, str) else None
+    return (m.group(1), parse_version(m.group(2))) if m else None
+
+
+def satisfies(version: tuple, rng: tuple) -> bool:
+    """Whether a version key is inside one of the ranges parse_range reads, by the rules npm uses."""
+    op, low = rng
+    if version < low:
+        return False
+    if op == "~":
+        return version[:2] == low[:2]
+    if op == "^":
+        if low[0] > 0:
+            return version[0] == low[0]
+        return version[:2] == low[:2] if low[1] > 0 else version[:3] == low[:3]
+    return version == low
+
+
+def _newer_range(ours: str, theirs: str) -> str:
+    """The newer of two ranges for one dependency. Refused when either cannot be compared, they carry the
+    same version, or neither version is inside the range the other side asks for (a jump the other side's
+    own range does not allow is a decision, not a bump)."""
+    a, b = parse_range(ours), parse_range(theirs)
+    if a is None or b is None:
+        raise Refused(f"cannot compare the versions {ours} and {theirs}")
+    if a[1] == b[1]:
+        raise Refused(f"both sides changed one version differently without changing its number ({ours}, {theirs})")
+    if not (satisfies(a[1], b) or satisfies(b[1], a)):
+        raise Refused(f"neither {ours} nor {theirs} is inside the range the other side asks for")
+    return ours if a[1] > b[1] else theirs
+
+
+def _newer_entry(ours: dict, theirs: dict) -> dict:
+    """Two versions of one lock file entry, the one with the newer version whole (its address, checksum and
+    own dependencies belong to that version). Refused when a version cannot be compared or the two are equal."""
+    a, b = parse_version(ours.get("version")), parse_version(theirs.get("version"))
+    if a is None or b is None:
+        raise Refused(f"cannot compare the versions {ours.get('version')} and {theirs.get('version')}")
+    if a == b:
+        raise Refused(f"both sides changed one entry at version {ours['version']} differently")
+    return ours if a > b else theirs
+
+
+def merge_json(base, ours, theirs, _path: tuple = ()):
     """Pure. Three versions of one JSON value merged: what only one side changed is taken, the
-    upstream side's keys keep their order and the commit's new keys follow. Refused when both sides
-    changed one value differently, or a list both sides changed."""
+    upstream side's keys keep their order and the commit's new keys follow. When both sides changed one
+    dependency's version range (in a package.json or in a lock file's package entry) the newer one is
+    kept, and when both changed one lock file package entry its newer version is kept whole. Refused when
+    both sides changed any other value differently, a list both sides changed, or a version bump the
+    rules above cannot judge."""
     if ours == theirs:
         return ours
     if ours == base:
@@ -179,13 +247,20 @@ def merge_json(base, ours, theirs):
     if theirs == base:
         return ours
     if isinstance(ours, dict) and isinstance(theirs, dict):
+        if (len(_path) >= 2 and _path[-2] in ("packages", "dependencies") and _path[-1] != ""
+                and isinstance(ours.get("version"), str) and isinstance(theirs.get("version"), str)
+                and ours["version"] != theirs["version"]):
+            return _newer_entry(ours, theirs)
         b = base if isinstance(base, dict) else {}
         out = {}
         for k in list(ours) + [k for k in theirs if k not in ours]:
-            v = merge_json(b.get(k, _GONE), ours.get(k, _GONE), theirs.get(k, _GONE))
+            v = merge_json(b.get(k, _GONE), ours.get(k, _GONE), theirs.get(k, _GONE), _path + (k,))
             if v is not _GONE:
                 out[k] = v
         return out
+    if (isinstance(ours, str) and isinstance(theirs, str) and len(_path) >= 2
+            and _path[-2] in DEPENDENCY_MAPS):
+        return _newer_range(ours, theirs)
     raise Refused("both sides changed one value differently")
 
 
