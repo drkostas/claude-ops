@@ -71,13 +71,18 @@ def test_it_outlives_a_kill_of_the_starters_group(tmp_path):
 
 
 def test_the_job_lives_on_after_its_parent_is_ended_and_writes_its_end_line(tmp_path):
+    # The job waits for the test to release it rather than for a fixed time. A job that slept 1.5 s could finish
+    # normally before the test asked whether it was alive, when the machine was busy, and so read as killed.
     log = tmp_path / "job.log"
+    release = tmp_path / "release"
+    job = (f"import os, time\nend = time.monotonic() + 60\n"
+           f"while not os.path.exists({str(release)!r}) and time.monotonic() < end:\n    time.sleep(0.05)\n"
+           "print('finished')\n")
     starter = tmp_path / "starter.py"
     starter.write_text(
         "import sys\n"
         "from claude_ops import detach\n"
-        f"print(detach.detach([sys.executable, '-c', 'import time; time.sleep(1.5); print(\\'finished\\')'], {str(log)!r}),"
-        " flush=True)\n"
+        f"print(detach.detach([sys.executable, '-c', {job!r}], {str(log)!r}), flush=True)\n"
         "import time; time.sleep(30)\n")
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
     parent = subprocess.Popen([sys.executable, str(starter)], stdout=subprocess.PIPE, text=True,
@@ -86,6 +91,7 @@ def test_the_job_lives_on_after_its_parent_is_ended_and_writes_its_end_line(tmp_
     os.killpg(parent.pid, signal.SIGTERM)
     assert parent.wait(timeout=10) == -signal.SIGTERM
     assert _alive(child)
+    release.write_text("")
     assert _wait_for(log, detach.END)
     text = log.read_text()
     assert "finished" in text
