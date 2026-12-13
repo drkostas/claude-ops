@@ -140,13 +140,14 @@ class _Session:
     """A pretend session that draws the menu, then the confirm screen, then its input box, and
     records every key, so a test can see that Enter was pressed only on the right choices."""
 
-    def __init__(self, stuck: bool = False):
+    def __init__(self, stuck: bool = False, menu: str = MENU, confirm: str = CONFIRM):
         self.at, self.cursor, self.keys, self.stuck = "menu", 0, [], stuck
+        self.menu, self.confirm = menu, confirm
 
     def screen(self) -> str:
         if self.at == "back":
             return BACK
-        base = MENU if self.at == "menu" else CONFIRM
+        base = self.menu if self.at == "menu" else self.confirm
         lines = base.splitlines()
         menu = cu.account_menu(base)
         out, n = [], 0
@@ -182,6 +183,22 @@ def test_the_menu_is_answered_by_copying():
     assert "b@example.org" in why
     assert [k for (_at, _c, k) in s.keys] == ["Down", "Down", "Enter", "Up", "Enter"]
     assert s.at == "back"
+
+
+def _swapped(screen: str) -> str:
+    """The same screen after the login moved back the other way, from b to a."""
+    return screen.replace("a@example.org", "@@").replace("b@example.org", "a@example.org").replace("@@", "b@example.org")
+
+
+def test_the_menu_is_answered_the_same_when_the_login_moves_back():
+    """A session begun under b raises the menu when a signs in again, and is answered the same way. Nothing in the
+    reader or the answer may assume which account came first."""
+    s = _Session(menu=_swapped(MENU), confirm=_swapped(CONFIRM))
+    assert cu.account_menu(s.screen())["to"] == "a@example.org"
+    ok, why = cu.answer_account_menu("t", screen=s.screen, press=s.press, sleep=lambda _: None)
+    assert ok, why
+    assert "a@example.org" in why and "b@example.org" not in why
+    assert [k for (_at, _c, k) in s.keys] == ["Down", "Down", "Enter", "Up", "Enter"]
 
 
 def test_no_enter_when_the_cursor_does_not_move():
