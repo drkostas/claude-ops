@@ -243,12 +243,66 @@ def version_of_binary(path: str | None) -> str | None:
     return m.group(1) if m else None
 
 
+# The fields `processes_read` asks ps for, written once so the reader and the parser cannot drift
+# apart. `comm` stays last because it is the only one that can contain a space.
+PS_FIELDS = "pid=,ppid=,lstart=,time=,comm="
+# A cumulative processor time as ps prints it: `12:34.56`, `1:02:03`, or `2-03:04:05` with days.
+CPU_TIME = re.compile(r"^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)(?:\.(\d+))?$")
+
+
+def cpu_seconds(word: str) -> float | None:
+    """Seconds from a processor time as ps prints it, or None when the word is not one.
+
+    None means "this is not a processor time", never "no processor time was used": a process that has
+    used none prints `0:00.00`, which is 0.0. A caller that treats None as zero would read a parse it
+    could not make as a process that has done no work, which is the opposite of what it knows."""
+    m = CPU_TIME.match(word)
+    if not m:
+        return None
+    days, hours, minutes, seconds, frac = m.groups()
+    total = int(days or 0) * 86400 + int(hours or 0) * 3600 + int(minutes) * 60 + int(seconds)
+    return total + float(f"0.{frac}") if frac else float(total)
+
+
+def worked_since(before: float | None, after: float | None) -> bool | None:
+    """Whether a process has used any processor time between two readings of its `cpu` seconds, or
+    None when that cannot be told (either reading is missing).
+
+    This is what separates a STUCK process from a merely SLOW one, and the two need opposite
+    treatment: end the stuck one, leave the slow one alone. How long something has been running
+    cannot tell them apart, because a process starved of processor time looks exactly like a process
+    that has stopped doing anything. A process at the back of the queue on a loaded machine, or one
+    running at the lowest priority on purpose, can take hours over work that normally takes minutes,
+    and every second of that is real work that ending it would throw away.
+
+    So a warning that judges something by how long it has taken reads this as well, and stays quiet
+    while the answer is True. It costs nothing, because the processor time comes from the same ps
+    call that already reads the elapsed time.
+
+    Advancing AT ALL is the test, rather than advancing by some chosen amount, because a hung process
+    uses exactly none and a working one uses some, however slowly. The one case this cannot settle is
+    a process using less processor time than ps can show between two readings, which is why readings
+    far enough apart to hold real work are the caller's part of this: a process at two per cent of one
+    processor still shows more than a second of work a minute, which ps prints.
+
+    None is not False. A caller that cannot tell has not learnt that the process is stuck, so it
+    reports what it measured and says the rest is unknown rather than warning as if it knew."""
+    if before is None or after is None:
+        return None
+    return after > before
+
+
 def parse_ps(text: str) -> dict[int, dict]:
-    """`ps -A -o pid=,ppid=,lstart=,comm=` into {pid: {ppid, started, comm}}. lstart is five words
-    (`Thu Oct  9 12:00:00 2026`), in local time."""
+    """`ps -A -o <PS_FIELDS>` into {pid: {ppid, started, cpu, comm}}. lstart is five words
+    (`Thu Oct  9 12:00:00 2026`), in local time, and `cpu` is processor seconds.
+
+    The word after lstart is read as the processor time when it is one and as the start of `comm`
+    when it is not, so text from a ps without the `time` field still parses, with `cpu` None. That is
+    one rule rather than a choice between two formats, which is why it needs no flag: whether a word
+    is a processor time is a property of the word."""
     out = {}
     for line in text.splitlines():
-        parts = line.split(None, 7)
+        parts = line.split(None, 8)
         if len(parts) < 8:
             continue
         try:
@@ -256,7 +310,9 @@ def parse_ps(text: str) -> dict[int, dict]:
             started = dt.datetime.strptime(" ".join(parts[2:7]), "%a %b %d %H:%M:%S %Y").astimezone()
         except ValueError:
             continue
-        out[pid] = {"ppid": ppid, "started": started, "comm": parts[7].strip()}
+        cpu = cpu_seconds(parts[7])
+        comm = " ".join(parts[8:]) if cpu is not None else " ".join(parts[7:])
+        out[pid] = {"ppid": ppid, "started": started, "cpu": cpu, "comm": comm.strip()}
     return out
 
 
@@ -269,8 +325,9 @@ def _run(argv: list[str], env: Mapping[str, str] | None) -> str | None:
 
 
 def processes(*, env: Mapping[str, str] | None = None) -> dict[int, dict]:
-    """Every process, from ps: {pid: {ppid, started, comm}}. Empty when ps could not be read; a caller
-    that concludes anything from a pid being absent uses `processes_read`."""
+    """Every process, from ps: {pid: {ppid, started, cpu, comm}}, where `cpu` is the processor seconds
+    it has used so far. Empty when ps could not be read; a caller that concludes anything from a pid
+    being absent uses `processes_read`."""
     return processes_read(env=env) or {}
 
 
@@ -281,7 +338,7 @@ def processes_read(*, env: Mapping[str, str] | None = None) -> dict[int, dict] |
     An unread table and a table without some pid are different answers. A check that asks whether a
     process is still running, or whether a caller descends from it, reads "absent" from an empty
     table, so when ps cannot be read it has to say it cannot tell rather than no."""
-    out = _run(["/bin/ps", "-A", "-o", "pid=,ppid=,lstart=,comm="], env)
+    out = _run(["/bin/ps", "-A", "-o", PS_FIELDS], env)
     return None if out is None else parse_ps(out)
 
 
