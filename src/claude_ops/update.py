@@ -28,6 +28,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import time
@@ -2089,6 +2090,27 @@ def process_args(pid: int, *, env: Mapping[str, str] | None = None) -> str:
         return ""
 
 
+def process_folder(pid: int, *, env: Mapping[str, str] | None = None) -> str | None:
+    """The folder a process runs in, or None when it cannot be read.
+
+    Linux names it in /proc, with " (deleted)" after a folder that was removed; elsewhere lsof
+    names it, and keeps naming the path after the folder is removed. Both answer the path, so a
+    folder made again at that path is the one a `cd` reaches."""
+    try:
+        return os.readlink(f"/proc/{int(pid)}/cwd").removesuffix(" (deleted)")
+    except (OSError, ValueError):
+        pass
+    lsof = shutil.which("lsof", path=(env or os.environ).get("PATH", "") + ":/usr/sbin:/usr/bin")
+    if not lsof:
+        return None
+    try:
+        out = subprocess.run([lsof, "-a", "-p", str(pid), "-d", "cwd", "-Fn"], capture_output=True, check=False,
+                             text=True, timeout=5, env=env).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return next((line[1:] for line in out.splitlines() if line.startswith("n") and len(line) > 1), None)
+
+
 def _wait(pred: Callable[[], bool], seconds: float, step: float = 2.0) -> bool:
     """`pred()` became true within `seconds`.
 
@@ -2157,14 +2179,24 @@ def restart_iterm(pid: int, session_id: str, cwd: str, chat_id: str, *,
 
 def restart_tmux(pid: int, name: str, chat_id: str, *, command: str | None = None,
                  env: Mapping[str, str] | None = None, stop_s: float = 30,
-                 back_s: float = 90) -> tuple[bool, str]:
+                 back_s: float = 90, cwd: str | None = None) -> tuple[bool, str]:
     """End the chat in tmux session `name` and resume the same conversation INSIDE ITS OWN PANE.
 
     The pane's shell outlives Claude (`chat.new` and `restart_into_tmux` both start a shell and type
     claude into it), so the session, the terminal showing it and its desktop all stay as they are.
     ⛔ This used to end the session and start a new one, which opened a new window for a chat that
     had been shown in a tab the person chose (2026-10-11). `command` is the resume line when the
-    caller knows better (a chat on a local model); by default it is built from the process."""
+    caller knows better (a chat on a local model); by default it is built from the process.
+
+    The resume line is typed after `cd <folder> &&`, as `restart_iterm` does, where the folder is `cwd`
+    or, when that is not given, the one the Claude process runs in. A pane's shell keeps the folder it
+    entered, so when that folder was deleted and made again at the same path, `claude --resume` typed
+    there exits at once ("The current directory no longer exists") and the chat is left at a shell
+    prompt. And when no folder is at that path any more, nothing is ended: a resume could not start."""
+    folder = cwd or process_folder(pid, env=env)
+    if folder is not None and not os.path.isdir(folder):
+        return False, (f"the folder {folder} that {name} runs in no longer exists, so Claude was left "
+                       f"running: a resume could not start there")
     if command is None:
         mode = permission_mode(screen_of("tmux", name, env=env))
         transcript = transcript_of(chat_id)
@@ -2184,7 +2216,8 @@ def restart_tmux(pid: int, name: str, chat_id: str, *, command: str | None = Non
 
     if not _wait(lambda: pane() is not None and not _inject.looks_like_claude("tmux", pane()), stop_s):
         return False, f"Claude did not stop in {name} within {int(stop_s)} seconds"
-    ok, how = _inject.send_tmux(name, command, True, env=env)
+    line = f"cd {shlex.quote(folder)} && {command}" if folder is not None else command
+    ok, how = _inject.send_tmux(name, line, True, env=env)
     if not ok:
         return False, f"could not type the resume line into {name} ({how})"
     if not _wait(lambda: pane() is not None and _inject.looks_like_claude("tmux", pane()), back_s):
