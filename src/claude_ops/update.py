@@ -28,6 +28,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import time
@@ -2090,9 +2091,20 @@ def process_args(pid: int, *, env: Mapping[str, str] | None = None) -> str:
 
 
 def process_folder(pid: int, *, env: Mapping[str, str] | None = None) -> str | None:
-    """The folder a process runs in, as lsof names it, or None when it cannot be read."""
+    """The folder a process runs in, or None when it cannot be read.
+
+    Linux names it in /proc, with " (deleted)" after a folder that was removed; elsewhere lsof
+    names it, and keeps naming the path after the folder is removed. Both answer the path, so a
+    folder made again at that path is the one a `cd` reaches."""
     try:
-        out = subprocess.run(["/usr/sbin/lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], capture_output=True, check=False,
+        return os.readlink(f"/proc/{int(pid)}/cwd").removesuffix(" (deleted)")
+    except (OSError, ValueError):
+        pass
+    lsof = shutil.which("lsof", path=(env or os.environ).get("PATH", "") + ":/usr/sbin:/usr/bin")
+    if not lsof:
+        return None
+    try:
+        out = subprocess.run([lsof, "-a", "-p", str(pid), "-d", "cwd", "-Fn"], capture_output=True, check=False,
                              text=True, timeout=5, env=env).stdout
     except (OSError, subprocess.TimeoutExpired):
         return None
