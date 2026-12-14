@@ -131,3 +131,113 @@ def test_it_speaks_mcp_over_stdio(tmp_path):
 
 def test_without_a_key_it_says_so_and_stops():
     assert tavily.serve(io.StringIO(""), io.StringIO(), tavily.Keys([])) == 2
+
+
+# ---- one server for every chat, over HTTP instead of one process per chat ----
+
+def _running(keys, send):
+    """Start a shared server on a port the system chooses and give back its address."""
+    import threading
+    import time as _t
+    port = []
+    threading.Thread(target=tavily.serve_http,
+                     kwargs=dict(host="127.0.0.1", port=0, keys=keys, send=send,
+                                 ready=port.append), daemon=True).start()
+    for _ in range(400):
+        if port:
+            return f"http://127.0.0.1:{port[0]}/mcp"
+        _t.sleep(0.005)
+    raise AssertionError("the shared server did not say which port it bound")
+
+
+def _post(url, body, origin=None):
+    import urllib.error
+    import urllib.request
+    head = {"Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream"}
+    if origin:
+        head["Origin"] = origin
+    req = urllib.request.Request(url, method="POST", data=json.dumps(body).encode(), headers=head)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, (r.read() or b"").decode()
+    except urllib.error.HTTPError as e:
+        return e.code, (e.read() or b"").decode()
+
+
+@pytest.fixture()
+def shared(tmp_path, monkeypatch):
+    monkeypatch.setattr(tavily, "STATE", tmp_path / "keys.json")
+    return _running(tavily.Keys(["key-one"]), lambda *a, **k: (200, json.dumps({"results": []})))
+
+
+def test_a_request_is_answered_with_one_json_object(shared):
+    code, body = _post(shared, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    assert code == 200
+    assert json.loads(body)["result"]["serverInfo"]["name"] == "tavily"
+    code, body = _post(shared, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    assert code == 200 and len(json.loads(body)["result"]["tools"]) == len(tavily.TOOLS)
+
+
+def test_a_notification_is_accepted_with_no_body(shared):
+    # ⛔ the transport requires 202 and an empty body for a message with no id. Answering 200 with a
+    # JSON-RPC object instead is accepted by some clients and refused by others, so it is checked.
+    code, body = _post(shared, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+    assert code == 202 and body == ""
+
+
+def test_a_page_on_another_site_cannot_use_this_server(shared):
+    # ⛔ the keys live in this process, so a page open in any browser must not reach it. A browser
+    # sends Origin and a command-line client does not.
+    assert _post(shared, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+                 origin="https://example.org")[0] == 403
+    # ⭐ the near misses on both sides: a localhost page is allowed, and so is no Origin at all,
+    # so the check is refusing foreign pages rather than refusing everything
+    assert _post(shared, {"jsonrpc": "2.0", "id": 4, "method": "tools/list"},
+                 origin="http://localhost:3000")[0] == 200
+    assert _post(shared, {"jsonrpc": "2.0", "id": 5, "method": "tools/list"})[0] == 200
+
+
+def test_no_event_stream_is_offered_so_a_get_says_so(shared):
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(shared, method="GET", headers={"Accept": "text/event-stream"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            code = r.status
+    except urllib.error.HTTPError as e:
+        code = e.code
+    # the transport allows a server with no stream to answer 405 here, rather than pretending
+    assert code == 405
+
+
+def test_the_default_transport_is_still_one_server_a_chat(monkeypatch):
+    # ⛔ an existing configuration names no transport, so the plain form must keep working exactly
+    # as before; only --http listens
+    called = []
+    monkeypatch.setattr(tavily, "serve", lambda: called.append("stdio") or 0)
+    monkeypatch.setattr(tavily, "serve_http", lambda *a, **k: called.append(("http", a)) or 0)
+    tavily.main([])
+    assert called == ["stdio"]
+    called.clear()
+    tavily.main(["--http"])
+    assert called == [("http", (tavily.HOST, tavily.PORT))]
+    called.clear()
+    tavily.main(["--http", "127.0.0.1:9999"])
+    assert called == [("http", ("127.0.0.1", 9999))]
+
+
+def test_a_bad_body_is_refused_rather_than_crashing_the_shared_server(shared):
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(shared, method="POST", data=b"not json at all",
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            code = r.status
+    except urllib.error.HTTPError as e:
+        code = e.code
+    assert code == 400
+    # ⭐ and the server is still answering afterwards, which is the point of the check: one chat
+    # sending nonsense must not take the server away from the other forty
+    assert _post(shared, {"jsonrpc": "2.0", "id": 9, "method": "ping"})[0] == 200
