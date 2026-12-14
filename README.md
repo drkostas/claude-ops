@@ -673,6 +673,20 @@ only mDNS announces, so a machine on another network cannot find it. `adb-reach`
 port, and when that refuses it scans the address for the wireless-debugging port, connects there and
 runs `tcpip`, so the fixed port listens again. It needs a key the device already accepts.
 
+## Write a log line only when its state changes
+
+A job that runs every minute writes the same "still waiting" line every minute. `state_log` reads the log back and writes such a line only when what it says changes.
+
+```python
+from claude_ops.state_log import due, held, over
+
+lines = [held("sync a: waits, the server is busy", "sync a: ", state="the server is busy")]
+for line in due(lines, ["/path/to/job.log", "/path/to/job.log.1"]):
+    print(line)
+```
+
+`due` returns every other line as it is. `over("sync a: the server answers again", "sync a: ", was="the server is busy")` is returned only while the log still says the server is busy.
+
 ## The adb server's log under a size
 
 ```bash
