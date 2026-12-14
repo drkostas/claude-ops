@@ -1312,8 +1312,9 @@ def wait_turn(chat: str, what: str, holder_pid: int, need: float | None = None,
                 except FileExistsError:
                     continue
                 # the bound named above: the run's own --max-hold, one check to notice it, and the stop's two
-                # graces (SIGTERM, then SIGKILL); without a --max-hold there is no bound, so no protection
-                protect = (round(time.time() + max_hold * 60 + CHECK + 2 * STOP_GRACE, 2)
+                # graces (SIGTERM, then SIGKILL); without a --max-hold there is no bound, so no protection.
+                # Not rounded: rounding up would end the protection after its bound, which protected() promises never
+                protect = (time.time() + max_hold * 60 + CHECK + 2 * STOP_GRACE
                            if retry is not None and max_hold else None)
                 (SLOT / "who.json").write_text(json.dumps(
                     {"chat": chat, "what": what, "pid": holder_pid, "since": time.strftime("%H:%M"),
