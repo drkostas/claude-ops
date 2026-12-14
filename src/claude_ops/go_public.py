@@ -49,6 +49,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from . import open_pr
+
 #: the check's files, in every repository that runs it, and in the reference copy
 FILES = (".github/workflows/private-terms.yml", ".github/scripts/check_terms.py")
 #: the secrets the workflow reads: the terms, then the allowed text, one regular expression a line
@@ -412,9 +414,20 @@ def add_files(repo: str, branch: str, reference: str, *, files: tuple[str, ...] 
              "-f", f"message={message}",
              "-f", f"branch={ci_branch}",
              "-f", f"content={base64.b64encode(text.encode()).decode()}"])
-    url = run(["gh", "pr", "create", "-R", repo, "--base", branch, "--head", ci_branch,
-               "--title", title, "--body", body]).stdout.strip()
-    number = url.rstrip("/").rsplit("/", 1)[-1]
+    # through open_pr, so a refusal by the limit on CREATING things is waited out and named, and a
+    # pull request already open on this branch is used instead of a second one being opened
+    code, said = open_pr.open_pull_request(
+        repo=repo, base=branch, branch=ci_branch, title=title, body=body,
+        # env only when there is one, so a caller's own runner need not take the argument
+        gh=lambda args, env=None: run(["gh", *args], check=False,
+                                      **({"env": env} if env else {})), sleep=wait)
+    if code != 0:
+        raise Refused(f"could not open the pull request that installs the check: {said}")
+    url = open_pr.url_of(said)
+    if not url:
+        raise Refused(f"the pull request that installs the check was opened, but its address could "
+                      f"not be read, so its checks cannot be followed: {said}")
+    number = url.rsplit("/", 1)[-1]
     # the check registers a few seconds after the push, so "none yet" is waiting, never a pass
     for _ in range(60):
         r = run(["gh", "pr", "checks", number, "-R", repo, "--json", "workflow,bucket"], check=False)

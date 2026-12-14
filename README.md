@@ -103,6 +103,27 @@ Before it sends, claude-ops checks that the target is running Claude Code. Text 
 
 Every send is written to `~/.local/state/claude-ops/inject.jsonl` before it happens, and its result after, with the same id on both lines. An attempt with no result line means the sender stopped in between. The log keeps the length and a SHA-256 hash of the text, not the text, unless you pass `--keep-text`.
 
+## Open a pull request, or print the one already open
+
+```bash
+claude-ops open-pr --title "What it changes"                      # the branch checked out here
+claude-ops open-pr --repo owner/name --base main --head my-branch --title "..." --body-file notes.md
+```
+
+GitHub limits how fast an account may CREATE things, and that limit is separate from the hourly
+allowance its rate reading reports. A refusal says the rate limit is already exceeded while the
+reading in the same second says thousands of calls remain, so the message and the reading contradict
+each other, and somebody reading the allowance waits for a reset that is not the one holding them.
+This command reads the refusal itself, waits as long as GitHub's own `Retry-After` asks for when it
+sends one, and names the limit that refused.
+
+It looks for an open pull request on the branch first, so running it again after an unclear failure
+prints the one that exists instead of opening a second. That look uses the REST path, because the
+GraphQL path answers an empty result under the same limit and an empty answer reads as "there is no
+such pull request".
+Exit codes: 0 opened or already open, 2 something needed was missing, 3 GitHub refused for a reason
+that is not a limit, 4 the limit refused every try, 5 the branch is not on the remote yet.
+
 ## Merge a pull request only when it is green
 
 ```bash
