@@ -52,7 +52,7 @@ TYPING_WINDOW_S = 120
 AGENT_QUIET_S = 120
 #: a workflow with no final state whose journal was written this recently is still running
 WORKFLOW_QUIET_S = 1800
-from . import paths as _paths  # noqa: E402
+from . import paths as _paths
 from .paths import PROJECTS  # noqa: E402
 
 
