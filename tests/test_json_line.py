@@ -85,6 +85,28 @@ def test_a_whole_list_too_long_for_the_limit_is_shortened_last():
     assert len(out) <= 600 and got["count"] == 2 and got["error"][-1].endswith("left out)")
 
 
+def test_a_whole_field_that_fits_alone_but_not_beside_the_rest_is_shortened_too():
+    # numbers are never shortened, so 30 long ones leave too little room for a reason that fits the limit alone
+    # (30 keys and a reason stay under the 40 keys where an object starts to leave keys out)
+    r = {**{f"n{i:02d}": 1_000_000_000 + i for i in range(30)}, "reason": "r" * 600}
+    assert len(json.dumps({"reason": r["reason"]})) < 900 < len(json.dumps(r))
+    out = fit(r, 900)
+    got = json.loads(out)
+    assert len(out) <= 900 and all(got[f"n{i:02d}"] == 1_000_000_000 + i for i in range(30))
+    assert got["reason"].startswith("rrr") and len(got["reason"]) < 600
+
+
+def test_a_whole_field_keeps_its_whole_value_at_any_depth():
+    # each error is longer than the 400 characters a text keeps on the first try, inside a list entry and deeper
+    said = "e" * 450
+    r = {"runs": [{"id": i, "error": f"run {i}: {said}", "log": "l" * 3000} for i in range(3)],
+         "detail": {"step": {"error": said, "notes": "n" * 3000}}}
+    out = fit(r, 4000)
+    got = json.loads(out)
+    assert len(out) <= 4000 and [x["error"] for x in got["runs"]] == [f"run {i}: {said}" for i in range(3)]
+    assert got["detail"]["step"]["error"] == said and len(got["detail"]["step"]["notes"]) < 3000
+
+
 def test_a_record_that_already_says_how_long_it_was_keeps_its_own_length():
     first = json.loads(fit({"files": [f"file {i}" for i in range(2000)], "n": 2000}, 1200))
     again = json.loads(fit({**first, "extra": "x" * 5000}, 800))

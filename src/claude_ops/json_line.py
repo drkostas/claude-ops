@@ -12,15 +12,18 @@ long, it shortens the content and tries again, a little more each time:
 - a list keeps its first entries and ends with a note of how many were left out;
 - a long text keeps its start and says how many characters were left out;
 - the fields named in `whole` (by default "reason" and "error") keep their whole value, a list or an object
-  as well as a text;
+  as well as a text, at any depth (inside a list entry or a nested object too, when the entry holding them
+  is kept);
 - an object with more than 40 keys keeps its numbers, flags, nulls and `whole` fields and its first few other
   keys, and gains "keys_left_out", how many keys it left out;
 - a record (a JSON object at the top) gains "shortened_from", the length of the full text. A record that
   already holds "shortened_from" keeps its own value, so a record shortened twice still gives the length of
   its first full text.
 
-Only when the `whole` fields alone are longer than the limit are they shortened too, in the same way, and when nothing else
-fits the answer is a record holding "shortened_from" alone, so the line still parses.
+The `whole` fields are shortened too, in the same way, when no try that keeps them whole fits with everything
+else at its shortest. That covers a `whole` field longer than the limit, and one that fits alone but not beside
+the shortest form of the rest. When nothing fits, the answer is a record holding "shortened_from" alone, so the
+line still parses.
 
     from claude_ops.json_line import fit
     print(fit({"status": "held", "files": paths, "reason": why}, 4000))
