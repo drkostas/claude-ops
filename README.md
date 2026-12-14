@@ -762,7 +762,8 @@ claude-ops heavy my-chat "android build" -- ./gradlew assembleDebug   # waits it
 claude-ops heavy my-chat "render" --max-hold 30 --notify -- ./render.sh
 claude-ops heavy status                                              # the machine, the slot, the queue
 claude-ops heavy status --json                                       # the same as data, with each waiter's reason kinds
-claude-ops heavy hold ci "tests" --pid $$ --max-wait 300             # a CI step's slot; exit 3 gate, 4 another job
+claude-ops heavy hold ci "tests" --pid $$ --max-wait 300             # a CI step's slot; exit 3 gate, 4 another job, 5 a retry
+claude-ops heavy my-chat "render" --max-hold 30 --again -- ./render.sh # a retry that starts now, however busy the machine is
 ```
 
 Chats on one machine share one slot for builds, emulators, renders, crawls and big scans. A job
@@ -775,13 +776,27 @@ slot up after its turn (`HEAVY_TURN_MIN`, 60) while it keeps running. A CI runne
 for a job's worker and `release` it. `--notify` runs `HEAVY_NOTIFY` with the chat's name and a line
 saying how the job ended and what it took. A job that fails the same way three times in a row
 (over the cap, at its `--max-hold`, or with one exit code) says so, and `status` lists it, so a
-caller that retries a failing job is noticed. `HEAVY_HOOK` names a command told when a job is
+caller that retries a failing job is noticed.
+A job ended at its `--max-hold` is usually one the machine starved, so its next start waits until the machine
+is about as free as during that job's own runs that finished. Every run keeps the highest 1-minute load per
+core it saw and the least memory the machine had for it (the memory free plus the job's own footprint), and the
+retry waits for a load per core no higher than its newest finished runs saw and free memory no lower than they
+had, each with a tenth of slack toward starting (`HEAVY_RETRY_MARGIN`, `HEAVY_RETRY_RUNS`). It never waits for
+less than one load a core (`HEAVY_RETRY_LOAD`) or for more memory than its peak plus `HEAVY_MIN_FREE_GB`, and with
+no finished run on record it waits for one load a core and says that this is the default. It starts the moment
+both hold. `--again` starts it at once, a run that finishes clears the wait, and a job that failed with an exit
+code or went over the cap is never held. While such a retry runs it keeps the slot past its turn, so no other
+job starts beside it, and that lasts at most until its own `--max-hold` ends it. A held start says the load and
+the memory free against what it waits for, `--notify` tells its chat once, and a `hold --max-wait` that gives up
+on such a wait exits 5. `HEAVY_HOOK` names a command told when a job is
 asked, admitted, released or withdrawn, for a machine whose other work is queued somewhere else.
 A running job whose resident size falls under a quarter of its resident peak while swap grows says it
 was swapped out, once, and the hook is told `swapped` (`HEAVY_SWAPPED_SHARE`, `HEAVY_SWAPPED_MIN_GB`).
 `status --json` gives the holder's `resident_gb`, `peak_resident_gb` and `swapped_out`.
 With `HEAVY_HOOK_LOG` set, every call that failed is a line in that file. With `HEAVY_SELF_QUEUED` set to program names (a test runner, a deploy script), a job whose command runs one, as a word, in an inline script or in the text of a script it names (its comment lines left out), is refused with exit 2, since a program that waits in a queue of its own would hold the slot while it waits there. `claude-ops detach` runs it in the background instead.
-Every caller must share `HEAVY_DIR`. macOS only.
+Every caller must share `HEAVY_DIR`, which holds the slot, the queue and the running jobs' samples, and
+`HEAVY_STATE_DIR`, which holds the history (what each run took and the machine it had, the repeat counts and the
+peaks) in `~/.local/state/claude-ops/heavy` by default, so a restart that empties `/tmp` keeps it. macOS only.
 
 ## Start chats inside tmux
 

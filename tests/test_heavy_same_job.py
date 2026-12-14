@@ -18,6 +18,7 @@ import pytest
 @pytest.fixture
 def heavy(tmp_path, monkeypatch):
     monkeypatch.setenv("HEAVY_DIR", str(tmp_path / "heavy"))
+    monkeypatch.setenv("HEAVY_STATE_DIR", str(tmp_path / "heavy"))
     monkeypatch.delenv("HEAVY_FAKE_STARTED", raising=False)
     sys.modules.pop("claude_ops.heavy", None)
     h = importlib.import_module("claude_ops.heavy")

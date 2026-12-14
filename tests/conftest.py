@@ -51,6 +51,15 @@ def _no_real_meter_store(monkeypatch, tmp_path):
     monkeypatch.setattr(meter, "DB", store)
 
 
+@pytest.fixture(autouse=True)
+def _no_real_heavy_history(monkeypatch, tmp_path):
+    """No test writes the heavy-job history of the person running the suite. Without HEAVY_STATE_DIR it is kept
+    under ~/.local/state/claude-ops/heavy, so a test that sets only HEAVY_DIR would add its jobs to the real
+    repeat counts and retry waits. Every test starts with its own folder, for this process and any process
+    that inherits the environment. A test that builds a process's environment by hand still names its own."""
+    monkeypatch.setenv("HEAVY_STATE_DIR", str(tmp_path / "heavy-history"))
+
+
 def write_chat(root: Path, folder: str, sid: str, records: list[dict]) -> Path:
     d = root / folder
     d.mkdir(parents=True, exist_ok=True)

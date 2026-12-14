@@ -20,7 +20,7 @@ def _fresh(monkeypatch, tmp_path, **extra):
     HEAVY_* from the caller's environment."""
     for k in [k for k in os.environ if k.startswith("HEAVY_")]:
         monkeypatch.delenv(k)
-    for k, v in {"HEAVY_DIR": str(tmp_path / "heavy"), "HEAVY_POLL": "0.2", **extra}.items():
+    for k, v in {"HEAVY_DIR": str(tmp_path / "heavy"), "HEAVY_STATE_DIR": str(tmp_path / "heavy"), "HEAVY_POLL": "0.2", **extra}.items():
         monkeypatch.setenv(k, v)
     sys.modules.pop("claude_ops.heavy", None)
     return importlib.import_module("claude_ops.heavy")

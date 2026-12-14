@@ -66,7 +66,7 @@ a need, with the peak of the last run of its name that exited 0. The hour note a
 free memory of the whole wait got from what the job asks and the whole number of GB a job could ask for
 and start at once (ceiling_words), because a gate half a GB out of reach for an hour reads exactly like
 one that is hopeless, and the two want different repairs. A declaration is not taken on trust. Each job is sampled as it runs, and a peak more than
-NEED_SLACK (a quarter) over the need is one line, and it is kept for that job name in HEAVY_DIR/peaks.
+NEED_SLACK (a quarter) over the need is one line, and it is kept for that job name in HEAVY_STATE_DIR/peaks.
 The next run of that name asks the larger of its need and that peak, until a run stays within its need
 again. Declared needs add up against free memory as every job does: a waiter beside a job past its turn
 still counts the room that job may take again.
@@ -102,7 +102,7 @@ the record goes. A start that cannot be read keeps the record. `ps` runs once fo
 reader looks at, and only when one of their pids is alive. HEAVY_FAKE_STARTED (an epoch) stands in for
 every process's start in tests.
 
-WHAT IT TOOK. Every job's finished or ENDED line says its peak memory, and HEAVY_DIR/done/<pid>.json
+WHAT IT TOOK. Every job's finished or ENDED line says its peak memory, and HEAVY_STATE_DIR/done/<pid>.json
 keeps it with the exit code and the minutes, so a chat knows the cap a job needs before running it
 again. The peak is the largest of the group's sampled memory and the biggest child's own maximum
 resident size, so a job shorter than one check still has one. `--notify` runs the HEAVY_NOTIFY
@@ -115,22 +115,53 @@ looks like one ordinary failure. So a job that ends the same way HEAVY_REPEAT_FA
 (over the cap, at its --max-hold, or with the same exit code) says so: the line names how it failed,
 how many times and since when, and with `--notify` it reaches the chat too, at the third failure and
 again at the 6th, 12th, 24th and so on. `status` lists every job failing that way in the last
-HEAVY_REPEAT_HOURS (24), and `failing()` gives the same to a reader of HEAVY_DIR.
+HEAVY_REPEAT_HOURS (24), and `failing()` gives the same to a reader of HEAVY_STATE_DIR.
+
+A RETRY WAITS UNTIL IT CAN FINISH. A job ended at its --max-hold most often ran out of time because the
+machine was busy, and starting it again on the same busy machine ends it the same way, after it held the
+slot for its whole --max-hold again. So every run keeps, in its done record, the machine it ran on: the
+highest 1-minute load per core sampled while it ran (`most_load_per_core`), the least memory the machine
+had for it (`least_room_gb`, the memory free plus the job's own footprint, so a job's own size never counts
+against it) and the cores (`cores`). When the last run of a job (the same chat and the same name) was ended
+at its --max-hold, its next start waits in the queue, passed over like a waiter its gate holds, until the
+machine is about as free as during its own runs that finished: the load per core at most the highest its
+newest HEAVY_RETRY_RUNS (5) finished runs saw, and the memory free at least the least room they had, each
+with HEAVY_RETRY_MARGIN (0.1, a tenth) of slack toward starting. It starts the moment both hold, with no
+timer. Two bounds keep it from waiting for more than a job can use: the load it waits for is never under
+HEAVY_RETRY_LOAD per core (1, each core busy once, so a job can still get a core), and the memory never
+over the largest peak of those runs plus HEAVY_MIN_FREE_GB, the room the gate keeps for everything else. A
+job with no finished run on record waits for HEAVY_RETRY_LOAD per core and the free memory its gate asks,
+and its line says that this is the default. The load sampled during a run includes the job's own work,
+and a reading before a start does not, so the load rule leans toward starting by the job's own share.
+`--again` starts it at once, a run that finishes clears the hold, and a job that failed with an exit code
+or went over the memory cap is never held: waiting for an idle machine changes neither (a job over the
+cap takes the same memory there), so both keep the warning above. A held start says one line with the
+load and the memory free now against what it waits for, and with `--notify` its chat is told once.
+
+A RETRY IS NOT JOINED. A job whose last run was ended at its --max-hold keeps the slot for the whole of
+its retry: once it is past its turn no other job starts beside it, so the retry has the machine it waited
+for. Every other job gives the slot up at its turn as before. This cannot hold the slot for ever, because
+it lasts only while the retry runs under a --max-hold of its own, and ends at that --max-hold (with the
+time a stop may take) whatever the job does. A retry run without --max-hold gives the slot up at its turn
+like any job. `status` says when a holder is such a retry and until when.
 
 A HOLD MAY GIVE UP. `hold` waits as long as it takes. With `--max-wait <seconds>` a hold still waiting after
 that long stops, takes its ticket with it, tells HEAVY_HOOK `withdrawn`, says in one line what held it, and
-exits 3 when the machine's gate held it (memory, pressure, swap or disk) or 4 when the gate was open and the
-slot or the turn belonged to other jobs. 0 is the slot taken, 1 the holder's process ended while it waited,
-and 2 a usage error. A caller that cannot wait for ever (a CI runner whose job has a time limit, say) can then
-choose by the code, and run without the slot when the machine, not another job, is what holds it.
-Such a caller says so with `--runs-without gate` (it runs without the slot when the machine's gate held it) or
-`--runs-without any` (it runs without the slot whatever held it). The line then says "stopped waiting after N s
-and runs without the slot", so a reader of the log does not take the job for one that failed. A give-up the
-caller does not run after still says "gave up after N s", and the exit codes are the same either way.
+exits 3 when the machine's gate held it (memory, pressure, swap or disk), 4 when the gate was open and the
+slot or the turn belonged to other jobs, and 5 when it was a retry waiting until it can finish (see above),
+which a caller should not run without the slot, since that is the busy machine the wait avoids. 0 is the slot
+taken, 1 the holder's process ended while it waited, and 2 a usage error. A caller that cannot wait for ever
+(a CI runner whose job has a time limit, say) can then choose by the code, and run without the slot when the
+machine, not another job, is what holds it. Such a caller says so with `--runs-without gate` (it runs without
+the slot when the machine's gate held it, and never after a retry's wait) or `--runs-without any` (it runs without the slot whatever held it).
+The line then says "stopped waiting after N s and runs without the slot", so a reader of the log does not take
+the job for one that failed. A give-up the caller does not run after still says "gave up after N s", and the
+exit codes are the same either way.
 
 STATUS AS DATA. `status --json` prints what `status` prints as one JSON object. `machine` is the reading the
 gate used (free_gb, swap_gb, disk_free_pct, disk_free_gb, pressure), `short` the kinds of reason and words
-that hold a job now, `slot` the holder or null, `past_turn` the jobs still running past their turn, `waiting`
+that hold a job now, `slot` the holder or null (its `protected_until` is the time, in seconds since the
+epoch, to which a retry keeps the slot, else null), `past_turn` the jobs still running past their turn, `waiting`
 each waiter in the order it goes next, and `failing` the jobs failing the same way. A waiter's `gate` is null
 when only the turn holds it, else its reason `kinds`, the gate's `words`, `held_s`, `most_free_gb` and
 `ask_gb`.
@@ -176,8 +207,13 @@ ONE LOG FOR THE MACHINE. Each job says its waits and decisions on its own stderr
 job's log. With HEAVY_LOG set, every such line is also appended to that one file with the date, the
 time and the pid, so a reader (or a check that waits for a line) finds every job's in one place.
 
-The state lives in HEAVY_DIR (/tmp/claude-ops-heavy). Every caller on the machine must use the same.
-macOS only: the memory readings come from vm_stat, sysctl and proc_pid_rusage.
+The live state (the slot, the tickets, the turns and the samples of running jobs) lives in HEAVY_DIR
+(/tmp/claude-ops-heavy), since it describes processes that a restart ends anyway. The history (what each
+finished run took and the machine it ran on, the repeat counts and retry waits read from it, and the peaks
+kept for a name's next run) lives in HEAVY_STATE_DIR ($XDG_STATE_HOME/claude-ops/heavy, else
+~/.local/state/claude-ops/heavy), so a restart that empties /tmp keeps it. Records an older version kept
+under HEAVY_DIR move there the first time a process reads or writes the history. Every caller on the machine
+must use the same two folders. macOS only: the memory readings come from vm_stat, sysctl and proc_pid_rusage.
 """
 from __future__ import annotations
 
@@ -202,12 +238,19 @@ SLOT, QUEUE, LAST = DIR / "slot", DIR / "queue", DIR / "last"
 PAST = DIR / "past"
 #: jobs that run now, one file per pid: the memory each uses and its peak so far, as last sampled
 TAKING = DIR / "taking"
-#: jobs that finished, one file per pid: what each took (peak memory, minutes, exit code)
-DONE = DIR / "done"
-#: how many finished jobs DONE keeps (about 200 bytes each, so well under its 1 MB)
+#: ⭐ THE HISTORY IS KEPT WHERE A RESTART DOES NOT EMPTY IT. DIR describes processes, and a restart ends them,
+#: so losing it costs nothing. DONE and PEAKS describe runs that already ended: the repeat count of a job that
+#: fails the same way, the machine its finished runs had (which a retry waits for) and the peak a name's next
+#: run asks for. Kept under /tmp, one restart reset all three, and a job ended at its limit started again on
+#: the next busy machine as if it had never failed.
+KEEP = Path(os.environ.get("HEAVY_STATE_DIR")
+            or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "claude-ops" / "heavy")
+#: jobs that finished, one file per pid: what each took (peak memory, minutes, exit code) and the machine it ran on
+DONE = KEEP / "done"
+#: how many finished jobs DONE keeps (about 300 bytes each, so well under its 1 MB)
 DONE_KEEP = 200
 #: the peaks of jobs that took more than they declared, one file per job name, for that name's next run
-PEAKS = DIR / "peaks"
+PEAKS = KEEP / "peaks"
 #: how many job names PEAKS keeps
 PEAKS_KEEP = 200
 #: the least memory a job may declare it needs: a machine with less free than this has no room for anything
@@ -263,6 +306,16 @@ HOOK_TIMEOUT = _num("HEAVY_HOOK_TIMEOUT", 5)
 SWAPPED_SHARE = _num("HEAVY_SWAPPED_SHARE", 0.25)
 #: a job whose resident peak stays under this many GB is never judged swapped out
 SWAPPED_MIN_GB = _num("HEAVY_SWAPPED_MIN_GB", 1)
+#: a retry waits for a load per core no higher than its finished runs saw and memory no lower than they had,
+#: each with this share of slack toward starting (retry_wait)
+RETRY_MARGIN = _num("HEAVY_RETRY_MARGIN", 0.1)
+#: how many of a job's newest finished runs set what its retry waits for
+RETRY_RUNS = max(1, int(_num("HEAVY_RETRY_RUNS", 5)))
+#: the load per core a retry never waits below, and the one it waits for with no finished run on record:
+#: 1 is each core busy once, so a job that starts still gets a core
+RETRY_LOAD = _num("HEAVY_RETRY_LOAD", 1)
+#: how a run ended that its next start waits after (failed_how's words for it)
+STARVED = "ended at its --max-hold"
 #: what the system tools need, and nothing from the caller's environment
 TOOLS_ENV = {"PATH": "/usr/bin:/bin:/usr/sbin"}
 
@@ -302,10 +355,7 @@ def machine() -> tuple[float, float, float, float, float | None]:
         vals = [float(x) for x in fake.split()]
         return (vals[0], vals[1], vals[2], (vals[3] if len(vals) > 3 else 1.0),
                 (vals[4] if len(vals) > 4 else None))
-    vm = _out("/usr/bin/vm_stat")
-    page = int(re.search(r"page size of (\d+)", vm).group(1)) if "page size of" in vm else 16384
-    pages = {k: int(v) for k, v in re.findall(r"Pages (free|inactive|speculative):\s+(\d+)", vm)}
-    free = sum(pages.values()) * page / 1e9
+    free = free_gb()
     swap = swap_gb()
     st = os.statvfs("/System/Volumes/Data" if Path("/System/Volumes/Data").exists() else "/")
     disk = st.f_bavail * 100 / st.f_blocks
@@ -313,6 +363,32 @@ def machine() -> tuple[float, float, float, float, float | None]:
     level = _out("/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level").strip()
     return (round(free, 1), round(swap, 1), round(disk, 1), float(level) if level.isdigit() else 1.0,
             round(disk_gb, 1))
+
+
+def free_gb() -> float:
+    """Free and reclaimable memory now in GB, the reading machine() gives, alone (HEAVY_FAKE_MACHINE's first
+    value in tests). A running job reads it at every check for its done record (least_room_gb)."""
+    fake = os.environ.get("HEAVY_FAKE_MACHINE")
+    if fake:
+        return float(fake.split()[0])
+    vm = _out("/usr/bin/vm_stat")
+    page = int(re.search(r"page size of (\d+)", vm).group(1)) if "page size of" in vm else 16384
+    pages = {k: int(v) for k, v in re.findall(r"Pages (free|inactive|speculative):\s+(\d+)", vm)}
+    return round(sum(pages.values()) * page / 1e9, 1)
+
+
+def load_now() -> tuple[float, int]:
+    """(the 1-minute load average, the cores it is shared by), the load being NaN when the system does not give
+    it. HEAVY_FAKE_LOAD ("load [cores]") stands in for both in tests."""
+    cores = os.cpu_count() or 1
+    fake = os.environ.get("HEAVY_FAKE_LOAD")
+    if fake:
+        vals = [float(x) for x in fake.split()]
+        return vals[0], (max(1, int(vals[1])) if len(vals) > 1 else cores)
+    try:
+        return round(os.getloadavg()[0], 2), cores
+    except OSError:
+        return math.nan, cores
 
 
 def swap_gb() -> float:
@@ -619,12 +695,38 @@ def declared_need(given: str | None = None) -> tuple[float | None, tuple[str, st
     return held, (name, f"{name} {raw}" if name == "--need-gb" else f"{name}={raw}")
 
 
+_carried = [False]
+
+
+def carry_over() -> None:
+    """Move the history an older version kept under DIR (its done and peaks folders) into KEEP, once a process.
+    A record already in KEEP wins over one with the same name. A folder that cannot be read or moved, or that
+    another process is moving at the same moment, is left for the next process, so nothing is said."""
+    if _carried[0]:
+        return
+    _carried[0] = True
+    for old, new in ((DIR / "done", DONE), (DIR / "peaks", PEAKS)):
+        try:
+            if not old.is_dir() or old.resolve() == new.resolve():
+                continue
+            new.mkdir(parents=True, exist_ok=True)
+            for f in old.glob("*.json"):
+                if (new / f.name).exists():
+                    f.unlink(missing_ok=True)
+                else:
+                    shutil.move(str(f), str(new / f.name))
+            old.rmdir()
+        except OSError:
+            pass
+
+
 def _peak_file(what: str) -> Path:
     return PEAKS / f"{hashlib.sha256(what.encode()).hexdigest()[:20]}.json"
 
 
 def kept_peak(what: str) -> float:
     """The peak the last run of `what` took over its declared need, kept for its next run, or 0."""
+    carry_over()
     try:
         return float(json.loads(_peak_file(what).read_text()).get("peak_gb", 0))
     except (OSError, ValueError, TypeError, AttributeError):
@@ -645,6 +747,7 @@ def judge_need(chat: str, what: str, need: float | None, peak: float) -> str | N
     next run asks the need again. Nothing for a run that declared nothing."""
     if need is None:
         return None
+    carry_over()
     f = _peak_file(what)
     if peak > need * (1 + NEED_SLACK):
         try:
@@ -751,7 +854,8 @@ def held_note(why: str, kinds: set[str], minutes: float, most_free: float, ask_g
                               can_declare=not declared)
     if own:
         return note + f". Lower {' or '.join(name for name, _words in own)} to what the job needs, or stop the job"
-    needs = {"memory": "free memory", "pressure": "free memory", "swap": "free disk", "disk": "free disk"}
+    needs = {"memory": "free memory", "pressure": "free memory", "swap": "free disk", "disk": "free disk",
+             "retry": "room, as much as its runs that finished had"}
     room = " and ".join(dict.fromkeys(needs[k] for k in sorted(kinds) if k in needs)) or "room"
     note += f". It starts when the machine has more {room}, or stop the job"
     if "memory" in kinds and not declared:
@@ -834,6 +938,24 @@ def held_min(h: dict) -> float:
 
 def past_turn(h: dict | None) -> bool:
     return h is not None and held_min(h) > TURN_MIN
+
+
+def protected(h: dict | None) -> bool:
+    """Whether holder `h` is a retry that keeps the slot past its turn (A RETRY IS NOT JOINED): until the
+    `protect_until` its own --max-hold set, and never after it, whatever the job does."""
+    try:
+        return h is not None and time.time() < float(h.get("protect_until") or 0)
+    except (TypeError, ValueError):
+        return False
+
+
+def kept_words(h: dict | None) -> str:
+    """Pure but for the clock. What the words about a holder past its turn that keeps the slot add, or ""."""
+    if not (past_turn(h) and protected(h)):
+        return ""
+    until = time.strftime("%H:%M", time.localtime(float(h["protect_until"])))
+    return (f", past its turn of {TURN_MIN:g} min, but it is a retry of a run its --max-hold ended, so it keeps "
+            f"the slot to its end and nothing starts beside it (until {until} at the latest)")
 
 
 def taking(pid: int, now_gb: float, peak_gb: float, resident_gb: float | None = None,
@@ -1048,6 +1170,10 @@ def wait_key(held: list[tuple[str, str]], why: str) -> tuple:
 #: `hold --max-wait` gave up on the machine (the gate: memory, pressure, swap or disk), and on a holder or the turn
 EXIT_GAVE_UP_GATE = 3
 EXIT_GAVE_UP_HOLDER = 4
+#: `hold --max-wait` gave up while it was a retry waiting until the machine is as free as when it last finished
+#: (A RETRY WAITS UNTIL IT CAN FINISH): its own code, because running it without the slot is the very start the
+#: wait avoids, where a caller may run without the slot after a give-up on the gate
+EXIT_HELD_RETRY = 5
 #: what `hold --runs-without` takes: the caller runs without the slot after a give-up on the gate, or after any
 RUNS_WITHOUT = ("gate", "any")
 
@@ -1067,19 +1193,27 @@ def gave_up_line(what: str, g: GaveUp, runs_without: str | None = None) -> str:
     With `runs_without` ("gate" or "any") the caller runs the job without the slot after such a give-up, so the
     line says it stopped waiting and runs without the slot, and does not read as a job that failed."""
     who = f"the machine's gate ({', '.join(g.kinds)})" if g.gate else "another job holding the slot or the turn"
-    runs = runs_without == "any" or (runs_without == "gate" and g.gate)
+    if "retry" in g.kinds:
+        who = "its wait for the machine to be as free as during its runs that finished"
+    runs = runs_without == "any" or (runs_without == "gate" and g.gate and "retry" not in g.kinds)
     how = (f"stopped waiting after {g.waited:.0f} s and runs without the slot" if runs
            else f"gave up after {g.waited:.0f} s")
     return f"{what} {how}, held by {who}: {g.why}" + (cause_if_memory(g.kinds) if g.gate else "")
 
 
 def wait_turn(chat: str, what: str, holder_pid: int, need: float | None = None,
-              declared: tuple[str, str] | None = None, max_wait: float | None = None) -> bool:
+              declared: tuple[str, str] | None = None, max_wait: float | None = None,
+              max_hold: float | None = None, again: bool = False, tell: bool = False) -> bool:
     """Wait for this caller's turn, then take the slot for `holder_pid`. False when `holder_pid`
     ended while it waited (a CI worker that was cancelled). `need` is the memory the job declares
     (declared_need), and `declared` where that came from: the gate then asks gate_gb instead of
     MIN_FREE_GB. With `max_wait` (seconds) a caller that is still waiting after that long stops: its ticket
-    goes, HEAVY_HOOK is told `withdrawn`, and GaveUp says whether the gate or a holder was in the way."""
+    goes, HEAVY_HOOK is told `withdrawn`, and GaveUp says whether the gate or a holder was in the way.
+
+    When the last run of this job was ended at its --max-hold (retry_wait), it also waits until the machine is
+    about as free as during its runs that finished, unless `again`, and with `tell` its chat is told once that
+    it waits. `max_hold` is the job's own --max-hold: a retry admitted with one keeps the slot past its turn
+    until then (A RETRY IS NOT JOINED)."""
     began = time.time()
     ask = gate_gb(what, need)
     if need is not None and ask > need:
@@ -1087,6 +1221,11 @@ def wait_turn(chat: str, what: str, holder_pid: int, need: float | None = None,
             f"waits for {ask:g} GB free")
         if declared:
             declared = (declared[0], f"{declared[1]}, raised to {ask:g} GB by its last run's peak")
+    retry = retry_wait(chat, what, need)
+    if retry is not None and again:
+        say(f"{what}'s last run was ended at its --max-hold, and --again starts it without waiting for the "
+            "machine to be as free as during its runs that finished")
+    told = False
     ticket = _ticket(chat, what, holder_pid, ask if need is not None else None)
     hook("asked", chat, what, holder_pid)
     took = False
@@ -1124,6 +1263,14 @@ def wait_turn(chat: str, what: str, holder_pid: int, need: float | None = None,
             if not held and back and m[0] - back < ask:
                 held = [("memory", f"only {round(m[0] - back, 1):g} GB of memory free once {words} "
                                    f"(needs {ask:g})")]
+            # a retry of a run its --max-hold ended waits like a waiter its gate holds, so the others pass it
+            if retry is not None and not again:
+                load, cores = load_now()
+                if retry_holds(retry, load, cores, m[0]):
+                    held.append(("retry", retry_words(retry, load, cores, m[0])))
+                    if tell and not told:
+                        told = True
+                        notify(chat, f"From the heavy-job queue: {what} waits to start, {held[-1][1]}")
             why = "; ".join(words for _kind, words in held)
             if why:
                 held_since = held_since or time.time()
@@ -1144,7 +1291,13 @@ def wait_turn(chat: str, what: str, holder_pid: int, need: float | None = None,
                   if held_since else None, sorted({kind for kind, _words in held}))
             order = turn_order([w for w in waiters(started) if not w.get("short")])
             h = holder()
-            if not why and (not SLOT.exists() or past_turn(h)) and order and order[0]["ticket"] == ticket.name:
+            # ⭐ A TURN HAS AN END so that one long job cannot keep everybody waiting for ever, and that reason
+            # stands. A retry of a run its --max-hold ended is the one holder nobody starts beside past its turn
+            # (protected), because a second job beside it starves it again. It still cannot hold the slot for
+            # ever: the protection is written only for a retry that runs under a --max-hold of its own, it ends
+            # at that --max-hold plus the time a stop may take, and the job is ended there too.
+            passable = past_turn(h) and not protected(h)
+            if not why and (not SLOT.exists() or passable) and order and order[0]["ticket"] == ticket.name:
                 if SLOT.exists():       # its holder is past its turn: it keeps running, and moves aside
                     PAST.mkdir(parents=True, exist_ok=True)
                     try:
@@ -1158,9 +1311,13 @@ def wait_turn(chat: str, what: str, holder_pid: int, need: float | None = None,
                     SLOT.mkdir(parents=True)
                 except FileExistsError:
                     continue
+                # the bound named above: the run's own --max-hold, one check to notice it, and the stop's two
+                # graces (SIGTERM, then SIGKILL); without a --max-hold there is no bound, so no protection
+                protect = (round(time.time() + max_hold * 60 + CHECK + 2 * STOP_GRACE, 2)
+                           if retry is not None and max_hold else None)
                 (SLOT / "who.json").write_text(json.dumps(
                     {"chat": chat, "what": what, "pid": holder_pid, "since": time.strftime("%H:%M"),
-                     "at": time.time(), "session": _session(), "need_gb": need}))
+                     "at": time.time(), "session": _session(), "need_gb": need, "protect_until": protect}))
                 LAST.mkdir(parents=True, exist_ok=True)
                 (LAST / chat).touch()
                 took = True
@@ -1170,7 +1327,7 @@ def wait_turn(chat: str, what: str, holder_pid: int, need: float | None = None,
                 h = holder()
                 names = [w["ticket"] for w in order]
                 ahead = names.index(ticket.name) if ticket.name in names else 0
-                why = (f"the slot is held by {h['chat']}: {h['what']}" if h else
+                why = (f"the slot is held by {h['chat']}: {h['what']}{kept_words(h)}" if h else
                        f"{ahead} job(s) go first" if ahead else "the slot is being taken")
             if max_wait is not None and time.time() - began >= max_wait:
                 raise GaveUp(bool(held), sorted({kind for kind, _words in held}), time.time() - began, why)
@@ -1366,14 +1523,16 @@ def peak_of_children() -> float:
 
 
 def remember(chat: str, what: str, rc: int, peak: float, minutes: float, ended: str | None,
-             need: float | None = None) -> Path:
-    """Keep what a finished job took, in DONE/<pid>.json, with the need it declared (None for none)."""
+             need: float | None = None, seen: dict | None = None) -> Path:
+    """Keep what a finished job took, in DONE/<pid>.json, with the need it declared (None for none) and `seen`,
+    the machine it ran on (machine_seen: most_load_per_core, least_room_gb, cores)."""
+    carry_over()
     DONE.mkdir(parents=True, exist_ok=True)
     for old in sorted(DONE.glob("*.json"), key=lambda x: x.stat().st_mtime)[:-DONE_KEEP]:
         old.unlink(missing_ok=True)
     took = {"chat": chat, "what": what, "rc": rc, "peak_gb": peak, "minutes": round(minutes, 1),
             "ended": ended, "at": time.strftime("%Y-%m-%d %H:%M"), "end": round(time.time(), 2),
-            "session": _session(), "need_gb": need}
+            "session": _session(), "need_gb": need, **(seen or {})}
     took["how"] = failed_how(took)
     (DONE / f"{os.getpid()}.json").write_text(json.dumps(took))
     return DONE / f"{os.getpid()}.json"
@@ -1396,6 +1555,8 @@ def failed_how(rec: dict) -> str | None:
 def done_jobs(folder: Path | None = None) -> list[dict]:
     """The finished jobs DONE (or `folder`) keeps, each with `end` (seconds since the epoch; a
     record written before `end` was kept has its file's time)."""
+    if folder is None:
+        carry_over()
     folder = DONE if folder is None else Path(folder)
     out = []
     for f in folder.glob("*.json") if folder.is_dir() else []:
@@ -1460,9 +1621,83 @@ def worth_saying(count: int, at_least: int = REPEAT_FAILS) -> bool:
 def repeat_line(s: dict) -> str:
     """Pure. What a job failing the same way again and again says."""
     hint = (" Run it with HEAVY_MAX_GB set to what it needs, or make it use less." if "memory cap" in s["how"]
+            else " Its next start waits until the machine is about as free as during its runs that finished "
+                 "(--again starts it at once), or give it a longer --max-hold." if s["how"] == STARVED
             else " Running it again unchanged will fail the same way.")
     return (f"{s['what']} has failed the same way {s['count']} times in a row ({s['how']}), for "
             f"{_ago((s['last'] - s['first']) / 60)}.{hint}")
+
+
+def machine_seen(seen: dict, used_gb: float) -> dict:
+    """Fold one reading into `seen`, the record of the machine a run ran on (A RETRY WAITS UNTIL IT CAN FINISH),
+    and return it: the highest 1-minute load per core so far, the least room so far (the memory free plus
+    `used_gb`, the job's own footprint now, which is the memory the machine had for this job) and the cores. A
+    load the system did not give leaves the highest as it was."""
+    load, cores = load_now()
+    if math.isfinite(load):
+        per = round(load / cores, 2)
+        seen["most_load_per_core"] = max(per, seen.get("most_load_per_core") or per)
+    room = round(free_gb() + used_gb, 1)
+    seen["least_room_gb"] = min(room, seen.get("least_room_gb", room))
+    seen["cores"] = cores
+    return seen
+
+
+def retry_wait(chat: str, what: str, need: float | None = None, records: list[dict] | None = None) -> dict | None:
+    """What the next start of `what` for `chat` waits for when the last run of that job was ended at its
+    --max-hold (STARVED), else None: {"load_per_core", "free_gb", "runs", "minutes"}. Pure but for done_jobs()
+    when `records` is not given, and gate_gb for the default.
+
+    The figures come from the job's newest RETRY_RUNS runs that finished and kept the machine they ran on: the
+    highest load per core any of them saw, RETRY_MARGIN over it and never under RETRY_LOAD, and the least room
+    any of them had, RETRY_MARGIN under it and never over their largest peak plus MIN_FREE_GB. The worst of
+    those runs is taken, not their middle: each of them finished, so the busiest is still a machine the job
+    finished on, and the job starts sooner for it. `runs` is how many runs set the figures, and 0 means none
+    did, so they are the default: RETRY_LOAD, and the free memory the job's gate asks. `minutes` is how long
+    the ended run ran. A success clears the wait, and so does any failure that is not STARVED (an exit code,
+    or the memory cap, which an idle machine would not change)."""
+    runs = sorted((r for r in (done_jobs() if records is None else records)
+                   if (str(r.get("chat")), str(r.get("what"))) == (chat, what)), key=lambda r: float(r["end"]))
+    if not runs or failed_how(runs[-1]) != STARVED:
+        return None
+    ok = []
+    for r in runs:
+        try:
+            seen = (float(r["most_load_per_core"]), float(r["least_room_gb"]), float(r.get("peak_gb") or 0))
+        except (KeyError, TypeError, ValueError):
+            continue                        # a run from before the machine was kept, or one that never read it
+        if failed_how(r) is None and all(math.isfinite(x) for x in seen):
+            ok.append(seen)
+    ok = ok[-RETRY_RUNS:]
+    minutes = runs[-1].get("minutes")
+    if not ok:
+        return {"load_per_core": RETRY_LOAD, "free_gb": gate_gb(what, need), "runs": 0, "minutes": minutes}
+    load = max(RETRY_LOAD, max(x[0] for x in ok) * (1 + RETRY_MARGIN))
+    free = min(min(x[1] for x in ok) * (1 - RETRY_MARGIN), max(x[2] for x in ok) + MIN_FREE_GB)
+    return {"load_per_core": round(load, 2), "free_gb": round(free, 1), "runs": len(ok), "minutes": minutes}
+
+
+def retry_holds(wait: dict, load: float, cores: int, free: float) -> bool:
+    """Pure. Whether a retry waiting for `wait` (retry_wait) is held on a machine with this 1-minute `load` over
+    `cores` and `free` GB of memory free. At the figures exactly it starts. A load the system did not give
+    holds nothing, since nothing is known against it, and the memory still counts."""
+    busy = math.isfinite(load) and load / max(cores, 1) > wait["load_per_core"]
+    return busy or free < wait["free_gb"]
+
+
+def retry_words(wait: dict, load: float, cores: int, free: float) -> str:
+    """Pure. What a retry held until it can finish says: the load and the memory free now against what it
+    waits for, where those figures came from, and how to start it anyway."""
+    basis = (f"during its {wait['runs']} newest runs that finished" if wait["runs"]
+             else "by default, since no run of it has finished on record")
+    ran = f" after {round(float(wait['minutes']), 1):g} min" if wait.get("minutes") is not None else ""
+    now = (f"{load:g} ({round(load / max(cores, 1), 2):g} a core over {cores} cores)" if math.isfinite(load)
+           else "not given by the system")
+    want = float(wait["load_per_core"])
+    return (f"its last run was ended at its --max-hold{ran}, so it starts once the machine is about as free as "
+            f"{basis}: the 1-minute load is {now} and it waits for {round(want * cores, 1):g} ({want:g} a core) "
+            f"or less, and {free:g} GB of memory is free where it waits for {float(wait['free_gb']):g} GB. "
+            "--again starts it now")
 
 
 def result_line(what: str, rc: int, peak: float, minutes: float, ended: str | None, last: str) -> str:
@@ -1538,9 +1773,11 @@ def job_env(chat: str, what: str, held: int | None = None) -> dict[str, str]:
 
 
 def run(chat: str, what: str, cmd: list[str], max_hold: float | None = None,
-        notify_chat: bool = False, need_gb: str | None = None) -> int:
+        notify_chat: bool = False, need_gb: str | None = None, again: bool = False) -> int:
     """Run `cmd` as a heavy job: wait for the turn and for room, run it under the memory cap, and say what it
-    took. `need_gb` is --need-gb's value; without it HEAVY_NEED_GB is read (declared_need)."""
+    took. `need_gb` is --need-gb's value; without it HEAVY_NEED_GB is read (declared_need). `again` (--again)
+    starts a retry of a run its --max-hold ended without waiting for the machine to be as free as during its
+    runs that finished (wait_turn)."""
     # A heavy job inside a heavy job runs at once. A job that calls the queue again (a script that
     # wraps its own steps) would wait for the slot its own parent holds, and nothing could give it
     # back. Inside another heavy job (HEAVY_HELD names the holder) it runs in the outer job's process
@@ -1569,14 +1806,20 @@ def run(chat: str, what: str, cmd: list[str], max_hold: float | None = None,
             return 2
     need, declared = declared_need(need_gb)
     if inside is None:
-        wait_turn(chat, what, os.getpid(), need, declared)
+        wait_turn(chat, what, os.getpid(), need, declared, max_hold=max_hold, again=again, tell=notify_chat)
         slot_pid, held = os.getpid(), None
+        mine = holder() or {}
+        retry_note = (", a retry of a run its --max-hold ended, so nothing starts beside it until it ends"
+                      if mine.get("protect_until") and str(mine.get("pid")) == str(slot_pid) else "")
         say(f"running {what} for {chat} (memory cap {MAX_GB:g} GB"
-            + (f", declared need {need:g} GB)" if need is not None else ")"))
+            + (f", declared need {need:g} GB" if need is not None else "") + f"){retry_note}")
     else:
         slot_pid = held = int(inside["pid"])
         say(f"running {what} for {chat} inside {inside['chat']}: {inside['what']}, which holds the slot, "
             f"under its own memory cap of {MAX_GB:g} GB")
+    # the machine the run starts on, before its own processes count: one reading, so a run shorter than one check
+    # still keeps one (A RETRY WAITS UNTIL IT CAN FINISH)
+    seen = machine_seen({}, 0.0)
     # the job is the caller's own command: it runs in the caller's environment, by design, plus
     # HEAVY_HELD, so a call it makes to the queue knows it already holds the slot
     last = [""]
@@ -1742,6 +1985,7 @@ def run(chat: str, what: str, cmd: list[str], max_hold: float | None = None,
                     say(line)
                     hook("swapped", chat, what, slot_pid)
             taking(slot_pid, used, peak, resident, peak_res, swapped)
+            machine_seen(seen, used)
             if used > MAX_GB:
                 over = used
                 end_job()
@@ -1756,14 +2000,18 @@ def run(chat: str, what: str, cmd: list[str], max_hold: float | None = None,
     why = None
     if ended:
         why = f"its --max-hold of {max_hold:g} min"
-        say(f"ENDED {what}: it ran for its --max-hold of {max_hold:g} min (peak memory {peak:g} GB)")
+        said = f"ENDED {what}: it ran for its --max-hold of {max_hold:g} min (peak memory {peak:g} GB)"
+        if inside is None:
+            said += (". Its next start waits until the machine is about as free as during its runs that "
+                     "finished (--again starts it at once)")
+        say(said)
     if over is not None:
         why = f"{over} GB, over the {MAX_GB:g} GB cap"
         say(f"ENDED {what}: it used {over} GB, over the {MAX_GB:g} GB cap. Rework it to use less "
             "(stream, one part at a time), or run it with HEAVY_MAX_GB set to what it needs.")
     if why is None:
         say(f"{what} is done: exit {rc}, peak memory {peak:g} GB, {minutes:.1f} min")
-    remember(chat, what, rc, peak, minutes, why, need)
+    remember(chat, what, rc, peak, minutes, why, need, seen)
     judge_need(chat, what, need, peak)
     again = next((s for s in streaks(done_jobs()) if (s["chat"], s["what"]) == (chat, what)), None)
     if again is not None and not worth_saying(again["count"]):
@@ -1781,12 +2029,13 @@ def status_data() -> dict:
     """What `status` prints, as data, so a caller chooses without reading text. `machine` is the reading the
     gate used (free_gb, swap_gb, disk_free_pct, disk_free_gb, pressure as normal, raised or critical),
     `short` the kinds and words that hold a job with no declared need now, `slot` the holder or None (with
-    its last sample's `resident_gb`, `peak_resident_gb` and `swapped_out`, each None before its first sample),
+    its last sample's `resident_gb`, `peak_resident_gb` and `swapped_out`, each None before its first sample, and
+    `protected_until`, the time a retry keeps the slot to past its turn, else None),
     `past_turn` the jobs that gave the slot up and still run, and `waiting` each waiter in the order it goes
     next. A waiter's `gate` is None when nothing but the turn holds it, else its reason `kinds` (memory,
-    pressure, swap, disk), the gate's `words`, how many `held_s` seconds it has held, the `most_free_gb`
-    seen in that time and the `ask_gb` that waiter's own gate asks for (None on a ticket written before this
-    was recorded). `failing` lists the jobs that fail the same way."""
+    pressure, swap, disk, and retry for a retry waiting until it can finish), the gate's `words`, how many
+    `held_s` seconds it has held, the `most_free_gb` seen in that time and the `ask_gb` that waiter's own gate
+    asks for (None on a ticket written before this was recorded). `failing` lists the jobs that fail the same way."""
     m = machine()
     free, swap, disk, level, disk_gb = m
     clear_stale()
@@ -1801,7 +2050,7 @@ def status_data() -> dict:
     if h:
         out["slot"] = {"chat": h["chat"], "what": h["what"], "pid": h["pid"], "since": h["since"],
                        "held_min": round(held_min(h), 1), "need_gb": h.get("need_gb"), "past_turn": past_turn(h),
-                       **sampled(h)}
+                       "protected_until": h.get("protect_until") if protected(h) else None, **sampled(h)}
     for j in past_jobs():
         out["past_turn"].append({"chat": j["chat"], "what": j["what"], "pid": j["pid"], "since": j["since"],
                                  "held_min": round(held_min(j), 1)})
@@ -1833,7 +2082,7 @@ def status(as_json: bool = False) -> int:
     clear_stale()
     h = holder()
     if h:
-        late = (f", past its turn of {TURN_MIN:g} min: the next waiter starts beside it"
+        late = ((kept_words(h) or f", past its turn of {TURN_MIN:g} min: the next waiter starts beside it")
                 if past_turn(h) else "")
         need = f", declared need {float(h['need_gb']):g} GB" if h.get("need_gb") is not None else ""
         s = sampled(h)
@@ -1871,7 +2120,8 @@ def status(as_json: bool = False) -> int:
     return 0
 
 
-USAGE = ("usage: claude-ops heavy <chat> <what> [--max-hold <minutes>] [--notify] [--need-gb <GB>] -- <command...> |"
+USAGE = ("usage: claude-ops heavy <chat> <what> [--max-hold <minutes>] [--notify] [--need-gb <GB>] [--again]"
+         " -- <command...> |"
          " claude-ops heavy hold <chat> <what> --pid <pid> [--max-wait <seconds> [--runs-without gate|any]] |"
          " claude-ops heavy release --pid <pid> | claude-ops heavy status [--json]")
 
@@ -1946,16 +2196,20 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if wait_turn(argv[1], argv[2], pid, *declared_need(), max_wait=wait) else 1
         except GaveUp as g:
             say(gave_up_line(argv[2], g, runs_without))
+            if "retry" in g.kinds:
+                return EXIT_HELD_RETRY
             return EXIT_GAVE_UP_GATE if g.gate else EXIT_GAVE_UP_HOLDER
     if argv[:1] == ["release"] and len(argv) == 3 and argv[1] == "--pid":
         release(int(argv[2]))
         return 0
     if len(argv) >= 4 and "--" in argv[2:]:
         cut = argv.index("--", 2)
-        opts, cmd, minutes, tell, need = argv[2:cut], argv[cut + 1:], None, False, None
+        opts, cmd, minutes, tell, need, again = argv[2:cut], argv[cut + 1:], None, False, None, False
         while opts and cmd:
             if opts[0] == "--notify":
                 tell, opts = True, opts[1:]
+            elif opts[0] == "--again":
+                again, opts = True, opts[1:]
             elif opts[0] == "--need-gb" and len(opts) >= 2:
                 need, opts = opts[1], opts[2:]
             elif opts[0] == "--max-hold" and len(opts) >= 2:
@@ -1969,7 +2223,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 break
         if not opts and cmd:
-            return run(argv[0], argv[1], cmd, max_hold=minutes, notify_chat=tell, need_gb=need)
+            return run(argv[0], argv[1], cmd, max_hold=minutes, notify_chat=tell, need_gb=need, again=again)
     print(USAGE, file=sys.stderr)
     return 2
 

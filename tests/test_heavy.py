@@ -50,7 +50,7 @@ def test_a_job_that_queues_itself_is_refused_before_it_waits(tmp_path):
     program, as a word, in an inline script or in a script it runs, is refused before it waits."""
     state = tmp_path / "heavy"
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp"),
-           "HEAVY_DIR": str(state), "HEAVY_FAKE_MACHINE": "50 0 50", "PYTHONPATH": SRC,
+           "HEAVY_DIR": str(state), "HEAVY_STATE_DIR": str(state), "HEAVY_FAKE_MACHINE": "50 0 50", "PYTHONPATH": SRC,
            "HEAVY_SELF_QUEUED": "queue_me.sh, other_runner"}
     ran = tmp_path / "ran"
     wrapper = tmp_path / "wrapper.sh"
@@ -100,7 +100,7 @@ def test_a_held_job_says_a_new_waiting_line_only_when_the_kinds_of_reason_change
     comes or goes, and the turn's words (who holds the slot) once while they stay the same."""
     for k in [k for k in os.environ if k.startswith("HEAVY_")]:
         monkeypatch.delenv(k)
-    for k, v in {"HEAVY_DIR": str(tmp_path), "HEAVY_MIN_FREE_GB": "6", "HEAVY_MAX_SWAP_GB": "14",
+    for k, v in {"HEAVY_DIR": str(tmp_path), "HEAVY_STATE_DIR": str(tmp_path), "HEAVY_MIN_FREE_GB": "6", "HEAVY_MAX_SWAP_GB": "14",
                  "HEAVY_SWAP_DISK_FACTOR": "3", "HEAVY_MIN_DISK_GB": "20",
                  "HEAVY_FAKE_CAUSE": "4242 bigapp 3G 2.5"}.items():   # its machine is a stand-in, so is the cause
         monkeypatch.setenv(k, v)
@@ -159,7 +159,7 @@ def test_a_waiter_beside_a_job_past_its_turn_counts_the_room_that_job_may_take_a
         sample = state / "taking" / f"{holder.pid}.json"
         sample.write_text(json.dumps({"now_gb": 2.0, "peak_gb": 9.0, "at": time.time()}))
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp"),
-               "HEAVY_DIR": str(state), "HEAVY_FAKE_MACHINE": "10 0 50", "HEAVY_POLL": "0.2", "PYTHONPATH": SRC,
+               "HEAVY_DIR": str(state), "HEAVY_STATE_DIR": str(state), "HEAVY_FAKE_MACHINE": "10 0 50", "HEAVY_POLL": "0.2", "PYTHONPATH": SRC,
                "HEAVY_LOG": str(tmp_path / "heavy.log"), "HEAVY_FAKE_STARTED": PROCESSES_STARTED}
         waiter = subprocess.Popen([sys.executable, "-m", "claude_ops.heavy", "t-chat", "second", "--", "echo", "ran"],
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
@@ -203,9 +203,10 @@ def test_a_job_that_gave_the_slot_up_still_counts_for_the_next_waiter(tmp_path):
         sample = state / "taking" / f"{old.pid}.json"
         sample.write_text(json.dumps({"now_gb": 2.0, "peak_gb": 9.0, "at": time.time()}))
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp"),
-               "HEAVY_DIR": str(state), "HEAVY_FAKE_MACHINE": "10 0 50", "HEAVY_POLL": "0.2", "PYTHONPATH": SRC,
+               "HEAVY_DIR": str(state), "HEAVY_STATE_DIR": str(state), "HEAVY_FAKE_MACHINE": "10 0 50", "HEAVY_POLL": "0.2", "PYTHONPATH": SRC,
                "HEAVY_TURN_MIN": "60", "HEAVY_FAKE_STARTED": PROCESSES_STARTED}
         os.environ["HEAVY_DIR"] = str(state)   # the words for two jobs, read in this process, with this folder
+        os.environ["HEAVY_STATE_DIR"] = str(state)
         os.environ["HEAVY_FAKE_STARTED"] = PROCESSES_STARTED
         sys.modules.pop("claude_ops.heavy", None)
         h = importlib.import_module("claude_ops.heavy")
@@ -231,6 +232,7 @@ def test_a_job_that_gave_the_slot_up_still_counts_for_the_next_waiter(tmp_path):
         assert waiter.returncode == 0 and "ran" in out, out
     finally:
         os.environ.pop("HEAVY_DIR", None)
+        os.environ.pop("HEAVY_STATE_DIR", None)
         os.environ.pop("HEAVY_FAKE_STARTED", None)
         sys.modules.pop("claude_ops.heavy", None)   # the tests after import it again with their own folder
         for p in (old, new, other):
@@ -242,7 +244,7 @@ def test_a_running_job_writes_its_sample_and_takes_it_away(tmp_path):
     """What a waiter reads: the job's memory now and its peak so far, while it runs, and nothing after."""
     state = tmp_path / "heavy"
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp"),
-           "HEAVY_DIR": str(state), "HEAVY_FAKE_MACHINE": ROOMY, "HEAVY_POLL": "0.2", "HEAVY_CHECK": "0.2",
+           "HEAVY_DIR": str(state), "HEAVY_STATE_DIR": str(state), "HEAVY_FAKE_MACHINE": ROOMY, "HEAVY_POLL": "0.2", "HEAVY_CHECK": "0.2",
            "PYTHONPATH": SRC}
     job = subprocess.Popen([sys.executable, "-m", "claude_ops.heavy", "t-chat", "sampled", "--", "sleep", "3"],
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
@@ -270,7 +272,7 @@ def _fresh(monkeypatch, tmp_path, **extra):
     HEAVY_* from the caller's environment."""
     for k in [k for k in os.environ if k.startswith("HEAVY_")]:
         monkeypatch.delenv(k)
-    for k, v in {"HEAVY_DIR": str(tmp_path / "heavy"), "HEAVY_POLL": "0.2", **extra}.items():
+    for k, v in {"HEAVY_DIR": str(tmp_path / "heavy"), "HEAVY_STATE_DIR": str(tmp_path / "heavy"), "HEAVY_POLL": "0.2", **extra}.items():
         monkeypatch.setenv(k, v)
     sys.modules.pop("claude_ops.heavy", None)
     return importlib.import_module("claude_ops.heavy")
@@ -398,7 +400,7 @@ def test_a_job_that_declares_its_need_starts_where_an_undeclared_one_waits(tmp_p
     status."""
     state = tmp_path / "heavy"
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp"),
-           "HEAVY_DIR": str(state), "HEAVY_FAKE_MACHINE": "4.4 0 50", "HEAVY_POLL": "0.2", "PYTHONPATH": SRC}
+           "HEAVY_DIR": str(state), "HEAVY_STATE_DIR": str(state), "HEAVY_FAKE_MACHINE": "4.4 0 50", "HEAVY_POLL": "0.2", "PYTHONPATH": SRC}
 
     def heavy(*args, **extra):
         return subprocess.run([sys.executable, "-m", "claude_ops.heavy", *args], capture_output=True,
@@ -489,7 +491,7 @@ def test_heavy_queue(monkeypatch):
 
     def env(**extra):
         e = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp"),
-             "HEAVY_DIR": str(STATE), "HEAVY_FAKE_MACHINE": ROOMY, "HEAVY_POLL": "0.2", "PYTHONPATH": SRC}
+             "HEAVY_DIR": str(STATE), "HEAVY_STATE_DIR": str(STATE), "HEAVY_FAKE_MACHINE": ROOMY, "HEAVY_POLL": "0.2", "PYTHONPATH": SRC}
         e.update(extra)
         return e
 
@@ -506,7 +508,7 @@ def test_heavy_queue(monkeypatch):
         """claude_ops.heavy loaded again under these settings. `from claude_ops import heavy` would
         hand back the package's attribute, the module an earlier import made, with its folders and
         limits from that time, so it is imported by name."""
-        for k, v in {"HEAVY_DIR": str(STATE), **extra}.items():
+        for k, v in {"HEAVY_DIR": str(STATE), "HEAVY_STATE_DIR": str(STATE), **extra}.items():
             monkeypatch.setenv(k, v)
         sys.modules.pop("claude_ops.heavy", None)
         return importlib.import_module("claude_ops.heavy")
@@ -918,7 +920,7 @@ def test_heavy_hook(monkeypatch):
 
     def env(**extra):
         e = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp"),
-             "HEAVY_DIR": str(STATE), "HEAVY_FAKE_MACHINE": ROOMY, "HEAVY_POLL": "0.2", "PYTHONPATH": SRC,
+             "HEAVY_DIR": str(STATE), "HEAVY_STATE_DIR": str(STATE), "HEAVY_FAKE_MACHINE": ROOMY, "HEAVY_POLL": "0.2", "PYTHONPATH": SRC,
              "HEAVY_HOOK": f"bash {fake}"}
         e.update(extra)
         return e
@@ -990,7 +992,7 @@ def test_heavy_hook(monkeypatch):
     lines()
 
     # --- a job past its turn is released when it ends --------------------------------------------------
-    for k, v in {"HEAVY_DIR": str(STATE), "HEAVY_HOOK": f"bash {fake}"}.items():
+    for k, v in {"HEAVY_DIR": str(STATE), "HEAVY_STATE_DIR": str(STATE), "HEAVY_HOOK": f"bash {fake}"}.items():
         monkeypatch.setenv(k, v)
     sys.modules.pop("claude_ops.heavy", None)
     from claude_ops import heavy as h
@@ -1126,7 +1128,7 @@ def _kill(pid):
 
 def _heavy_env(state, **extra):
     return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp"),
-            "HEAVY_DIR": str(state), "HEAVY_FAKE_MACHINE": ROOMY, "HEAVY_CHECK": "0.2", "PYTHONPATH": SRC,
+            "HEAVY_DIR": str(state), "HEAVY_STATE_DIR": str(state), "HEAVY_FAKE_MACHINE": ROOMY, "HEAVY_CHECK": "0.2", "PYTHONPATH": SRC,
             "HEAVY_FAKE_CAUSE": "4242 bigapp 3G 2.5", **extra}
 
 
@@ -1318,7 +1320,7 @@ def test_heavy_log_holds_every_line_a_job_says_and_never_stops_the_job(tmp_path)
     job. With HEAVY_LOG set every line a job says is also one line in that file, with the date, the time and
     the pid, and a log that cannot be written leaves the job alone."""
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp"),
-           "HEAVY_DIR": str(tmp_path / "heavy"), "HEAVY_FAKE_MACHINE": "50 0 50", "PYTHONPATH": SRC}
+           "HEAVY_DIR": str(tmp_path / "heavy"), "HEAVY_STATE_DIR": str(tmp_path / "heavy"), "HEAVY_FAKE_MACHINE": "50 0 50", "PYTHONPATH": SRC}
     log = tmp_path / "heavy.log"
     held = tmp_path / "heavy" / "slot"
     held.mkdir(parents=True)
