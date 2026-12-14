@@ -152,3 +152,52 @@ def test_the_existence_look_uses_rest_and_never_graphql():
     assert looks and looks[0][0] == "api"
     assert any("repos/o/n/pulls" in w for w in looks[0])
     assert not any("graphql" in " ".join(c).lower() for c in gh.calls)
+
+
+MADE_NO_URL = (("-X POST",), answer(0, out='HTTP/2.0 201 Created\n\n{"number": 7}'))
+
+
+def test_the_address_is_read_from_the_answer_by_one_reader():
+    # Both shapes an answer carrying an address can take, and the trailing slash GitHub sometimes adds.
+    assert open_pr.url_of("https://github.com/o/n/pull/7") == "https://github.com/o/n/pull/7"
+    assert open_pr.url_of("already open: https://github.com/o/n/pull/7") == "https://github.com/o/n/pull/7"
+    assert open_pr.url_of("already open: https://github.com/o/n/pull/7/") == "https://github.com/o/n/pull/7"
+
+
+def test_an_answer_with_no_address_reads_as_none_and_never_as_its_last_words():
+    # The near miss: a sentence that ends in words, which string surgery turns into a number.
+    for said in ("opened a pull request on my-branch, and the answer carried no address",
+                 "no repository: give --repo owner/name, or run this inside a checkout of one",
+                 "HTTP 403: API rate limit already exceeded for user ID 1", ""):
+        assert open_pr.url_of(said) is None, said
+    # and something that merely looks like one is not an address either
+    assert open_pr.url_of("see https://github.com/o/n/pulls") is None
+
+
+def test_a_creation_with_no_address_in_its_answer_reads_the_list_again():
+    # GitHub created it and said nothing useful, so the list now holds it: that address is the answer,
+    # and the exit stays 0 because the work was done.
+    gh = Gh([HEAD_THERE, (("state=open",), answer(0, "https://github.com/o/n/pull/7")), MADE_NO_URL])
+    # the first look has to find nothing, so the create is reached: one rule answering both looks
+    # cannot do that, and the fake answers in order of its rules, so drive it by call count instead
+    seen = {"n": 0}
+
+    def looks(args, env=None):
+        if "state=open" in " ".join(args):
+            seen["n"] += 1
+            return answer(0, "" if seen["n"] == 1 else "https://github.com/o/n/pull/7")
+        return gh(args, env)
+
+    code, said = opened(gh=looks)
+    assert (code, said) == (0, "https://github.com/o/n/pull/7"), (code, said)
+    assert open_pr.url_of(said) == "https://github.com/o/n/pull/7"
+
+
+def test_a_creation_whose_address_cannot_be_read_at_all_is_not_a_success():
+    # Nothing can be read, so the caller must not carry on: a non-zero code, and an answer that
+    # names where to look rather than one that parses as an address.
+    gh = Gh([HEAD_THERE, NONE_OPEN, MADE_NO_URL])
+    code, said = opened(gh=gh)
+    assert code != 0, (code, said)
+    assert open_pr.url_of(said) is None
+    assert "github.com/o/n/pulls" in said

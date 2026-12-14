@@ -423,8 +423,11 @@ def add_files(repo: str, branch: str, reference: str, *, files: tuple[str, ...] 
                                       **({"env": env} if env else {})), sleep=wait)
     if code != 0:
         raise Refused(f"could not open the pull request that installs the check: {said}")
-    url = said.removeprefix("already open: ").strip()
-    number = url.rstrip("/").rsplit("/", 1)[-1]
+    url = open_pr.url_of(said)
+    if not url:
+        raise Refused(f"the pull request that installs the check was opened, but its address could "
+                      f"not be read, so its checks cannot be followed: {said}")
+    number = url.rsplit("/", 1)[-1]
     # the check registers a few seconds after the push, so "none yet" is waiting, never a pass
     for _ in range(60):
         r = run(["gh", "pr", "checks", number, "-R", repo, "--json", "workflow,bucket"], check=False)

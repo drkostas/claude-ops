@@ -158,6 +158,17 @@ def create(repo: str, base: str, branch: str, title: str, body: str, *, draft: b
     return (found.group(1) if found else ""), out.strip()
 
 
+def url_of(said: str) -> str | None:
+    """The pull request's address in what open_pull_request said, or None when it carries none.
+
+    One reader, because a caller that cuts the address out of the sentence itself is right only for
+    the messages it happened to think of. The answers that carry an address are the address alone
+    and "already open: <address>", and every other answer carries none, including every refusal.
+    """
+    last = said.strip().rsplit(" ", 1)[-1].rstrip("/")
+    return last if re.fullmatch(r"https://\S+/pull/\d+", last) else None
+
+
 def open_pull_request(*, repo: str | None = None, base: str | None = None, branch: str | None = None,
                       title: str = "", body: str = "", draft: bool = False,
                       tries: int = DEFAULT_TRIES, wait_s: float = DEFAULT_WAIT_S,
@@ -195,7 +206,20 @@ def open_pull_request(*, repo: str | None = None, base: str | None = None, branc
         if made:
             return 0, made
         if made == "":
-            return 0, f"opened a pull request on {branch}, and the answer carried no address"
+            # It WAS created and GitHub's answer carried no address, so read the list again: the
+            # pull request now exists and existing() gives its real address. ⛔ Never return a
+            # sentence with no address on a 0 code, because a caller reading the address out of
+            # that answer gets the sentence instead: a caller in this package read the address
+            # out of it and asked GitHub for the checks of a pull request numbered with the
+            # sentence's last words. A non-zero code is right when nothing can be read at all,
+            # because the caller must not carry on with a number it invented.
+            url, trouble = existing(repo, branch, gh)
+            if url:
+                return 0, url
+            return 1, (f"opened a pull request on {branch}, and neither the answer nor the list of "
+                       f"open pull requests carried its address"
+                       + (f": {trouble}" if trouble else "")
+                       + f". Look at https://github.com/{repo}/pulls before opening another")
         last = said
         if says_exists(said):
             url, _ = existing(repo, branch, gh)
