@@ -1,6 +1,7 @@
 """When a chat may be touched, and how it is restarted in place."""
 from __future__ import annotations
 
+import os
 import pathlib
 import signal
 import datetime as dt
@@ -518,6 +519,7 @@ def test_tmux_name_keeps_only_safe_characters():
 
 
 def test_restart_tmux_resumes_inside_the_same_pane(monkeypatch):
+    monkeypatch.setattr(cu, "process_folder", lambda pid, env=None: None)
     killed, typed = [], []
     state = {"claude": True}
     monkeypatch.setattr(cu.os, "kill", lambda pid, sig: (killed.append(pid), state.update(claude=False)))
@@ -563,6 +565,7 @@ def test_restart_iterm_keeps_a_rename(monkeypatch, tmp_path):
 
 
 def test_restart_tmux_keeps_a_rename(monkeypatch, tmp_path):
+    monkeypatch.setattr(cu, "process_folder", lambda pid, env=None: None)
     typed, state = [], {"claude": True}
     t = _renamed(tmp_path)
     monkeypatch.setattr(cu, "transcript_of", lambda chat_id, projects=None: t)
@@ -576,6 +579,48 @@ def test_restart_tmux_keeps_a_rename(monkeypatch, tmp_path):
     monkeypatch.setattr(cu.time, "sleep", lambda s: None)
     cu.restart_tmux(200, "claude-garden", "NEW", stop_s=5, back_s=5)
     assert typed == ["claude -n garden-core --resume NEW"]
+
+
+def _tmux_pane(monkeypatch, killed, typed):
+    state = {"claude": True}
+    monkeypatch.setattr(cu.os, "kill", lambda pid, sig: (killed.append(pid), state.update(claude=False)))
+    monkeypatch.setattr(cu._inject, "tmux_sessions", lambda env=None: {
+        "claude-x": {"name": "claude-x", "command": "2.1.296" if state["claude"] else "zsh"}})
+    monkeypatch.setattr(cu._inject, "send_tmux", lambda name, text, enter, env=None: (
+        typed.append(text), state.update(claude=True)) and (True, ""))
+    monkeypatch.setattr(cu.time, "sleep", lambda s: None)
+
+
+def test_restart_tmux_enters_the_folder_before_it_resumes(monkeypatch, tmp_path):
+    # a pane's shell keeps the folder it entered: one deleted and made again at the same path makes
+    # `claude --resume` exit at once, so the line enters the folder now at that path first
+    killed, typed = [], []
+    _tmux_pane(monkeypatch, killed, typed)
+    work = tmp_path / "my work"
+    work.mkdir()
+    monkeypatch.setattr(cu, "process_folder", lambda pid, env=None: str(work))
+    ok, how = cu.restart_tmux(200, "claude-x", "U", command="claude --resume U", stop_s=5, back_s=5)
+    assert ok and killed == [200] and typed == [f"cd '{work}' && claude --resume U"]
+    typed.clear()
+    other = tmp_path / "given"
+    other.mkdir()
+    cu.restart_tmux(200, "claude-x", "U", command="claude --resume U", stop_s=5, back_s=5, cwd=str(other))
+    assert typed == [f"cd {other} && claude --resume U"]
+
+
+def test_restart_tmux_ends_nothing_when_its_folder_is_gone(monkeypatch, tmp_path):
+    killed, typed = [], []
+    _tmux_pane(monkeypatch, killed, typed)
+    gone = tmp_path / "removed"
+    monkeypatch.setattr(cu, "process_folder", lambda pid, env=None: str(gone))
+    ok, how = cu.restart_tmux(200, "claude-x", "U", command="claude --resume U", stop_s=5, back_s=5)
+    assert not ok and killed == [] and typed == [] and "no longer exists" in how
+
+
+def test_process_folder_reads_this_process(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert os.path.realpath(cu.process_folder(os.getpid())) == os.path.realpath(tmp_path)
+    assert cu.process_folder(2 ** 22 + 7) is None
 
 
 def test_title_and_remote_control_are_read_from_the_end(tmp_path):
@@ -595,6 +640,7 @@ def test_title_and_remote_control_are_read_from_the_end(tmp_path):
 
 
 def test_restart_tmux_reports_a_claude_that_will_not_stop(monkeypatch):
+    monkeypatch.setattr(cu, "process_folder", lambda pid, env=None: None)
     monkeypatch.setattr(cu.os, "kill", lambda pid, sig: None)
     monkeypatch.setattr(cu._inject, "tmux_sessions", lambda env=None: {"claude-x": {"command": "2.1.296"}})
     monkeypatch.setattr(cu.time, "sleep", lambda s: None)
