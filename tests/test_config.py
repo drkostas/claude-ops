@@ -213,3 +213,39 @@ def test_an_mcp_change_counts_only_for_a_session_it_changes_something_for(tmp_pa
     other = cc.mcp_server_shapes(p)["app"]
     assert cc.mcp_change_affects(then, other, plain) == "a server it runs is defined differently"
     assert cc.mcp_change_affects(then, then, shadowing) is None
+
+
+def test_resume_ids_reads_the_session_id_a_claude_was_resumed_with(monkeypatch):
+    sid = "0d0e0f10-1111-4222-8333-444455556666"
+    seen = []
+
+    def fake(argv, **k):
+        seen.append((argv, k.get("env")))
+        out = (f"  100 claude --mcp-config /x.json --resume {sid} -n build --model m\n"
+               "  101 claude -n fresh\n"
+               "  102 claude --resume my-title -n titled\n"
+               f"  103 claude --resume={sid}\n"
+               f"  104 /bin/zsh -c echo --resume {sid}x\n")
+        return subprocess.CompletedProcess(argv, 0, out, "")
+
+    monkeypatch.setattr(subprocess, "run", fake)
+    env = {"PATH": "/usr/bin:/bin"}
+    got = cc.resume_ids([104, 100, 101, 102, 103, 100], env=env)
+    # a fresh start, a resume by title and an id that is not a whole session id are left out
+    assert got == {100: sid, 103: sid}
+    assert seen == [(["/bin/ps", "-o", "pid=,args=", "-p", "100,101,102,103,104"], env)]
+    assert cc.resume_ids([]) == {}
+
+
+def test_resume_ids_tells_none_running_from_an_unread_ps(monkeypatch):
+    monkeypatch.setattr(subprocess, "run", lambda argv, **k: subprocess.CompletedProcess(argv, 1, "", ""))
+    assert cc.resume_ids([99990]) == {}            # none of them runs: an answer
+
+    monkeypatch.setattr(subprocess, "run", lambda argv, **k: subprocess.CompletedProcess(argv, 1, "", "ps: bad"))
+    assert cc.resume_ids([99990]) is None          # ps complained: cannot tell
+
+    def slow(argv, **k):
+        raise subprocess.TimeoutExpired(argv, 10)
+
+    monkeypatch.setattr(subprocess, "run", slow)
+    assert cc.resume_ids([100]) is None

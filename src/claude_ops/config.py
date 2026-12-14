@@ -356,6 +356,40 @@ def processes_read(*, env: Mapping[str, str] | None = None) -> dict[int, dict] |
     return None if out is None else parse_ps(out)
 
 
+#: the conversation a `claude --resume <id>` process was started for: only a session id, never a title
+_RESUME_ID = re.compile(r"(?:^|\s)--resume(?:=|\s+)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\s|$)")
+
+
+def resume_ids(pids, *, env: Mapping[str, str] | None = None) -> dict[int, str] | None:
+    """{pid: session id} for the given processes that were started as `claude --resume <session id>`, in
+    one ps call. A process started fresh, or resumed by title, is left out. None when ps could not be
+    read, which is not the same answer as "none of them was resumed".
+
+    It says which conversation the process was STARTED for. Claude Code can later fork a running
+    conversation into a new session id inside the same process, and the command line keeps the old
+    one, so a caller that knows of a newer claim on the process should prefer that claim."""
+    wanted = sorted({int(p) for p in pids})
+    if not wanted:
+        return {}
+    argv = ["/bin/ps", "-o", "pid=,args=", "-p", ",".join(map(str, wanted))]
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=10, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    # ps exits 1 with no output at all when none of the pids runs: that is an answer, not a failure
+    if r.returncode == 1 and not r.stdout.strip() and not r.stderr.strip():
+        return {}
+    if r.returncode != 0:
+        return None
+    found = {}
+    for line in r.stdout.splitlines():
+        head, _, args = line.strip().partition(" ")
+        m = _RESUME_ID.search(args)
+        if head.isdigit() and m:
+            found[int(head)] = m.group(1)
+    return found
+
+
 def descendants(pid: int, procs: dict[int, dict]) -> set[int]:
     """Every process started under `pid`, at any depth (`procs` is `processes()`). Used to find what
     a chat made: a window belongs to a chat when the process that owns it descends from the chat's
