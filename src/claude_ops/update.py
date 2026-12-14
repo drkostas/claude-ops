@@ -52,6 +52,7 @@ TYPING_WINDOW_S = 120
 AGENT_QUIET_S = 120
 #: a workflow with no final state whose journal was written this recently is still running
 WORKFLOW_QUIET_S = 1800
+from . import paths as _paths  # noqa: E402
 from .paths import PROJECTS  # noqa: E402
 
 
@@ -1059,6 +1060,48 @@ def live_session(pid: int | str | None, *, folder: Path | None = None) -> str | 
         return None
     sid = data.get("sessionId") if isinstance(data, dict) else None
     return sid if isinstance(sid, str) and sid else None
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def turns(*, folder: Path | None = None, alive=_alive) -> list[dict]:
+    """Every running Claude Code process's own reading of its turn, from the file Claude Code keeps
+    for it (`paths.SESSIONS`/<pid>.json): {pid, name, status}, where `status` is Claude Code's word,
+    "idle" at its prompt and "busy" or "shell" while a turn or a command runs. A file whose process
+    has ended is left out. A file that cannot be read, of a process still running, is kept with
+    status None, since what it is doing is then unknown."""
+    out = []
+    for f in sorted((folder or _paths.SESSIONS).glob("*.json")):
+        if not f.stem.isdigit() or not alive(int(f.stem)):
+            continue
+        try:
+            data = json.loads(f.read_text())
+        except (OSError, ValueError):
+            data = None
+        data = data if isinstance(data, dict) else {}
+        status = data.get("status")
+        out.append({"pid": int(f.stem), "name": data.get("name"),
+                    "status": status if isinstance(status, str) and status else None})
+    return out
+
+
+def quiet(*, folder: Path | None = None, alive=_alive) -> tuple[bool, str]:
+    """(no running Claude Code process is in a turn, why). Quiet only when every running process says
+    "idle"; any other word, or none, is a turn that may be running, and the answer names it."""
+    found = turns(folder=folder, alive=alive)
+    working = [t for t in found if t["status"] != "idle"]
+    if working:
+        said = ", ".join(f"{t['name'] or 'pid ' + str(t['pid'])} ({t['status'] or 'unknown'})" for t in working)
+        return False, f"{len(working)} of {len(found)} Claude Code sessions are not idle: {said}"
+    return True, f"all {len(found)} Claude Code sessions are idle"
 
 
 def account_menu(screen: str | None) -> dict | None:
