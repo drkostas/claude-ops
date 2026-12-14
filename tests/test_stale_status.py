@@ -443,3 +443,19 @@ def test_masking_keeps_the_statement_structure():
     read cannot hide either of them. A first version split the command at every quote and lost the pair."""
     assert len(ss._masked('a "b c" d')) == len('a "b c" d')
     assert ss.piped_status('cmd | grep -c "pass"\nrc=$?') is not None
+
+
+def test_a_hidden_claude_ops_checks_wait_is_refused_like_gh_pr_checks():
+    """claude-ops checks --wait ends with a code that says how the checks ended, so a background call
+    that hides it is refused like gh pr checks --watch. Without --wait it reads once and is no gate."""
+    assert (("claude-ops", "checks"), "--wait") in ss.GATES
+    for command in ('claude-ops checks 7 --wait; echo "rc=$?" >> log',
+                    'claude-ops checks 7 --wait 2>&1 | tail -3',
+                    '/usr/local/bin/claude-ops checks 7 --wait || echo red',
+                    '/usr/local/bin/gh pr checks 7 --watch; echo done'):
+        assert ss.check(background(command)), command
+    for command in ('claude-ops checks 7 --wait',
+                    'claude-ops checks 7 --wait; rc=$?; echo "rc=$rc" >> log; exit "$rc"',
+                    'claude-ops checks 7; echo done',
+                    'claude-ops merge 7; echo done'):
+        assert ss.check(background(command)) is None, command

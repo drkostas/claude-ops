@@ -34,9 +34,10 @@ before it go through. Text with no `$?` or `${?` in it (a Write's, or the file's
 scanned at all. On anything unexpected the call goes through: a broken hook must never stop work.
 
 A command run in the background (a Bash call with `run_in_background`) is reported by its exit status,
-which is the status of the last command it ran. So a watch on a check (`gh pr checks <n> --watch`, or
-`gh run watch <id> --exit-status`) followed by `echo "rc=$?" >> log`, or piped into `tail`, is reported
-as a success when the check failed. Such a call is refused when the gate's status does not reach the
+which is the status of the last command it ran. So a watch on a check (`gh pr checks <n> --watch`,
+`gh run watch <id> --exit-status` or `claude-ops checks <n> --wait`) followed by `echo "rc=$?" >> log`,
+or piped into `tail`, is reported as a success when the check failed. Such a call is refused when the
+gate's status does not reach the
 command's exit: another command runs after it, its output is piped (without pipefail), or `||` runs a
 command other than a failing exit when it fails. These go through: the watch as the only or last
 command, joined to the next with `&&`, tested in an if, elif, while or until condition or after `!`,
@@ -380,9 +381,10 @@ def findings(payload: dict) -> list[tuple[str, int, str]]:
 # --- a background command that hides a gate's exit ------------------------------------------------
 
 #: commands that wait for something and exit non-zero when it failed: the words they start with and the
-#: flag that makes them wait and report (`gh pr checks` alone answers at once, and `gh run watch` without
-#: --exit-status exits 0 whatever the run did)
-GATES = ((("gh", "pr", "checks"), "--watch"), (("gh", "run", "watch"), "--exit-status"))
+#: flag that makes them wait and report (`gh pr checks` alone answers at once, `gh run watch` without
+#: --exit-status exits 0 whatever the run did, and `claude-ops checks` without --wait reads once)
+GATES = ((("gh", "pr", "checks"), "--watch"), (("gh", "run", "watch"), "--exit-status"),
+         (("claude-ops", "checks"), "--wait"))
 #: keywords that open a condition, whose status the shell tests instead of reporting it
 CONDITIONS = {"if", "elif", "while", "until"}
 #: keywords that end a condition
@@ -420,8 +422,10 @@ def leading(words: list[str]) -> tuple[list[str], list[str]]:
 
 
 def gate_name(words: list[str]) -> str:
-    """The gate a command runs (`gh pr checks`), or "" when it runs none."""
+    """The gate a command runs (`gh pr checks`), or "" when it runs none. The program is read by its
+    name, so `/usr/local/bin/gh pr checks 7 --watch` is the same gate."""
     w = commandline.unwrap(words)
+    w = [os.path.basename(w[0]), *w[1:]] if w else w
     for start, flag in GATES:
         if tuple(w[:len(start)]) == start and any(x == flag or x.startswith(flag + "=") for x in w):
             return " ".join(start)
