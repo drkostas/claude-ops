@@ -68,6 +68,29 @@ def test_other_fields_can_be_kept_whole():
     assert got["why"] == r["why"]
 
 
+def test_a_whole_field_keeps_a_list_or_an_object_whole_too():
+    # longer than the 400 characters a text keeps, and more than the 10 entries a list keeps, on the first try
+    lines = [f"line {i}: " + "t" * 450 for i in range(12)]
+    r = {"error": lines, "reason": {"step": "copy", "said": "s" * 500}, "noise": "z" * 20000}
+    out = fit(r, 8000)
+    got = json.loads(out)
+    assert len(out) <= 8000 and got["error"] == lines and got["reason"] == r["reason"]
+    assert got["noise"].startswith("zzz") and len(got["noise"]) < 20000
+
+
+def test_a_whole_list_too_long_for_the_limit_is_shortened_last():
+    r = {"count": 2, "error": ["e" * 400 for _ in range(50)]}
+    out = fit(r, 600)
+    got = json.loads(out)
+    assert len(out) <= 600 and got["count"] == 2 and got["error"][-1].endswith("left out)")
+
+
+def test_a_record_that_already_says_how_long_it_was_keeps_its_own_length():
+    first = json.loads(fit({"files": [f"file {i}" for i in range(2000)], "n": 2000}, 1200))
+    again = json.loads(fit({**first, "extra": "x" * 5000}, 800))
+    assert again[SHORTENED] == first[SHORTENED] and again["n"] == 2000
+
+
 def test_an_object_with_many_keys_keeps_its_numbers_and_says_how_many_keys_it_left_out():
     r = {f"path/{i}": {"size": i, "name": "n" * 50} for i in range(300)}
     r.update({"total": 300, "reason": "many"})

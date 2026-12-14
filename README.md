@@ -902,9 +902,12 @@ print(fit({"status": "held", "copied": 120, "files": paths, "reason": why}, 4000
 
 Numbers, true, false and null are kept, so counts survive. A list keeps its first entries and ends with
 `"(N more left out)"`, a long text keeps its start and says how many characters it left out, and the
-fields in `whole` (by default `reason` and `error`) keep their whole text unless nothing else fits. A
-shortened record gains `shortened_from`, the length of its full text. `indent` and `default` are
-`json.dumps`' own.
+fields in `whole` (by default `reason` and `error`) keep their whole value, a list or an object as well as
+a text, unless nothing else fits. An object with more than 40 keys keeps its numbers, flags, nulls and
+`whole` fields and its first few other keys, and gains `keys_left_out`, how many keys it left out. A
+shortened record gains `shortened_from`, the length of its full text, and a record that already holds
+`shortened_from` keeps its own value, so a record shortened twice still gives its first full length.
+`indent` and `default` are `json.dumps`' own.
 
 ## Know when a session finished or stalled
 
