@@ -286,7 +286,21 @@ def worked_since(before: float | None, after: float | None) -> bool | None:
     processor still shows more than a second of work a minute, which ps prints.
 
     None is not False. A caller that cannot tell has not learnt that the process is stuck, so it
-    reports what it measured and says the rest is unknown rather than warning as if it knew."""
+    reports what it measured and says the rest is unknown rather than warning as if it knew.
+
+    NEVER ASK THIS OF A PROCESS THAT ONLY SUPERVISES OTHERS, which is the one way to turn this
+    reading into the opposite mistake. A process that starts children and waits for them does its
+    work in THEIR processor time and uses almost none of its own, so this answers False for a
+    supervisor that is perfectly healthy. Measured while writing this: a build that had been running
+    for two hours and forty-seven minutes, and had written a new line to its log four minutes
+    earlier, had used three hundredths of a second of processor time. A caller that read that as
+    stuck would end work that was fine.
+
+    So the caller decides which reading applies before asking. For a process doing its own work, its
+    own processor time. For one supervising others, either the total over its whole process tree,
+    which `parse_ps`'s ppid makes reachable without another reading, or the progress of whatever it
+    produces, such as a log still gaining lines. The second is often the better instrument anyway,
+    because it measures the result rather than the effort."""
     if before is None or after is None:
         return None
     return after > before
