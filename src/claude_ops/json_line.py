@@ -11,10 +11,15 @@ long, it shortens the content and tries again, a little more each time:
 - every number, true, false and null is kept, so counts survive;
 - a list keeps its first entries and ends with a note of how many were left out;
 - a long text keeps its start and says how many characters were left out;
-- the fields named in `whole` (by default "reason" and "error") keep their whole text;
-- a record (a JSON object at the top) gains "shortened_from", the length of the full text.
+- the fields named in `whole` (by default "reason" and "error") keep their whole value, a list or an object
+  as well as a text;
+- an object with more than 40 keys keeps its numbers, flags, nulls and `whole` fields and its first few other
+  keys, and gains "keys_left_out", how many keys it left out;
+- a record (a JSON object at the top) gains "shortened_from", the length of the full text. A record that
+  already holds "shortened_from" keeps its own value, so a record shortened twice still gives the length of
+  its first full text.
 
-Only when the `whole` fields alone are longer than the limit are they shortened too, and when nothing else
+Only when the `whole` fields alone are longer than the limit are they shortened too, in the same way, and when nothing else
 fits the answer is a record holding "shortened_from" alone, so the line still parses.
 
     from claude_ops.json_line import fit
@@ -48,9 +53,11 @@ def _left_out(n: int, what: str = "more") -> str:
 
 def _shorten(value, items: int, chars: int, whole: tuple[str, ...], key: str | None = None):
     """Pure. `value` (already plain JSON data) with every list cut to `items` entries and every long text to
-    `chars` characters, keeping numbers, flags, nulls and the text of the `whole` fields."""
+    `chars` characters, keeping numbers, flags, nulls and the whole value of the `whole` fields."""
+    if key is not None and key in whole:
+        return value
     if isinstance(value, str):
-        if key in whole or len(value) <= chars:
+        if len(value) <= chars:
             return value
         return f"{value[:chars]}... {_left_out(len(value) - chars, 'more characters')}"
     if isinstance(value, list):
