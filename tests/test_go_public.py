@@ -14,6 +14,13 @@ REFERENCE = "example/reference"
 REFERENCE_TEXT = {g.FILES[0]: "name: Private terms\n", g.FILES[1]: "print('checked')\n"}
 
 
+def opens_a_pull_request(cmd) -> bool:
+    """Whether this command is the one that opens the pull request. One reader, because three tests
+    use it as a marker and a negative assertion against a marker that no longer matches anything can
+    never fail."""
+    return "POST" in cmd and any(str(a).endswith("/pulls") for a in cmd)
+
+
 class FakeWorld:
     """gh and git as one fake `run`: the files on the default branch, the secrets, the visibility and
     every command run are kept, so a test reads what `go` did."""
@@ -25,6 +32,8 @@ class FakeWorld:
         self.on_main, self.secrets = set(on_main), set(secrets)
         self.visibility, self.cmds, self.stdin = visibility, [], {}
         self.branch_files = set()
+        self.made_refs = {"main"}      # the branches the remote holds
+        self.open_pr_url = ""          # the pull request open on the new branch, if any
         self.checks = [{"workflow": w, "bucket": b} for w, b in checks]
         self.merged = False
         self.clone_times_out = clone_times_out
@@ -80,8 +89,19 @@ class FakeWorld:
             rc, out = (1, "gh: Must have admin rights (HTTP 403)") if self.runners is None else (0, "\n".join(self.runners))
         elif args[:2] == ["gh", "api"] and "/actions/secrets/" in args[-1]:
             rc = 0 if args[-1].rsplit("/", 1)[-1] in self.secrets else 1
-        elif args[:2] == ["gh", "api"] and args[-1].endswith("/git/ref/heads/main"):
-            out = "abc123\n"
+        elif args[:2] == ["gh", "api"] and "/git/ref/heads/" in args[2]:
+            name = args[2].split("/git/ref/heads/", 1)[1]
+            rc, out = (0, "abc123\n") if name in self.made_refs else (1, "gh: Not Found (HTTP 404)")
+        elif args[:4] == ["gh", "api", "-X", "POST"] and args[4].endswith("/git/refs"):
+            for a in args:                      # -f ref=refs/heads/<branch>
+                if a.startswith("ref=refs/heads/"):
+                    self.made_refs.add(a.split("refs/heads/", 1)[1])
+        elif args[:2] == ["gh", "api"] and args[2].endswith("/pulls") and "state=open" in " ".join(args):
+            out = self.open_pr_url
+        elif args[:2] == ["gh", "api"] and "POST" in args and any(a.endswith("/pulls") for a in args):
+            self.open_pr_url = "https://github.com/example/repo/pull/7\n"
+            out = ('HTTP/2.0 201 Created\n\n'
+                   '{"html_url": "https://github.com/example/repo/pull/7"}')
         elif args[:4] == ["gh", "api", "-X", "PUT"]:
             self.branch_files.add(args[4].split("/contents/")[1])
         elif args[:3] == ["gh", "pr", "create"]:
@@ -130,7 +150,8 @@ def test_a_clean_repository_gets_the_secrets_then_the_check_then_goes_public():
     assert world.on_main >= set(g.FILES) and world.merged
     assert "--merge" in next(c for c in world.cmds if c[:3] == ["gh", "pr", "merge"])
     kinds = [c[:3] for c in world.cmds]
-    assert kinds.index(["gh", "pr", "create"]) > kinds.index(["gh", "secret", "set"])
+    made = next(i for i, c in enumerate(world.cmds) if opens_a_pull_request(c))
+    assert made > kinds.index(["gh", "secret", "set"])
     assert world.visibility == "PUBLIC" and out["public"] and after == ["example/repo"]
 
 
@@ -177,7 +198,7 @@ def test_before_checks_runs_before_the_pull_request_and_only_when_one_is_needed(
     world = FakeWorld({"README.md": "A tool.\n"}, "")
     calls = []
     _go(world, check_only=True, before_checks=lambda repo, public: calls.append((repo, public, len(world.cmds))))
-    made = next(i for i, c in enumerate(world.cmds) if c[:3] == ["gh", "pr", "create"])
+    made = next(i for i, c in enumerate(world.cmds) if opens_a_pull_request(c))
     assert calls and calls[0][:2] == ("example/repo", False) and calls[0][2] < made
     done = FakeWorld({"README.md": "A tool.\n"}, "", on_main=g.FILES, secrets=g.SECRETS)
     calls = []
@@ -195,7 +216,7 @@ def test_check_only_leaves_it_private_with_the_check_in_place():
 def test_files_already_there_are_not_added_again():
     world = FakeWorld({"README.md": "A tool.\n"}, "", on_main=g.FILES)
     out, _ = _go(world)
-    assert not any(c[:3] == ["gh", "pr", "create"] for c in world.cmds) and not out["files_added"]
+    assert not any(opens_a_pull_request(c) for c in world.cmds) and not out["files_added"]
 
 
 def test_an_already_public_repository_is_reported_and_the_check_still_goes_in():
@@ -355,6 +376,7 @@ class ForkGuardWorld:
         self.cmds = []
         self.branch_files = set()
         self.branch_refs = []
+        self.open_pr_url = ""
         self.checks = [{"workflow": w, "bucket": b} for w, b in checks]
         self.merged = False
 
@@ -365,6 +387,12 @@ class ForkGuardWorld:
             out = "abc123\n"
         elif args[:4] == ["gh", "api", "-X", "POST"] and args[4].endswith("/git/refs"):
             self.branch_refs += [a.split("=", 1)[1] for a in args if a.startswith("ref=")]
+        elif args[:2] == ["gh", "api"] and args[2].endswith("/pulls") and "state=open" in " ".join(args):
+            out = self.open_pr_url
+        elif args[:2] == ["gh", "api"] and "POST" in args and any(a.endswith("/pulls") for a in args):
+            self.open_pr_url = "https://github.com/example/repo/pull/9\n"
+            out = ('HTTP/2.0 201 Created\n\n'
+                   '{"html_url": "https://github.com/example/repo/pull/9"}')
         elif args[:2] == ["gh", "api"] and "/contents/" in args[-1] and "-X" not in args:
             out = json.dumps({"content": base64.b64encode(b"name: Fork guard\n").decode()})
         elif args[:4] == ["gh", "api", "-X", "PUT"]:
@@ -389,8 +417,9 @@ def test_add_fork_guard_installs_the_workflow_through_a_merged_pull_request():
     assert world.merged
     merge = next(c for c in world.cmds if c[:3] == ["gh", "pr", "merge"])
     assert "--merge" in merge
-    create = next(c for c in world.cmds if c[:3] == ["gh", "pr", "create"])
-    assert ":" not in create[create.index("--title") + 1]   # a public pull request title has no colon
+    create = next(c for c in world.cmds if "POST" in c and any(a.endswith("/pulls") for a in c))
+    title = next(a for a in create if a.startswith("title="))
+    assert ":" not in title                                 # a public pull request title has no colon
 
 
 def test_add_fork_guard_stops_when_its_check_fails_on_the_pull_request():

@@ -308,6 +308,21 @@ def cmd_merge(a) -> int:
     return code
 
 
+def cmd_open_pr(a) -> int:
+    from . import open_pr
+    body = a.body
+    if a.body_file:
+        try:
+            body = open(a.body_file).read()
+        except OSError as e:
+            print(f"cannot read the body file: {e}", file=sys.stderr)
+            return 2
+    code, said = open_pr.open_pull_request(repo=a.repo, base=a.base, branch=a.head, title=a.title,
+                                          body=body, draft=a.draft, tries=a.tries, wait_s=a.wait)
+    print(said, file=sys.stdout if code == 0 else sys.stderr)
+    return code
+
+
 def cmd_rescan(a) -> int:
     from . import rescan
     code, said = rescan.rescan(a.number, a.repo, head=a.head, pattern=a.title or rescan.INCOMPLETE,
@@ -464,6 +479,21 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--prod-environment",
                    help="with --confirm-prod, keep only deployments whose environment name contains this")
     s.set_defaults(func=cmd_merge)
+
+    from .open_pr import DEFAULT_TRIES, DEFAULT_WAIT_S   # the one place those numbers are written
+    s = sub.add_parser("open-pr", help="open one pull request for a branch, or print the one already open")
+    s.add_argument("--repo", help="owner/name (default: the repository of the current folder)")
+    s.add_argument("--base", help="the branch to merge into (default: the repository's own default)")
+    s.add_argument("--head", help="the branch to open it from (default: the one checked out here)")
+    s.add_argument("--title", default="", help="the pull request's title")
+    s.add_argument("--body", default="", help="its description")
+    s.add_argument("--body-file", help="read the description from this file instead")
+    s.add_argument("--draft", action="store_true", help="open it as a draft")
+    s.add_argument("--tries", type=int, default=DEFAULT_TRIES,
+                   help="how many times to try while the limit on creating things refuses")
+    s.add_argument("--wait", type=float, default=DEFAULT_WAIT_S,
+                   help="seconds between tries when GitHub sends no Retry-After of its own")
+    s.set_defaults(func=cmd_open_pr)
 
     s = sub.add_parser("rescan", help="close and reopen a pull request once when its only red checks are runs "
                                       "that could not complete, and judge the new runs")
