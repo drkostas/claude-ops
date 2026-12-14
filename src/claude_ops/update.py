@@ -1093,10 +1093,53 @@ def turns(*, folder: Path | None = None, alive=_alive) -> list[dict]:
     return out
 
 
-def quiet(*, folder: Path | None = None, alive=_alive) -> tuple[bool, str]:
+#: command-line flags of a claude process that is not a session and never runs a turn (the browser
+#: extension's message host)
+NOT_A_SESSION = ("--chrome-native-host",)
+
+
+def running_claude(*, env: Mapping[str, str] | None = None) -> dict[int, str] | None:
+    """Every running process whose program is claude, as {pid: its command line}, or None when the
+    process list cannot be read. One `ps` for all of them."""
+    try:
+        r = subprocess.run(["/bin/ps", "-axo", "pid=,comm=,args="], capture_output=True, text=True,
+                           env=env, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    out = {}
+    for line in r.stdout.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) >= 2 and parts[0].isdigit() and Path(parts[1]).name == "claude":
+            out[int(parts[0])] = parts[2] if len(parts) > 2 else parts[1]
+    return out
+
+
+def _named(args: str) -> str | None:
+    """The name a claude command line gives its session (-n or --name), or None."""
+    words = args.split()
+    for i, w in enumerate(words[:-1]):
+        if w in ("-n", "--name"):
+            return words[i + 1]
+    return None
+
+
+def quiet(*, folder: Path | None = None, alive=_alive, running=running_claude) -> tuple[bool, str]:
     """(no running Claude Code process is in a turn, why). Quiet only when every running process says
-    "idle"; any other word, or none, is a turn that may be running, and the answer names it."""
+    "idle"; any other word, or none, is a turn that may be running, and the answer names it.
+
+    A running claude process with no file of its own (an older Claude Code, a file not written yet) has
+    no reading at all, so it counts as not idle too, unless its command line says it is not a session
+    (NOT_A_SESSION). When the process list cannot be read, nothing is quiet."""
     found = turns(folder=folder, alive=alive)
+    procs = running()
+    if procs is None:
+        return False, "the running claude processes could not be listed"
+    filed = {t["pid"] for t in found}
+    unfiled = [{"pid": pid, "name": _named(args), "status": "no session file"} for pid, args in sorted(procs.items())
+               if pid not in filed and not any(flag in args.split() for flag in NOT_A_SESSION)]
+    found = found + unfiled
     working = [t for t in found if t["status"] != "idle"]
     if working:
         said = ", ".join(f"{t['name'] or 'pid ' + str(t['pid'])} ({t['status'] or 'unknown'})" for t in working)

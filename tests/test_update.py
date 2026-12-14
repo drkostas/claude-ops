@@ -1827,14 +1827,43 @@ def test_turns_reads_each_running_process_status(tmp_path):
 def test_quiet_only_when_every_running_process_is_idle(tmp_path):
     _session_file(tmp_path, 101, name="build", status="idle")
     _session_file(tmp_path, 103, name="gone", status="busy")
-    ok, why = cu.quiet(folder=tmp_path, alive=lambda pid: pid != 103)
+    filed = {101: "claude -n build"}
+    ok, why = cu.quiet(folder=tmp_path, alive=lambda pid: pid != 103, running=lambda: filed)
     assert ok and why == "all 1 Claude Code sessions are idle"
     _session_file(tmp_path, 102, name="docs", status="shell")
     (tmp_path / "104.json").write_text("{}")
-    ok, why = cu.quiet(folder=tmp_path, alive=lambda pid: pid != 103)
+    ok, why = cu.quiet(folder=tmp_path, alive=lambda pid: pid != 103, running=lambda: filed)
     assert not ok and why == "2 of 3 Claude Code sessions are not idle: docs (shell), pid 104 (unknown)"
+
+
+def test_a_claude_process_with_no_session_file_is_not_quiet(tmp_path):
+    """A running claude with no file of its own has no reading, so it counts as working; the browser
+    extension's message host is not a session and is left out; an unreadable process list is never quiet."""
+    _session_file(tmp_path, 101, name="build", status="idle")
+    procs = {101: "claude -n build", 205: "claude --resume abc -n helper --model x",
+             919: "/usr/local/bin/claude --chrome-native-host"}
+    ok, why = cu.quiet(folder=tmp_path, alive=lambda pid: True, running=lambda: procs)
+    assert not ok and why == "1 of 2 Claude Code sessions are not idle: helper (no session file)", why
+    del procs[205]
+    ok, why = cu.quiet(folder=tmp_path, alive=lambda pid: True, running=lambda: procs)
+    assert ok and why == "all 1 Claude Code sessions are idle", why
+    ok, why = cu.quiet(folder=tmp_path, alive=lambda pid: True, running=lambda: None)
+    assert not ok and why == "the running claude processes could not be listed"
+
+
+def test_running_claude_lists_only_claude_programs(monkeypatch):
+    listing = ("  10 /usr/local/bin/claude /usr/local/bin/claude -n build\n"
+               "  11 node node /x/claude-thing.js\n"
+               "  12 claude claude\n"
+               "  13 /bin/zsh zsh -c claude -n fake\n")
+    monkeypatch.setattr(cu.subprocess, "run",
+                        lambda *a, **k: subprocess.CompletedProcess(a[0], 0, listing, ""))
+    assert cu.running_claude() == {10: "/usr/local/bin/claude -n build", 12: "claude"}
+    monkeypatch.setattr(cu.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a[0], 1, "", "x"))
+    assert cu.running_claude() is None
 
 
 def test_quiet_reads_this_machine():
     ok, why = cu.quiet()
-    assert isinstance(ok, bool) and "Claude Code sessions" in why
+    assert isinstance(ok, bool) and ("Claude Code sessions" in why or "could not be listed" in why)
+    assert isinstance(cu.running_claude(), dict)
