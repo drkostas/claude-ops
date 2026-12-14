@@ -38,6 +38,7 @@ from . import chat as _chat
 from . import config as _config
 from . import frame as _frame
 from . import inject as _inject
+from . import waiting as _waiting
 
 SHELLS = {"zsh", "bash", "sh", "fish"}
 #: after its last turn ended, a chat must have been quiet this long before it is touched
@@ -2089,12 +2090,23 @@ def process_args(pid: int, *, env: Mapping[str, str] | None = None) -> str:
 
 
 def _wait(pred: Callable[[], bool], seconds: float, step: float = 2.0) -> bool:
-    end = time.time() + seconds
-    while time.time() < end:
-        if pred():
-            return True
-        time.sleep(step)
-    return False
+    """`pred()` became true within `seconds`.
+
+    It waits on the condition through `waiting.until`, which tests the condition before waiting at all
+    and then grows its gap, so a chat that comes back quickly is noticed in a tenth of a second rather
+    than at the end of a fixed step.
+
+    ⭐ The gaps here are much longer than `until`'s own defaults, and deliberately so. These conditions
+    run a process or read a terminal's screen, so testing one is not cheap, and checking a 90 second
+    wait thousands of times would cost far more than the waiting. Starting at a tenth of a second and
+    growing to `step` tests it about as many times as the fixed step did, while noticing a quick
+    answer twenty times sooner.
+
+    ⛔ The deadline is monotonic, where this used to take it from the wall clock. A wall-clock deadline
+    moves when the machine's clock is corrected, so a wait could end early or run long for a reason
+    that had nothing to do with what it waited for.
+    """
+    return bool(_waiting.until(pred, most=seconds, first=0.1, step_max=step))
 
 
 def restart_iterm(pid: int, session_id: str, cwd: str, chat_id: str, *,
