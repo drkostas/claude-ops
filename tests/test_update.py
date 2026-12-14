@@ -599,7 +599,7 @@ def test_restart_tmux_enters_the_folder_before_it_resumes(monkeypatch, tmp_path)
     work = tmp_path / "my work"
     work.mkdir()
     monkeypatch.setattr(cu, "process_folder", lambda pid, env=None: str(work))
-    ok, how = cu.restart_tmux(200, "claude-x", "U", command="claude --resume U", stop_s=5, back_s=5)
+    ok, _how = cu.restart_tmux(200, "claude-x", "U", command="claude --resume U", stop_s=5, back_s=5)
     assert ok and killed == [200] and typed == [f"cd '{work}' && claude --resume U"]
     typed.clear()
     other = tmp_path / "given"

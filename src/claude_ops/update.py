@@ -2092,7 +2092,7 @@ def process_args(pid: int, *, env: Mapping[str, str] | None = None) -> str:
 def process_folder(pid: int, *, env: Mapping[str, str] | None = None) -> str | None:
     """The folder a process runs in, as lsof names it, or None when it cannot be read."""
     try:
-        out = subprocess.run(["/usr/sbin/lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], capture_output=True,
+        out = subprocess.run(["/usr/sbin/lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], capture_output=True, check=False,
                              text=True, timeout=5, env=env).stdout
     except (OSError, subprocess.TimeoutExpired):
         return None
