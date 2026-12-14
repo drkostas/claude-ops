@@ -105,6 +105,14 @@ every process's start in tests.
 WHAT IT TOOK. Every job's finished or ENDED line says its peak memory, and HEAVY_DIR/done/<pid>.json
 keeps it with the exit code and the minutes, so a chat knows the cap a job needs before running it
 again. The peak is the largest of the group's sampled memory and the biggest child's own maximum
+A JOB THAT WAS ENDED AT ITS TIME LIMIT WAITS FOR THE ROOM IT HAS FINISHED IN BEFORE. heavy keeps,
+beside what each run took, the tightest the machine got while that run still finished. A job whose
+newest run was ended at its `--max-hold` then starts again only once at least that much memory is
+free, the moment it is, with no timer: starting it into conditions it has already starved in costs
+another full hold and leaves the machine no better. It applies to that one job, from that one job's
+own measurements, so a job with no such history, or one whose last run finished, is never held by it.
+`--again` runs it without that wait.
+
 resident size, so a job shorter than one check still has one. `--notify` runs the HEAVY_NOTIFY
 command with the chat's name and one line (exit code, peak memory, minutes, the job's last line)
 when the job ends; with it, the job's output and errors arrive as one stream.
@@ -177,6 +185,11 @@ job's log. With HEAVY_LOG set, every such line is also appended to that one file
 time and the pid, so a reader (or a check that waits for a line) finds every job's in one place.
 
 The state lives in HEAVY_DIR (/tmp/claude-ops-heavy). Every caller on the machine must use the same.
+What a job HAS TAKEN lives in HEAVY_HISTORY (set it, or with HEAVY_DIR set the history stays in there
+and a restart forgets it), because it is knowledge about the job rather than
+about a process that exists now, and a restart must not forget it. The two are deliberately apart: a
+slot or a queue place names a live process, so keeping it across a restart would bring back a hold
+nothing owns, while a job's own record of what it took is worth more the longer it is kept.
 macOS only: the memory readings come from vm_stat, sysctl and proc_pid_rusage.
 """
 from __future__ import annotations
@@ -202,12 +215,30 @@ SLOT, QUEUE, LAST = DIR / "slot", DIR / "queue", DIR / "last"
 PAST = DIR / "past"
 #: jobs that run now, one file per pid: the memory each uses and its peak so far, as last sampled
 TAKING = DIR / "taking"
+#: Where what jobs HAVE TAKEN is kept. It is apart from DIR because the two have opposite needs: a slot
+#: or a queue place names a process that exists now, so keeping it across a restart would bring back a
+#: hold nothing owns, while a job's record of what it took and what it survived is worth more the longer
+#: it is kept, and a restart must not forget it.
+#:
+#: ⛔ A CALLER THAT SETS HEAVY_DIR AND WANTS ITS HISTORY KEPT MUST SET HEAVY_HISTORY TOO. With HEAVY_DIR
+#: set and HEAVY_HISTORY unset the history stays inside HEAVY_DIR, which is what every such caller got
+#: before this existed, so nothing changes under them and a test that isolates its state cannot write
+#: into a durable folder it never named. The cost of that safe default is that a caller pointing
+#: HEAVY_DIR at a temporary folder keeps a temporary history until it names HEAVY_HISTORY: the package
+#: cannot tell that case from a test, and guessing wrong in the other direction writes a stranger's
+#: durable folder from a test run, which is the worse of the two.
+HISTORY_ENV = "HEAVY_HISTORY"
+HISTORY = Path(os.environ.get(
+    "HEAVY_HISTORY",
+    str(DIR) if os.environ.get("HEAVY_DIR") else
+    os.path.expanduser("~/.local/state/claude-ops/heavy"),
+))
 #: jobs that finished, one file per pid: what each took (peak memory, minutes, exit code)
-DONE = DIR / "done"
+DONE = HISTORY / "done"
 #: how many finished jobs DONE keeps (about 200 bytes each, so well under its 1 MB)
 DONE_KEEP = 200
 #: the peaks of jobs that took more than they declared, one file per job name, for that name's next run
-PEAKS = DIR / "peaks"
+PEAKS = HISTORY / "peaks"
 #: how many job names PEAKS keeps
 PEAKS_KEEP = 200
 #: the least memory a job may declare it needs: a machine with less free than this has no room for anything
@@ -236,6 +267,11 @@ MIN_DISK_GB = _num("HEAVY_MIN_DISK_GB", 20)
 MAX_GB = _num("HEAVY_MAX_GB", 8)
 POLL = _num("HEAVY_POLL", 5)
 CHECK = _num("HEAVY_CHECK", 10)
+#: how often a running job's own loop reads the MACHINE (free memory, pressure), in seconds.
+#: Apart from CHECK because the two are read for different reasons: the job's own memory decides
+#: whether to stop it, so it is read often, while the machine's is only kept as the conditions the
+#: run got through, which a minute's spacing records just as well for a third of the processes.
+CONDITION_EVERY = _num("HEAVY_CONDITION_EVERY", 60)
 STOP_GRACE = _num("HEAVY_STOP_GRACE", 10)
 #: How long the leftover-process list may keep growing before it is named anyway. A job that starts a
 #: background process and then exits can leave the system still creating it, so one reading of the
@@ -313,6 +349,24 @@ def machine() -> tuple[float, float, float, float, float | None]:
     level = _out("/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level").strip()
     return (round(free, 1), round(swap, 1), round(disk, 1), float(level) if level.isdigit() else 1.0,
             round(disk_gb, 1))
+
+
+def load_now() -> float:
+    """The machine's one-minute load. HEAVY_FAKE_LOAD stands in for it in tests.
+
+    Raw, not divided by the core count, because every use of it compares this machine against itself
+    at another moment, and dividing both sides by the same number cannot change which is larger.
+    """
+    fake = os.environ.get("HEAVY_FAKE_LOAD")
+    if fake:
+        try:
+            return float(fake)
+        except ValueError:
+            return 0.0
+    try:
+        return round(os.getloadavg()[0], 2)
+    except OSError:
+        return 0.0
 
 
 def swap_gb() -> float:
@@ -833,6 +887,16 @@ def held_min(h: dict) -> float:
 
 
 def past_turn(h: dict | None) -> bool:
+    """Whether the slot's holder is past its turn, so the next waiter may start beside it.
+
+    ⭐ A JOB RETRYING AFTER IT WAS STARVED IS NEVER PAST ITS TURN. Giving its slot up is what let the
+    machine fill under it the time before, so letting another big job in beside a retry repeats the
+    exact cause. `protect` is written onto the slot record once, when the slot is taken, rather than
+    worked out here: this is read on every poll by every waiter, and reading each job's history that
+    often would cost more than the rule saves.
+    """
+    if h is not None and h.get("protect"):
+        return False
     return h is not None and held_min(h) > TURN_MIN
 
 
@@ -1048,6 +1112,11 @@ def wait_key(held: list[tuple[str, str]], why: str) -> tuple:
 #: `hold --max-wait` gave up on the machine (the gate: memory, pressure, swap or disk), and on a holder or the turn
 EXIT_GAVE_UP_GATE = 3
 EXIT_GAVE_UP_HOLDER = 4
+#: held waiting for the room this job's own successful runs needed (cannot_finish_yet), not for the
+#: machine's gate and not behind another job. It is its own code because the answer to it is different:
+#: the machine is not short of room for ordinary work, so a caller should not take it as a busy machine,
+#: and --again is the way past it.
+EXIT_WAITING_TO_FINISH = 5
 #: what `hold --runs-without` takes: the caller runs without the slot after a give-up on the gate, or after any
 RUNS_WITHOUT = ("gate", "any")
 
@@ -1074,12 +1143,16 @@ def gave_up_line(what: str, g: GaveUp, runs_without: str | None = None) -> str:
 
 
 def wait_turn(chat: str, what: str, holder_pid: int, need: float | None = None,
-              declared: tuple[str, str] | None = None, max_wait: float | None = None) -> bool:
+              declared: tuple[str, str] | None = None, max_wait: float | None = None,
+              again: bool = False) -> bool:
     """Wait for this caller's turn, then take the slot for `holder_pid`. False when `holder_pid`
     ended while it waited (a CI worker that was cancelled). `need` is the memory the job declares
     (declared_need), and `declared` where that came from: the gate then asks gate_gb instead of
     MIN_FREE_GB. With `max_wait` (seconds) a caller that is still waiting after that long stops: its ticket
-    goes, HEAVY_HOOK is told `withdrawn`, and GaveUp says whether the gate or a holder was in the way."""
+    goes, HEAVY_HOOK is told `withdrawn`, and GaveUp says whether the gate or a holder was in the way.
+    `again` skips the one hold that reads this job's own history (cannot_finish_yet), for a caller that
+    means to run it whatever happened last time; every other hold still applies, because they are about
+    the machine and a caller cannot waive those for everyone else."""
     began = time.time()
     ask = gate_gb(what, need)
     if need is not None and ask > need:
@@ -1124,6 +1197,16 @@ def wait_turn(chat: str, what: str, holder_pid: int, need: float | None = None,
             if not held and back and m[0] - back < ask:
                 held = [("memory", f"only {round(m[0] - back, 1):g} GB of memory free once {words} "
                                    f"(needs {ask:g})")]
+            # ⭐ AND THIS JOB'S OWN HISTORY, which the reasons above cannot see. They read the machine,
+            # and the machine can have room for an ordinary job while still being tighter than THIS one
+            # has ever finished in. It is added here and not to reasons(), because reasons() also
+            # answers what is wrong with the MACHINE for `status` and `short`, and one job's own bar is
+            # not a fact about the machine: reporting it there would show a machine-wide problem that
+            # does not exist.
+            if not held and not again:
+                mine = cannot_finish_yet(chat, what, m[0])
+                if mine:
+                    held = [("finish", mine)]
             why = "; ".join(words for _kind, words in held)
             if why:
                 held_since = held_since or time.time()
@@ -1160,7 +1243,8 @@ def wait_turn(chat: str, what: str, holder_pid: int, need: float | None = None,
                     continue
                 (SLOT / "who.json").write_text(json.dumps(
                     {"chat": chat, "what": what, "pid": holder_pid, "since": time.strftime("%H:%M"),
-                     "at": time.time(), "session": _session(), "need_gb": need}))
+                     "at": time.time(), "session": _session(), "need_gb": need,
+                     "protect": starved_last_time(done_jobs(), chat, what)}))
                 LAST.mkdir(parents=True, exist_ok=True)
                 (LAST / chat).touch()
                 took = True
@@ -1366,14 +1450,22 @@ def peak_of_children() -> float:
 
 
 def remember(chat: str, what: str, rc: int, peak: float, minutes: float, ended: str | None,
-             need: float | None = None) -> Path:
-    """Keep what a finished job took, in DONE/<pid>.json, with the need it declared (None for none)."""
+             need: float | None = None, least_free: float | None = None,
+             most_load: float | None = None) -> Path:
+    """Keep what a finished job took, in DONE/<pid>.json, with the need it declared (None for none).
+
+    `least_free` and `most_load` are the tightest the machine got while the job ran: what it SURVIVED,
+    as against the peak, which is what it took. They are None when nothing sampled them, and None is
+    kept as None rather than as a zero, because "never measured" and "nothing was free" must not read
+    the same to whatever decides on them later.
+    """
     DONE.mkdir(parents=True, exist_ok=True)
     for old in sorted(DONE.glob("*.json"), key=lambda x: x.stat().st_mtime)[:-DONE_KEEP]:
         old.unlink(missing_ok=True)
     took = {"chat": chat, "what": what, "rc": rc, "peak_gb": peak, "minutes": round(minutes, 1),
             "ended": ended, "at": time.strftime("%Y-%m-%d %H:%M"), "end": round(time.time(), 2),
-            "session": _session(), "need_gb": need}
+            "session": _session(), "need_gb": need,
+            "least_free_gb": least_free, "most_load": most_load}
     took["how"] = failed_how(took)
     (DONE / f"{os.getpid()}.json").write_text(json.dumps(took))
     return DONE / f"{os.getpid()}.json"
@@ -1407,6 +1499,58 @@ def done_jobs(folder: Path | None = None) -> list[dict]:
             continue
         out.append(j)
     return out
+
+
+def survived_on(records: list[dict], chat: str, what: str) -> float | None:
+    """Pure. The least free memory any successful run of this job got through with, or None when no
+    successful run of it has ever recorded one.
+
+    The LEAST, not the average: it is the smallest room the job has been shown to finish in, so it is
+    the lowest bar the evidence supports. An average would be a bar half its own successful runs did
+    not clear.
+    """
+    seen = [r.get("least_free_gb") for r in records
+            if (r.get("chat"), r.get("what")) == (chat, what)
+            and not r.get("how") and isinstance(r.get("least_free_gb"), (int, float))]
+    return min(seen) if seen else None
+
+
+def starved_last_time(records: list[dict], chat: str, what: str) -> bool:
+    """Pure. Whether the newest recorded run of this job was ended at its time limit.
+
+    Only the NEWEST counts. A job that failed that way once and has since finished needs no protecting,
+    and treating an old failure as current is how a job gets held long after the cause has gone.
+    """
+    mine = [r for r in records if (r.get("chat"), r.get("what")) == (chat, what)]
+    if not mine:
+        return False
+    newest = max(mine, key=lambda r: r.get("end") or 0)
+    return newest.get("how") == "ended at its --max-hold"
+
+
+def cannot_finish_yet(chat: str, what: str, free_gb: float,
+                      records: list[dict] | None = None) -> str | None:
+    """Why this job should not start yet, in one line, or None when it may start now.
+
+    ⭐ THE QUESTION IS NOT WHETHER THE MACHINE IS BUSY, IT IS WHETHER THIS JOB CAN FINISH. A job is
+    held only when its own newest run was ended at its time limit AND the machine has less free memory
+    than the least its own successful runs got through with. Both halves are about this job, measured,
+    so a quiet machine never holds a job and a job with no history of starving is never held at all.
+
+    ⛔ NO HISTORY MEANS START, never wait. A job nothing is known about, or one whose successful runs
+    predate this record, returns None and runs. Holding on an absence would hold for ever, since only
+    a run can produce the reading that would release it, and a check that can never pass is a deadlock
+    wearing the clothes of caution.
+    """
+    records = done_jobs() if records is None else records
+    if not starved_last_time(records, chat, what):
+        return None
+    bar = survived_on(records, chat, what)
+    if bar is None or free_gb >= bar:
+        return None
+    return (f"{what} was ended at its time limit on its last run, and its successful runs needed at "
+            f"least {bar:g} GB free, against {free_gb:g} GB now. It starts as soon as that much is "
+            f"free; --again starts it without waiting.")
 
 
 def streaks(records: list[dict], at_least: int = REPEAT_FAILS) -> list[dict]:
@@ -1537,7 +1681,7 @@ def job_env(chat: str, what: str, held: int | None = None) -> dict[str, str]:
             "HEAVY_WHAT": what}
 
 
-def run(chat: str, what: str, cmd: list[str], max_hold: float | None = None,
+def run(chat: str, what: str, cmd: list[str], max_hold: float | None = None, again: bool = False,
         notify_chat: bool = False, need_gb: str | None = None) -> int:
     """Run `cmd` as a heavy job: wait for the turn and for room, run it under the memory cap, and say what it
     took. `need_gb` is --need-gb's value; without it HEAVY_NEED_GB is read (declared_need)."""
@@ -1569,7 +1713,7 @@ def run(chat: str, what: str, cmd: list[str], max_hold: float | None = None,
             return 2
     need, declared = declared_need(need_gb)
     if inside is None:
-        wait_turn(chat, what, os.getpid(), need, declared)
+        wait_turn(chat, what, os.getpid(), need, declared, again=again)
         slot_pid, held = os.getpid(), None
         say(f"running {what} for {chat} (memory cap {MAX_GB:g} GB"
             + (f", declared need {need:g} GB)" if need is not None else ")"))
@@ -1716,6 +1860,13 @@ def run(chat: str, what: str, cmd: list[str], max_hold: float | None = None,
     over, ended, began, peak = None, False, time.time(), 0.0
     # the resident peak, the swap when it was reached, and whether the job is said to be swapped out now
     peak_res, swap_at_peak, swapped = 0.0, 0.0, False
+    # ⭐ THE TIGHTEST THE MACHINE GOT WHILE THIS JOB STILL FINISHED. The peak above says what the job
+    # takes; these say what it SURVIVED, which is the only thing that can answer whether starting it
+    # again is likely to work. The least free memory and the highest load are the right end of each,
+    # because a job that finished with that little room to spare can finish with that much again,
+    # while an average would be met halfway through a run that then starved.
+    least_free, most_load = None, 0.0
+    last_look = 0.0                 # so the first pass takes one reading, then CONDITION_EVERY apart
     try:
         while True:
             try:
@@ -1741,6 +1892,16 @@ def run(chat: str, what: str, cmd: list[str], max_hold: float | None = None,
                     swapped = True
                     say(line)
                     hook("swapped", chat, what, slot_pid)
+            # ⛔ ONCE A MINUTE, NOT EVERY CHECK. machine() costs three processes and about 13 ms, and
+            # the loop runs every CHECK seconds (10), so sampling it here every pass would add some
+            # 1,600 processes to a 90-minute job to refine a bar measured in whole gigabytes. Free
+            # memory moves over minutes, so a minute's spacing loses nothing the bar can use.
+            # load_now() is in-process and costs 3 microseconds, so it is read every pass.
+            most_load = max(most_load, load_now())
+            if time.time() - last_look >= CONDITION_EVERY:
+                last_look = time.time()
+                free_now = machine()[0]
+                least_free = free_now if least_free is None else min(least_free, free_now)
             taking(slot_pid, used, peak, resident, peak_res, swapped)
             if used > MAX_GB:
                 over = used
@@ -1763,7 +1924,7 @@ def run(chat: str, what: str, cmd: list[str], max_hold: float | None = None,
             "(stream, one part at a time), or run it with HEAVY_MAX_GB set to what it needs.")
     if why is None:
         say(f"{what} is done: exit {rc}, peak memory {peak:g} GB, {minutes:.1f} min")
-    remember(chat, what, rc, peak, minutes, why, need)
+    remember(chat, what, rc, peak, minutes, why, need, least_free, most_load)
     judge_need(chat, what, need, peak)
     again = next((s for s in streaks(done_jobs()) if (s["chat"], s["what"]) == (chat, what)), None)
     if again is not None and not worth_saying(again["count"]):
@@ -1871,7 +2032,7 @@ def status(as_json: bool = False) -> int:
     return 0
 
 
-USAGE = ("usage: claude-ops heavy <chat> <what> [--max-hold <minutes>] [--notify] [--need-gb <GB>] -- <command...> |"
+USAGE = ("usage: claude-ops heavy <chat> <what> [--max-hold <minutes>] [--notify] [--again] [--need-gb <GB>] -- <command...> |"
          " claude-ops heavy hold <chat> <what> --pid <pid> [--max-wait <seconds> [--runs-without gate|any]] |"
          " claude-ops heavy release --pid <pid> | claude-ops heavy status [--json]")
 
@@ -1946,6 +2107,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if wait_turn(argv[1], argv[2], pid, *declared_need(), max_wait=wait) else 1
         except GaveUp as g:
             say(gave_up_line(argv[2], g, runs_without))
+            if "finish" in (g.kinds or []):
+                return EXIT_WAITING_TO_FINISH
             return EXIT_GAVE_UP_GATE if g.gate else EXIT_GAVE_UP_HOLDER
     if argv[:1] == ["release"] and len(argv) == 3 and argv[1] == "--pid":
         release(int(argv[2]))
@@ -1953,9 +2116,12 @@ def main(argv: list[str] | None = None) -> int:
     if len(argv) >= 4 and "--" in argv[2:]:
         cut = argv.index("--", 2)
         opts, cmd, minutes, tell, need = argv[2:cut], argv[cut + 1:], None, False, None
+        again = False
         while opts and cmd:
             if opts[0] == "--notify":
                 tell, opts = True, opts[1:]
+            elif opts[0] == "--again":
+                again, opts = True, opts[1:]
             elif opts[0] == "--need-gb" and len(opts) >= 2:
                 need, opts = opts[1], opts[2:]
             elif opts[0] == "--max-hold" and len(opts) >= 2:
@@ -1969,7 +2135,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 break
         if not opts and cmd:
-            return run(argv[0], argv[1], cmd, max_hold=minutes, notify_chat=tell, need_gb=need)
+            return run(argv[0], argv[1], cmd, max_hold=minutes, notify_chat=tell, need_gb=need,
+                       again=again)
     print(USAGE, file=sys.stderr)
     return 2
 
