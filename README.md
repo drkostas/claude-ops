@@ -116,8 +116,15 @@ there are none, and merges that exact head (`--match-head-commit`), so a push in
 It merges only the head the pull request had when the command started: a push while it waits ends it
 with nothing merged (`--follow-head` merges whatever head is green at the end instead). In a cascade,
 the merge commit of the command's own `update-branch` counts as the same head.
-Exit codes: 0 merged, 2 still running or no checks, 3 a check failed, 4 the merge was refused,
-5 not open, 6 not the dependency update asked for, 8 the head moved while it waited.
+Exit codes: 0 merged, 2 still running or no checks, 3 a check failed, 4 the merge was refused or
+GitHub could not be read, 5 not open, 6 not the dependency update asked for, 8 the head moved while
+it waited.
+
+It reads the pull request and the checks on its head over GitHub's REST API, not through gh's GraphQL
+`statusCheckRollup`. The two APIs have separate hourly allowances, and GraphQL's can run out while
+REST still has room. A read refused for the rate limit, or one that gets no answer, is tried again at
+the next look until the timeout, and never counts as a failed check. The merge itself is still
+`gh pr merge`.
 
 A scanning app may end a check run as `neutral` both when it found something and when it could not
 finish, and only the run's title tells them apart. `claude-ops rescan 123` closes and reopens the
@@ -140,6 +147,39 @@ pdm.lock), Cargo's, go.mod and composer's; for another lockfile the text is the 
 else, a source or workflow file in the change, a bump that cannot be read, a larger move, exits 6
 with the reason, before any waiting. In Python, `dependency_bump.review(title, body, files, author, up_to=)` is the
 same reading, and `merge.pull_request(number, repo)` reads a pull request with the fields it needs.
+
+## Wait for a pull request's checks
+
+```bash
+claude-ops checks 123 --wait                              # the repository of the current folder
+claude-ops checks 123 --repo owner/name --wait --timeout 3600 --interval 60
+claude-ops checks 123 --repo owner/name                   # read once, the same exit codes
+```
+
+`gh pr checks --watch` exits 1 when a check failed, and also when gh could not ask at all. gh reads the
+checks through GraphQL, and once that hourly allowance is used up every read is refused within a
+second, so a script or a background wait that reads the exit status takes "could not read" for "a
+test failed". `claude-ops checks` reads over the REST API, with the same reading and the same
+decision `claude-ops merge` uses, and gives each outcome its own exit status.
+
+Exit codes: 0 every check passed, 3 a check did not pass (named, with what the check said about
+itself), 4 GitHub could not be read until the timeout, or refused a read that cannot change (no such
+pull request, no access), 2 checks still running at the timeout (or none reported), 1 wrong
+arguments. A read refused for the rate limit, a server error, or no answer at all is tried again at
+the next interval and is never counted as a failure.
+
+"Passed" is merge's reading. Every check run and commit status on the head passed (`neutral` does
+not), no workflow run on the head is still going, every check the base branch requires has reported
+where that list can be read, and with `--wait` the picture still holds `--settle` seconds later (60 by
+default), because a workflow run is created a moment after a push. A head that reports no checks yet
+is waited on until the timeout. The head is read again on each look, so a push while it waits is
+followed, and the last line names the head it judged. Each look costs three REST calls, two more once
+the checks pass. The defaults are a 1800 second timeout and a 30 second interval.
+
+In Python, `merge.read_pull_request(number, repo, gh)` returns the pull request in the shape
+`gh pr view --json headRefOid,state,statusCheckRollup,mergeCommit,baseRefName` prints, or an
+`Unreadable` that says why and whether a later read can succeed. `merge.wait_until_green` is the wait,
+and `checks.judge` the command.
 
 ## See a pull request's workflow run through to a deploy
 
@@ -1063,7 +1103,7 @@ The same file may hold an `approval` list, for repositories whose pull requests 
 
 `stale-status` (PreToolUse hook, on Bash, Write, Edit and MultiEdit). `$?` is the status of the most recent command, and a command substitution is a command, so `cmd; echo "$(date +%H:%M) cmd exited $?"` prints the status of `date`, nearly always 0, and a script that logs or tests it reports success for a command that failed. This hook refuses a write that puts such a line in a shell script (a file whose name ends in `.sh` or whose first line runs sh or bash). It reads the content of a Write, an Edit or MultiEdit applied to the file as it is (only a line the file did not already have is refused), and text a Bash command writes into the file (a here-document, `echo` or `printf` redirected, piped into `tee`, or the replacement of a `sed -i` or `perl -i -p` substitution). It refuses a `$?` read later in the same simple command as a `$(...)` or a backtick substitution, since the shell expands a command's words from left to right (`cmd; echo $(date) exited $?` and `a=$(date) rc=$?` read the status of `date` too). A command ends at `;`, `&`, `|`, a parenthesis or the end of a line, and the body of an unquoted here-document belongs to the command that opened it, which the shell expands first. Single quotes, a quoted here-document, comments, an escaped `\$?`, `rc=$?` on its own statement, a `$?` before the substitution, a `$?` inside a substitution of its own and a `$?` inside `$(( ... ))` with no substitution before it go through, and so does the command line given to the Bash tool itself, except for the background case below. Text with no `$?` or `${?` (a Write's, or the file's after an Edit) is not scanned. The refusal names the line and gives the fix, `cmd; rc=$?` and then `$rc`. On anything unexpected the call goes through.
 
-The same hook refuses a Bash call run in the background (`run_in_background`) that would report a failed check as a success. Such a call is reported by its exit status, which is the status of its last command. So `gh pr checks 12 --watch; echo "rc=$?" >> log` ends with 0 when the checks are red, and so does `gh pr checks 12 --watch 2>&1 | tail -5`. A call is refused when it runs a gate (`gh pr checks --watch`, or `gh run watch --exit-status`) whose status does not reach the call's exit, because another command runs after it, its output is piped without pipefail, or `||` runs a command other than a failing exit when it fails. These go through. The watch as the only or last command, joined to the next with `&&`, tested in an `if`, `elif`, `while` or `until` condition or after `!`, with `set -e` before it, piped after `set -o pipefail`, followed by `|| exit 1`, and a call whose first exit after the watch is `exit "$rc"` of a variable saved with `rc=$?` straight after the watch, or an `exit $?` straight after it. A watch in the body of a `for`, `while` or `until` loop is refused unless `|| exit 1` after it or `set -e` before it ends the loop at the first failure, since a loop gives only its last round's status. A command in the foreground is not read, since its output and status are read when it ends. The refusal says how the status is lost and gives the fix, `set -o pipefail` for a pipe, `|| exit 1` for a loop and otherwise `gh pr checks 12 --watch; rc=$?; echo "rc=$rc" >> log; exit $rc`. `PIPESTATUS` is a bash variable and reads empty in zsh, so the fix does not use it.
+The same hook refuses a Bash call run in the background (`run_in_background`) that would report a failed check as a success. Such a call is reported by its exit status, which is the status of its last command. So `gh pr checks 12 --watch; echo "rc=$?" >> log` ends with 0 when the checks are red, and so does `gh pr checks 12 --watch 2>&1 | tail -5`. A call is refused when it runs a gate (`gh pr checks --watch`, `gh run watch --exit-status`, or `claude-ops checks --wait`), named by the program's own name even when it is given with its folder, whose status does not reach the call's exit, because another command runs after it, its output is piped without pipefail, or `||` runs a command other than a failing exit when it fails. These go through. The watch as the only or last command, joined to the next with `&&`, tested in an `if`, `elif`, `while` or `until` condition or after `!`, with `set -e` before it, piped after `set -o pipefail`, followed by `|| exit 1`, and a call whose first exit after the watch is `exit "$rc"` of a variable saved with `rc=$?` straight after the watch, or an `exit $?` straight after it. A watch in the body of a `for`, `while` or `until` loop is refused unless `|| exit 1` after it or `set -e` before it ends the loop at the first failure, since a loop gives only its last round's status. A command in the foreground is not read, since its output and status are read when it ends. The refusal says how the status is lost and gives the fix, `set -o pipefail` for a pipe, `|| exit 1` for a loop and otherwise `gh pr checks 12 --watch; rc=$?; echo "rc=$rc" >> log; exit $rc`. `PIPESTATUS` is a bash variable and reads empty in zsh, so the fix does not use it.
 
 `plain-voice` (PreToolUse hook, on Bash and the GitHub MCP tools). GitHub shows every line break in the body of a pull request, an issue, a comment or a release, so text wrapped at 72 or 100 columns, as a commit message is, reads with each sentence cut in the middle of a line. This hook joins such a body before the call runs, in a `gh pr|issue|release|repo` command, a `gh api` call or a GitHub MCP call. The same text with each paragraph on one line is saved to a file, and the call is changed to send it (an `updatedInput`, with a line of `additionalContext` saying so): an MCP call gets the joined text, and in a gh command only the words that carry the text change (an inline `--body` or `--notes` becomes `--body-file` or `--notes-file`, a body file or a here-document is pointed at the saved file, a `gh api` field becomes `-F key=@file`). The caller's own file is never edited. The hook grants no permission, so the user's permission rules judge the changed call. When the command cannot be changed exactly (the text is built with `$` or backticks, or the gh call shares its line with other commands), it is refused and the saved file is named instead. Code, tables, lists, headings and quotes are left as they are. It can also refuse phrases from a list in `~/.config/claude-ops/plain-voice.json` (a regular expression and why, matched against the prose only, the joined text included, with an allow list), for a person who does not want em-dashes or the like in what they read. A pattern with `"quoted_ok": 80` lets a match through inside a double-quoted span of up to 80 characters that does not read as a whole sentence, because that is copied text such as an error message, and `quoted_log` names a file where each such pass is recorded. `claude-ops unwrap-github [--repo owner/name] [--apply]` finds what you already posted with broken paragraphs (issue and pull request bodies, your comments, release notes) and rewrites each with its paragraphs joined; without `--apply` it only reports.
 
