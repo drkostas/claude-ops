@@ -6,7 +6,9 @@ test's fixture folder.
 Claude Code keeps each conversation in a subfolder of PROJECTS named after the working folder, with
 characters replaced by "-". The spelling changed over its versions, so the same folder can have
 conversations under more than one name. `project_names` gives every spelling, and
-`conversation_folder` finds which folder a transcript was stored under.
+`conversation_folder` finds which folder a transcript was stored under. `memory_folder` gives the
+folder a conversation's auto memory is kept in, the same for every worktree and subfolder of one git
+repository.
 """
 from __future__ import annotations
 
@@ -114,6 +116,66 @@ def conversation_folder(cwd: os.PathLike | str | None,
                       f"{len(cut)} of the folders from {here} up, so the working folder is used as it is")
     return here, (f"the transcript's folder {stored} is not a project folder name of {here} "
                   "or of any folder above it, so the working folder is used as it is")
+
+
+def repository_root(folder: os.PathLike | str) -> Path | None:
+    """The main checkout of the git repository `folder` is in, or None when it is in none.
+
+    The nearest folder at or above `folder`'s real path that holds `.git` decides. A `.git` folder
+    makes that folder the root. A `.git` file is a worktree (or a submodule): it names the worktree's
+    git folder, whose `commondir` file names the repository's own `.git`, and the root is the folder
+    holding that. Read from those files rather than by running git, so a folder that has been removed
+    answers None instead of failing, and a `.git` file that cannot be read answers None too.
+    """
+    start = Path(os.path.realpath(folder))
+    for here in (start, *start.parents):
+        dot = here / ".git"
+        if dot.is_dir():
+            return here
+        if not dot.is_file():
+            continue
+        try:
+            line = dot.read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        if not line.startswith("gitdir:"):
+            return None
+        gitdir = Path(line[len("gitdir:"):].strip())
+        gitdir = gitdir if gitdir.is_absolute() else here / gitdir
+        common = gitdir
+        try:
+            pointer = (gitdir / "commondir").read_text(encoding="utf-8").strip()
+        except OSError:
+            pointer = ""
+        if pointer:
+            common = Path(pointer) if Path(pointer).is_absolute() else gitdir / pointer
+        common = Path(os.path.realpath(common))
+        # a worktree's common folder is the main checkout's .git; a submodule's git folder has no
+        # commondir and is not called .git, so the submodule's own folder is its root
+        return common.parent if common.name == ".git" else here
+    return None
+
+
+def memory_folder(cwd: os.PathLike | str, projects: os.PathLike | str | None = None) -> Path:
+    """The folder Claude Code keeps auto memory in for a conversation started in `cwd`.
+
+    Claude Code keeps one memory folder for a git repository, so every worktree and subfolder of it
+    shares the one of the main checkout (`repository_root`), and a folder in no repository has its
+    own. It is `memory` in that folder's project folder under `projects` (PROJECTS when None). Of the
+    names Claude Code has given that project folder (`project_names`), the first whose memory folder
+    exists is answered, else the first that exists, else the newest spelling.
+
+    Two settings move it, and neither is read here: `autoMemoryDirectory` in a settings file, and
+    `CLAUDE_CODE_PROJECT_DIR_NAME` in the environment Claude Code was started with.
+    """
+    base = Path(projects) if projects is not None else PROJECTS
+    root = repository_root(cwd) or Path(os.path.realpath(cwd))
+    names = project_names(root)
+    for wanted in (lambda d: (d / "memory").is_dir(), lambda d: d.is_dir()):
+        for name in names:
+            if wanted(base / name):
+                return base / name / "memory"
+    return base / names[0] / "memory"
 
 
 def usage(folder: os.PathLike | str) -> tuple[int, int] | None:
