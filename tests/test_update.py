@@ -1806,3 +1806,35 @@ def test_a_screen_with_no_rule_at_all_says_so():
     ok, why = cu.empty_prompt("just some output\nand another line\n")
     assert not ok
     assert "no rule anywhere" in why, why
+
+
+def _session_file(folder, pid, **data):
+    (folder / f"{pid}.json").write_text(json.dumps({"pid": pid, **data}))
+
+
+def test_turns_reads_each_running_process_status(tmp_path):
+    _session_file(tmp_path, 101, name="build", status="idle")
+    _session_file(tmp_path, 102, name="docs", status="busy")
+    _session_file(tmp_path, 103, name="gone", status="busy")          # its process has ended
+    (tmp_path / "104.json").write_text("{not json")                    # running, unreadable
+    (tmp_path / "105.abc.key").write_text("x")                         # not a session file
+    got = cu.turns(folder=tmp_path, alive=lambda pid: pid != 103)
+    assert got == [{"pid": 101, "name": "build", "status": "idle"},
+                   {"pid": 102, "name": "docs", "status": "busy"},
+                   {"pid": 104, "name": None, "status": None}]
+
+
+def test_quiet_only_when_every_running_process_is_idle(tmp_path):
+    _session_file(tmp_path, 101, name="build", status="idle")
+    _session_file(tmp_path, 103, name="gone", status="busy")
+    ok, why = cu.quiet(folder=tmp_path, alive=lambda pid: pid != 103)
+    assert ok and why == "all 1 Claude Code sessions are idle"
+    _session_file(tmp_path, 102, name="docs", status="shell")
+    (tmp_path / "104.json").write_text("{}")
+    ok, why = cu.quiet(folder=tmp_path, alive=lambda pid: pid != 103)
+    assert not ok and why == "2 of 3 Claude Code sessions are not idle: docs (shell), pid 104 (unknown)"
+
+
+def test_quiet_reads_this_machine():
+    ok, why = cu.quiet()
+    assert isinstance(ok, bool) and "Claude Code sessions" in why
