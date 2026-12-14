@@ -343,8 +343,8 @@ last line starts a session and attaches the same tab to it.
 
 ```python
 from claude_ops import chat, update
-update.restart_into_tmux(pid, iterm_session_id, cwd, chat_id, title="vision")
-# (True, {"tmux": "claude-vision", "tab": "...", "shown": "plain tmux"}) or (False, {"step", "why"})
+update.restart_into_tmux(pid, iterm_session_id, cwd, chat_id, title="atlas")
+# (True, {"tmux": "claude-atlas", "tab": "...", "shown": "plain tmux"}) or (False, {"step", "why"})
 chat.in_tmux(pid, procs)          # is a process inside a tmux pane (from the process table)
 chat.server_context()             # "none", "iterm", "outside" or "unknown"
 ```
