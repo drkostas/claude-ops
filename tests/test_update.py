@@ -164,11 +164,11 @@ def test_resume_line_and_permission_mode():
     assert (cu.resume_line("claude --allow-dangerously-skip-permissions --resume old", "U")
             == "claude --allow-dangerously-skip-permissions --resume U")
     assert cu.resume_line("claude -n x --remote-control x -c", "U") == "claude -n x --remote-control x --resume U"
-    started_with_a_prompt = ("claude --allow-dangerously-skip-permissions --name vision "
-                             "You are the vision chat. Read ~/x.md --permission-mode bypassPermissions "
+    started_with_a_prompt = ("claude --allow-dangerously-skip-permissions --name atlas "
+                             "You are the atlas chat. Read ~/x.md --permission-mode bypassPermissions "
                              "--resume OLD")
     assert (cu.resume_line(started_with_a_prompt, "U", "bypassPermissions")
-            == "claude --allow-dangerously-skip-permissions --name vision "
+            == "claude --allow-dangerously-skip-permissions --name atlas "
                "--permission-mode bypassPermissions --resume U")
     assert cu.resume_line("claude --some-new-flag value", "U") == "claude --resume U"
     # a chat started with its own settings file (a local model, say) stays on it after a restart
@@ -537,11 +537,11 @@ def test_restart_tmux_resumes_inside_the_same_pane(monkeypatch):
 
 
 def _renamed(tmp_path, chat_id="NEW"):
-    """A transcript started as `soma` and renamed `soma-core` later."""
+    """A transcript started as `garden` and renamed `garden-core` later."""
     t = tmp_path / f"{chat_id}.jsonl"
     t.write_text("\n".join(json.dumps(r) for r in (
-        {"type": "custom-title", "customTitle": "soma"}, {"type": "user", "message": {"content": "hi"}},
-        {"type": "custom-title", "customTitle": "soma-core"})) + "\n")
+        {"type": "custom-title", "customTitle": "garden"}, {"type": "user", "message": {"content": "hi"}},
+        {"type": "custom-title", "customTitle": "garden-core"})) + "\n")
     return t
 
 
@@ -550,16 +550,16 @@ def test_restart_iterm_keeps_a_rename(monkeypatch, tmp_path):
     t = _renamed(tmp_path)
     monkeypatch.setattr(cu, "transcript_of", lambda chat_id, projects=None: t)
     monkeypatch.setattr(cu, "screen_of", lambda kind, h, env=None: "")
-    monkeypatch.setattr(cu, "process_args", lambda pid, env=None: "claude -n soma --remote-control soma --resume OLD")
+    monkeypatch.setattr(cu, "process_args", lambda pid, env=None: "claude -n garden --remote-control garden --resume OLD")
     monkeypatch.setattr(cu.os, "kill", lambda pid, sig: state.update(claude=False))
     monkeypatch.setattr(cu._inject, "iterm_sessions", lambda env=None: {
-        "ABC": {"name": "soma (2.1.294)" if state["claude"] else "soma (-zsh)"}})
+        "ABC": {"name": "garden (2.1.294)" if state["claude"] else "garden (-zsh)"}})
     monkeypatch.setattr(cu._inject, "send_iterm", lambda sid, text, enter, env=None: (
         typed.append(text), state.update(claude=True)) and (True, "sent"))
     monkeypatch.setattr(cu.time, "sleep", lambda s: None)
-    cu.restart_iterm(100, "ABC", "/work/soma", "NEW", stop_s=5, back_s=5)
+    cu.restart_iterm(100, "ABC", "/work/garden", "NEW", stop_s=5, back_s=5)
     # the old -n would be written back as the chat's title and undo the rename
-    assert typed == ["cd /work/soma && claude -n soma-core --remote-control soma-core --resume NEW"]
+    assert typed == ["cd /work/garden && claude -n garden-core --remote-control garden-core --resume NEW"]
 
 
 def test_restart_tmux_keeps_a_rename(monkeypatch, tmp_path):
@@ -567,15 +567,15 @@ def test_restart_tmux_keeps_a_rename(monkeypatch, tmp_path):
     t = _renamed(tmp_path)
     monkeypatch.setattr(cu, "transcript_of", lambda chat_id, projects=None: t)
     monkeypatch.setattr(cu, "screen_of", lambda kind, h, env=None: "")
-    monkeypatch.setattr(cu, "process_args", lambda pid, env=None: "claude -n soma --resume OLD")
+    monkeypatch.setattr(cu, "process_args", lambda pid, env=None: "claude -n garden --resume OLD")
     monkeypatch.setattr(cu.os, "kill", lambda pid, sig: state.update(claude=False))
     monkeypatch.setattr(cu._inject, "tmux_sessions", lambda env=None: {
-        "claude-soma": {"name": "claude-soma", "command": "2.1.296" if state["claude"] else "zsh"}})
+        "claude-garden": {"name": "claude-garden", "command": "2.1.296" if state["claude"] else "zsh"}})
     monkeypatch.setattr(cu._inject, "send_tmux", lambda name, text, enter, env=None: (
         typed.append(text), state.update(claude=True)) and (True, ""))
     monkeypatch.setattr(cu.time, "sleep", lambda s: None)
-    cu.restart_tmux(200, "claude-soma", "NEW", stop_s=5, back_s=5)
-    assert typed == ["claude -n soma-core --resume NEW"]
+    cu.restart_tmux(200, "claude-garden", "NEW", stop_s=5, back_s=5)
+    assert typed == ["claude -n garden-core --resume NEW"]
 
 
 def test_title_and_remote_control_are_read_from_the_end(tmp_path):
@@ -611,9 +611,9 @@ def test_restart_into_tmux_types_one_line_into_the_same_tab(monkeypatch):
     monkeypatch.setattr(cu, "transcript_of", lambda cid, projects=None: None)
     monkeypatch.setattr(cu.os, "kill", lambda pid, sig: (killed.append(pid), state.update(claude=False)))
     monkeypatch.setattr(cu._inject, "iterm_sessions", lambda env=None: {
-        "TAB": {"name": "vision (node)" if state["claude"] else "vision (-zsh)"}})
+        "TAB": {"name": "atlas (node)" if state["claude"] else "atlas (-zsh)"}})
     monkeypatch.setattr(cu._inject, "tmux_sessions", lambda env=None: (
-        {"claude-vision": {"command": "2.1.296"}} if state["tmux"] else {}))
+        {"claude-atlas": {"command": "2.1.296"}} if state["tmux"] else {}))
 
     def send(sid, text, enter, env=None):
         typed.append((sid, text))
@@ -622,19 +622,19 @@ def test_restart_into_tmux_types_one_line_into_the_same_tab(monkeypatch):
 
     monkeypatch.setattr(cu._inject, "send_iterm", send)
     monkeypatch.setattr(cu.time, "sleep", lambda s: None)
-    ok, detail = cu.restart_into_tmux(300, "TAB", "/work/project", "C5", title="vision", stop_s=5, back_s=5)
-    assert ok and detail == {"tmux": "claude-vision", "tab": "TAB", "shown": "plain tmux"}
+    ok, detail = cu.restart_into_tmux(300, "TAB", "/work/project", "C5", title="atlas", stop_s=5, back_s=5)
+    assert ok and detail == {"tmux": "claude-atlas", "tab": "TAB", "shown": "plain tmux"}
     assert killed == [300] and len(typed) == 1 and typed[0][0] == "TAB"
     line = typed[0][1]
-    assert "new-session -d -s claude-vision" in line and "attach -t claude-vision" in line
-    assert "set-titles on" in line and "--remote-control vision" in line
+    assert "new-session -d -s claude-atlas" in line and "attach -t claude-atlas" in line
+    assert "set-titles on" in line and "--remote-control atlas" in line
     assert "--permission-mode acceptEdits" in line and "--resume C5" in line
 
 
 def test_restart_into_tmux_refuses_a_server_that_cannot_script_iterm(monkeypatch):
     monkeypatch.setattr(cu._chat, "server_context", lambda env=None: "outside")
     monkeypatch.setattr(cu.os, "kill", lambda pid, sig: (_ for _ in ()).throw(AssertionError("killed")))
-    ok, detail = cu.restart_into_tmux(300, "TAB", "/w", "C5", title="vision")
+    ok, detail = cu.restart_into_tmux(300, "TAB", "/w", "C5", title="atlas")
     assert not ok and detail["step"] == "check" and "iTerm2" in detail["why"]
 
 
