@@ -29,7 +29,9 @@ SETTINGS = HOME / ".claude/settings.json"
 CLAUDE_JSON = HOME / ".claude.json"
 PLUGINS = HOME / ".claude/plugins/installed_plugins.json"
 GLOBAL_MD = HOME / ".claude/CLAUDE.md"
-VERSION = re.compile(r"/claude/versions/([^/\s]+)$")
+#: the version in a Claude Code binary's path, in both layouts it installs: `versions/2.1.294` and
+#: `versions/bundles/2.1.351@<hash>/claude.app/Contents/MacOS/claude`, the second from 2.1.347 on
+VERSION = re.compile(r"/claude/versions/(?:bundles/)?(\d[^/@\s]*)(?:@[^/\s]*)?(?:/claude\.app/Contents/MacOS/claude)?$")
 IMPORT = re.compile(r"^@(\S+)\s*$", re.M)
 
 
@@ -238,7 +240,8 @@ def project_claude_mds(cwd: os.PathLike | str, global_md: os.PathLike | str = GL
 
 
 def version_of_binary(path: str | None) -> str | None:
-    """`2.1.294` from `~/.local/share/claude/versions/2.1.294`, or None."""
+    """`2.1.294` from `~/.local/share/claude/versions/2.1.294`, and `2.1.351` from
+    `~/.local/share/claude/versions/bundles/2.1.351@<hash>/claude.app/Contents/MacOS/claude`, or None."""
     m = VERSION.search(path or "")
     return m.group(1) if m else None
 
