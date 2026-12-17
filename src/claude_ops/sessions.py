@@ -45,6 +45,12 @@ def default_cache(projects: Path = ROOT) -> Path:
 
 CACHE = default_cache()
 LIVE_WINDOW = 15 * 60
+#: how long pgrep may take, in seconds: it reads the process table once, in milliseconds even with
+#: hundreds of processes, so a list still missing after this means it is stuck
+PGREP_S = 10.0
+#: how long the one lsof may take, in seconds: it reads one folder for each claude process, which
+#: takes milliseconds for dozens of them, so an answer still missing after this means it is stuck
+LSOF_S = 10.0
 
 
 def _text_of(content) -> str:
@@ -210,20 +216,32 @@ def build_index(root: Path = ROOT, cache: Path | None = None, force: bool = Fals
 
 def live_folders(*, env: Mapping[str, str] | None = None, max_age: float = 0.0) -> set[str]:
     """Folders a claude process is running in now. A fact about processes, not about which chat each one is.
-    `max_age` is the number of seconds a previous answer may be reused (0 asks every time)."""
+    `max_age` is the number of seconds a previous answer may be reused (0 asks every time).
+
+    Raises TimeoutError, which is an OSError, when pgrep has not answered within PGREP_S or lsof
+    within LSOF_S, as a failure to run lsof raises. A stuck pgrep or lsof is never answered as "no
+    folders", and an answer that was not read is not kept for `max_age`. A pgrep that cannot be run
+    at all still answers an empty set."""
     if max_age > 0:
         key = ("live", repr(sorted(env.items())) if env is not None else None)
         return set(_remembered(key, max_age, lambda: live_folders(env=env)))
     out: set[str] = set()
     try:
-        pids = subprocess.run(["pgrep", "-x", "claude"], capture_output=True, text=True, env=env).stdout.split()
+        pids = subprocess.run(["pgrep", "-x", "claude"], capture_output=True, text=True, env=env,
+                              timeout=PGREP_S).stdout.split()
+    except subprocess.TimeoutExpired as e:
+        raise TimeoutError(f"pgrep did not answer within {PGREP_S:g} seconds") from e
     except OSError:
         return out
     if not pids:
         return out
     # one lsof for all of them: one each took ten times as long with a dozen chats open. A process
     # that ended since pgrep is left out of the answer, and the others are still listed.
-    r = subprocess.run(["lsof", "-a", "-p", ",".join(pids), "-d", "cwd", "-Fn"], capture_output=True, text=True, env=env)
+    try:
+        r = subprocess.run(["lsof", "-a", "-p", ",".join(pids), "-d", "cwd", "-Fn"], capture_output=True, text=True,
+                           env=env, timeout=LSOF_S)
+    except subprocess.TimeoutExpired as e:
+        raise TimeoutError(f"lsof did not answer within {LSOF_S:g} seconds") from e
     out.update(ln[1:] for ln in r.stdout.splitlines() if ln.startswith("n"))
     return out
 

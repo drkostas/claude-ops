@@ -3,6 +3,8 @@ import os
 import subprocess
 from datetime import datetime
 
+import pytest
+
 from claude_ops import sessions
 
 
@@ -114,6 +116,79 @@ def test_live_folders_asks_lsof_once_for_every_process(monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda cmd, **k: calls.append(cmd) or subprocess.CompletedProcess(cmd, 1, "", ""))
     calls.clear()
     assert sessions.live_folders() == set() and [c[0] for c in calls] == ["pgrep"]
+
+
+def _answers(stuck: str):
+    """A stand-in for subprocess.run where `stuck` does not answer in time and the others answer at once."""
+    def run(cmd, **k):
+        if cmd[0] == stuck:
+            raise subprocess.TimeoutExpired(cmd, k.get("timeout"))
+        out = "11\n" if cmd[0] == "pgrep" else "p11\nfcwd\nn/work/alpha\n"
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+    return run
+
+
+def test_a_stuck_process_list_raises_as_an_lsof_that_cannot_run_does(monkeypatch):
+    """A pgrep or lsof that does not answer is not a list with no claude in it: read as empty, every
+    chat would show as not running. The timeout raises TimeoutError, an OSError, which is what a
+    caller already gets when lsof cannot be run."""
+    def no_lsof(cmd, **k):
+        if cmd[0] == "lsof":
+            raise FileNotFoundError("lsof")
+        return subprocess.CompletedProcess(cmd, 0, "11\n", "")
+
+    monkeypatch.setattr(subprocess, "run", no_lsof)
+    with pytest.raises(OSError):
+        sessions.live_folders()
+    for stuck in ("pgrep", "lsof"):
+        monkeypatch.setattr(subprocess, "run", _answers(stuck))
+        with pytest.raises(OSError) as raised:
+            sessions.live_folders()
+        assert isinstance(raised.value, TimeoutError) and stuck in str(raised.value)
+
+
+def test_a_quick_process_list_is_read_as_before_within_its_limits(monkeypatch):
+    limits = {}
+
+    def quick(cmd, **k):
+        limits[cmd[0]] = k.get("timeout")
+        return _answers("nothing")(cmd, **k)
+
+    monkeypatch.setattr(subprocess, "run", quick)
+    assert sessions.live_folders() == {"/work/alpha"}
+    assert limits == {"pgrep": sessions.PGREP_S, "lsof": sessions.LSOF_S}
+
+
+def test_a_stuck_process_list_is_not_remembered(monkeypatch):
+    """An answer that was never read is not kept for max_age: the next call asks again."""
+    monkeypatch.setattr(sessions, "_RECENT", {})  # this test's own, so nothing it keeps reaches another test
+    monkeypatch.setattr(subprocess, "run", _answers("lsof"))
+    with pytest.raises(TimeoutError):
+        sessions.live_folders(max_age=30)
+    monkeypatch.setattr(subprocess, "run", _answers("nothing"))
+    assert sessions.live_folders(max_age=30) == {"/work/alpha"}
+
+
+def test_a_process_list_that_never_comes_is_given_up_after_the_limit(monkeypatch, tmp_path):
+    """The limits reach real processes: a pgrep, then an lsof, that never answers is ended and the
+    list raises, while the same two answering at once are read as before."""
+    quick = {"pgrep": "#!/bin/sh\necho 11\n", "lsof": "#!/bin/sh\necho n/work/alpha\n"}
+
+    def path_with(stuck):
+        folder = tmp_path / (stuck or "quick")
+        folder.mkdir()
+        for name, script in quick.items():
+            # exec, so the process ended is the one holding the pipes
+            (folder / name).write_text("#!/bin/sh\nexec /bin/sleep 30\n" if name == stuck else script)
+            (folder / name).chmod(0o755)
+        return {"PATH": str(folder)}
+
+    assert sessions.live_folders(env=path_with(None)) == {"/work/alpha"}
+    monkeypatch.setattr(sessions, "PGREP_S", 0.2)
+    monkeypatch.setattr(sessions, "LSOF_S", 0.2)
+    for stuck in ("pgrep", "lsof"):
+        with pytest.raises(TimeoutError, match=stuck):
+            sessions.live_folders(env=path_with(stuck))
 
 
 def test_find_and_resume_command(chat_tree, tmp_path):

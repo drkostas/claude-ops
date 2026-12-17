@@ -2213,8 +2213,19 @@ def _wait(pred: Callable[[], bool], seconds: float, step: float = 2.0) -> bool:
     ⛔ The deadline is monotonic, where this used to take it from the wall clock. A wall-clock deadline
     moves when the machine's clock is corrected, so a wait could end early or run long for a reason
     that had nothing to do with what it waited for.
+
+    A reading that times out (`TimeoutError`, as `inject.tmux_sessions` raises for a tmux server that
+    has not answered) counts as "not yet", and the wait goes on to its own deadline. A restart waits
+    here after it has ended the chat's process, so letting a slow reading end the wait would leave the
+    chat stopped and not resumed. Every other error, a missing program included, is raised as before.
     """
-    return bool(_waiting.until(pred, most=seconds, first=0.1, step_max=step))
+    def holds() -> bool:
+        try:
+            return pred()
+        except TimeoutError:
+            return False
+
+    return bool(_waiting.until(holds, most=seconds, first=0.1, step_max=step))
 
 
 def restart_iterm(pid: int, session_id: str, cwd: str, chat_id: str, *,

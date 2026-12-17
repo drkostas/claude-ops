@@ -49,6 +49,9 @@ OSASCRIPT = "/usr/bin/osascript"
 LOCKS = Path(os.environ.get("CLAUDE_OPS_INPUT_LOCKS", Path.home() / ".local" / "state" / "claude-ops" / "input-locks"))
 #: how long a send waits for another sender to finish with the same chat before it gives up
 LOCK_WAIT = 30.0
+#: how long a tmux list (its sessions, a session's clients) may take, in seconds: the server answers
+#: from memory in milliseconds, so a list still missing after this means the server is stuck
+TMUX_READ_S = 10.0
 
 # The text is an argument, never part of the script, so quotes and backslashes need no escaping.
 #
@@ -132,9 +135,16 @@ def iterm_sessions(*, env: Mapping[str, str] | None = None) -> dict[str, dict]:
 
 
 def tmux_sessions(*, env: Mapping[str, str] | None = None) -> dict[str, dict]:
-    """{session name: {...}}. Empty when no tmux server runs, which is normal."""
-    r = subprocess.run([TMUX, "-u", "list-sessions", "-F", "#{session_name}\t#{pane_current_command}\t#{session_attached}"],
-                       capture_output=True, text=True, env=env)
+    """{session name: {...}}. Empty when no tmux server runs, which is normal.
+
+    Raises OSError when tmux cannot be run, and TimeoutError, which is an OSError too, when the
+    server has not answered within TMUX_READ_S. A stuck server is never answered as "no sessions",
+    because a caller would then start a session that exists or report one gone that is not."""
+    try:
+        r = subprocess.run([TMUX, "-u", "list-sessions", "-F", "#{session_name}\t#{pane_current_command}\t#{session_attached}"],
+                           capture_output=True, text=True, env=env, timeout=TMUX_READ_S)
+    except subprocess.TimeoutExpired as e:
+        raise TimeoutError(f"tmux list-sessions did not answer within {TMUX_READ_S:g} seconds") from e
     if r.returncode != 0:
         return {}
     out = {}
@@ -281,13 +291,16 @@ def input_age(name: str, *, now: float | None = None, env: Mapping[str, str] | N
               run=subprocess.run) -> float | None:
     """Seconds since a key last reached tmux session `name` from any client attached to it (tmux's
     `client_activity`, which a key, a mouse event or a focus change sets), or None when no client is
-    attached or tmux cannot say.
+    attached or tmux cannot say, which includes a server that has not answered within TMUX_READ_S.
 
     A sender that pastes only onto an empty input line reads the screen first, and a key typed
     between that reading and the paste joins the pasted text. Waiting while this is a few seconds
     closes most of that gap, because a person who has just touched the pane is likely to type next."""
-    r = run([TMUX, "-u", "list-clients", "-t", name, "-F", "#{client_activity}"],
-            capture_output=True, text=True, env=env)
+    try:
+        r = run([TMUX, "-u", "list-clients", "-t", name, "-F", "#{client_activity}"],
+                capture_output=True, text=True, env=env, timeout=TMUX_READ_S)
+    except subprocess.TimeoutExpired:
+        return None
     if r.returncode != 0:
         return None
     times = [int(t) for t in (r.stdout or "").split() if t.isdigit()]
