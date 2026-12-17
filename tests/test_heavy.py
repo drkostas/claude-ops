@@ -1786,3 +1786,131 @@ def test_a_job_held_for_disk_is_told_its_own_files_once(tmp_path):
     finally:
         sleeper.kill()
         sleeper.wait()
+
+
+# ---------------------------------------------------------------- start when it can finish
+
+
+def _run_rec(what, how, least, end, chat="c", load=None):
+    """A finished-job record as remember() writes one, with only the fields these rules read."""
+    return {"chat": chat, "what": what, "how": how, "least_free_gb": least, "end": end,
+            "most_load": load}
+
+
+def test_the_bar_is_the_least_room_a_successful_run_got_through_with():
+    """The LEAST, never the average: the bar has to be one every successful run cleared.
+
+    An average would sit above half of them, so the job would be held out of conditions it has
+    already finished in, which is the failure this rule exists to prevent.
+    """
+    from claude_ops import heavy as h
+    recs = [_run_rec("deploy", None, 6.0, 100), _run_rec("deploy", None, 4.0, 90),
+            _run_rec("deploy", None, 11.0, 80)]
+    assert h.survived_on(recs, "c", "deploy") == 4.0
+    # and a failed run's reading is not evidence of what succeeds
+    recs.append(_run_rec("deploy", "exit 1", 0.2, 110))
+    assert h.survived_on(recs, "c", "deploy") == 4.0, "a failed run must not lower the bar"
+    # another job's runs are not this job's evidence
+    assert h.survived_on(recs, "c", "other") is None
+
+
+def test_no_recorded_reading_is_not_a_bar_of_zero():
+    """None and 0.0 must not read the same. None means nothing measured, which licenses nothing."""
+    from claude_ops import heavy as h
+    assert h.survived_on([_run_rec("d", None, None, 1)], "c", "d") is None
+    assert h.survived_on([_run_rec("d", None, 0.0, 1)], "c", "d") == 0.0
+
+
+def test_only_the_newest_run_decides_whether_a_job_is_retrying():
+    """A job that starved once and has since finished needs no protecting.
+
+    Reading any past failure as current is how a job stays held long after the cause has gone.
+    """
+    from claude_ops import heavy as h
+    starved = _run_rec("deploy", "ended at its --max-hold", 1.0, 100)
+    later_ok = _run_rec("deploy", None, 5.0, 200)
+    assert h.starved_last_time([starved], "c", "deploy") is True
+    assert h.starved_last_time([starved, later_ok], "c", "deploy") is False, "it finished since"
+    # the same two records in either order must give the same answer: the record's own time decides,
+    # never its place in the list, which is whatever order the folder happened to be read in
+    assert h.starved_last_time([later_ok, starved], "c", "deploy") is False, "order is not time"
+    older_ok = _run_rec("deploy", None, 5.0, 50)
+    assert h.starved_last_time([older_ok, starved], "c", "deploy") is True, "the starved run is newer here"
+    assert h.starved_last_time([starved, older_ok], "c", "deploy") is True, "and in either order"
+    assert h.starved_last_time([], "c", "deploy") is False
+    # a different failure is not this one
+    assert h.starved_last_time([_run_rec("deploy", "exit 2", 1.0, 100)], "c", "deploy") is False
+
+
+def test_a_job_waits_only_for_the_room_its_own_runs_needed():
+    from claude_ops import heavy as h
+    ok = _run_rec("deploy", None, 4.0, 90)
+    starved = _run_rec("deploy", "ended at its --max-hold", 1.0, 200)
+    held = h.cannot_finish_yet("c", "deploy", 2.0, [ok, starved])
+    assert held and "at least 4 GB free" in held and "2 GB now" in held, held
+    assert "--again" in held, "the way past it is named in the line that holds it"
+    # at the bar and above it, it starts
+    assert h.cannot_finish_yet("c", "deploy", 4.0, [ok, starved]) is None
+    assert h.cannot_finish_yet("c", "deploy", 9.9, [ok, starved]) is None
+
+
+def test_nothing_known_about_a_job_means_it_starts():
+    """⛔ The direction that matters most. Holding on an absence holds for ever, because only a run
+    can produce the reading that would release it."""
+    from claude_ops import heavy as h
+    starved = _run_rec("deploy", "ended at its --max-hold", 1.0, 200)
+    assert h.cannot_finish_yet("c", "deploy", 0.1, []) is None, "no history at all"
+    assert h.cannot_finish_yet("c", "deploy", 0.1, [starved]) is None, "starved, but no successful reading"
+    assert h.cannot_finish_yet("c", "deploy", 0.1, [_run_rec("other", None, 5.0, 1), starved]) is None
+
+
+def test_a_job_whose_last_run_finished_is_never_held_by_this_rule():
+    """However little is free. A short machine is the gate's business, not this rule's, and saying it
+    twice would hold an ordinary job for a reason that is not about it."""
+    from claude_ops import heavy as h
+    recs = [_run_rec("deploy", None, 8.0, 100), _run_rec("deploy", None, 8.0, 300)]
+    assert h.cannot_finish_yet("c", "deploy", 0.01, recs) is None
+
+
+def test_a_retry_keeps_its_slot_so_nothing_big_starts_beside_it():
+    """Giving the slot up is what let the machine fill under it last time."""
+    from claude_ops import heavy as h
+    long_held = {"pid": os.getpid(), "at": time.time() - (h.TURN_MIN + 10) * 60}
+    assert h.past_turn(long_held) is True, "an ordinary job past its turn gives the slot up"
+    assert h.past_turn({**long_held, "protect": True}) is False, "a retry does not"
+    assert h.past_turn({**long_held, "protect": False}) is True
+    assert h.past_turn(None) is False
+
+
+def test_the_history_folder_is_durable_and_an_isolated_caller_keeps_one_folder():
+    """Two directions, because each one wrong is its own damage: a caller's own state reaching the
+    durable folder, or the durable folder being a temporary one."""
+    out = subprocess.run(
+        [sys.executable, "-c",
+         "import claude_ops.heavy as h; print(h.DONE); print(h.SLOT)"],
+        capture_output=True, text=True,
+        env={**os.environ, "PYTHONPATH": SRC, "HEAVY_DIR": "/tmp/a-caller-of-its-own"})
+    done, slot = out.stdout.split()
+    assert done == "/tmp/a-caller-of-its-own/done", done
+    assert slot == "/tmp/a-caller-of-its-own/slot", slot
+
+    env = {k: v for k, v in os.environ.items() if k not in ("HEAVY_DIR", "HEAVY_HISTORY")}
+    out = subprocess.run(
+        [sys.executable, "-c",
+         "import claude_ops.heavy as h; print(h.DONE); print(h.SLOT)"],
+        capture_output=True, text=True, env={**env, "PYTHONPATH": SRC})
+    done, slot = out.stdout.split()
+    assert not done.startswith("/tmp/"), f"what a job has taken must outlive a restart: {done}"
+    assert slot.startswith("/tmp/"), f"a slot names a live process and must not: {slot}"
+
+    # ⛔ the case a real caller is in: its own state folder AND a history it wants kept. Without this
+    # a caller that sets HEAVY_DIR keeps a history inside it, so naming HEAVY_HISTORY has to be the
+    # way out, and it has to win over HEAVY_DIR rather than be ignored beside it.
+    out = subprocess.run(
+        [sys.executable, "-c", "import claude_ops.heavy as h; print(h.DONE); print(h.SLOT)"],
+        capture_output=True, text=True,
+        env={**os.environ, "PYTHONPATH": SRC, "HEAVY_DIR": "/tmp/a-caller-of-its-own",
+             "HEAVY_HISTORY": "/not-a-temporary-place/kept"})
+    done, slot = out.stdout.split()
+    assert done == "/not-a-temporary-place/kept/done", done
+    assert slot == "/tmp/a-caller-of-its-own/slot", f"its volatile state stays where it put it: {slot}"
