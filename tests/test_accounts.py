@@ -661,3 +661,81 @@ def test_decide_never_switches_to_a_not_yet_account_that_reads_as_room():
     assert (d.action, d.account, d.until) == ("pause", "north", NOW + 100 * H)
     # a name not in the usage changes nothing
     assert ac.decide("north", {"north": north, "south": south}, NOW, not_yet=["nobody"]).account == "south"
+
+
+HOLDS = {"north": ac.HOLD, "south": ac.HOLD}
+FRESH = {"session": (0.0, NOW + 5 * H), "weekly": (0.0, NOW + 168 * H)}
+
+
+def test_decide_leaves_a_held_account_at_its_share_and_not_a_point_before():
+    under = {"session": (20.0, NOW + 3 * H), "weekly": (79.9, NOW + 60 * H)}
+    at = {"session": (20.0, NOW + 3 * H), "weekly": (80.0, NOW + 60 * H)}
+    assert ac.decide("north", {"north": under, "south": FRESH}, NOW, holds=HOLDS).action == "stay"
+    d = ac.decide("north", {"north": at, "south": FRESH}, NOW, holds=HOLDS)
+    assert (d.action, d.account) == ("switch", "south")
+    assert "held at 80% of its weekly limit" in d.reason and "south has room" in d.reason
+    # without holds the same readings stay, as they did before holds existed
+    assert ac.decide("north", {"north": at, "south": FRESH}, NOW).action == "stay"
+    # an account not named in holds is never held
+    assert ac.decide("north", {"north": at, "south": FRESH}, NOW, holds={"south": ac.HOLD}).action == "stay"
+    # a weekly reset that has passed empties the account in use, so it is not held any more
+    passed = {"session": (20.0, NOW + 3 * H), "weekly": (85.0, NOW - H)}
+    assert ac.decide("north", {"north": passed, "south": FRESH}, NOW, holds=HOLDS).action == "stay"
+
+
+def test_decide_never_moves_a_held_account_to_one_at_its_own_share():
+    north = {"session": (20.0, NOW + 3 * H), "weekly": (85.0, NOW + 60 * H)}
+    south_at = {"session": (5.0, NOW + 3 * H), "weekly": (80.0, NOW + 70 * H)}
+    south_under = {"session": (5.0, NOW + 3 * H), "weekly": (79.9, NOW + 70 * H)}
+    d = ac.decide("north", {"north": north, "south": south_at}, NOW, holds=HOLDS)
+    assert d.action == "stay" and "no other account is under its own share" in d.reason
+    assert ac.decide("north", {"north": north, "south": south_under}, NOW, holds=HOLDS).account == "south"
+    # two held accounts: neither moves to the other, so the sessions never swing back and forth
+    south_held = {"session": (5.0, NOW + 3 * H), "weekly": (88.0, NOW + 70 * H)}
+    assert ac.decide("north", {"north": north, "south": south_held}, NOW, holds=HOLDS).action == "stay"
+    assert ac.decide("south", {"north": north, "south": south_held}, NOW, holds=HOLDS).action == "stay"
+    # a target held from a share above the floor still has to be under the floor
+    near_floor = {"session": (5.0, NOW + 3 * H), "weekly": (90.0, NOW + 70 * H)}
+    high = {"north": ac.HOLD, "south": 95.0}
+    assert ac.decide("north", {"north": north, "south": near_floor}, NOW, holds=high).action == "stay"
+    # the most weekly room first, as for a switch at the stop
+    east = {"session": (30.0, NOW + 3 * H), "weekly": (10.0, NOW + 70 * H)}
+    d = ac.decide("north", {"north": north, "south": south_under, "east": east}, NOW, holds={**HOLDS, "east": ac.HOLD})
+    assert (d.action, d.account) == ("switch", "east")
+
+
+def test_decide_takes_no_held_switch_to_an_unknown_blocked_or_not_yet_account():
+    north = {"session": (20.0, NOW + 3 * H), "weekly": (85.0, NOW + 60 * H)}
+    assert ac.decide("north", {"north": north, "south": None}, NOW, holds=HOLDS).action == "stay"
+    session_full = {"session": (98.0, NOW + 3 * H), "weekly": (10.0, NOW + 70 * H)}
+    assert ac.decide("north", {"north": north, "south": session_full}, NOW, holds=HOLDS).action == "stay"
+    session_usable = {"session": (97.9, NOW + 3 * H), "weekly": (10.0, NOW + 70 * H)}
+    assert ac.decide("north", {"north": north, "south": session_usable}, NOW, holds=HOLDS).account == "south"
+    d = ac.decide("north", {"north": north, "south": FRESH}, NOW, holds=HOLDS, not_yet=["south"])
+    assert d.action == "stay"
+
+
+def test_decide_at_the_stop_works_as_before_when_holds_are_given():
+    # the account in use is spent at its stop: a target under the floor is taken as before, even one
+    # at or above its own hold, since the alternative is to pause every session
+    spent = {"session": (20.0, NOW + 3 * H), "weekly": (98.0, NOW + 60 * H)}
+    south = {"session": (5.0, NOW + 3 * H), "weekly": (85.0, NOW + 70 * H)}
+    with_holds = ac.decide("north", {"north": spent, "south": south}, NOW, holds=HOLDS)
+    without = ac.decide("north", {"north": spent, "south": south}, NOW)
+    assert (with_holds.action, with_holds.account) == (without.action, without.account) == ("switch", "south")
+
+
+def test_decide_replays_an_afternoon_held_on_one_account_after_the_other_reset():
+    # The account in use read 96% of its weekly limit, under its stop of 98%, while every session on it
+    # was being held back; the other account had just reset and read 0%, with a weekly stop of its own
+    # at 90%. The stop rule alone kept the sessions on the first account.
+    first = {"session": (40.0, NOW + 2 * H), "weekly": (96.0, NOW + 66 * H)}
+    second = {"session": (None, None), "weekly": (0.0, NOW + 168 * H)}
+    usages, limits = {"first": first, "second": second}, {"second": {"weekly": 90.0}}
+    assert ac.decide("first", usages, NOW, limits=limits).action == "stay"
+    held = {"first": ac.HOLD, "second": ac.HOLD}
+    d = ac.decide("first", usages, NOW, limits=limits, holds=held)
+    assert (d.action, d.account) == ("switch", "second")
+    # and on the next reading, from the second account, nothing moves the sessions back
+    after = {"first": first, "second": {"session": (2.0, NOW + 5 * H), "weekly": (1.0, NOW + 168 * H)}}
+    assert ac.decide("second", after, NOW, limits=limits, holds=held).action == "stay"
