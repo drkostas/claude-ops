@@ -8,6 +8,8 @@ import datetime as dt
 import json
 import subprocess
 
+import pytest
+
 from claude_ops import update as cu
 
 NOW = dt.datetime(2026, 10, 9, 12, 0, tzinfo=dt.timezone.utc)
@@ -675,6 +677,122 @@ def test_restart_into_tmux_types_one_line_into_the_same_tab(monkeypatch):
     assert "new-session -d -s claude-atlas" in line and "attach -t claude-atlas" in line
     assert "set-titles on" in line and "--remote-control atlas" in line
     assert "--permission-mode acceptEdits" in line and "--resume C5" in line
+
+
+# ------------------------------------------------------------------ a read that timed out is "not yet"
+
+class _TimesOut:
+    """A stand-in for `inject.tmux_sessions` whose next `left` reads raise TimeoutError, as a tmux
+    server that has not answered in time does, and whose other reads give `answer()`."""
+
+    def __init__(self, answer, left=0):
+        self.answer, self.left, self.timeouts = answer, left, 0
+
+    def __call__(self, env=None):
+        if self.left:
+            self.left -= 1
+            self.timeouts += 1
+            raise TimeoutError("tmux list-sessions did not answer")
+        return self.answer()
+
+
+def _restart_tmux_world(monkeypatch, before_send, after_send):
+    """restart_tmux against a pane that runs Claude until its process is ended, and Claude again once
+    the resume line is typed. `before_send` and `after_send` are how many reads time out first in the
+    wait for the shell and in the wait for Claude to come back (None: every read times out)."""
+    state = {"claude": True}
+    monkeypatch.setattr(cu, "process_folder", lambda pid, env=None: None)
+    monkeypatch.setattr(cu.os, "kill", lambda pid, sig: state.update(claude=False))
+    reader = _TimesOut(lambda: {"claude-x": {"name": "claude-x", "command": "2.1.296" if state["claude"] else "zsh"}},
+                       left=10 ** 9 if before_send is None else before_send)
+    typed = []
+
+    def send(name, text, enter, env=None):
+        typed.append(text)
+        state["claude"] = True
+        reader.left = 10 ** 9 if after_send is None else after_send
+        return True, ""
+
+    monkeypatch.setattr(cu._inject, "tmux_sessions", reader)
+    monkeypatch.setattr(cu._inject, "send_tmux", send)
+    monkeypatch.setattr(cu.time, "sleep", lambda s: None)
+    return reader, typed
+
+
+def test_restart_tmux_waits_through_a_session_list_that_timed_out(monkeypatch):
+    """The chat's process is already ended when restart_tmux waits, so a slow tmux read is "not yet",
+    never the end of the restart: once tmux answers again, both waits finish as before."""
+    reader, typed = _restart_tmux_world(monkeypatch, before_send=1, after_send=1)
+    ok, how = cu.restart_tmux(200, "claude-x", "U", command="claude --resume U", stop_s=5, back_s=5)
+    assert ok and how == "tmux claude-x resumed in its own pane"
+    assert typed == ["claude --resume U"] and reader.timeouts == 2
+
+
+def test_restart_tmux_gives_up_at_its_deadlines_while_every_read_times_out(monkeypatch):
+    reader, typed = _restart_tmux_world(monkeypatch, before_send=None, after_send=0)
+    ok, how = cu.restart_tmux(200, "claude-x", "U", command="claude", stop_s=0.01, back_s=5)
+    assert not ok and how == "Claude did not stop in claude-x within 0 seconds"
+    assert typed == [] and reader.timeouts >= 1
+    reader, typed = _restart_tmux_world(monkeypatch, before_send=0, after_send=None)
+    ok, how = cu.restart_tmux(200, "claude-x", "U", command="claude", stop_s=5, back_s=0.01)
+    assert not ok and how == "claude-x did not come back to Claude within 0 seconds"
+    assert typed == ["claude"] and reader.timeouts >= 1
+
+
+def _into_tmux_world(monkeypatch, after_send):
+    """restart_into_tmux from an iTerm2 tab, where the reads of the new tmux session after the typing
+    time out `after_send` times first (None: every one does)."""
+    state = {"claude": True, "tmux": False}
+    monkeypatch.setattr(cu._chat, "server_context", lambda env=None: "iterm")
+    monkeypatch.setattr(cu, "screen_of", lambda kind, h, env=None: "⏵⏵ accept edits on")
+    monkeypatch.setattr(cu, "process_args", lambda pid, env=None: "claude")
+    monkeypatch.setattr(cu, "transcript_of", lambda cid, projects=None: None)
+    monkeypatch.setattr(cu.os, "kill", lambda pid, sig: state.update(claude=False))
+    monkeypatch.setattr(cu._inject, "iterm_sessions", lambda env=None: {
+        "TAB": {"name": "atlas (node)" if state["claude"] else "atlas (-zsh)"}})
+    reader = _TimesOut(lambda: {"claude-atlas": {"command": "2.1.296"}} if state["tmux"] else {})
+
+    def send(sid, text, enter, env=None):
+        state["tmux"] = True
+        reader.left = 10 ** 9 if after_send is None else after_send
+        return True, ""
+
+    monkeypatch.setattr(cu._inject, "tmux_sessions", reader)
+    monkeypatch.setattr(cu._inject, "send_iterm", send)
+    monkeypatch.setattr(cu.time, "sleep", lambda s: None)
+    return reader
+
+
+def test_restart_into_tmux_waits_through_a_session_list_that_timed_out(monkeypatch):
+    reader = _into_tmux_world(monkeypatch, after_send=1)
+    ok, detail = cu.restart_into_tmux(300, "TAB", "/work/project", "C5", title="atlas", stop_s=5, back_s=5)
+    assert ok and detail == {"tmux": "claude-atlas", "tab": "TAB", "shown": "plain tmux"}
+    assert reader.timeouts == 1
+
+
+def test_restart_into_tmux_gives_up_at_its_deadline_while_every_read_times_out(monkeypatch):
+    reader = _into_tmux_world(monkeypatch, after_send=None)
+    ok, detail = cu.restart_into_tmux(300, "TAB", "/work/project", "C5", title="atlas", stop_s=5, back_s=0.01)
+    assert not ok and detail == {"step": "resume", "tmux": "claude-atlas",
+                                 "why": "the chat did not come back in tmux within 0 seconds"}
+    assert reader.timeouts >= 1
+
+
+def test_a_wait_counts_only_a_timeout_as_not_yet():
+    """A timed-out reading is "not yet". Any other error, a missing program for one, keeps its meaning
+    and ends the wait at once."""
+    reads = iter([TimeoutError("slow"), True])
+
+    def once_slow():
+        r = next(reads)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    assert cu._wait(once_slow, 5) is True
+    assert cu._wait(lambda: (_ for _ in ()).throw(TimeoutError("slow")), 0.01) is False
+    with pytest.raises(FileNotFoundError):
+        cu._wait(lambda: (_ for _ in ()).throw(FileNotFoundError("tmux")), 5)
 
 
 def test_restart_into_tmux_refuses_a_server_that_cannot_script_iterm(monkeypatch):
