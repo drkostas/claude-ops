@@ -276,6 +276,73 @@ def test_input_age_is_unknown_without_an_attached_client_or_an_answer():
     assert inject.input_age("claude-x", now=1.0, run=lambda cmd, **kw: _Ran(0, "garbage\n")) is None
 
 
+# ------------------------------------------------------------------ a stuck tmux is unknown, never empty
+
+def _times_out(cmd, **kw):
+    raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+
+
+def test_a_stuck_session_list_raises_as_a_tmux_that_cannot_run_does(monkeypatch):
+    """A tmux server that does not answer is not a server with no sessions: read as empty, a caller
+    would start a session that already exists or report a running one gone. The timeout raises
+    TimeoutError, an OSError, which is what a caller already gets when tmux cannot be run."""
+    def cannot_run(cmd, **kw):
+        raise FileNotFoundError(cmd[0])
+
+    monkeypatch.setattr(subprocess, "run", cannot_run)
+    with pytest.raises(OSError):
+        inject.tmux_sessions()
+    monkeypatch.setattr(subprocess, "run", _times_out)
+    with pytest.raises(OSError) as raised:
+        inject.tmux_sessions()
+    assert isinstance(raised.value, TimeoutError) and "list-sessions" in str(raised.value)
+
+
+def test_a_quick_session_list_is_read_as_before_within_its_limit(monkeypatch):
+    seen = []
+
+    def quick(cmd, **kw):
+        seen.append(kw.get("timeout"))
+        return subprocess.CompletedProcess(cmd, 0, "claude-x\t2.1.296\t0\n", "")
+
+    monkeypatch.setattr(subprocess, "run", quick)
+    assert inject.tmux_sessions() == {"claude-x": {"name": "claude-x", "command": "2.1.296", "attached": False}}
+    assert seen == [inject.TMUX_READ_S]
+    # no server running is still the normal empty answer, and it is not a timeout
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "no server running"))
+    assert inject.tmux_sessions() == {}
+
+
+def test_a_session_list_that_never_comes_is_given_up_after_the_limit(monkeypatch, tmp_path):
+    """The limit reaches a real process: a tmux that never answers is ended and the list raises,
+    while one that answers at once is read as before."""
+    quick = tmp_path / "quick-tmux"
+    quick.write_text("#!/bin/sh\nprintf 'claude-x\\t2.1.296\\t1\\n'\n")
+    stuck = tmp_path / "stuck-tmux"
+    stuck.write_text("#!/bin/sh\nexec /bin/sleep 30\n")  # exec, so the process ended is the one holding the pipes
+    for f in (quick, stuck):
+        f.chmod(0o755)
+    monkeypatch.setattr(inject, "TMUX", str(quick))
+    assert inject.tmux_sessions() == {"claude-x": {"name": "claude-x", "command": "2.1.296", "attached": True}}
+    monkeypatch.setattr(inject, "TMUX", str(stuck))
+    monkeypatch.setattr(inject, "TMUX_READ_S", 0.2)
+    with pytest.raises(TimeoutError):
+        inject.tmux_sessions()
+
+
+def test_a_stuck_client_list_is_an_unknown_input_age():
+    """input_age answers None when tmux cannot say, and a tmux that does not answer cannot say."""
+    assert inject.input_age("claude-x", now=1.0, run=_times_out) is None
+    seen = []
+
+    def quick(cmd, **kw):
+        seen.append(kw.get("timeout"))
+        return _Ran(0, "1090\n")
+
+    assert inject.input_age("claude-x", now=1100.0, run=quick) == 10.0
+    assert seen == [inject.TMUX_READ_S]
+
+
 # ------------------------------------------------------------------ one sender at a time per chat
 
 _HOLDER = """
