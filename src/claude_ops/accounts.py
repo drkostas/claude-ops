@@ -392,6 +392,11 @@ FLOOR = 90.0
 #: a block on the session limit alone that resets within this is waited out, not switched away from:
 #: a switch moves every chat, and an hour's pause costs less than that
 SHORT_WAIT = dt.timedelta(minutes=60)
+#: a share of the weekly limit at which an account counts as held, the value this module suggests for
+#: `decide`'s `holds`. A user who slows the sessions down from some share onwards, to make the rest of
+#: the week last, gets little from the account's last points while another account has a week to
+#: spend. Nothing is held unless the caller names the account in `holds`
+HOLD = 80.0
 
 
 @dataclass(frozen=True)
@@ -453,10 +458,33 @@ def _next_reset(u: dict, now: dt.datetime) -> dt.datetime | None:
     return min(ahead) if ahead else None
 
 
+def _most_room_first(others: dict[str, dict], names: Iterable[str], now: dt.datetime) -> list[str]:
+    """`names` in the order a switch prefers them: the lowest weekly share first, then the lowest session share."""
+    return sorted(names, key=lambda n: (_share(*_wide(others[n], "weekly"), now), _share(*_wide(others[n], "session"), now)))
+
+
+def _held_move(current: str, mine: dict, usages: dict[str, dict | None], now: dt.datetime, *, threshold: float,
+               floor: float, limits: Limits | None, not_yet: set, holds: Mapping[str, float]) -> Decision:
+    """`decide`'s answer for an account in use none of whose limits is spent: stay, or, when it is held
+    (`holds` in `decide`), switch to the account with the most room among those under their own share."""
+    hold = holds.get(current)
+    weekly = wide_rows(mine).get("weekly")
+    share = _share(*weekly, now) if weekly else None
+    if hold is None or share is None or share < hold:
+        return Decision("stay", reason=f"{current} has room")
+    held = f"{current} is held at {share:g}% of its weekly limit (held from {hold:g}%)"
+    others = {n: u for n, u in usages.items() if n != current and u is not None}
+    room = _most_room_first(others, (n for n, u in others.items() if n not in not_yet and _room(
+        u, now, min(floor, holds.get(n, floor)), threshold, (limits or {}).get(n))), now)
+    if room:
+        return Decision("switch", room[0], None, f"{held}; {room[0]} has room ({_words(others[room[0]])})")
+    return Decision("stay", reason=f"{held}, and no other account is under its own share")
+
+
 def decide(current: str, usages: dict[str, dict | None], now: dt.datetime, *, hit: "bool | str" = False,
            threshold: float = THRESHOLD, floor: float = FLOOR,
            short_wait: dt.timedelta = SHORT_WAIT, limits: "Limits | None" = None,
-           not_yet: "Iterable[str]" = ()) -> Decision:
+           not_yet: "Iterable[str]" = (), holds: Mapping[str, float] | None = None) -> Decision:
     """The action for the account in use, decided against every account's usage, never from its own
     alone. It is spent when a limit of its is at `threshold`, or a chat hit its limit (`hit`: True,
     or the limit's name, "session" or "weekly", when the stop said which). `limits` gives an account
@@ -475,7 +503,17 @@ def decide(current: str, usages: dict[str, dict | None], now: dt.datetime, *, hi
     limits. Their reset still counts when the wait is chosen: the time an account reads as having room
     again, or for one that already reads as room, its soonest reset ahead, since that is the first time a
     new reading can show the refusal is over. Leaving such an account out of `usages` instead drops its
-    reset from the wait, so a pause can name a later reset than the one that actually ends it."""
+    reset from the wait, so a pause can name a later reset than the one that actually ends it.
+
+    `holds` gives an account a share of its weekly limit at which it counts as held, for example
+    {"north": HOLD, "south": HOLD}. The account in use is held while its weekly limit is at or above
+    its share and no limit of its is spent. A held account is left for another that reads under its
+    own share (its weekly limit under that share and under `floor`, its session limit under the
+    threshold), the one with the most weekly room first. An account named in `holds` and at or above
+    its share is never switched to on that account's behalf, so two held accounts stay where they are
+    rather than move the sessions back and forth. The stop works as before for a held account that
+    reaches it. An account not named in `holds` is never held, which keeps a caller that passes no
+    `holds` exactly where it was."""
     not_yet = set(not_yet or ())
     mine = usages.get(current)
     if mine is None and not hit:
@@ -486,12 +524,12 @@ def decide(current: str, usages: dict[str, dict | None], now: dt.datetime, *, hi
         kind = hit if hit in ("session", "weekly") else "session"
         spent = {kind: ((mine or {}).get(kind) or (None, None))[1]}
     if not spent:
-        return Decision("stay", reason=f"{current} has room")
+        return _held_move(current, mine, usages, now, threshold=threshold, floor=floor, limits=limits,
+                          not_yet=not_yet, holds=holds or {})
     blocked = ", ".join(f"{k} limit" for k in spent)
     others = {n: u for n, u in usages.items() if n != current and u is not None}
-    room = sorted((n for n, u in others.items()
-                   if n not in not_yet and _room(u, now, floor, threshold, (limits or {}).get(n))),
-                  key=lambda n: (_share(*_wide(others[n], "weekly"), now), _share(*_wide(others[n], "session"), now)))
+    room = _most_room_first(others, (n for n, u in others.items()
+                                     if n not in not_yet and _room(u, now, floor, threshold, (limits or {}).get(n))), now)
     session_only = set(spent) == {"session"}
     reset = spent.get("session")
     if session_only and reset is not None and reset <= now + short_wait:
