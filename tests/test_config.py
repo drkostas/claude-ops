@@ -11,6 +11,25 @@ def test_versions():
     assert cc.version_of_binary(None) is None
 
 
+def test_versions_in_the_bundle_layout():
+    bundle = "/Users/x/.local/share/claude/versions/bundles/2.1.351@f4f43b9b4fde.b77e3ba6"
+    assert cc.version_of_binary(bundle + "/claude.app/Contents/MacOS/claude") == "2.1.351"
+    assert cc.version_of_binary(bundle) == "2.1.351"
+    assert cc.version_of_binary("/Users/x/.local/share/claude/versions/bundles/2.1.347") == "2.1.347"
+    # near misses: the folders themselves, and another program inside a bundle, carry no version
+    assert cc.version_of_binary("/Users/x/.local/share/claude/versions/bundles") is None
+    assert cc.version_of_binary(bundle + "/claude.app/Contents/MacOS/helper") is None
+
+
+def test_installed_version_follows_the_launcher_into_a_bundle(tmp_path):
+    target = tmp_path / "claude/versions/bundles/2.1.351@abc.def/claude.app/Contents/MacOS/claude"
+    target.parent.mkdir(parents=True)
+    target.write_text("")
+    launcher = tmp_path / "claude-launcher"
+    launcher.symlink_to(target)
+    assert cc.installed_version(launcher) == "2.1.351"
+
+
 def test_ps_is_parsed_with_its_five_word_start_time():
     ps = cc.parse_ps("  100     1 Thu Oct  9 12:00:00 2026 claude\n"
                      "  101   100 Thu Oct  9 12:00:01 2026 /bin/zsh\nbroken line\n")
