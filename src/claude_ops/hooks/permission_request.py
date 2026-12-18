@@ -192,19 +192,23 @@ def run_forward(cfg: dict, req: dict, wait: float) -> tuple[str, str]:
     """Start the forward command with the request on its standard input and wait for it at most `wait`
     seconds. Returns (what it did, in words): "sent" when it exited 0, "failed" when it did not start or
     exited otherwise, and "sending" when it was still running, in which case it carries on alone (its own
-    session, and output files that vanish once it ends, so it never waits on the hook)."""
+    session, and output files that vanish once it ends, so it never waits on the hook).
+
+    The request reaches forward as a file rather than a pipe. Written into a pipe, a request larger than
+    the pipe's buffer blocks the hook until forward reads it, so a forward that never reads (or reads
+    late) would hold the hook past its own limit, and one that exits without reading would make the write
+    fail as if forward had never started. A file is written whole before forward starts and read at
+    forward's own pace, even after the hook has answered."""
     if not cfg.get("forward"):
         return "failed", "no forward command is configured"
     cmd = _words(cfg.get("forward"))
     if cmd is None:
         return "failed", "forward is not a list of words"
-    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+    with tempfile.TemporaryFile() as inp, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        inp.write(json.dumps(req, ensure_ascii=False).encode("utf-8"))
+        inp.seek(0)
         try:
-            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=out, stderr=err, start_new_session=True)
-            assert proc.stdin is not None
-            # the whole request is written before the wait, so a slow forward never reads half of it
-            proc.stdin.write(json.dumps(req, ensure_ascii=False).encode("utf-8"))
-            proc.stdin.close()
+            proc = subprocess.Popen(cmd, stdin=inp, stdout=out, stderr=err, start_new_session=True)
         except (OSError, ValueError) as e:
             return "failed", f"forward did not start ({type(e).__name__}: {e})"
         try:
