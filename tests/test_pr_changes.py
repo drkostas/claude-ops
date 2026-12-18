@@ -322,7 +322,9 @@ def test_within_limits_each_call_to_what_is_left_and_starts_none_after_the_deadl
     assert issubclass(pc.OutOfTime, subprocess.SubprocessError), "so every caller that treats a failed call as unread does"
 
 
-def test_a_deadline_ends_the_read_says_what_it_did_not_reach_and_the_next_call_reads_only_those(repo, tmp_path):
+def test_a_deadline_ends_the_read_says_what_it_did_not_reach_and_the_next_call_reads_only_those(repo, tmp_path, monkeypatch):
+    # one pull request a batch, so each costs its three calls (rev-list, diff-tree, cat-file) and the deadline lands between them
+    monkeypatch.setattr(pc, "BATCH", 1)
     cache, t = tmp_path / "cache.json", Timed()
     # four calls before the first pull request (folder, listing, refs ...), then four, three and three
     first = pc.changes("o/r", str(repo), run=t.run, cache=cache, now=lambda: 1000.0, ref_prefix="", deadline_s=8.5, clock=t.clock)
@@ -344,7 +346,8 @@ def test_a_deadline_ends_the_read_says_what_it_did_not_reach_and_the_next_call_r
     assert {r["number"]: r["files"] for r in second}[12] == by[12]["files"], "the one read in time is not read again"
 
 
-def test_warnings_with_a_deadline_carry_the_unread_lines_so_a_stopped_read_is_never_an_empty_answer(repo, tmp_path):
+def test_warnings_with_a_deadline_carry_the_unread_lines_so_a_stopped_read_is_never_an_empty_answer(repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(pc, "BATCH", 1)
     t = Timed()
     lines = pc.warnings("fix kept_by_owner", repo="o/r", git_dir=str(repo), run=t.run, cache=tmp_path / "c.json",
                         now=lambda: 1000.0, ref_prefix="", deadline_s=8.5, clock=t.clock)
@@ -438,6 +441,19 @@ def test_the_command_prints_overlaps_and_exits_1_when_there_are_any(repo, tmp_pa
     assert rc == 0 and [r["number"] for r in rows] == [12, 13]
 
 
+def diffed(calls, heads):
+    """The branches whose diff a run asked of git, from its (argv, input) calls: a `git diff` of one, or a line of a
+    batched `git diff-tree --stdin`, named by `heads` ({branch: commit})."""
+    by_sha = {sha: name for name, sha in heads.items()}
+    out = []
+    for argv, given in calls:
+        if "diff-tree" in argv:
+            out += [by_sha.get(line.split()[0], line.split()[0]) for line in (given or "").splitlines() if line.strip()]
+        elif "diff" in argv:
+            out.append(argv[-1].split("...")[-1])
+    return sorted(out)
+
+
 def test_an_old_reading_keeps_the_files_of_each_pull_request_whose_head_did_not_move(repo, tmp_path):
     """After the cache's age, the listing is asked again, and a pull request whose head commit and base are
     the ones the last reading saw keeps that reading's files without a git call. Only a moved head is
@@ -448,7 +464,7 @@ def test_an_old_reading_keeps_the_files_of_each_pull_request_whose_head_did_not_
              "feat/board": git(repo, "rev-parse", "feat/board").stdout.strip()}
 
     def run(argv, **kw):
-        calls.append(list(argv))
+        calls.append((list(argv), kw.get("input")))
         if argv[:3] == ["gh", "pr", "list"]:
             return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(
                 [{"number": 12, "headRefName": "fix/keep", "baseRefName": "main", "title": "Keep open questions",
@@ -458,11 +474,11 @@ def test_an_old_reading_keeps_the_files_of_each_pull_request_whose_head_did_not_
         return subprocess.run(argv, **kw)
 
     def diffs():
-        return sorted(a[-1] for a in calls if "diff" in a)
+        return diffed(calls, heads)
 
     first = {r["number"]: r["files"] for r in pc.changes("o/r", str(repo), run=run, cache=cache, now=lambda: 1000.0,
                                                           ref_prefix="")}
-    assert diffs() == ["main...feat/board", "main...fix/keep"]
+    assert diffs() == ["feat/board", "fix/keep"]
     git(repo, "checkout", "-q", "feat/board")
     (repo / "chain.sh").write_text(SH.replace("echo taken", "echo taken again"))
     git(repo, "commit", "-q", "-am", "board moves")
@@ -471,7 +487,7 @@ def test_an_old_reading_keeps_the_files_of_each_pull_request_whose_head_did_not_
     calls.clear()
     later = pc.changes("o/r", str(repo), run=run, cache=cache, now=lambda: 1000.0 + pc.CACHE_S + 1, ref_prefix="")
     by = {r["number"]: r["files"] for r in later}
-    assert diffs() == ["main...feat/board"], "only the pull request whose head moved is read again"
+    assert diffs() == ["feat/board"], "only the pull request whose head moved is read again"
     assert by[12] == first[12], "the unmoved one keeps the files it had"
     assert by[13]["chain.sh"] == ["settle_taken"] and by[13]["app.ts"] == ["Board"], "the moved one is read as it is now"
     assert [r.get("head") for r in later] == [heads["fix/keep"], heads["feat/board"]]
@@ -482,9 +498,10 @@ def test_a_pull_request_listed_without_its_head_is_always_read_again(repo, tmp_p
     did not move, so its pull requests are read on every fresh reading, as before."""
     cache = tmp_path / "cache.json"
     calls = []
+    heads = {"fix/keep": git(repo, "rev-parse", "fix/keep").stdout.strip()}
 
     def run(argv, **kw):
-        calls.append(list(argv))
+        calls.append((list(argv), kw.get("input")))
         if argv[:3] == ["gh", "pr", "list"]:
             return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(
                 [{"number": 12, "headRefName": "fix/keep", "baseRefName": "main", "title": "Keep open questions"}]),
@@ -494,7 +511,7 @@ def test_a_pull_request_listed_without_its_head_is_always_read_again(repo, tmp_p
     pc.changes("o/r", str(repo), run=run, cache=cache, now=lambda: 1000.0, ref_prefix="")
     calls.clear()
     pc.changes("o/r", str(repo), run=run, cache=cache, now=lambda: 1000.0 + pc.CACHE_S + 1, ref_prefix="")
-    assert [a[-1] for a in calls if "diff" in a] == ["main...fix/keep"]
+    assert diffed(calls, heads) == ["fix/keep"]
 
 
 def test_list_prs_lists_the_repository_of_the_folder_it_is_given(tmp_path):
@@ -538,3 +555,57 @@ def test_list_prs_says_why_when_the_folder_names_no_repository(tmp_path):
     problems = []
     assert pc.changes(None, str(loose), run=run, cache=None, unread=problems) == []
     assert not asked and problems and "remote origin" in problems[0]
+
+
+def test_the_batched_read_answers_what_the_read_of_each_pull_request_answers(repo):
+    """read_batch reads every pull request with one rev-list for each base, one diff-tree and one cat-file, and must
+    give each the files and functions read_files gives it alone, on the branches where a merge base is not the base's
+    tip: a base that moved on, a branch stacked on another, a branch that merged its base back in (two boundary
+    commits, so git merge-base decides), a branch the base already holds, a renamed file, and one head listed
+    against two bases."""
+    def branch(name, start, edit, msg):
+        git(repo, "checkout", "-q", "-b", name, start)
+        edit()
+        git(repo, "commit", "-q", "-am", msg)
+        git(repo, "checkout", "-q", "main")
+
+    def write(path, text):
+        return lambda: (repo / path).write_text(text)
+
+    # main moves on after fix/keep and feat/board started, so their merge base is no longer main's tip
+    (repo / "NOTES.md").write_text("notes\nmain moved\n")
+    git(repo, "commit", "-q", "-am", "main moves")
+    branch("stacked", "fix/keep", write("chain.sh", SH.replace('echo "$1"', 'echo "$1$1"')), "stacked on fix/keep")
+    git(repo, "checkout", "-q", "-b", "merged-back", "feat/board")
+    (repo / "chain.sh").write_text(SH.replace("echo done", "echo finished"))
+    git(repo, "commit", "-q", "-am", "before merging main")
+    git(repo, "merge", "-q", "--no-edit", "main")
+    git(repo, "checkout", "-q", "main")
+    git(repo, "branch", "held", "HEAD~1")
+    git(repo, "checkout", "-q", "-b", "renamed")
+    git(repo, "mv", "src/dispatch.py", "src/routing.py")
+    (repo / "src" / "routing.py").write_text(PY.replace("    return None\n\n\nclass", "    return 0\n\n\nclass"))
+    git(repo, "commit", "-q", "-am", "rename")
+    git(repo, "checkout", "-q", "main")
+    rows = [{"number": n, "branch": b, "base": base} for n, b, base in (
+        (12, "fix/keep", "main"), (13, "feat/board", "main"), (14, "stacked", "fix/keep"), (15, "merged-back", "main"),
+        (16, "held", "main"), (17, "renamed", "main"), (18, "stacked", "main"))]
+    calls = []
+
+    def run(argv, **kw):
+        calls.append(argv[3] if argv[0] == "git" else argv[0])
+        return subprocess.run(argv, **kw)
+
+    got = pc.read_batch(str(repo), rows, run=run, ref_prefix="")
+    alone = {i: pc.read_files(str(repo), r["base"], r["branch"], ref_prefix="") for i, r in enumerate(rows)}
+    assert all(why is None for _, why in alone.values())
+    assert sorted(got) == [0, 1, 3, 4, 5, 6], "only the head listed against a second base is left to read alone"
+    assert all(got[i] == alone[i][0] for i in got), "every other pull request reads as it reads alone"
+    assert "NOTES.md" not in got[3] and got[3]["src/dispatch.py"] == ["Dispatcher", "move"], \
+        "the branch that merged main back in shows its own changes, not main's"
+    assert got[4] == {} and got[5] == {"src/routing.py": ["kept_by_owner"]}, \
+        "a branch main already holds changes nothing, and a renamed file is read under its new name"
+    assert got[6]["chain.sh"] == ["tell"] and alone[2][0] == {"chain.sh": ["tell", "settle_taken"]}, \
+        "one head reads differently over its two bases, which is why the second is read alone"
+    assert sorted(calls) == ["cat-file", "diff-tree", "for-each-ref", "merge-base", "rev-list", "rev-list"], \
+        "one rev-list for each of the two bases, and one merge-base for the branch that merged main back in"
