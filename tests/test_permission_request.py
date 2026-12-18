@@ -103,9 +103,9 @@ def test_a_forward_still_running_at_the_limit_is_left_to_finish_and_the_session_
     cfg = config(tmp_path, timeout=pr.MARGIN_S + 0.5,
                  forward=script(tmp_path, "forward.py", f"data = sys.stdin.read()\ntime.sleep(2)\n"
                                                         f"open({str(got)!r}, 'w').write(data)\n"))
-    started = time.monotonic()
-    out = pr.decide(payload(), cfg, NOW, started=started)["hookSpecificOutput"]["decision"]
-    assert time.monotonic() - started < 1.5, "the hook waited past its own limit"
+    out = pr.decide(payload(), cfg, NOW)["hookSpecificOutput"]["decision"]
+    # forward sleeps 2s and the wait is 0.5s, so "sending" and no file yet mean the hook did not wait for it
+    # (a wait that ignored the margin, 3.5s here, would have read forward's exit and said sent)
     assert "It is being sent to the person as request " in out["message"] and "ask them another way" in out["message"]
     assert not got.exists()
     req = json.loads(wait_for(got))   # it carried on alone after the hook answered
@@ -114,15 +114,35 @@ def test_a_forward_still_running_at_the_limit_is_left_to_finish_and_the_session_
     assert line["forward"] == "sending" and "forward had not finished after 0.5s" in line["detail"]
 
 
-def test_the_wait_is_what_the_limit_leaves_after_verify(tmp_path):
-    cfg = config(tmp_path, timeout=pr.MARGIN_S + 1.0,
-                 verify=script(tmp_path, "verify.py", "sys.stdin.read()\ntime.sleep(0.8)\nprint('no')\n"),
-                 forward=script(tmp_path, "forward.py", "sys.stdin.read()\ntime.sleep(0.6)\n"))
-    started = time.monotonic()
-    pr.decide(payload(), cfg, NOW, started=started)
-    took = time.monotonic() - started
-    assert took < 1.4, f"verify's time was not taken off the wait ({took:.2f}s)"
-    assert log_lines(tmp_path)[0]["forward"] == "sending"
+def test_the_wait_is_what_the_limit_leaves_after_the_time_already_used(tmp_path):
+    # `started` stands for time already used (verify's, the interpreter's), so no test sleeps to use it and
+    # a busy machine cannot change the answer
+    def run(used):
+        cfg = config(tmp_path, timeout=pr.MARGIN_S + 5.0,
+                     forward=script(tmp_path, "forward.py", "sys.stdin.read()\ntime.sleep(0.3)\n"))
+        pr.decide(payload(), cfg, NOW, started=time.monotonic() - used)
+        return log_lines(tmp_path)[-1]["forward"]
+    assert run(4.95) == "sending"   # 0.05s left of the limit, forward needs 0.3s
+    assert run(0.0) == "sent"       # near miss: the same forward with the whole limit left is read
+
+
+def test_a_forward_that_ends_without_reading_a_large_request_is_reported_as_failed_not_unstarted(tmp_path):
+    # a request past a pipe's buffer, and a forward that refuses at once without reading it
+    cfg = config(tmp_path, forward=script(tmp_path, "forward.py", "print('refused at once')\nsys.exit(1)\n"))
+    out = pr.decide(payload(command="x" * 300_000), cfg, NOW)["hookSpecificOutput"]["decision"]
+    assert "did not start" not in out["message"]
+    assert "It could not be sent to the person (forward exited 1, refused at once)" in out["message"]
+
+
+def test_a_forward_that_never_reads_a_large_request_cannot_hold_the_hook(tmp_path):
+    got = tmp_path / "done"
+    cfg = config(tmp_path, timeout=pr.MARGIN_S + 0.5,
+                 forward=script(tmp_path, "forward.py", f"time.sleep(2)\nopen({str(got)!r}, 'w').write('x')\n"))
+    pr.decide(payload(command="x" * 300_000), cfg, NOW)
+    # had the hook waited on the write, it would have waited until forward ended and then read its exit
+    line, = log_lines(tmp_path)
+    assert line["forward"] == "sending" and not got.exists()
+    assert wait_for(got) == "x"
 
 
 def test_a_large_input_reaches_forward_whole(tmp_path):
