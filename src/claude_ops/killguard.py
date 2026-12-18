@@ -30,7 +30,8 @@ import re
 import signal as _signal
 import subprocess
 import sys
-from collections.abc import Callable, Iterable
+import time
+from collections.abc import Callable, Iterable, Mapping
 
 MAX_TARGETS = 3
 
@@ -108,11 +109,17 @@ def ancestors(pid: int, table: Table) -> list[int]:
     return chain
 
 
+def _is_claude(command: str) -> bool:
+    """Whether this process-table row's program is Claude Code itself, by the program it runs and
+    never by its arguments, so naming --resume in a command line can make nothing a session."""
+    first = command.split(None, 1)[0] if command.strip() else ""
+    return bool(re.fullmatch(r"(?:.*/)?claude(?:-code)?", first))
+
+
 def session_root(table: Table, start: int | None = None) -> int | None:
     """The Claude Code process that runs the caller: the nearest ancestor whose program is `claude`."""
     for pid in ancestors(os.getpid() if start is None else start, table):
-        first = table[pid][2].split(None, 1)[0] if table[pid][2].strip() else ""
-        if re.fullmatch(r"(?:.*/)?claude(?:-code)?", first):
+        if _is_claude(table[pid][2]):
             return pid
     return None
 
@@ -188,12 +195,58 @@ def process_start(pid: int) -> str | None:
     return out or None
 
 
-def _session_file(root: int, start_of: Callable[[int], str | None]) -> str | None:
+#: how long a record is kept after no live session would file under its name. A file that no
+#: process can read again is only waste, and removing one can narrow an allowance, never widen it.
+KEEP_DAYS = 7.0
+
+
+def _conversation(root: int, env: Mapping[str, str] | None = None) -> str | None:
+    """The conversation `root` was resumed into, read from THAT process's own command line.
+
+    ⛔ Only the session's own root is asked, the nearest ancestor whose PROGRAM is claude, as
+    session_root finds it. A process that merely names --resume in its arguments is not a Claude Code
+    process and never becomes a root, so nothing can borrow another conversation's allowance by
+    naming an id of its own."""
+    from claude_ops.config import resume_ids  # noqa: PLC0415
+    return (resume_ids([root], env=env) or {}).get(root)
+
+
+def _conv_key(conversation: str) -> str:
+    return "conv-" + re.sub(r"[^0-9A-Za-z-]+", "-", conversation)
+
+
+def _proc_key(root: int, started: str) -> str:
+    return re.sub(r"[^0-9A-Za-z]+", "-", f"{root}-{started}")
+
+
+def _keys(root: int, start_of: Callable[[int], str | None],
+          conv_of: Callable[[int], str | None] | None = None) -> list[str]:
+    """The names this session's record may be filed under, the one it WRITES first.
+
+    The conversation comes first because it is what survives a restart: keep_current ends the Claude
+    Code process and starts the same conversation again, so the pid and the start time both change
+    while the conversation does not, and a record filed under the process is never read again. The
+    process key stays for a session whose command line names no conversation, which is a chat in its
+    first life, and that key is correct for exactly that case."""
+    out = []
+    conversation = (conv_of or _conversation)(root)
+    if conversation:
+        out.append(_conv_key(conversation))
     started = start_of(root)
-    if started is None:
-        return None
-    key = re.sub(r"[^0-9A-Za-z]+", "-", f"{root}-{started}")
+    if started is not None:
+        out.append(_proc_key(root, started))
+    return out
+
+
+def _path(key: str) -> str:
     return os.path.join(state_dir(), "detached-groups", f"{key}.json")
+
+
+def _session_file(root: int, start_of: Callable[[int], str | None],
+                  conv_of: Callable[[int], str | None] | None = None) -> str | None:
+    """Where this session RECORDS a group."""
+    keys = _keys(root, start_of, conv_of)
+    return _path(keys[0]) if keys else None
 
 
 def _read(path: str) -> list[dict]:
@@ -207,7 +260,8 @@ def _read(path: str) -> list[dict]:
 
 
 def record_group(group: int, root: int | None = None, *, table: Table | None = None,
-                 start_of: Callable[[int], str | None] | None = None) -> bool:
+                 start_of: Callable[[int], str | None] | None = None,
+                 conv_of: Callable[[int], str | None] | None = None) -> bool:
     """Remember that the session `root` (this caller's Claude Code process by default) started the
     process group `group`, whose leader is the process of that number. Returns whether it was
     recorded; it is not when there is no such session, and a failure to write is not an error."""
@@ -215,7 +269,7 @@ def record_group(group: int, root: int | None = None, *, table: Table | None = N
     table = process_table() if table is None else table
     root = (session_root(table) if table else None) if root is None else root
     led = start_of(group)
-    path = _session_file(root, start_of) if root is not None else None
+    path = _session_file(root, start_of, conv_of) if root is not None else None
     if path is None or led is None:
         return False
     rows = [r for r in _read(path) if r["group"] != group and start_of(r["group"]) == r.get("started")]
@@ -232,14 +286,71 @@ def record_group(group: int, root: int | None = None, *, table: Table | None = N
 
 
 def recorded_groups(root: int | None = None, *, table: Table | None = None,
-                    start_of: Callable[[int], str | None] | None = None) -> set[int]:
+                    start_of: Callable[[int], str | None] | None = None,
+                    conv_of: Callable[[int], str | None] | None = None) -> set[int]:
     """The groups detach started for the session `root` whose leader is still the process it
     started. A group whose leader has gone, or whose pid now belongs to another process, is not one."""
     start_of = start_of or process_start
     if root is None:
         table = process_table() if table is None else table
         root = session_root(table) if table else None
-    path = _session_file(root, start_of) if root is not None else None
-    if path is None:
+    if root is None:
         return set()
-    return {r["group"] for r in _read(path) if r["group"] > 1 and start_of(r["group"]) == r.get("started")}
+    # every key, not only the one it writes: a chat gains a conversation key at its FIRST restart,
+    # and whatever it recorded before that is still filed under the process that recorded it
+    out: set[int] = set()
+    for key in _keys(root, start_of, conv_of):
+        for r in _read(_path(key)):
+            if r["group"] > 1 and start_of(r["group"]) == r.get("started"):
+                out.add(r["group"])
+    return out
+
+
+def sweep(*, table: Table | None = None, keep_days: float | None = None, now: float | None = None,
+          start_of: Callable[[int], str | None] | None = None,
+          env: Mapping[str, str] | None = None) -> int:
+    """Remove the records that no live session would file under, once they are older than
+    `keep_days`, and return how many were removed.
+
+    Both conditions, never one alone. A live session's record is kept however old it is, because a
+    chat resumed many times still reads the groups it started; and a gone session's record waits out
+    the age, so a chat being restarted right now does not lose what it recorded a moment ago.
+
+    ⛔ An unreadable process table or an unreadable set of conversations removes NOTHING. A ps
+    that fails must never look like every session having gone, which would drop live chats' records
+    and make them refuse to stop their own jobs. Removing a record can only narrow an allowance, so
+    the safe direction when the machine cannot be read is to remove none."""
+    from claude_ops.config import resume_ids  # noqa: PLC0415
+    keep_days = KEEP_DAYS if keep_days is None else keep_days
+    now = time.time() if now is None else now
+    table = process_table() if table is None else table
+    if not table:
+        return 0
+    start_of = start_of or process_start
+    claude = [pid for pid, row in table.items() if _is_claude(row[2])]
+    conversations = resume_ids(claude, env=env)
+    if conversations is None:
+        return 0
+    live = {_conv_key(c) for c in conversations.values()}
+    for pid in claude:
+        started = start_of(pid)
+        if started is not None:
+            live.add(_proc_key(pid, started))
+    folder = os.path.join(state_dir(), "detached-groups")
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return 0
+    removed = 0
+    for name in names:
+        if not name.endswith(".json") or name[:-len(".json")] in live:
+            continue
+        path = os.path.join(folder, name)
+        try:
+            if now - os.stat(path).st_mtime < keep_days * 86400:
+                continue
+            os.remove(path)
+        except OSError:
+            continue
+        removed += 1
+    return removed

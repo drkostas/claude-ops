@@ -1,4 +1,5 @@
 """The shared pre-kill check. Only throwaway children started by the test are ever signalled."""
+import os
 import signal
 import subprocess
 import sys
@@ -91,32 +92,37 @@ def _starts(table):
     return lambda pid: table.get(pid)
 
 
+#: these sessions name no conversation, so each test says so rather than asking the real machine
+NO_CONV = lambda _pid: None   # noqa: E731
+
+
 def test_a_recorded_group_is_known_while_its_leader_is_the_process_that_started(tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_OPS_STATE_DIR", str(tmp_path))
     starts = {500: "Mon Jan  1 10:00:00 2024", 9001: "Mon Jan  1 10:05:00 2024"}
-    assert killguard.record_group(9001, 500, start_of=_starts(starts))
-    assert killguard.recorded_groups(500, start_of=_starts(starts)) == {9001}
-    assert killguard.check([-9001], own_groups=killguard.recorded_groups(500, start_of=_starts(starts))) is None
+    assert killguard.record_group(9001, 500, start_of=_starts(starts), conv_of=NO_CONV)
+    assert killguard.recorded_groups(500, start_of=_starts(starts), conv_of=NO_CONV) == {9001}
+    mine = killguard.recorded_groups(500, start_of=_starts(starts), conv_of=NO_CONV)
+    assert killguard.check([-9001], own_groups=mine) is None
 
 
 def test_a_reused_pid_does_not_inherit_the_allowance(tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_OPS_STATE_DIR", str(tmp_path))
     starts = {500: "Mon Jan  1 10:00:00 2024", 9001: "Mon Jan  1 10:05:00 2024"}
-    killguard.record_group(9001, 500, start_of=_starts(starts))
+    killguard.record_group(9001, 500, start_of=_starts(starts), conv_of=NO_CONV)
     starts[9001] = "Tue Jan  2 08:00:00 2024"          # the pid now belongs to another process
-    assert killguard.recorded_groups(500, start_of=_starts(starts)) == set()
+    assert killguard.recorded_groups(500, start_of=_starts(starts), conv_of=NO_CONV) == set()
     del starts[9001]                                    # and a group whose leader is gone
-    assert killguard.recorded_groups(500, start_of=_starts(starts)) == set()
+    assert killguard.recorded_groups(500, start_of=_starts(starts), conv_of=NO_CONV) == set()
 
 
 def test_another_session_does_not_see_the_group(tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_OPS_STATE_DIR", str(tmp_path))
     starts = {500: "t500", 600: "t600", 9001: "t9001"}
-    killguard.record_group(9001, 500, start_of=_starts(starts))
-    assert killguard.recorded_groups(600, start_of=_starts(starts)) == set()
+    killguard.record_group(9001, 500, start_of=_starts(starts), conv_of=NO_CONV)
+    assert killguard.recorded_groups(600, start_of=_starts(starts), conv_of=NO_CONV) == set()
     # the same pid number with another start time is a different session
     starts[500] = "t500-later"
-    assert killguard.recorded_groups(500, start_of=_starts(starts)) == set()
+    assert killguard.recorded_groups(500, start_of=_starts(starts), conv_of=NO_CONV) == set()
 
 
 def test_nothing_is_recorded_without_a_session_or_a_leader(tmp_path, monkeypatch):
@@ -129,8 +135,136 @@ def test_nothing_is_recorded_without_a_session_or_a_leader(tmp_path, monkeypatch
 def test_a_group_that_ended_is_dropped_from_the_file_when_another_is_recorded(tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_OPS_STATE_DIR", str(tmp_path))
     starts = {500: "t500", 9001: "a", 9002: "b"}
-    killguard.record_group(9001, 500, start_of=_starts(starts))
+    killguard.record_group(9001, 500, start_of=_starts(starts), conv_of=NO_CONV)
     del starts[9001]
-    killguard.record_group(9002, 500, start_of=_starts(starts))
+    killguard.record_group(9002, 500, start_of=_starts(starts), conv_of=NO_CONV)
     (path,) = tmp_path.rglob("*.json")
     assert [r["group"] for r in __import__("json").loads(path.read_text())] == [9002]
+
+
+# --- the record follows the conversation, not the process -----------------------------------------
+
+def _conv(table):
+    return lambda pid: table.get(pid)
+
+
+def test_a_restart_into_the_same_conversation_keeps_the_groups_it_started(tmp_path, monkeypatch):
+    """The fault this change fixes. keep_current ends the Claude Code process and starts the SAME
+    conversation again, so the pid and the start time both change. A record filed under the process
+    is never read after that, and the chat is refused the group it started itself."""
+    monkeypatch.setenv("CLAUDE_OPS_STATE_DIR", str(tmp_path))
+    talk = "0d0e0f10-1111-4222-8333-444455556666"
+    starts = {500: "Mon Jan  1 10:00:00 2024", 9001: "Mon Jan  1 10:05:00 2024"}
+    assert killguard.record_group(9001, 500, start_of=_starts(starts), conv_of=_conv({500: talk}))
+    # the restart: a new process, a new start time, the same conversation
+    starts[700] = "Mon Jan  1 11:30:00 2024"
+    del starts[500]
+    assert killguard.recorded_groups(700, start_of=_starts(starts), conv_of=_conv({700: talk})) == {9001}
+    assert killguard.check([-9001], own_groups=killguard.recorded_groups(
+        700, start_of=_starts(starts), conv_of=_conv({700: talk}))) is None
+
+
+def test_another_conversation_still_does_not_see_the_group(tmp_path, monkeypatch):
+    """NEAR MISS, and it must pass on both trees. Keying by conversation must not let any other
+    session reach the group: a different conversation, and a session naming none, both see nothing."""
+    monkeypatch.setenv("CLAUDE_OPS_STATE_DIR", str(tmp_path))
+    mine, theirs = "0d0e0f10-1111-4222-8333-444455556666", "0d0e0f10-1111-4222-8333-999988887777"
+    starts = {500: "t500", 700: "t700", 9001: "t9001"}
+    killguard.record_group(9001, 500, start_of=_starts(starts), conv_of=_conv({500: mine}))
+    assert killguard.recorded_groups(700, start_of=_starts(starts), conv_of=_conv({700: theirs})) == set()
+    assert killguard.recorded_groups(700, start_of=_starts(starts), conv_of=NO_CONV) == set()
+
+
+def test_the_first_life_is_still_read_until_the_process_goes(tmp_path, monkeypatch):
+    """A chat records under its process while it names no conversation, and must still find that
+    record once it has one, as long as it is the same process."""
+    monkeypatch.setenv("CLAUDE_OPS_STATE_DIR", str(tmp_path))
+    talk = "0d0e0f10-1111-4222-8333-444455556666"
+    starts = {500: "t500", 9001: "t9001"}
+    killguard.record_group(9001, 500, start_of=_starts(starts), conv_of=NO_CONV)
+    assert killguard.recorded_groups(500, start_of=_starts(starts), conv_of=_conv({500: talk})) == {9001}
+
+
+def test_only_a_claude_program_can_be_a_session(tmp_path):
+    """NEAR MISS for the borrowing worry. The root is found by the PROGRAM a process runs, so a
+    script that names --resume with somebody's conversation id in its own arguments is not a session
+    and can never supply the key."""
+    assert killguard._is_claude("/usr/local/bin/claude --resume 0d0e0f10-1111-4222-8333-444455556666")
+    assert not killguard._is_claude("/bin/bash -c claude --resume 0d0e0f10-1111-4222-8333-444455556666")
+    assert not killguard._is_claude("python3 run.py --resume 0d0e0f10-1111-4222-8333-444455556666")
+    # and session_root walks past such a process to the real one above it
+    table = {10: (1, 10, "/usr/local/bin/claude --resume 0d0e0f10-1111-4222-8333-444455556666"),
+             20: (10, 20, "/bin/bash -c ./job.sh --resume 0d0e0f10-1111-4222-8333-999988887777"),
+             30: (20, 30, "python3 job.py")}
+    assert killguard.session_root(table, start=30) == 10
+
+
+# --- the sweep ------------------------------------------------------------------------------------
+
+def _sweep_setup(tmp_path, monkeypatch, convs):
+    import claude_ops.config as cfg
+    monkeypatch.setenv("CLAUDE_OPS_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(cfg, "resume_ids", lambda pids, env=None: convs)
+    folder = tmp_path / "detached-groups"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def test_the_sweep_removes_only_what_is_both_gone_and_old(tmp_path, monkeypatch):
+    talk = "0d0e0f10-1111-4222-8333-444455556666"
+    folder = _sweep_setup(tmp_path, monkeypatch, {10: talk})
+    old, fresh = 0.0, 10 * 86400.0          # "now" is 10 days
+    for name, when in [("conv-" + talk + ".json", old),        # live conversation, old: KEPT
+                       ("conv-0d0e0f10-1111-4222-8333-999988887777.json", old),   # gone, old: GOES
+                       ("conv-0d0e0f10-1111-4222-8333-555566667777.json", fresh), # gone, fresh: KEPT
+                       ("4242-Mon-Jan-1-10-00-00-2024.json", old),                # gone, old: GOES
+                       ("not-a-record.txt", old)]:                                # not ours: KEPT
+        f = folder / name
+        f.write_text("[]")
+        os.utime(f, (when, when))
+    table = {10: (1, 10, "/usr/local/bin/claude --resume " + talk)}
+    removed = killguard.sweep(table=table, now=10 * 86400.0, keep_days=7.0,
+                              start_of=_starts({10: "t10"}))
+    assert removed == 2
+    assert sorted(p.name for p in folder.iterdir()) == [
+        "conv-" + talk + ".json",                              # the live conversation, however old
+        "conv-0d0e0f10-1111-4222-8333-555566667777.json",      # gone, but not yet old enough
+        "not-a-record.txt"]                                    # not a record of ours at all
+
+
+def test_the_sweep_keeps_a_live_session_filed_under_its_process(tmp_path, monkeypatch):
+    folder = _sweep_setup(tmp_path, monkeypatch, {})
+    f = folder / "10-t10.json"
+    f.write_text("[]")
+    os.utime(f, (0.0, 0.0))
+    table = {10: (1, 10, "/usr/local/bin/claude")}
+    assert killguard.sweep(table=table, now=10 * 86400.0, keep_days=7.0, start_of=_starts({10: "t10"})) == 0
+    assert f.exists()
+
+
+def test_an_unreadable_machine_removes_nothing(tmp_path, monkeypatch):
+    """⛔ A ps that fails must never look like every session having gone, which would drop live
+    chats' records and make them refuse to stop their own jobs."""
+    folder = _sweep_setup(tmp_path, monkeypatch, {})
+    f = folder / "4242-Mon-Jan-1-10-00-00-2024.json"
+    f.write_text("[]")
+    os.utime(f, (0.0, 0.0))
+    assert killguard.sweep(table={}, now=10 * 86400.0, keep_days=7.0, start_of=_starts({})) == 0
+    import claude_ops.config as cfg
+    monkeypatch.setattr(cfg, "resume_ids", lambda pids, env=None: None)   # ps unreadable
+    table = {10: (1, 10, "/usr/local/bin/claude")}
+    assert killguard.sweep(table=table, now=10 * 86400.0, keep_days=7.0, start_of=_starts({10: "t10"})) == 0
+    assert f.exists()
+
+
+def test_the_default_path_reads_the_conversation_from_the_process(tmp_path, monkeypatch):
+    """⭐ The WIRING, not the helper. Nothing is injected here but the machine readings themselves,
+    so this fails if _session_file ever stops asking config.resume_ids. A helper test would pass
+    with the wiring cut."""
+    import claude_ops.config as cfg
+    monkeypatch.setenv("CLAUDE_OPS_STATE_DIR", str(tmp_path))
+    talk = "0d0e0f10-1111-4222-8333-444455556666"
+    monkeypatch.setattr(cfg, "resume_ids", lambda pids, env=None: {p: talk for p in pids})
+    starts = {500: "t500", 700: "t700", 9001: "t9001"}
+    assert killguard.record_group(9001, 500, start_of=_starts(starts))
+    assert killguard.recorded_groups(700, start_of=_starts(starts)) == {9001}
