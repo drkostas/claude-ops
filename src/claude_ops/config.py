@@ -371,6 +371,37 @@ def resume_ids(pids, *, env: Mapping[str, str] | None = None) -> dict[int, str] 
     It says which conversation the process was STARTED for. Claude Code can later fork a running
     conversation into a new session id inside the same process, and the command line keeps the old
     one, so a caller that knows of a newer claim on the process should prefer that claim."""
+    lines = _command_lines(pids, env=env)
+    if lines is None:
+        return None
+    return {pid: m.group(1) for pid, args in lines.items() if (m := _RESUME_ID.search(args))}
+
+
+#: a session forked from another carries its PARENT's conversation on its command line, as
+#: `claude --resume <id> --fork-session`, so that id names a conversation it does not own
+_FORKED = re.compile(r"(?:^|\s)--fork-session(?:[=\s]|$)")
+
+
+def owned_conversations(pids, *, env=None) -> dict[int, str] | None:
+    """{pid: the conversation this process OWNS} for the given processes, in one ps call. None when
+    ps could not be read, which is not the same answer as "none of them owns one".
+
+    ⛔ A FORK IS LEFT OUT, which is the whole difference from `resume_ids`. A session started as
+    `claude --resume <id> --fork-session` carries its parent's id, so a caller that treated that id
+    as the fork's own would give a fork and its parent one identity, and anything keyed on it would
+    be shared between two sessions that are not the same. Use this wherever the id stands for WHOSE
+    something is, and `resume_ids` only when the question really is which conversation a process was
+    started for."""
+    lines = _command_lines(pids, env=env)
+    if lines is None:
+        return None
+    return {pid: m.group(1) for pid, args in lines.items()
+            if (m := _RESUME_ID.search(args)) and not _FORKED.search(args)}
+
+
+def _command_lines(pids, *, env=None) -> dict[int, str] | None:
+    """{pid: command line} for the given processes, in one ps call. None when ps could not be read,
+    which is not the same answer as "none of them runs"."""
     wanted = sorted({int(p) for p in pids})
     if not wanted:
         return {}
@@ -384,13 +415,12 @@ def resume_ids(pids, *, env: Mapping[str, str] | None = None) -> dict[int, str] 
         return {}
     if r.returncode != 0:
         return None
-    found = {}
+    out = {}
     for line in r.stdout.splitlines():
         head, _, args = line.strip().partition(" ")
-        m = _RESUME_ID.search(args)
-        if head.isdigit() and m:
-            found[int(head)] = m.group(1)
-    return found
+        if head.isdigit():
+            out[int(head)] = args
+    return out
 
 
 def descendants(pid: int, procs: dict[int, dict]) -> set[int]:
