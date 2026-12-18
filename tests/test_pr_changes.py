@@ -323,10 +323,11 @@ def test_within_limits_each_call_to_what_is_left_and_starts_none_after_the_deadl
 
 
 def test_a_deadline_ends_the_read_says_what_it_did_not_reach_and_the_next_call_reads_only_those(repo, tmp_path, monkeypatch):
-    # one pull request a batch, so each costs its three calls (rev-list, diff-tree, cat-file) and the deadline lands between them
+    # one pull request a batch, so each costs its calls (rev-list, diff-tree, and cat-file for the files' ids and for
+    # the texts not read before) and the deadline lands between them
     monkeypatch.setattr(pc, "BATCH", 1)
     cache, t = tmp_path / "cache.json", Timed()
-    # four calls before the first pull request (folder, listing, refs ...), then four, three and three
+    # four calls before the first pull request (folder, listing, refs ...), then four for #12, and #13 is stopped inside its own
     first = pc.changes("o/r", str(repo), run=t.run, cache=cache, now=lambda: 1000.0, ref_prefix="", deadline_s=8.5, clock=t.clock)
     by = {r["number"]: r for r in first}
     assert by[12]["files"]["src/dispatch.py"] == ["kept_by_owner"] and "unread" not in by[12], "read in time"
@@ -340,7 +341,8 @@ def test_a_deadline_ends_the_read_says_what_it_did_not_reach_and_the_next_call_r
     second = pc.changes("o/r", str(repo), run=t.run, cache=cache, now=lambda: 1001.0, ref_prefix="", deadline_s=100.0, clock=t.clock)
     ran = t.calls[n:]
     assert not [c for c in ran if c[0] == "gh"], "the listing is from the cache"
-    assert len(ran) == 2 + 1 + 3 + 3, "folder (2), refs (1), then the two pull requests that were not read (3 each)"
+    assert len(ran) == 2 + 1 + 4 + 3, ("folder (2), refs (1), then the two pull requests that were not read (4 calls, and 3 "
+                                       "for the second, whose files the first already read)")
     assert all("unread" not in r for r in second)
     assert {r["number"]: r["files"] for r in second}[13] == {"src/dispatch.py": ["Dispatcher", "move"], "app.ts": ["Board"]}
     assert {r["number"]: r["files"] for r in second}[12] == by[12]["files"], "the one read in time is not read again"
@@ -607,5 +609,5 @@ def test_the_batched_read_answers_what_the_read_of_each_pull_request_answers(rep
         "a branch main already holds changes nothing, and a renamed file is read under its new name"
     assert got[6]["chain.sh"] == ["tell"] and alone[2][0] == {"chain.sh": ["tell", "settle_taken"]}, \
         "one head reads differently over its two bases, which is why the second is read alone"
-    assert sorted(calls) == ["cat-file", "diff-tree", "for-each-ref", "merge-base", "rev-list", "rev-list"], \
-        "one rev-list for each of the two bases, and one merge-base for the branch that merged main back in"
+    assert sorted(calls) == ["cat-file", "cat-file", "diff-tree", "for-each-ref", "merge-base", "rev-list", "rev-list"], \
+        "one rev-list for each of the two bases, one merge-base for the branch that merged main back in, and cat-file for ids then texts"

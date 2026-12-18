@@ -297,7 +297,7 @@ def read_files(git_dir: str, base: str, branch: str, *, run=subprocess.run, ref_
 
 
 #: how many pull requests one batch of git calls reads; the deadline is looked at between batches
-BATCH = 100
+BATCH = 50
 #: a commit id as git prints it (SHA-1, or SHA-256)
 _SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
@@ -417,6 +417,28 @@ def blob_texts(git_dir: str, specs: list[str], *, run=subprocess.run) -> dict[st
     return out
 
 
+#: the most file text one cat-file call brings, so a batch never holds every file it reads at once
+BLOB_BYTES = 2_000_000
+
+
+def blob_ids(git_dir: str, specs: list[str], *, run=subprocess.run) -> dict[str, tuple[str, int]] | None:
+    """{"<commit>:<path>": (the blob's id, its size in bytes)} for each spec, from one `git cat-file --batch-check`,
+    which reads no file's text. A spec git holds no file for is absent. None when git failed."""
+    specs = [s for s in dict.fromkeys(specs) if "\n" not in s]
+    if not specs:
+        return {}
+    p = run(["git", "-C", git_dir, "cat-file", "--batch-check"], input="".join(f"{s}\n" for s in specs),
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=TIMEOUT_S)
+    if p.returncode != 0:
+        return None
+    out = {}
+    for spec, row in zip(specs, p.stdout.splitlines()):
+        words = row.split()
+        if len(words) == 3 and words[1] == "blob" and words[2].isdigit():
+            out[spec] = (words[0], int(words[2]))
+    return out
+
+
 def read_batch(git_dir: str, rows: list[dict], *, run=subprocess.run, ref_prefix: str = "origin/",
                oids: dict[str, str] | None = None, defs: dict | None = None) -> dict[int, dict[str, list[str]]]:
     """{index in `rows`: {path: [function, ...]}} of what each pull request's branch changes over its base, the same
@@ -444,21 +466,37 @@ def read_batch(git_dir: str, rows: list[dict], *, run=subprocess.run, ref_prefix
         return {}
     ranges = {head: diff_ranges(texts.get(head, "")) for head in by_head}
     specs = [f"{head}:{path}" for head, paths in ranges.items() for path in paths if path.lower().endswith(CODE)]
-    blobs = blob_texts(git_dir, specs, run=run)
-    if blobs is None:
+    ids = blob_ids(git_dir, specs, run=run)
+    if ids is None:
         return {}
+
+    def key_of(spec: str) -> tuple[str, str]:
+        return ids[spec][0], os.path.splitext(spec)[1].lower()
+
+    # each file not read before is read once, in groups of at most BLOB_BYTES, and its text is dropped once parsed
+    wanted: dict[tuple[str, str], tuple[str, int]] = {}
+    for spec in ids:
+        if key_of(spec) not in defs:
+            wanted.setdefault(key_of(spec), (spec, ids[spec][1]))
+    group: list[str] = []
+    size = 0
+    for spec, n in [*wanted.values(), ("", 0)]:
+        if group and (not spec or size + n > BLOB_BYTES):
+            texts = blob_texts(git_dir, group, run=run)
+            if texts is None:
+                return {}
+            for one in group:
+                defs[key_of(one)] = definitions(one.split(":", 1)[1], texts[one][1]) if one in texts else []
+            group, size = [], 0
+        if spec:
+            group.append(spec)
+            size += n
     out: dict[int, dict[str, list[str]]] = {}
     for i, head in take.items():
         files: dict[str, list[str]] = {}
         for path, rs in ranges[head].items():
-            blob = blobs.get(f"{head}:{path}") if path.lower().endswith(CODE) else None
-            if blob is None:
-                files[path] = []
-                continue
-            key = (blob[0], os.path.splitext(path)[1].lower())
-            if key not in defs:
-                defs[key] = definitions(path, blob[1])
-            files[path] = functions_in(defs[key], rs)
+            spec = f"{head}:{path}"
+            files[path] = functions_in(defs[key_of(spec)], rs) if spec in ids else []
         out[i] = files
     return out
 
