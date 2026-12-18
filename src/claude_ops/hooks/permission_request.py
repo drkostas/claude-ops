@@ -12,11 +12,16 @@ With this hook, each prompt is answered at once instead:
   exits 0 and its first line is exactly `allow`, the call runs. It is the verifier's job to say
   whether the person approved exactly this call (the session, the tool and a hash of its input), and
   to let one approval through once;
-- anything else is declined, with a message telling the session the call went to the person and to
-  carry on with other work, and the configured `forward` command is started (it is not waited for)
-  with the request on its standard input, so it can ask the person (a task on a phone, a ticket, a
-  chat message). When the person approves, the session is told to run the call again, and `verify`
-  then says yes.
+- anything else is declined, and the configured `forward` command is started with the request on its
+  standard input, so it can ask the person (a task on a phone, a ticket, a chat message). The hook
+  waits for it only as long as its own time limit allows, and the message to the session says what
+  forward did: the call was sent to the person, it could not be sent (and why), or it was still being
+  sent when the hook had to answer. The session is told to carry on with other work. When the person
+  approves, the session is told to run the call again, and `verify` then says yes.
+
+`forward` exits 0 when the person was asked. Any other exit means they were not, and the last line of
+its output (or of its error output) says why, or the `detail` string of that line when it is a JSON
+object. One that is still running when the hook answers is left to finish on its own.
 
 ⛔ The approval is never something the hook reads from a place the session can write. A file in a
 folder, an environment variable or a flag would be written by the session itself, which runs as the
@@ -24,7 +29,7 @@ same user, and it would approve its own prompt. So the hook only asks `verify`, 
 whatever only the person can change (a record that only their own device can write, for example).
 
 Every prompt is one line in the log: its time, the request id, the session, its folder, the tool, the
-input and the decision.
+input, the decision and what forward did (`sent`, `failed` or `sending`).
 
 The configuration is a JSON file (`--config`, else `CLAUDE_OPS_PERMISSION_REQUEST_CONFIG`):
 
@@ -32,8 +37,12 @@ The configuration is a JSON file (`--config`, else `CLAUDE_OPS_PERMISSION_REQUES
       "log": "~/.local/state/claude-ops/permission-requests.jsonl",
       "verify": ["/path/to/did-they-approve"],
       "forward": ["/path/to/ask-the-person", "--quiet"],
-      "message": "Optional words added to the decline."
+      "message": "Optional words added to the decline.",
+      "timeout": 30
     }
+
+`timeout` is the time limit, in seconds, the settings file gives this hook (TIMEOUT_S when it is not
+set). The hook answers MARGIN_S before it, so the wait for forward is what is left of it after verify.
 
 The request on `verify`'s and `forward`'s standard input is one JSON object: the request id, its time,
 the session, its folder and transcript, the permission mode, the tool, its input and the input's hash
@@ -52,6 +61,8 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -61,6 +72,13 @@ CONFIG_ENV = "CLAUDE_OPS_PERMISSION_REQUEST_CONFIG"
 LOG_INPUT_CHARS = 4000
 #: how long `verify` may take; the session waits for it, so it must be a quick question
 VERIFY_S = 15.0
+#: the hook's own time limit when the configuration does not give it (`timeout`); keep it equal to the
+#: timeout the settings file gives this hook, because Claude Code stops a hook that runs past it
+TIMEOUT_S = 30.0
+#: kept back from the time limit for the interpreter's start and the answer itself
+MARGIN_S = 3.0
+#: how much of forward's last line the session and the log are told
+WHY_CHARS = 200
 
 
 def load_config(argv: list[str]) -> dict | None:
@@ -124,7 +142,7 @@ def request_of(payload: dict, now: datetime) -> dict:
             "tool_input": ti if ti is not None else {}, "input_sha256": input_sha256(ti)}
 
 
-def log_line(cfg: dict, req: dict, decision: str, detail: str = "") -> None:
+def log_line(cfg: dict, req: dict, decision: str, detail: str = "", forward: str = "") -> None:
     """One line in the log for this prompt; a log that cannot be written is skipped."""
     path = cfg.get("log")
     if not path:
@@ -134,6 +152,8 @@ def log_line(cfg: dict, req: dict, decision: str, detail: str = "") -> None:
     line["decision"] = decision
     if detail:
         line["detail"] = detail
+    if forward:
+        line["forward"] = forward
     try:
         p = Path(os.path.expanduser(str(path)))
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -144,39 +164,79 @@ def log_line(cfg: dict, req: dict, decision: str, detail: str = "") -> None:
         pass
 
 
-def start_forward(cfg: dict, req: dict) -> str:
-    """Start the forward command with the request on its standard input, without waiting for it.
-    Returns "" when it started, else why it did not."""
-    if not cfg.get("forward"):
-        return "no forward command is configured"
-    cmd = _words(cfg.get("forward"))
-    if cmd is None:
-        return "forward is not a list of words"
-    try:
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        assert proc.stdin is not None
-        proc.stdin.write(json.dumps(req, ensure_ascii=False).encode("utf-8"))
-        proc.stdin.close()
-    except (OSError, ValueError) as e:
-        return f"forward did not start ({type(e).__name__}: {e})"
+def timeout_of(cfg: dict) -> float:
+    """The hook's time limit in seconds: the configuration's `timeout` when it is a positive number."""
+    t = cfg.get("timeout")
+    return float(t) if isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0 else TIMEOUT_S
+
+
+def _why(out: bytes, err: bytes) -> str:
+    """Why forward failed, in its own words: the last line of its output or else of its error output, or
+    that line's `detail` when it is a JSON object that has one."""
+    for raw in (out, err):
+        lines = [x.strip() for x in raw.decode("utf-8", "replace").splitlines() if x.strip()]
+        if not lines:
+            continue
+        last = lines[-1]
+        try:
+            obj = json.loads(last)
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict) and isinstance(obj.get("detail"), str) and obj["detail"].strip():
+            last = " ".join(obj["detail"].split())
+        return last[:WHY_CHARS]
     return ""
 
 
-def decide(payload: dict, cfg: dict, now: datetime | None = None) -> dict:
+def run_forward(cfg: dict, req: dict, wait: float) -> tuple[str, str]:
+    """Start the forward command with the request on its standard input and wait for it at most `wait`
+    seconds. Returns (what it did, in words): "sent" when it exited 0, "failed" when it did not start or
+    exited otherwise, and "sending" when it was still running, in which case it carries on alone (its own
+    session, and output files that vanish once it ends, so it never waits on the hook)."""
+    if not cfg.get("forward"):
+        return "failed", "no forward command is configured"
+    cmd = _words(cfg.get("forward"))
+    if cmd is None:
+        return "failed", "forward is not a list of words"
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=out, stderr=err, start_new_session=True)
+            assert proc.stdin is not None
+            # the whole request is written before the wait, so a slow forward never reads half of it
+            proc.stdin.write(json.dumps(req, ensure_ascii=False).encode("utf-8"))
+            proc.stdin.close()
+        except (OSError, ValueError) as e:
+            return "failed", f"forward did not start ({type(e).__name__}: {e})"
+        try:
+            code = proc.wait(timeout=max(0.0, wait))
+        except subprocess.TimeoutExpired:
+            return "sending", f"forward had not finished after {max(0.0, wait):.1f}s"
+        if code == 0:
+            return "sent", "forward exited 0"
+        out.seek(0)
+        err.seek(0)
+        why = _why(out.read(), err.read())
+        return "failed", f"forward exited {code}" + (f", {why}" if why else "")
+
+
+def decide(payload: dict, cfg: dict, now: datetime | None = None, started: float | None = None) -> dict:
     """The hook's answer for one prompt: allow when `verify` says the person approved it, else decline and
-    forward."""
+    forward. `started` is when the hook began (time.monotonic()), so the wait for forward ends MARGIN_S
+    before the hook's time limit."""
+    started = time.monotonic() if started is None else started
     now = now or datetime.now(timezone.utc)
     req = request_of(payload, now)
     ok, said = verified(cfg, req)
     if ok:
         log_line(cfg, req, "allowed", said)
         return {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"}}}
-    why = start_forward(cfg, req)
-    log_line(cfg, req, "declined", f"{said}; " + (why or "forwarded"))
-    sent = ("It was sent to the person as request " + req["request"] + ". If they allow it, you will be told to "
-            "run it again, and the same call will then go through.") if not why else (
-           "It could not be sent to the person (" + why + "), so ask them another way if you need it.")
+    state, why = run_forward(cfg, req, timeout_of(cfg) - (time.monotonic() - started) - MARGIN_S)
+    log_line(cfg, req, "declined", f"{said}; {why}", forward=state)
+    again = " If they allow it, you will be told to run it again, and the same call will then go through."
+    sent = {"sent": "It was sent to the person as request " + req["request"] + "." + again,
+            "sending": "It is being sent to the person as request " + req["request"] + ", which had not "
+                       "finished when this answer was given, so if no answer comes, ask them another way." + again,
+            }.get(state, "It could not be sent to the person (" + why + "), so ask them another way if you need it.")
     words = ("This call needs a person's approval, and the session does not wait at the terminal for one. "
              + sent + " Carry on with other work in the meantime.")
     extra = " ".join(str(cfg.get("message") or "").split())
@@ -185,6 +245,7 @@ def decide(payload: dict, cfg: dict, now: datetime | None = None) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
+    started = time.monotonic()
     argv = sys.argv[1:] if argv is None else argv
     try:
         cfg = load_config(argv)
@@ -193,7 +254,7 @@ def main(argv: list[str] | None = None) -> int:
         payload = json.load(sys.stdin)
         if not isinstance(payload, dict) or payload.get("hook_event_name", "PermissionRequest") != "PermissionRequest":
             return 0
-        print(json.dumps(decide(payload, cfg)))
+        print(json.dumps(decide(payload, cfg, started=started)))
     except Exception:  # noqa: BLE001 - a broken hook must never be worse than no hook
         return 0
     return 0
