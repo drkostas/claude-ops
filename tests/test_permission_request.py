@@ -1,4 +1,5 @@
-"""The permission-request hook: a prompt is declined at once and forwarded, a call runs only when the
+"""The permission-request hook: a prompt is declined and forwarded, the session is told what forward did
+(sent, failed and why, or still sending at the hook's own limit), a call runs only when the
 configured verify command says `allow`, an approval the session could write itself (a file) lets nothing
 through, every prompt is one log line, and with no readable configuration the hook says nothing so Claude
 Code shows its own prompt."""
@@ -46,22 +47,98 @@ def test_a_prompt_is_declined_with_words_that_send_the_session_on(tmp_path):
     assert line["tool_name"] == "Bash" and json.loads(line["tool_input"]) == {"command": "touch /tmp/x"}
 
 
-def test_the_forward_command_gets_the_request_and_is_not_waited_for(tmp_path):
+def wait_for(path, seconds=10.0):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if path.exists() and path.read_text():
+            return path.read_text()
+        time.sleep(0.05)
+    return ""
+
+
+def test_a_forward_that_asks_the_person_is_read_and_the_session_is_told_it_was_sent(tmp_path):
     got = tmp_path / "forwarded.json"
     cfg = config(tmp_path, forward=script(tmp_path, "forward.py",
-                                          f"data = sys.stdin.read()\ntime.sleep(2)\nopen({str(got)!r}, 'w').write(data)\n"))
-    started = time.monotonic()
+                                          f"open({str(got)!r}, 'w').write(sys.stdin.read())\nprint('asked')\n"))
     out = pr.decide(payload(), cfg, NOW)["hookSpecificOutput"]["decision"]
-    assert time.monotonic() - started < 1.5, "the hook waited for the forward command"
-    assert out["behavior"] == "deny" and "was sent to the person as request " in out["message"]
-    for _ in range(60):
-        if got.exists() and got.read_text():
-            break
-        time.sleep(0.1)
-    req = json.loads(got.read_text())
+    assert out["behavior"] == "deny" and "It was sent to the person as request " in out["message"]
+    req = json.loads(got.read_text())   # forward has ended, so the request is there now
     assert req["session_id"] == "s-1" and req["tool_input"] == {"command": "touch /tmp/x"}
     assert req["input_sha256"] == pr.input_sha256({"command": "touch /tmp/x"}) and req["request"] in out["message"]
-    assert log_lines(tmp_path)[0]["detail"].endswith("; forwarded")
+    line, = log_lines(tmp_path)
+    assert line["forward"] == "sent" and line["detail"].endswith("; forward exited 0")
+
+
+def test_a_forward_that_fails_is_never_reported_as_sent(tmp_path):
+    # the case that set this: forward refused (the person was already asked about another call) and exited 1,
+    # while the session was told the call had been sent
+    cfg = config(tmp_path, forward=script(tmp_path, "forward.py", "sys.stdin.read()\n"
+                 "print(json.dumps({'ok': False, 'detail': 'another session already asked about this'}))\n"
+                 "sys.exit(1)\n"))
+    out = pr.decide(payload(), cfg, NOW)["hookSpecificOutput"]["decision"]
+    assert "was sent" not in out["message"] and "being sent" not in out["message"]
+    assert ("It could not be sent to the person (forward exited 1, another session already asked about this)"
+            in out["message"])
+    line, = log_lines(tmp_path)
+    assert line["forward"] == "failed" and line["detail"].endswith("forward exited 1, another session already asked about this")
+
+
+def test_a_failing_forward_says_why_from_its_last_line_or_its_errors(tmp_path):
+    plain = config(tmp_path, forward=script(tmp_path, "plain.py", "sys.stdin.read()\nprint('first')\n"
+                                            "print('the person has no device')\nsys.exit(3)\n"))
+    msg = pr.decide(payload(), plain, NOW)["hookSpecificOutput"]["decision"]["message"]
+    assert "(forward exited 3, the person has no device)" in msg
+    errs = config(tmp_path, forward=script(tmp_path, "errs.py", "sys.stdin.read()\n"
+                                           "sys.stderr.write('cannot reach the server\\n')\nsys.exit(2)\n"))
+    msg = pr.decide(payload(), errs, NOW)["hookSpecificOutput"]["decision"]["message"]
+    assert "(forward exited 2, cannot reach the server)" in msg
+    # near miss: a JSON line without a detail is shown as it is, never as an empty reason
+    bare = config(tmp_path, forward=script(tmp_path, "bare.py", "sys.stdin.read()\nprint('{\"ok\": false}')\nsys.exit(1)\n"))
+    msg = pr.decide(payload(), bare, NOW)["hookSpecificOutput"]["decision"]["message"]
+    assert '(forward exited 1, {"ok": false})' in msg
+
+
+def test_a_forward_still_running_at_the_limit_is_left_to_finish_and_the_session_is_told_so(tmp_path):
+    got = tmp_path / "forwarded.json"
+    cfg = config(tmp_path, timeout=pr.MARGIN_S + 0.5,
+                 forward=script(tmp_path, "forward.py", f"data = sys.stdin.read()\ntime.sleep(2)\n"
+                                                        f"open({str(got)!r}, 'w').write(data)\n"))
+    started = time.monotonic()
+    out = pr.decide(payload(), cfg, NOW, started=started)["hookSpecificOutput"]["decision"]
+    assert time.monotonic() - started < 1.5, "the hook waited past its own limit"
+    assert "It is being sent to the person as request " in out["message"] and "ask them another way" in out["message"]
+    assert not got.exists()
+    req = json.loads(wait_for(got))   # it carried on alone after the hook answered
+    assert req["request"] in out["message"]
+    line, = log_lines(tmp_path)
+    assert line["forward"] == "sending" and "forward had not finished after 0.5s" in line["detail"]
+
+
+def test_the_wait_is_what_the_limit_leaves_after_verify(tmp_path):
+    cfg = config(tmp_path, timeout=pr.MARGIN_S + 1.0,
+                 verify=script(tmp_path, "verify.py", "sys.stdin.read()\ntime.sleep(0.8)\nprint('no')\n"),
+                 forward=script(tmp_path, "forward.py", "sys.stdin.read()\ntime.sleep(0.6)\n"))
+    started = time.monotonic()
+    pr.decide(payload(), cfg, NOW, started=started)
+    took = time.monotonic() - started
+    assert took < 1.4, f"verify's time was not taken off the wait ({took:.2f}s)"
+    assert log_lines(tmp_path)[0]["forward"] == "sending"
+
+
+def test_a_large_input_reaches_forward_whole(tmp_path):
+    got = tmp_path / "forwarded.json"
+    big = "x" * 300_000   # well past a pipe's buffer, so a write cut short by a wait would show
+    cfg = config(tmp_path, forward=script(tmp_path, "forward.py", f"open({str(got)!r}, 'w').write(sys.stdin.read())\n"))
+    out = pr.decide(payload(command=big), cfg, NOW)["hookSpecificOutput"]["decision"]
+    assert "It was sent to the person" in out["message"]
+    assert json.loads(got.read_text())["tool_input"]["command"] == big
+
+
+def test_the_limit_is_the_configured_timeout_when_it_is_a_positive_number():
+    assert pr.timeout_of({"timeout": 45}) == 45.0 and pr.timeout_of({"timeout": 12.5}) == 12.5
+    for bad in (None, 0, -5, "30", True, [30]):
+        assert pr.timeout_of({"timeout": bad}) == pr.TIMEOUT_S, bad
+    assert pr.timeout_of({}) == pr.TIMEOUT_S
 
 
 def test_a_forward_that_cannot_start_still_declines_and_says_why(tmp_path):
