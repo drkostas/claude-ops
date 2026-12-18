@@ -41,16 +41,30 @@ which open pull request already changes the same function, by number.
   the same as one that found no overlap, and that silence is the failure this module exists to
   remove.
 
-    claude-ops pr-changes --repo owner/name [--git-dir DIR] [--fetch] [--deadline SECONDS] [--text "..."] [--json]
+- `same_work(listing, files)` lists at most five open pull requests that change the same files or
+  functions as `files` (such as a pull request's own entry), most alike first: a shared file weighs
+  more the fewer pull requests change it, and a shared function more still. Its answer says whether
+  the list is whole, and `same_work_lines` adds a line saying how many could not be read when it is
+  not, so a list missing some never reads as all of them.
 
-The command exits 1 when `--text` has overlaps, 2 when nothing (or not everything) could be read,
-and 0 otherwise. With `--json` the unread lines go to standard error, so the output stays JSON.
+The read is done in batches of `BATCH` pull requests: one `git rev-list` for each base finds the
+merge bases, one `git diff-tree --stdin` prints every diff, and `git cat-file` reads each changed
+file's text once (by its blob id, in groups of at most `BLOB_BYTES`), so a repository with hundreds
+of open pull requests is read in tens of calls rather than thousands. A pull request the batch
+cannot read is read alone, which says why.
+
+    claude-ops pr-changes --repo owner/name [--git-dir DIR] [--fetch] [--deadline SECONDS] [--text "..." | --same-as PR] [--json]
+
+The command exits 1 when `--text` has overlaps or `--same-as` lists any, 2 when nothing (or not
+everything) could be read, and 0 otherwise. With `--json` the unread lines go to standard error, so
+the output stays JSON.
 """
 from __future__ import annotations
 
 import argparse
 import ast
 import json
+import math
 import os
 import re
 import subprocess
@@ -62,6 +76,10 @@ from . import github_remote, pr_list
 
 #: how long a listing is kept before the open pull requests are read again
 CACHE_S = 600
+#: how long a repository's reading stays in the cache after its listing is too old to answer: a fresh reading
+#: keeps the files of every pull request whose head did not move, so a reading kept this long saves the read of
+#: each of them, where one dropped at CACHE_S (by a reading of another repository) left the next call to read all
+KEEP_S = 7 * 24 * 3600
 #: the cache file, unless one is given
 CACHE = Path(os.environ.get("CLAUDE_OPS_PR_CHANGES_CACHE") or "/tmp/claude-ops-pr-changes.json")
 #: how long gh and git may take, each
@@ -128,12 +146,13 @@ def list_prs(repo: str | None, *, git_dir: str | None = None, run=subprocess.run
         if not repo:
             return [], why
     # every open pull request, never the newest page only (pr_list.read)
-    rows, why = pr_list.read("number,headRefName,baseRefName,title,headRefOid", repo, run=run, timeout_s=TIMEOUT_S)
+    rows, why = pr_list.read("number,headRefName,baseRefName,title,headRefOid,createdAt", repo, run=run, timeout_s=TIMEOUT_S)
     if why:
         return [], why
     return [{"number": int(r["number"]), "branch": r.get("headRefName") or "",
              "base": r.get("baseRefName") or "", "title": r.get("title") or "",
-             **({"head": r["headRefOid"]} if r.get("headRefOid") else {})}
+             **({"head": r["headRefOid"]} if r.get("headRefOid") else {}),
+             **({"created": r["createdAt"]} if r.get("createdAt") else {})}
             for r in rows if "number" in r], None
 
 
@@ -296,6 +315,211 @@ def read_files(git_dir: str, base: str, branch: str, *, run=subprocess.run, ref_
     return out, None
 
 
+#: how many pull requests one batch of git calls reads; the deadline is looked at between batches
+BATCH = 50
+#: a commit id as git prints it (SHA-1, or SHA-256)
+_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+def ref_oids(git_dir: str, *, run=subprocess.run) -> dict[str, str]:
+    """{short ref name: the commit it points at} of every ref in `git_dir`, from one git call."""
+    out = git(git_dir, "for-each-ref", "--format=%(objectname) %(refname:short)", run=run) or ""
+    oids: dict[str, str] = {}
+    for row in out.splitlines():
+        sha, _, name = row.strip().partition(" ")
+        if name:
+            oids[name] = sha
+    return oids
+
+
+def merge_bases(git_dir: str, pairs: dict, *, run=subprocess.run) -> dict:
+    """{key: the merge base of its (base, head) commits} for each key of `pairs`, from one `git rev-list` for each
+    base: the commits a head reaches that the base does not, with the base's commits they stand on (the boundary).
+    A head that reaches the base's history at one commit has that commit as its merge base, and a head the base
+    already holds is its own. A head that reaches it at several (a branch that merged the base back in) is asked of
+    `git merge-base` alone. A key git could not answer for is absent."""
+    out: dict = {}
+    by_base: dict[str, list] = {}
+    for key, (base, head) in pairs.items():
+        by_base.setdefault(base, []).append((key, head))
+    for base, items in by_base.items():
+        heads = list(dict.fromkeys(h for _, h in items))
+        p = run(["git", "-C", git_dir, "rev-list", "--boundary", "--parents", "--stdin"],
+                input="".join(f"{h}\n" for h in heads) + f"^{base}\n",
+                capture_output=True, text=True, timeout=TIMEOUT_S)
+        parents: dict[str, list[str]] | None = None
+        boundary: set[str] = set()
+        if p.returncode == 0:
+            parents = {}
+            for row in p.stdout.splitlines():
+                if row.startswith("-"):
+                    boundary.add(row[1:].split()[0])
+                elif row.strip():
+                    sha, *ps = row.split()
+                    parents[sha] = ps
+        alone = []
+        for key, head in items:
+            if parents is None:
+                alone.append((key, head))
+            elif head not in parents:
+                out[key] = head
+            else:
+                seen, stack, reached = {head}, [head], set()
+                while stack:
+                    for q in parents.get(stack.pop(), ()):
+                        if q in boundary:
+                            reached.add(q)
+                        elif q in parents and q not in seen:
+                            seen.add(q)
+                            stack.append(q)
+                if len(reached) == 1:
+                    out[key] = reached.pop()
+                else:
+                    alone.append((key, head))
+        for key, head in alone:
+            mb = git(git_dir, "merge-base", base, head, run=run)
+            if mb and mb.strip():
+                out[key] = mb.strip()
+    return out
+
+
+def diffs_of(git_dir: str, pairs: list[tuple[str, str]], *, run=subprocess.run) -> dict[str, str] | None:
+    """{head: its diff over its merge base, as `git diff -U0` prints it} for each (head, merge base) of `pairs`, from
+    one `git diff-tree --stdin` (a line "<head> <merge base>" compares the two, and its output starts with the head's
+    own line). Each head may appear once. A head with an empty diff is absent. None when git failed."""
+    if not pairs:
+        return {}
+    p = run(["git", "-C", git_dir, "diff-tree", "--stdin", "-r", "-M", "-p", "-U0", "--no-color", "--no-ext-diff"],
+            input="".join(f"{h} {b}\n" for h, b in pairs), capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=TIMEOUT_S)
+    if p.returncode != 0:
+        return None
+    wanted = {h for h, _ in pairs}
+    out: dict[str, str] = {}
+    head, buf = None, []
+    for row in p.stdout.splitlines(keepends=True):
+        line = row.rstrip("\n")
+        if line in wanted and _SHA.fullmatch(line):
+            if head is not None:
+                out[head] = "".join(buf)
+            head, buf = line, []
+        elif head is not None:
+            buf.append(row)
+    if head is not None:
+        out[head] = "".join(buf)
+    return out
+
+
+def blob_texts(git_dir: str, specs: list[str], *, run=subprocess.run) -> dict[str, tuple[str, str]] | None:
+    """{"<commit>:<path>": (the blob's id, its text)} for each spec, from one `git cat-file --batch`. A spec git
+    holds no file for is absent. None when git failed."""
+    specs = [s for s in dict.fromkeys(specs) if "\n" not in s]
+    if not specs:
+        return {}
+    p = run(["git", "-C", git_dir, "cat-file", "--batch"], input="".join(f"{s}\n" for s in specs).encode(),
+            capture_output=True, timeout=TIMEOUT_S)
+    if p.returncode != 0:
+        return None
+    data, at, out = p.stdout, 0, {}
+    for spec in specs:
+        nl = data.find(b"\n", at)
+        if nl < 0:
+            break
+        words = data[at:nl].decode("utf-8", "replace").split()
+        at = nl + 1
+        if len(words) != 3 or not words[2].isdigit():
+            continue                                    # "<spec> missing", "<spec> ambiguous": nothing follows
+        size = int(words[2])
+        if words[1] == "blob":
+            out[spec] = (words[0], data[at:at + size].decode("utf-8", "replace"))
+        at += size + 1
+    return out
+
+
+#: the most file text one cat-file call brings, so a batch never holds every file it reads at once
+BLOB_BYTES = 2_000_000
+
+
+def blob_ids(git_dir: str, specs: list[str], *, run=subprocess.run) -> dict[str, tuple[str, int]] | None:
+    """{"<commit>:<path>": (the blob's id, its size in bytes)} for each spec, from one `git cat-file --batch-check`,
+    which reads no file's text. A spec git holds no file for is absent. None when git failed."""
+    specs = [s for s in dict.fromkeys(specs) if "\n" not in s]
+    if not specs:
+        return {}
+    p = run(["git", "-C", git_dir, "cat-file", "--batch-check"], input="".join(f"{s}\n" for s in specs),
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=TIMEOUT_S)
+    if p.returncode != 0:
+        return None
+    out = {}
+    for spec, row in zip(specs, p.stdout.splitlines()):
+        words = row.split()
+        if len(words) == 3 and words[1] == "blob" and words[2].isdigit():
+            out[spec] = (words[0], int(words[2]))
+    return out
+
+
+def read_batch(git_dir: str, rows: list[dict], *, run=subprocess.run, ref_prefix: str = "origin/",
+               oids: dict[str, str] | None = None, defs: dict | None = None) -> dict[int, dict[str, list[str]]]:
+    """{index in `rows`: {path: [function, ...]}} of what each pull request's branch changes over its base, the same
+    answer `read_files` gives, read for all of them with one `git rev-list` for each base, one `git diff-tree` and one
+    `git cat-file`, where `read_files` makes two or more calls for each. A row this cannot read in the batch (a ref
+    `oids` lacks, a merge base git could not find, a head two rows reach from different bases, a batch call that
+    failed) is absent, for `read_files` to read alone and say why. `defs` keeps each file's definitions by its blob
+    id, so a file several pull requests leave alike is read once."""
+    oids = ref_oids(git_dir, run=run) if oids is None else oids
+    defs = {} if defs is None else defs
+    pairs = {}
+    for i, r in enumerate(rows):
+        head, base = oids.get(f"{ref_prefix}{r['branch']}"), oids.get(f"{ref_prefix}{r.get('base') or 'main'}")
+        if head and base:
+            pairs[i] = (base, head)
+    bases = merge_bases(git_dir, pairs, run=run)
+    by_head: dict[str, str] = {}
+    take: dict[int, str] = {}
+    for i, mb in bases.items():
+        head = pairs[i][1]
+        if by_head.setdefault(head, mb) == mb:
+            take[i] = head
+    texts = diffs_of(git_dir, list(by_head.items()), run=run)
+    if texts is None:
+        return {}
+    ranges = {head: diff_ranges(texts.get(head, "")) for head in by_head}
+    specs = [f"{head}:{path}" for head, paths in ranges.items() for path in paths if path.lower().endswith(CODE)]
+    ids = blob_ids(git_dir, specs, run=run)
+    if ids is None:
+        return {}
+
+    def key_of(spec: str) -> tuple[str, str]:
+        return ids[spec][0], os.path.splitext(spec)[1].lower()
+
+    # each file not read before is read once, in groups of at most BLOB_BYTES, and its text is dropped once parsed
+    wanted: dict[tuple[str, str], tuple[str, int]] = {}
+    for spec in ids:
+        if key_of(spec) not in defs:
+            wanted.setdefault(key_of(spec), (spec, ids[spec][1]))
+    group: list[str] = []
+    size = 0
+    for spec, n in [*wanted.values(), ("", 0)]:
+        if group and (not spec or size + n > BLOB_BYTES):
+            texts = blob_texts(git_dir, group, run=run)
+            if texts is None:
+                return {}
+            for one in group:
+                defs[key_of(one)] = definitions(one.split(":", 1)[1], texts[one][1]) if one in texts else []
+            group, size = [], 0
+        if spec:
+            group.append(spec)
+            size += n
+    out: dict[int, dict[str, list[str]]] = {}
+    for i, head in take.items():
+        files: dict[str, list[str]] = {}
+        for path, rs in ranges[head].items():
+            spec = f"{head}:{path}"
+            files[path] = functions_in(defs[key_of(spec)], rs) if spec in ids else []
+        out[i] = files
+    return out
+
+
 def pr_files(git_dir: str, base: str, branch: str, *, run=subprocess.run, ref_prefix: str = "origin/") -> dict[str, list[str]]:
     """{path: [function, ...]} of what `branch` changes over `base`: `read_files` without its why,
     so {} both for a branch that changes nothing and for one git could not read."""
@@ -355,31 +579,55 @@ def changes(repo: str | None, git_dir: str = ".", *, run=subprocess.run, prs: li
             if r.get("head") and seen is not None:
                 r["files"], r["kept"] = seen, True
     todo = [r for r in rows if (fresh and not r.pop("kept", False)) or r.get("unread")]
-    refs = refs_in(top, run=run)
+    oids = ref_oids(top, run=run)
+    refs = set(oids)
     remote = ref_prefix.rstrip("/") if ref_prefix.endswith("/") else ""
     if fetch and remote:
         missing = [n for r in todo for n in (r["branch"], r.get("base") or "main") if f"{ref_prefix}{n}" not in refs]
         if missing:
             git(top, "fetch", "--quiet", remote, *dict.fromkeys(missing), run=run)
-            refs = refs_in(top, run=run)
-    for r in todo:
+            oids = ref_oids(top, run=run)
+            refs = set(oids)
+    defs: dict = {}
+    size = max(1, BATCH)
+    for start in range(0, len(todo), size):
+        chunk = todo[start:start + size]
         if left is not None and left() <= 0:
-            r["unread"] = f"not reached, the {deadline_s:g} s allowed for the whole read ran out"
+            for r in chunk:
+                r["unread"] = f"not reached, the {deadline_s:g} s allowed for the whole read ran out"
             continue
-        files, failed = read_files(top, r.get("base") or "main", r["branch"], run=run, ref_prefix=ref_prefix, refs=refs)
-        if left is not None and left() <= 0:
-            # a call that was stopped reads like a call that found nothing, so what git answered
-            # for this pull request may be a part of it and is not kept
-            r["unread"] = f"not finished, the {deadline_s:g} s allowed for the whole read ran out"
+        try:
+            got = read_batch(top, chunk, run=run, ref_prefix=ref_prefix, oids=oids, defs=defs)
+        except (OSError, subprocess.SubprocessError):
+            got = None
+        if got is None and left is not None and left() <= 0:
+            # a batch call was stopped by the deadline, so nothing it answered is kept as if it were all of it
+            for r in chunk:
+                r["unread"] = f"not finished, the {deadline_s:g} s allowed for the whole read ran out"
             continue
-        r["files"] = files
-        if failed:
-            r["unread"] = failed
-        else:
-            r.pop("unread", None)
+        for i, r in enumerate(chunk):
+            if got and i in got:
+                r["files"] = got[i]
+                r.pop("unread", None)
+                continue
+            # what the batch could not read is read alone, which says why when git cannot
+            if left is not None and left() <= 0:
+                r["unread"] = f"not reached, the {deadline_s:g} s allowed for the whole read ran out"
+                continue
+            files, failed = read_files(top, r.get("base") or "main", r["branch"], run=run, ref_prefix=ref_prefix, refs=refs)
+            if left is not None and left() <= 0:
+                # a call that was stopped reads like a call that found nothing, so what git answered
+                # for this pull request may be a part of it and is not kept
+                r["unread"] = f"not finished, the {deadline_s:g} s allowed for the whole read ran out"
+                continue
+            r["files"] = files
+            if failed:
+                r["unread"] = failed
+            else:
+                r.pop("unread", None)
     if cache is not None and prs is None:
         entries = {k: v for k, v in _cached(cache).items()
-                   if k != key and isinstance(v, dict) and now() - float(v.get("at", 0) or 0) < max_age}
+                   if k != key and isinstance(v, dict) and now() - float(v.get("at", 0) or 0) < max(max_age, KEEP_S)}
         entries[key] = {"at": now() if fresh else at, "changes": rows}
         try:
             cache.parent.mkdir(parents=True, exist_ok=True)
@@ -458,6 +706,59 @@ def overlaps(listing: list[dict], text: str, *, exclude=()) -> list[dict]:
     return kept
 
 
+def same_work(listing: list[dict], files: dict[str, list[str]], *, exclude=(), limit: int = 5) -> dict:
+    """The open pull requests of `listing` that change the files or functions of `files` ({path: [function, ...]},
+    such as a pull request's own entry), most alike first, at most `limit` of them, and whether the list is whole.
+
+    A shared file weighs log((n + 1) / k) when k of the n other pull requests change it, so a file nearly all of
+    them change (a changelog) weighs almost nothing and a file only one other changes weighs most. The sum is
+    divided by the square root of how many files the other pull request changes, so one that changes everything is
+    not first for everyone, and each function both change in the same file adds 2. A pull request `listing` marks
+    unread could change anything, so the answer is {"prs": [{number, title, branch, created, files, functions,
+    score}], "sharing": how many share anything, "open": n, "unread": [their numbers], "complete": no unread}."""
+    skip = {str(e) for e in exclude}
+    others = [p for p in listing if str(p.get("number")) not in skip and (p.get("branch") or "") not in skip]
+    read = [p for p in others if not p.get("unread")]
+    mine = set(files)
+    mine_fns = {(path, fn) for path, fns in files.items() for fn in fns}
+    df: dict[str, int] = {}
+    for p in read:
+        for path in set(p.get("files") or {}) & mine:
+            df[path] = df.get(path, 0) + 1
+    n = len(read)
+    ranked = []
+    for p in read:
+        theirs = p.get("files") or {}
+        shared = sorted(set(theirs) & mine)
+        if not shared:
+            continue
+        fns = sorted((path, fn) for path in shared for fn in theirs[path] if (path, fn) in mine_fns)
+        score = sum(math.log((n + 1) / df[path]) for path in shared) / math.sqrt(len(theirs)) + 2 * len(fns)
+        ranked.append({"number": p["number"], "title": p.get("title", ""), "branch": p.get("branch", ""),
+                       "created": p.get("created", ""), "files": shared, "functions": [f"{fn} in {path}" for path, fn in fns],
+                       "score": round(score, 3)})
+    ranked.sort(key=lambda r: (-r["score"], r["number"]))
+    unread = [p["number"] for p in others if p.get("unread")]
+    return {"prs": ranked[:max(0, limit)], "sharing": len(ranked), "open": len(others), "unread": unread,
+            "complete": not unread}
+
+
+def same_work_lines(found: dict) -> list[str]:
+    """`same_work`'s answer as lines: one for each pull request ("open pull request #12 (A title) also changes
+    src/pkg/dispatch.py (spawn_helpers)"), then, when it is not whole, one saying how many could not be read, so a
+    list that is missing some never reads as all of them."""
+    out = []
+    for r in found["prs"]:
+        title = f" ({r['title']})" if r.get("title") else ""
+        what = ", ".join(r["files"][:3]) + (f" and {len(r['files']) - 3} more" if len(r["files"]) > 3 else "")
+        fns = f" ({', '.join(r['functions'][:3])})" if r["functions"] else ""
+        out.append(f"open pull request #{r['number']}{title} also changes {what}{fns}")
+    if not found["complete"]:
+        nums = ", ".join(f"#{n}" for n in found["unread"][:5]) + (", ..." if len(found["unread"]) > 5 else "")
+        out.append(f"this list is incomplete: {len(found['unread'])} of {found['open']} open pull requests {UNREAD} ({nums})")
+    return out
+
+
 def unread_lines(listing: list[dict], problems=()) -> list[str]:
     """The `problems` (what `changes` appended to its `unread` list), then one line per pull request
     git could not read, or one line for all of them when more than three are unread, naming the
@@ -504,6 +805,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--git-dir", default=".", help="a checkout whose origin/<branch> refs are fetched")
     ap.add_argument("--fetch", action="store_true", help="fetch the branches the checkout lacks first")
     ap.add_argument("--text", help="a brief, a work item or a thing to claim: print what open pull requests already change in it")
+    ap.add_argument("--same-as", type=int, metavar="PR",
+                    help="print the open pull requests that change the same files or functions as this one, most alike first")
+    ap.add_argument("--limit", type=int, default=5, help="how many --same-as lists (default 5)")
     ap.add_argument("--exclude", action="append", default=[], metavar="PR", help="a number or branch to leave out (repeatable)")
     ap.add_argument("--prs-file", metavar="FILE", help="a JSON listing of pull requests in place of gh")
     ap.add_argument("--no-cache", action="store_true", help="read the pull requests again")
@@ -517,6 +821,18 @@ def main(argv: list[str] | None = None) -> int:
     rows = changes(a.repo, a.git_dir, prs=prs, cache=None if a.no_cache or prs is not None else CACHE,
                    ref_prefix=a.ref_prefix, fetch=a.fetch, unread=problems, deadline_s=a.deadline)
     unread = unread_lines(rows, problems)
+    if a.same_as is not None:
+        own = next((r for r in rows if r.get("number") == a.same_as), None)
+        if own is None or own.get("unread"):
+            print(f"open pull request #{a.same_as} {UNREAD}: " + (own["unread"] if own else "it is not among the open ones"))
+            return 2
+        found = same_work(rows, own["files"], exclude=[a.same_as, *a.exclude], limit=a.limit)
+        if a.json:
+            print(json.dumps(found, indent=1))
+        else:
+            for line in problems + same_work_lines(found):
+                print(line)
+        return 1 if found["prs"] else (0 if found["complete"] and not problems else 2)
     if a.text:
         found = overlaps(rows, a.text, exclude=a.exclude)
         if a.json:

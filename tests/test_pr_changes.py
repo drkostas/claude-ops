@@ -322,9 +322,12 @@ def test_within_limits_each_call_to_what_is_left_and_starts_none_after_the_deadl
     assert issubclass(pc.OutOfTime, subprocess.SubprocessError), "so every caller that treats a failed call as unread does"
 
 
-def test_a_deadline_ends_the_read_says_what_it_did_not_reach_and_the_next_call_reads_only_those(repo, tmp_path):
+def test_a_deadline_ends_the_read_says_what_it_did_not_reach_and_the_next_call_reads_only_those(repo, tmp_path, monkeypatch):
+    # one pull request a batch, so each costs its calls (rev-list, diff-tree, and cat-file for the files' ids and for
+    # the texts not read before) and the deadline lands between them
+    monkeypatch.setattr(pc, "BATCH", 1)
     cache, t = tmp_path / "cache.json", Timed()
-    # four calls before the first pull request (folder, listing, refs ...), then four, three and three
+    # four calls before the first pull request (folder, listing, refs ...), then four for #12, and #13 is stopped inside its own
     first = pc.changes("o/r", str(repo), run=t.run, cache=cache, now=lambda: 1000.0, ref_prefix="", deadline_s=8.5, clock=t.clock)
     by = {r["number"]: r for r in first}
     assert by[12]["files"]["src/dispatch.py"] == ["kept_by_owner"] and "unread" not in by[12], "read in time"
@@ -338,13 +341,15 @@ def test_a_deadline_ends_the_read_says_what_it_did_not_reach_and_the_next_call_r
     second = pc.changes("o/r", str(repo), run=t.run, cache=cache, now=lambda: 1001.0, ref_prefix="", deadline_s=100.0, clock=t.clock)
     ran = t.calls[n:]
     assert not [c for c in ran if c[0] == "gh"], "the listing is from the cache"
-    assert len(ran) == 2 + 1 + 3 + 3, "folder (2), refs (1), then the two pull requests that were not read (3 each)"
+    assert len(ran) == 2 + 1 + 4 + 3, ("folder (2), refs (1), then the two pull requests that were not read (4 calls, and 3 "
+                                       "for the second, whose files the first already read)")
     assert all("unread" not in r for r in second)
     assert {r["number"]: r["files"] for r in second}[13] == {"src/dispatch.py": ["Dispatcher", "move"], "app.ts": ["Board"]}
     assert {r["number"]: r["files"] for r in second}[12] == by[12]["files"], "the one read in time is not read again"
 
 
-def test_warnings_with_a_deadline_carry_the_unread_lines_so_a_stopped_read_is_never_an_empty_answer(repo, tmp_path):
+def test_warnings_with_a_deadline_carry_the_unread_lines_so_a_stopped_read_is_never_an_empty_answer(repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(pc, "BATCH", 1)
     t = Timed()
     lines = pc.warnings("fix kept_by_owner", repo="o/r", git_dir=str(repo), run=t.run, cache=tmp_path / "c.json",
                         now=lambda: 1000.0, ref_prefix="", deadline_s=8.5, clock=t.clock)
@@ -438,6 +443,19 @@ def test_the_command_prints_overlaps_and_exits_1_when_there_are_any(repo, tmp_pa
     assert rc == 0 and [r["number"] for r in rows] == [12, 13]
 
 
+def diffed(calls, heads):
+    """The branches whose diff a run asked of git, from its (argv, input) calls: a `git diff` of one, or a line of a
+    batched `git diff-tree --stdin`, named by `heads` ({branch: commit})."""
+    by_sha = {sha: name for name, sha in heads.items()}
+    out = []
+    for argv, given in calls:
+        if "diff-tree" in argv:
+            out += [by_sha.get(line.split()[0], line.split()[0]) for line in (given or "").splitlines() if line.strip()]
+        elif "diff" in argv:
+            out.append(argv[-1].split("...")[-1])
+    return sorted(out)
+
+
 def test_an_old_reading_keeps_the_files_of_each_pull_request_whose_head_did_not_move(repo, tmp_path):
     """After the cache's age, the listing is asked again, and a pull request whose head commit and base are
     the ones the last reading saw keeps that reading's files without a git call. Only a moved head is
@@ -448,7 +466,7 @@ def test_an_old_reading_keeps_the_files_of_each_pull_request_whose_head_did_not_
              "feat/board": git(repo, "rev-parse", "feat/board").stdout.strip()}
 
     def run(argv, **kw):
-        calls.append(list(argv))
+        calls.append((list(argv), kw.get("input")))
         if argv[:3] == ["gh", "pr", "list"]:
             return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(
                 [{"number": 12, "headRefName": "fix/keep", "baseRefName": "main", "title": "Keep open questions",
@@ -458,11 +476,11 @@ def test_an_old_reading_keeps_the_files_of_each_pull_request_whose_head_did_not_
         return subprocess.run(argv, **kw)
 
     def diffs():
-        return sorted(a[-1] for a in calls if "diff" in a)
+        return diffed(calls, heads)
 
     first = {r["number"]: r["files"] for r in pc.changes("o/r", str(repo), run=run, cache=cache, now=lambda: 1000.0,
                                                           ref_prefix="")}
-    assert diffs() == ["main...feat/board", "main...fix/keep"]
+    assert diffs() == ["feat/board", "fix/keep"]
     git(repo, "checkout", "-q", "feat/board")
     (repo / "chain.sh").write_text(SH.replace("echo taken", "echo taken again"))
     git(repo, "commit", "-q", "-am", "board moves")
@@ -471,7 +489,7 @@ def test_an_old_reading_keeps_the_files_of_each_pull_request_whose_head_did_not_
     calls.clear()
     later = pc.changes("o/r", str(repo), run=run, cache=cache, now=lambda: 1000.0 + pc.CACHE_S + 1, ref_prefix="")
     by = {r["number"]: r["files"] for r in later}
-    assert diffs() == ["main...feat/board"], "only the pull request whose head moved is read again"
+    assert diffs() == ["feat/board"], "only the pull request whose head moved is read again"
     assert by[12] == first[12], "the unmoved one keeps the files it had"
     assert by[13]["chain.sh"] == ["settle_taken"] and by[13]["app.ts"] == ["Board"], "the moved one is read as it is now"
     assert [r.get("head") for r in later] == [heads["fix/keep"], heads["feat/board"]]
@@ -482,9 +500,10 @@ def test_a_pull_request_listed_without_its_head_is_always_read_again(repo, tmp_p
     did not move, so its pull requests are read on every fresh reading, as before."""
     cache = tmp_path / "cache.json"
     calls = []
+    heads = {"fix/keep": git(repo, "rev-parse", "fix/keep").stdout.strip()}
 
     def run(argv, **kw):
-        calls.append(list(argv))
+        calls.append((list(argv), kw.get("input")))
         if argv[:3] == ["gh", "pr", "list"]:
             return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(
                 [{"number": 12, "headRefName": "fix/keep", "baseRefName": "main", "title": "Keep open questions"}]),
@@ -494,7 +513,7 @@ def test_a_pull_request_listed_without_its_head_is_always_read_again(repo, tmp_p
     pc.changes("o/r", str(repo), run=run, cache=cache, now=lambda: 1000.0, ref_prefix="")
     calls.clear()
     pc.changes("o/r", str(repo), run=run, cache=cache, now=lambda: 1000.0 + pc.CACHE_S + 1, ref_prefix="")
-    assert [a[-1] for a in calls if "diff" in a] == ["main...fix/keep"]
+    assert diffed(calls, heads) == ["fix/keep"]
 
 
 def test_list_prs_lists_the_repository_of_the_folder_it_is_given(tmp_path):
@@ -538,3 +557,123 @@ def test_list_prs_says_why_when_the_folder_names_no_repository(tmp_path):
     problems = []
     assert pc.changes(None, str(loose), run=run, cache=None, unread=problems) == []
     assert not asked and problems and "remote origin" in problems[0]
+
+
+def test_the_batched_read_answers_what_the_read_of_each_pull_request_answers(repo):
+    """read_batch reads every pull request with one rev-list for each base, one diff-tree and one cat-file, and must
+    give each the files and functions read_files gives it alone, on the branches where a merge base is not the base's
+    tip: a base that moved on, a branch stacked on another, a branch that merged its base back in (two boundary
+    commits, so git merge-base decides), a branch the base already holds, a renamed file, and one head listed
+    against two bases."""
+    def branch(name, start, edit, msg):
+        git(repo, "checkout", "-q", "-b", name, start)
+        edit()
+        git(repo, "commit", "-q", "-am", msg)
+        git(repo, "checkout", "-q", "main")
+
+    def write(path, text):
+        return lambda: (repo / path).write_text(text)
+
+    # main moves on after fix/keep and feat/board started, so their merge base is no longer main's tip
+    (repo / "NOTES.md").write_text("notes\nmain moved\n")
+    git(repo, "commit", "-q", "-am", "main moves")
+    branch("stacked", "fix/keep", write("chain.sh", SH.replace('echo "$1"', 'echo "$1$1"')), "stacked on fix/keep")
+    git(repo, "checkout", "-q", "-b", "merged-back", "feat/board")
+    (repo / "chain.sh").write_text(SH.replace("echo done", "echo finished"))
+    git(repo, "commit", "-q", "-am", "before merging main")
+    git(repo, "merge", "-q", "--no-edit", "main")
+    git(repo, "checkout", "-q", "main")
+    git(repo, "branch", "held", "HEAD~1")
+    git(repo, "checkout", "-q", "-b", "renamed")
+    git(repo, "mv", "src/dispatch.py", "src/routing.py")
+    (repo / "src" / "routing.py").write_text(PY.replace("    return None\n\n\nclass", "    return 0\n\n\nclass"))
+    git(repo, "commit", "-q", "-am", "rename")
+    git(repo, "checkout", "-q", "main")
+    rows = [{"number": n, "branch": b, "base": base} for n, b, base in (
+        (12, "fix/keep", "main"), (13, "feat/board", "main"), (14, "stacked", "fix/keep"), (15, "merged-back", "main"),
+        (16, "held", "main"), (17, "renamed", "main"), (18, "stacked", "main"))]
+    calls = []
+
+    def run(argv, **kw):
+        calls.append(argv[3] if argv[0] == "git" else argv[0])
+        return subprocess.run(argv, check=False, **kw)
+
+    got = pc.read_batch(str(repo), rows, run=run, ref_prefix="")
+    alone = {i: pc.read_files(str(repo), r["base"], r["branch"], ref_prefix="") for i, r in enumerate(rows)}
+    assert all(why is None for _, why in alone.values())
+    assert sorted(got) == [0, 1, 3, 4, 5, 6], "only the head listed against a second base is left to read alone"
+    assert all(got[i] == alone[i][0] for i in got), "every other pull request reads as it reads alone"
+    assert "NOTES.md" not in got[3] and got[3]["src/dispatch.py"] == ["Dispatcher", "move"], \
+        "the branch that merged main back in shows its own changes, not main's"
+    assert got[4] == {} and got[5] == {"src/routing.py": ["kept_by_owner"]}, \
+        "a branch main already holds changes nothing, and a renamed file is read under its new name"
+    assert got[6]["chain.sh"] == ["tell"] and alone[2][0] == {"chain.sh": ["tell", "settle_taken"]}, \
+        "one head reads differently over its two bases, which is why the second is read alone"
+    assert sorted(calls) == ["cat-file", "cat-file", "diff-tree", "for-each-ref", "merge-base", "rev-list", "rev-list"], \
+        "one rev-list for each of the two bases, one merge-base for the branch that merged main back in, and cat-file for ids then texts"
+
+
+def test_same_work_puts_the_rarest_shared_file_first_and_a_file_everyone_changes_last():
+    """A pull request that shares a file few others change, or a function, is more alike than one that shares only the
+    changelog every pull request changes, and one that changes everything matches only a little."""
+    mine = {"src/pkg/dispatch.py": ["spawn_helpers"], "CHANGELOG.md": []}
+    listing = [{"number": 1, "title": "Mine", "branch": "mine", "files": mine}]
+    listing += [{"number": n, "title": f"Other {n}", "branch": f"b{n}", "files": {"CHANGELOG.md": [], f"src/x{n}.py": []}}
+                for n in range(10, 20)]
+    listing += [{"number": 30, "title": "Same file", "branch": "s", "files": {"src/pkg/dispatch.py": ["other"], "CHANGELOG.md": []}},
+                {"number": 31, "title": "Same function", "branch": "f", "files": {"src/pkg/dispatch.py": ["spawn_helpers"]}},
+                {"number": 32, "title": "Everything", "branch": "e",
+                 "files": {"src/pkg/dispatch.py": [], **{f"src/y{i}.py": [] for i in range(40)}}},
+                {"number": 33, "title": "Nothing alike", "branch": "n", "files": {"src/z.py": ["spawn_helpers"]}}]
+    found = pc.same_work(listing, mine, exclude=[1])
+    nums = [r["number"] for r in found["prs"]]
+    assert nums[:3] == [31, 30, 32], f"the shared function first, then the rare file, then the one that changes everything: {nums}"
+    assert set(nums[3:]) <= set(range(10, 20)) and len(nums) == 5, "the changelog-only ones fill the rest, never above them"
+    assert found["prs"][0]["functions"] == ["spawn_helpers in src/pkg/dispatch.py"] and found["prs"][1]["functions"] == []
+    assert 33 not in [r["number"] for r in pc.same_work(listing, mine, exclude=[1], limit=50)["prs"]], \
+        "a function of the same name in another file is not the same function"
+    assert found["sharing"] == 13 and found["open"] == 14 and found["complete"] and found["unread"] == []
+    assert pc.same_work_lines(found)[0] == "open pull request #31 (Same function) also changes src/pkg/dispatch.py (spawn_helpers in src/pkg/dispatch.py)"
+
+
+def test_same_work_says_its_list_is_incomplete_when_a_pull_request_could_not_be_read():
+    mine = {"src/a.py": ["f"]}
+    listing = [{"number": 2, "title": "Alike", "files": {"src/a.py": ["f"]}},
+               {"number": 3, "title": "Unknown", "files": {}, "unread": "origin/x is not in /repo"}]
+    found = pc.same_work(listing, mine)
+    assert [r["number"] for r in found["prs"]] == [2] and not found["complete"] and found["unread"] == [3]
+    assert pc.same_work_lines(found)[-1] == "this list is incomplete: 1 of 2 open pull requests could not be read (#3)"
+    whole = pc.same_work(listing[:1], mine)
+    assert whole["complete"] and not any("incomplete" in line for line in pc.same_work_lines(whole)), \
+        "a list with nothing unread says nothing of the kind"
+
+
+def test_another_repositorys_reading_is_kept_past_the_listings_age_for_its_unmoved_pull_requests(repo, tmp_path):
+    cache = tmp_path / "cache.json"
+    cache.write_text(json.dumps({"entries": {"x/old@/elsewhere/.git": {"at": 1000.0, "changes": []}}}))
+    pc.changes("o/r", str(repo), prs=PRS, cache=None, now=lambda: 1000.0, ref_prefix="")
+    def run(argv, **kw):
+        if argv[:3] == ["gh", "pr", "list"]:
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(LISTING), stderr="")
+        return subprocess.run(argv, check=False, **kw)
+    pc.changes("o/r", str(repo), run=run, cache=cache, now=lambda: 1000.0 + pc.CACHE_S + 1, ref_prefix="")
+    assert "x/old@/elsewhere/.git" in json.loads(cache.read_text())["entries"], "older than the listing's age, still kept"
+    pc.changes("o/r", str(repo), run=run, cache=cache, now=lambda: 1000.0 + pc.KEEP_S + 1, ref_prefix="")
+    assert "x/old@/elsewhere/.git" not in json.loads(cache.read_text())["entries"], "past KEEP_S it goes"
+
+
+def test_the_listing_carries_when_each_pull_request_was_opened():
+    def run(argv, **kw):
+        return subprocess.CompletedProcess(argv, 0, stderr="", stdout=json.dumps(
+            [{"number": 5, "headRefName": "b", "baseRefName": "main", "title": "T", "createdAt": "2026-01-02T03:04:05Z"}]))
+    assert pc.list_prs("o/r", run=run)[0] == [{"number": 5, "branch": "b", "base": "main", "title": "T",
+                                               "created": "2026-01-02T03:04:05Z"}]
+
+
+def test_the_command_lists_the_pull_requests_alike_to_one(repo, tmp_path, capsys):
+    prs = tmp_path / "prs.json"
+    prs.write_text(json.dumps([*PRS, {"number": 15, "branch": "feat/board", "base": "main", "title": "The board again"}]))
+    code = pc.main(["--repo", "o/r", "--git-dir", str(repo), "--prs-file", str(prs), "--ref-prefix", "", "--same-as", "13"])
+    out = capsys.readouterr().out.splitlines()
+    assert code == 1 and out[0].startswith("open pull request #15 (The board again) also changes "), out
+    assert pc.main(["--repo", "o/r", "--git-dir", str(repo), "--prs-file", str(prs), "--ref-prefix", "", "--same-as", "99"]) == 2
