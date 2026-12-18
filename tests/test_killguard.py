@@ -204,7 +204,7 @@ def test_only_a_claude_program_can_be_a_session(tmp_path):
 def _sweep_setup(tmp_path, monkeypatch, convs):
     import claude_ops.config as cfg
     monkeypatch.setenv("CLAUDE_OPS_STATE_DIR", str(tmp_path))
-    monkeypatch.setattr(cfg, "resume_ids", lambda pids, env=None: convs)
+    monkeypatch.setattr(cfg, "owned_conversations", lambda pids, env=None: convs)
     folder = tmp_path / "detached-groups"
     folder.mkdir(parents=True, exist_ok=True)
     return folder
@@ -251,7 +251,7 @@ def test_an_unreadable_machine_removes_nothing(tmp_path, monkeypatch):
     os.utime(f, (0.0, 0.0))
     assert killguard.sweep(table={}, now=10 * 86400.0, keep_days=7.0, start_of=_starts({})) == 0
     import claude_ops.config as cfg
-    monkeypatch.setattr(cfg, "resume_ids", lambda pids, env=None: None)   # ps unreadable
+    monkeypatch.setattr(cfg, "owned_conversations", lambda pids, env=None: None)   # ps unreadable
     table = {10: (1, 10, "/usr/local/bin/claude")}
     assert killguard.sweep(table=table, now=10 * 86400.0, keep_days=7.0, start_of=_starts({10: "t10"})) == 0
     assert f.exists()
@@ -264,7 +264,63 @@ def test_the_default_path_reads_the_conversation_from_the_process(tmp_path, monk
     import claude_ops.config as cfg
     monkeypatch.setenv("CLAUDE_OPS_STATE_DIR", str(tmp_path))
     talk = "0d0e0f10-1111-4222-8333-444455556666"
-    monkeypatch.setattr(cfg, "resume_ids", lambda pids, env=None: {p: talk for p in pids})
+    monkeypatch.setattr(cfg, "_command_lines",
+                        lambda pids, env=None: {p: f"/usr/local/bin/claude --resume {talk}" for p in pids})
     starts = {500: "t500", 700: "t700", 9001: "t9001"}
     assert killguard.record_group(9001, 500, start_of=_starts(starts))
     assert killguard.recorded_groups(700, start_of=_starts(starts)) == {9001}
+
+
+def test_a_fork_and_its_parent_do_not_share_an_allowance(tmp_path, monkeypatch):
+    """⛔ NEAR MISS, and the reason the key is not simply the resumed id. A session started as
+    `claude --resume <id> --fork-session` carries its PARENT's conversation on its command line. If
+    that counted as the fork's own, a fork and its parent would file under one name and each could
+    stop the other's detached jobs, which is the one thing this guard exists to prevent."""
+    import claude_ops.config as cfg
+    monkeypatch.setenv("CLAUDE_OPS_STATE_DIR", str(tmp_path))
+    talk = "0d0e0f10-1111-4222-8333-444455556666"
+    parent, fork = 500, 700
+    lines = {parent: f"/usr/local/bin/claude --resume {talk}",
+             fork: f"/usr/local/bin/claude --resume {talk} --fork-session"}
+    monkeypatch.setattr(cfg, "_command_lines", lambda pids, env=None: {p: lines[p] for p in pids if p in lines})
+    # the parent owns the conversation, the fork owns none
+    assert cfg.owned_conversations([parent, fork]) == {parent: talk}
+    # and resume_ids still answers the other question, which conversation each was STARTED for
+    assert cfg.resume_ids([parent, fork]) == {parent: talk, fork: talk}
+    starts = {parent: "t500", fork: "t700", 9001: "t9001", 9002: "t9002"}
+    killguard.record_group(9001, parent, start_of=_starts(starts))
+    killguard.record_group(9002, fork, start_of=_starts(starts))
+    assert killguard.recorded_groups(parent, start_of=_starts(starts)) == {9001}
+    assert killguard.recorded_groups(fork, start_of=_starts(starts)) == {9002}
+    # neither may signal the other's group
+    assert killguard.check([-9002], own_groups=killguard.recorded_groups(parent, start_of=_starts(starts)))
+    assert killguard.check([-9001], own_groups=killguard.recorded_groups(fork, start_of=_starts(starts)))
+
+
+def test_recording_a_group_sweeps_at_most_once_a_day(tmp_path, monkeypatch):
+    """⭐ THE WIRING. A sweep nothing calls cleans nothing, so this asserts that recording a group
+    runs it, and that a second record straight after does not run it again."""
+    monkeypatch.setenv("CLAUDE_OPS_STATE_DIR", str(tmp_path))
+    ran = []
+    monkeypatch.setattr(killguard, "sweep", lambda **kw: ran.append(kw.get("now")) or 0)
+    starts = {500: "t500", 9001: "t9001", 9002: "t9002"}
+    killguard.record_group(9001, 500, start_of=_starts(starts), conv_of=NO_CONV)
+    assert len(ran) == 1, "recording a group must run the sweep"
+    killguard.record_group(9002, 500, start_of=_starts(starts), conv_of=NO_CONV)
+    assert len(ran) == 1, "and must not run it again the same day"
+    # a day later it runs again
+    stamp = tmp_path / "detached-groups" / ".swept"
+    os.utime(stamp, (0.0, 0.0))
+    killguard.record_group(9002, 500, start_of=_starts(starts), conv_of=NO_CONV)
+    assert len(ran) == 2
+
+
+def test_the_sweep_stamp_is_not_itself_a_record(tmp_path, monkeypatch):
+    """NEAR MISS. The stamp lives in the same folder, so the sweep must not read or remove it."""
+    folder = _sweep_setup(tmp_path, monkeypatch, {})
+    stamp = folder / ".swept"
+    stamp.write_text("")
+    os.utime(stamp, (0.0, 0.0))
+    killguard.sweep(table={10: (1, 10, "/usr/local/bin/claude")}, now=10 * 86400.0, keep_days=7.0,
+                    start_of=_starts({10: "t10"}))
+    assert stamp.exists()

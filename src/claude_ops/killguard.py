@@ -195,6 +195,11 @@ def process_start(pid: int) -> str | None:
     return out or None
 
 
+#: how often the records are swept, at most, from the path that writes one. A sweep costs two ps
+#: calls however many files there are, so once a day on a path that already reads the machine is
+#: free in practice, and nothing else has to remember to call it.
+SWEEP_EVERY_S = 86400.0
+
 #: how long a record is kept after no live session would file under its name. A file that no
 #: process can read again is only waste, and removing one can narrow an allowance, never widen it.
 KEEP_DAYS = 7.0
@@ -206,9 +211,11 @@ def _conversation(root: int, env: Mapping[str, str] | None = None) -> str | None
     ⛔ Only the session's own root is asked, the nearest ancestor whose PROGRAM is claude, as
     session_root finds it. A process that merely names --resume in its arguments is not a Claude Code
     process and never becomes a root, so nothing can borrow another conversation's allowance by
-    naming an id of its own."""
-    from claude_ops.config import resume_ids  # noqa: PLC0415
-    return (resume_ids([root], env=env) or {}).get(root)
+    naming an id of its own. A FORK is left out by owned_conversations, because it carries its
+    PARENT's id, and treating that as its own would let a fork and its parent stop each other's
+    jobs."""
+    from claude_ops.config import owned_conversations  # noqa: PLC0415
+    return (owned_conversations([root], env=env) or {}).get(root)
 
 
 def _conv_key(conversation: str) -> str:
@@ -282,6 +289,7 @@ def record_group(group: int, root: int | None = None, *, table: Table | None = N
         os.replace(tmp, path)
     except OSError:
         return False
+    _maybe_sweep()
     return True
 
 
@@ -320,7 +328,7 @@ def sweep(*, table: Table | None = None, keep_days: float | None = None, now: fl
     that fails must never look like every session having gone, which would drop live chats' records
     and make them refuse to stop their own jobs. Removing a record can only narrow an allowance, so
     the safe direction when the machine cannot be read is to remove none."""
-    from claude_ops.config import resume_ids  # noqa: PLC0415
+    from claude_ops.config import owned_conversations  # noqa: PLC0415
     keep_days = KEEP_DAYS if keep_days is None else keep_days
     now = time.time() if now is None else now
     table = process_table() if table is None else table
@@ -328,7 +336,7 @@ def sweep(*, table: Table | None = None, keep_days: float | None = None, now: fl
         return 0
     start_of = start_of or process_start
     claude = [pid for pid, row in table.items() if _is_claude(row[2])]
-    conversations = resume_ids(claude, env=env)
+    conversations = owned_conversations(claude, env=env)
     if conversations is None:
         return 0
     live = {_conv_key(c) for c in conversations.values()}
@@ -354,3 +362,27 @@ def sweep(*, table: Table | None = None, keep_days: float | None = None, now: fl
             continue
         removed += 1
     return removed
+
+
+def _maybe_sweep(now: float | None = None, **kw) -> bool:
+    """Sweep the records at most once every SWEEP_EVERY_S, and say whether this call swept.
+
+    Called from the path that RECORDS a group, which is the one place that is already writing to
+    this folder and already reading the machine, so the clean-up needs nothing of its own. The stamp
+    is written BEFORE the sweep runs, so a sweep that fails is not retried on every record."""
+    now = time.time() if now is None else now
+    stamp = os.path.join(state_dir(), "detached-groups", ".swept")
+    try:
+        if now - os.stat(stamp).st_mtime < SWEEP_EVERY_S:
+            return False
+    except OSError:
+        pass
+    try:
+        os.makedirs(os.path.dirname(stamp), exist_ok=True)
+        with open(stamp, "w"):
+            pass
+        os.utime(stamp, (now, now))
+    except OSError:
+        return False
+    sweep(now=now, **kw)
+    return True
