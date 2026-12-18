@@ -41,16 +41,30 @@ which open pull request already changes the same function, by number.
   the same as one that found no overlap, and that silence is the failure this module exists to
   remove.
 
-    claude-ops pr-changes --repo owner/name [--git-dir DIR] [--fetch] [--deadline SECONDS] [--text "..."] [--json]
+- `same_work(listing, files)` lists at most five open pull requests that change the same files or
+  functions as `files` (such as a pull request's own entry), most alike first: a shared file weighs
+  more the fewer pull requests change it, and a shared function more still. Its answer says whether
+  the list is whole, and `same_work_lines` adds a line saying how many could not be read when it is
+  not, so a list missing some never reads as all of them.
 
-The command exits 1 when `--text` has overlaps, 2 when nothing (or not everything) could be read,
-and 0 otherwise. With `--json` the unread lines go to standard error, so the output stays JSON.
+The read is done in batches of `BATCH` pull requests: one `git rev-list` for each base finds the
+merge bases, one `git diff-tree --stdin` prints every diff, and `git cat-file` reads each changed
+file's text once (by its blob id, in groups of at most `BLOB_BYTES`), so a repository with hundreds
+of open pull requests is read in tens of calls rather than thousands. A pull request the batch
+cannot read is read alone, which says why.
+
+    claude-ops pr-changes --repo owner/name [--git-dir DIR] [--fetch] [--deadline SECONDS] [--text "..." | --same-as PR] [--json]
+
+The command exits 1 when `--text` has overlaps or `--same-as` lists any, 2 when nothing (or not
+everything) could be read, and 0 otherwise. With `--json` the unread lines go to standard error, so
+the output stays JSON.
 """
 from __future__ import annotations
 
 import argparse
 import ast
 import json
+import math
 import os
 import re
 import subprocess
@@ -62,6 +76,10 @@ from . import github_remote, pr_list
 
 #: how long a listing is kept before the open pull requests are read again
 CACHE_S = 600
+#: how long a repository's reading stays in the cache after its listing is too old to answer: a fresh reading
+#: keeps the files of every pull request whose head did not move, so a reading kept this long saves the read of
+#: each of them, where one dropped at CACHE_S (by a reading of another repository) left the next call to read all
+KEEP_S = 7 * 24 * 3600
 #: the cache file, unless one is given
 CACHE = Path(os.environ.get("CLAUDE_OPS_PR_CHANGES_CACHE") or "/tmp/claude-ops-pr-changes.json")
 #: how long gh and git may take, each
@@ -128,12 +146,13 @@ def list_prs(repo: str | None, *, git_dir: str | None = None, run=subprocess.run
         if not repo:
             return [], why
     # every open pull request, never the newest page only (pr_list.read)
-    rows, why = pr_list.read("number,headRefName,baseRefName,title,headRefOid", repo, run=run, timeout_s=TIMEOUT_S)
+    rows, why = pr_list.read("number,headRefName,baseRefName,title,headRefOid,createdAt", repo, run=run, timeout_s=TIMEOUT_S)
     if why:
         return [], why
     return [{"number": int(r["number"]), "branch": r.get("headRefName") or "",
              "base": r.get("baseRefName") or "", "title": r.get("title") or "",
-             **({"head": r["headRefOid"]} if r.get("headRefOid") else {})}
+             **({"head": r["headRefOid"]} if r.get("headRefOid") else {}),
+             **({"created": r["createdAt"]} if r.get("createdAt") else {})}
             for r in rows if "number" in r], None
 
 
@@ -608,7 +627,7 @@ def changes(repo: str | None, git_dir: str = ".", *, run=subprocess.run, prs: li
                 r.pop("unread", None)
     if cache is not None and prs is None:
         entries = {k: v for k, v in _cached(cache).items()
-                   if k != key and isinstance(v, dict) and now() - float(v.get("at", 0) or 0) < max_age}
+                   if k != key and isinstance(v, dict) and now() - float(v.get("at", 0) or 0) < max(max_age, KEEP_S)}
         entries[key] = {"at": now() if fresh else at, "changes": rows}
         try:
             cache.parent.mkdir(parents=True, exist_ok=True)
@@ -687,6 +706,59 @@ def overlaps(listing: list[dict], text: str, *, exclude=()) -> list[dict]:
     return kept
 
 
+def same_work(listing: list[dict], files: dict[str, list[str]], *, exclude=(), limit: int = 5) -> dict:
+    """The open pull requests of `listing` that change the files or functions of `files` ({path: [function, ...]},
+    such as a pull request's own entry), most alike first, at most `limit` of them, and whether the list is whole.
+
+    A shared file weighs log((n + 1) / k) when k of the n other pull requests change it, so a file nearly all of
+    them change (a changelog) weighs almost nothing and a file only one other changes weighs most. The sum is
+    divided by the square root of how many files the other pull request changes, so one that changes everything is
+    not first for everyone, and each function both change in the same file adds 2. A pull request `listing` marks
+    unread could change anything, so the answer is {"prs": [{number, title, branch, created, files, functions,
+    score}], "sharing": how many share anything, "open": n, "unread": [their numbers], "complete": no unread}."""
+    skip = {str(e) for e in exclude}
+    others = [p for p in listing if str(p.get("number")) not in skip and (p.get("branch") or "") not in skip]
+    read = [p for p in others if not p.get("unread")]
+    mine = set(files)
+    mine_fns = {(path, fn) for path, fns in files.items() for fn in fns}
+    df: dict[str, int] = {}
+    for p in read:
+        for path in set(p.get("files") or {}) & mine:
+            df[path] = df.get(path, 0) + 1
+    n = len(read)
+    ranked = []
+    for p in read:
+        theirs = p.get("files") or {}
+        shared = sorted(set(theirs) & mine)
+        if not shared:
+            continue
+        fns = sorted((path, fn) for path in shared for fn in theirs[path] if (path, fn) in mine_fns)
+        score = sum(math.log((n + 1) / df[path]) for path in shared) / math.sqrt(len(theirs)) + 2 * len(fns)
+        ranked.append({"number": p["number"], "title": p.get("title", ""), "branch": p.get("branch", ""),
+                       "created": p.get("created", ""), "files": shared, "functions": [f"{fn} in {path}" for path, fn in fns],
+                       "score": round(score, 3)})
+    ranked.sort(key=lambda r: (-r["score"], r["number"]))
+    unread = [p["number"] for p in others if p.get("unread")]
+    return {"prs": ranked[:max(0, limit)], "sharing": len(ranked), "open": len(others), "unread": unread,
+            "complete": not unread}
+
+
+def same_work_lines(found: dict) -> list[str]:
+    """`same_work`'s answer as lines: one for each pull request ("open pull request #12 (A title) also changes
+    src/pkg/dispatch.py (spawn_helpers)"), then, when it is not whole, one saying how many could not be read, so a
+    list that is missing some never reads as all of them."""
+    out = []
+    for r in found["prs"]:
+        title = f" ({r['title']})" if r.get("title") else ""
+        what = ", ".join(r["files"][:3]) + (f" and {len(r['files']) - 3} more" if len(r["files"]) > 3 else "")
+        fns = f" ({', '.join(r['functions'][:3])})" if r["functions"] else ""
+        out.append(f"open pull request #{r['number']}{title} also changes {what}{fns}")
+    if not found["complete"]:
+        nums = ", ".join(f"#{n}" for n in found["unread"][:5]) + (", ..." if len(found["unread"]) > 5 else "")
+        out.append(f"this list is incomplete: {len(found['unread'])} of {found['open']} open pull requests {UNREAD} ({nums})")
+    return out
+
+
 def unread_lines(listing: list[dict], problems=()) -> list[str]:
     """The `problems` (what `changes` appended to its `unread` list), then one line per pull request
     git could not read, or one line for all of them when more than three are unread, naming the
@@ -733,6 +805,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--git-dir", default=".", help="a checkout whose origin/<branch> refs are fetched")
     ap.add_argument("--fetch", action="store_true", help="fetch the branches the checkout lacks first")
     ap.add_argument("--text", help="a brief, a work item or a thing to claim: print what open pull requests already change in it")
+    ap.add_argument("--same-as", type=int, metavar="PR",
+                    help="print the open pull requests that change the same files or functions as this one, most alike first")
+    ap.add_argument("--limit", type=int, default=5, help="how many --same-as lists (default 5)")
     ap.add_argument("--exclude", action="append", default=[], metavar="PR", help="a number or branch to leave out (repeatable)")
     ap.add_argument("--prs-file", metavar="FILE", help="a JSON listing of pull requests in place of gh")
     ap.add_argument("--no-cache", action="store_true", help="read the pull requests again")
@@ -746,6 +821,18 @@ def main(argv: list[str] | None = None) -> int:
     rows = changes(a.repo, a.git_dir, prs=prs, cache=None if a.no_cache or prs is not None else CACHE,
                    ref_prefix=a.ref_prefix, fetch=a.fetch, unread=problems, deadline_s=a.deadline)
     unread = unread_lines(rows, problems)
+    if a.same_as is not None:
+        own = next((r for r in rows if r.get("number") == a.same_as), None)
+        if own is None or own.get("unread"):
+            print(f"open pull request #{a.same_as} {UNREAD}: " + (own["unread"] if own else "it is not among the open ones"))
+            return 2
+        found = same_work(rows, own["files"], exclude=[a.same_as, *a.exclude], limit=a.limit)
+        if a.json:
+            print(json.dumps(found, indent=1))
+        else:
+            for line in problems + same_work_lines(found):
+                print(line)
+        return 1 if found["prs"] else (0 if found["complete"] and not problems else 2)
     if a.text:
         found = overlaps(rows, a.text, exclude=a.exclude)
         if a.json:

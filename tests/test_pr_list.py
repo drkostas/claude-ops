@@ -109,7 +109,7 @@ def test_pr_changes_lists_every_open_pull_request():
     prs, why = pr_changes.list_prs("owner/repo", run=gh)
     assert why is None and len(prs) == 1200, "pr-changes used to stop at the newest 200"
     assert prs[-1] == {"number": 1, "branch": "headRefName-1", "base": "baseRefName-1",
-                       "title": "title-1", "head": "headRefOid-1"}
+                       "title": "title-1", "head": "headRefOid-1", "created": "createdAt-1"}
 
 
 def test_rescan_reads_every_pull_request_based_on_a_branch():

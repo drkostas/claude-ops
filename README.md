@@ -536,6 +536,7 @@ claude-ops secret-shapes <worktree> origin/main --shapes shapes.json   # or --pr
 claude-ops mutate <worktree> --run "pytest -q {copy}/tests" --function src/pkg/mod.py:name
 claude-ops plan-apply PLAN.md 'Step 1' 'Step 2'                       # --steps lists them
 claude-ops pr-changes --repo owner/name --text "fix spawn_helpers"     # which open PR changes it
+claude-ops pr-changes --repo owner/name --same-as 12                   # the open PRs most alike to #12
 claude-ops pr-list --json number,headRefName --lines                    # every open PR, or exit 1 and why
 ```
 
@@ -590,6 +591,12 @@ claude-ops pr-list --json number,headRefName --lines                    # every 
   whole read: the pull requests it did not reach are listed as unread with that reason, and the
   next call within the cache's age reads only those. Without `--repo` the repository is the one
   the `--git-dir` folder's origin names, and a folder whose origin names none is said so.
+  `--same-as PR` lists at most five open pull requests that change the same files or functions as
+  that one, most alike first (a shared file weighs more the fewer pull requests change it, and a
+  shared function more still), and says so when the list is incomplete because some could not be
+  read. The pull requests are read in batches, with a few git calls for each batch rather than
+  two or more for each pull request, so a repository with about 400 open ones is read in about a
+  hundred calls.
 - `github_remote` (Python only) is the one reading of which GitHub repository an address names.
   `slug("git@github.com:owner/app.git")` gives `owner/app`, for every form git writes a remote
   in (https, ssh, `git://`, git's short ssh form, with a user name, a token or a port), with the

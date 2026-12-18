@@ -596,7 +596,7 @@ def test_the_batched_read_answers_what_the_read_of_each_pull_request_answers(rep
 
     def run(argv, **kw):
         calls.append(argv[3] if argv[0] == "git" else argv[0])
-        return subprocess.run(argv, **kw)
+        return subprocess.run(argv, check=False, **kw)
 
     got = pc.read_batch(str(repo), rows, run=run, ref_prefix="")
     alone = {i: pc.read_files(str(repo), r["base"], r["branch"], ref_prefix="") for i, r in enumerate(rows)}
@@ -611,3 +611,69 @@ def test_the_batched_read_answers_what_the_read_of_each_pull_request_answers(rep
         "one head reads differently over its two bases, which is why the second is read alone"
     assert sorted(calls) == ["cat-file", "cat-file", "diff-tree", "for-each-ref", "merge-base", "rev-list", "rev-list"], \
         "one rev-list for each of the two bases, one merge-base for the branch that merged main back in, and cat-file for ids then texts"
+
+
+def test_same_work_puts_the_rarest_shared_file_first_and_a_file_everyone_changes_last():
+    """A pull request that shares a file few others change, or a function, is more alike than one that shares only the
+    changelog every pull request changes, and one that changes everything matches only a little."""
+    mine = {"src/pkg/dispatch.py": ["spawn_helpers"], "CHANGELOG.md": []}
+    listing = [{"number": 1, "title": "Mine", "branch": "mine", "files": mine}]
+    listing += [{"number": n, "title": f"Other {n}", "branch": f"b{n}", "files": {"CHANGELOG.md": [], f"src/x{n}.py": []}}
+                for n in range(10, 20)]
+    listing += [{"number": 30, "title": "Same file", "branch": "s", "files": {"src/pkg/dispatch.py": ["other"], "CHANGELOG.md": []}},
+                {"number": 31, "title": "Same function", "branch": "f", "files": {"src/pkg/dispatch.py": ["spawn_helpers"]}},
+                {"number": 32, "title": "Everything", "branch": "e",
+                 "files": {"src/pkg/dispatch.py": [], **{f"src/y{i}.py": [] for i in range(40)}}},
+                {"number": 33, "title": "Nothing alike", "branch": "n", "files": {"src/z.py": ["spawn_helpers"]}}]
+    found = pc.same_work(listing, mine, exclude=[1])
+    nums = [r["number"] for r in found["prs"]]
+    assert nums[:3] == [31, 30, 32], f"the shared function first, then the rare file, then the one that changes everything: {nums}"
+    assert set(nums[3:]) <= set(range(10, 20)) and len(nums) == 5, "the changelog-only ones fill the rest, never above them"
+    assert found["prs"][0]["functions"] == ["spawn_helpers in src/pkg/dispatch.py"] and found["prs"][1]["functions"] == []
+    assert 33 not in [r["number"] for r in pc.same_work(listing, mine, exclude=[1], limit=50)["prs"]], \
+        "a function of the same name in another file is not the same function"
+    assert found["sharing"] == 13 and found["open"] == 14 and found["complete"] and found["unread"] == []
+    assert pc.same_work_lines(found)[0] == "open pull request #31 (Same function) also changes src/pkg/dispatch.py (spawn_helpers in src/pkg/dispatch.py)"
+
+
+def test_same_work_says_its_list_is_incomplete_when_a_pull_request_could_not_be_read():
+    mine = {"src/a.py": ["f"]}
+    listing = [{"number": 2, "title": "Alike", "files": {"src/a.py": ["f"]}},
+               {"number": 3, "title": "Unknown", "files": {}, "unread": "origin/x is not in /repo"}]
+    found = pc.same_work(listing, mine)
+    assert [r["number"] for r in found["prs"]] == [2] and not found["complete"] and found["unread"] == [3]
+    assert pc.same_work_lines(found)[-1] == "this list is incomplete: 1 of 2 open pull requests could not be read (#3)"
+    whole = pc.same_work(listing[:1], mine)
+    assert whole["complete"] and not any("incomplete" in line for line in pc.same_work_lines(whole)), \
+        "a list with nothing unread says nothing of the kind"
+
+
+def test_another_repositorys_reading_is_kept_past_the_listings_age_for_its_unmoved_pull_requests(repo, tmp_path):
+    cache = tmp_path / "cache.json"
+    cache.write_text(json.dumps({"entries": {"x/old@/elsewhere/.git": {"at": 1000.0, "changes": []}}}))
+    pc.changes("o/r", str(repo), prs=PRS, cache=None, now=lambda: 1000.0, ref_prefix="")
+    def run(argv, **kw):
+        if argv[:3] == ["gh", "pr", "list"]:
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(LISTING), stderr="")
+        return subprocess.run(argv, check=False, **kw)
+    pc.changes("o/r", str(repo), run=run, cache=cache, now=lambda: 1000.0 + pc.CACHE_S + 1, ref_prefix="")
+    assert "x/old@/elsewhere/.git" in json.loads(cache.read_text())["entries"], "older than the listing's age, still kept"
+    pc.changes("o/r", str(repo), run=run, cache=cache, now=lambda: 1000.0 + pc.KEEP_S + 1, ref_prefix="")
+    assert "x/old@/elsewhere/.git" not in json.loads(cache.read_text())["entries"], "past KEEP_S it goes"
+
+
+def test_the_listing_carries_when_each_pull_request_was_opened():
+    def run(argv, **kw):
+        return subprocess.CompletedProcess(argv, 0, stderr="", stdout=json.dumps(
+            [{"number": 5, "headRefName": "b", "baseRefName": "main", "title": "T", "createdAt": "2026-01-02T03:04:05Z"}]))
+    assert pc.list_prs("o/r", run=run)[0] == [{"number": 5, "branch": "b", "base": "main", "title": "T",
+                                               "created": "2026-01-02T03:04:05Z"}]
+
+
+def test_the_command_lists_the_pull_requests_alike_to_one(repo, tmp_path, capsys):
+    prs = tmp_path / "prs.json"
+    prs.write_text(json.dumps([*PRS, {"number": 15, "branch": "feat/board", "base": "main", "title": "The board again"}]))
+    code = pc.main(["--repo", "o/r", "--git-dir", str(repo), "--prs-file", str(prs), "--ref-prefix", "", "--same-as", "13"])
+    out = capsys.readouterr().out.splitlines()
+    assert code == 1 and out[0].startswith("open pull request #15 (The board again) also changes "), out
+    assert pc.main(["--repo", "o/r", "--git-dir", str(repo), "--prs-file", str(prs), "--ref-prefix", "", "--same-as", "99"]) == 2
