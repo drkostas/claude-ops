@@ -477,334 +477,71 @@ def test_a_run_over_its_need_makes_the_next_run_wait_for_its_peak(monkeypatch, t
         sys.modules.pop("claude_ops.heavy", None)
 
 
-def test_heavy_queue(monkeypatch):
-    failures = []
-    for k in [k for k in os.environ if k.startswith("HEAVY_")]:
-        monkeypatch.delenv(k)
-    STATE = Path(tempfile.mkdtemp(prefix="heavy-test-"))
+class _Queue:
+    """What the queue tests share: one state folder each, a job run through the queue, a waiter started in the
+    background, the module loaded again under settings, and waits on a condition rather than on the clock. A
+    fixed sleep is either too short on a loaded machine (the check reads red) or too long everywhere else."""
 
-    def check(cond, msg):
+    def __init__(self, monkeypatch, state: Path):
+        self.mp, self.state, self.failures, self.procs = monkeypatch, state, [], []
+
+    def check(self, cond, msg):
         if not cond:
-            failures.append(msg)
+            self.failures.append(msg)
 
-    def env(**extra):
+    def env(self, **extra):
         e = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp"),
-             "HEAVY_DIR": str(STATE), "HEAVY_FAKE_MACHINE": ROOMY, "HEAVY_POLL": "0.2", "PYTHONPATH": SRC}
+             "HEAVY_DIR": str(self.state), "HEAVY_FAKE_MACHINE": ROOMY, "HEAVY_POLL": "0.2",
+             "PYTHONPATH": SRC}
         e.update(extra)
         return e
 
-    def heavy(*args, timeout=60, **extra):
+    def heavy(self, *args, timeout=60, **extra):
         r = subprocess.run([sys.executable, "-m", "claude_ops.heavy", *args], capture_output=True,
-                           text=True, timeout=timeout, env=env(**extra))
+                           text=True, timeout=timeout, env=self.env(**extra))
         return r.returncode, r.stdout + r.stderr
 
-    def start(*args, **extra):
-        return subprocess.Popen([sys.executable, "-m", "claude_ops.heavy", *args], stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True, env=env(**extra))
+    def start(self, *args, **extra):
+        return self.spawn([sys.executable, "-m", "claude_ops.heavy", *args], stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, env=self.env(**extra))
 
-    def module(**extra):
+    def spawn(self, args, **kw):
+        """A process the test starts, ended at the test's end if it is still running, so a check that fails
+        part way leaves no worker or waiter behind it."""
+        p = subprocess.Popen(args, **kw)
+        self.procs.append(p)
+        return p
+
+    def module(self, **extra):
         """claude_ops.heavy loaded again under these settings. `from claude_ops import heavy` would
         hand back the package's attribute, the module an earlier import made, with its folders and
         limits from that time, so it is imported by name."""
-        for k, v in {"HEAVY_DIR": str(STATE), **extra}.items():
-            monkeypatch.setenv(k, v)
+        for k, v in {"HEAVY_DIR": str(self.state), **extra}.items():
+            self.mp.setenv(k, v)
         sys.modules.pop("claude_ops.heavy", None)
         return importlib.import_module("claude_ops.heavy")
 
-    # --- a job runs, its output and exit code pass through, the slot comes back ------------------
-    rc, out = heavy("t", "small", "--", "bash", "-c", "echo hello-from-job; exit 3")
-    check(rc == 3 and "hello-from-job" in out, f"a job runs and its exit code comes back (rc={rc})")
-    rc, out = heavy("status")
-    check(rc == 0 and "slot: free" in out, "and the slot is free after it")
-    rc, out = heavy("nonsense")
-    check(rc == 2 and "usage" in out, "a call it cannot read says how to call it")
-
-    # --- what a job took, and telling its chat --------------------------------------------------------
-    rc, out = heavy("t", "alloc", "--", sys.executable, "-c",
-                    "b = bytearray(300_000_000); b[::4096] = b'x' * len(b[::4096]); print('allocated')")
-    done = sorted((STATE / "done").glob("*.json"))
-    rec = json.loads(done[-1].read_text()) if done else {}
-    check(rc == 0 and "alloc is done: exit 0, peak memory" in out and rec.get("what") == "alloc"
-          and float(rec.get("peak_gb", 0)) >= 0.25 and rec.get("rc") == 0,
-          f"⭐ a finished job says its peak memory, and done/<pid>.json keeps it: {out.strip()[-90:]!r} {rec}")
-    told = STATE / "told.txt"
-    fake = STATE / "later.sh"
-    fake.write_text(f'printf "%s|" "$@" >> {told}; echo >> {told}\n')
-    rc, out = heavy("n-chat", "render", "--notify", "--", "bash", "-c", "echo first; echo the-last-line; exit 5",
-                    HEAVY_NOTIFY=f"bash {fake}")
-    said = told.read_text() if told.exists() else ""
-    check(rc == 5 and "the-last-line" in out
-          and said.startswith("n-chat|From the heavy-job queue: render finished with exit 5")
-          and "its last line: the-last-line" in said,
-          f"--notify runs HEAVY_NOTIFY with the chat and one line: exit code, peak and last line: {said!r}")
-    rc, out = heavy("n-chat", "both", "--max-hold", "5", "--notify", "--", "true", HEAVY_NOTIFY=f"bash {fake}")
-    check(rc == 0 and told.read_text().count("n-chat|From") == 2, "--max-hold and --notify go together, in either order")
-    rc, out = heavy("n-chat", "x", "--loud", "--", "true")
-    check(rc == 2 and "usage" in out, "an option it does not know is refused")
-
-    # --- ⭐ the same failure again and again is said ------------------------------------------------
-    h = module(HEAVY_REPEAT_FAILS="3")
-    def rec(what, end, rc=0, ended=None, chat="r-chat"):
-        return {"chat": chat, "what": what, "rc": rc, "ended": ended, "end": end}
-    cap = [rec("sheets", t, 137, f"{gb} GB, over the 8 GB cap") for t, gb in ((1, 9.4), (2, 8.8), (3, 9.9))]
-    got = h.streaks(cap)
-    check(len(got) == 1 and got[0]["count"] == 3 and got[0]["how"] == "over the 8 GB memory cap"
-          and got[0]["first"] == 1 and got[0]["last"] == 3,
-          f"⭐ three runs ended over the cap, at different peaks, are one failure three times: {got}")
-    check(h.streaks(cap[:2]) == [], "two are not yet a run of failures")
-    check(h.streaks([*cap, rec("sheets", 4)]) == [], "a success after them ends the run")
-    check(h.streaks([rec("sheets", 0, 3), *cap]) and h.streaks([rec("sheets", 0, 3), *cap])[0]["count"] == 3,
-          "a failure of another kind before them does not count")
-    mixed = [rec("x", 1, 1), rec("x", 2, 2), rec("x", 3, 1)]
-    check(h.streaks(mixed) == [], "exit codes that differ are not the same failure")
-    check(h.streaks([rec("x", t, 1, chat=c) for t, c in ((1, "a"), (2, "b"), (3, "a"))]) == [],
-          "the same job name from two chats is two jobs")
-    check(h.streaks(list(reversed(cap)))[0]["count"] == 3, "the records may come in any order")
-    check(h.failed_how(rec("m", 1, 124, "its --max-hold of 5 min")) == "ended at its --max-hold"
-          and h.failed_how(rec("m", 1, 0)) is None, "a --max-hold end is its own kind, a success is none")
-
-    # --- ⭐ the session that started a job is kept beside the name it was given ----------------------
-    # A script may pass a project's name rather than a chat's; a reader then tells the conversation
-    # from CLAUDE_CODE_SESSION_ID, which the job's records carry (an invented id here)
-    sid = "0d0e0f10-1111-4222-8333-444455556666"
-    held = start("a-project", "deploy build", "--", "sleep", "30", CLAUDE_CODE_SESSION_ID=sid)
-    who, end = STATE / "slot" / "who.json", time.time() + 20
-    while not who.exists() and time.time() < end:
-        time.sleep(0.1)
-    try:
-        slot_rec = json.loads(who.read_text())
-    except (OSError, ValueError):
-        slot_rec = {}
-    held.kill(); held.wait()
-    check(slot_rec.get("chat") == "a-project" and slot_rec.get("session") == sid,
-          f"⭐ the slot names the session that started the job beside the name it was given: {slot_rec}")
-    rc, out = heavy("a-project", "deploy check", "--", "true", CLAUDE_CODE_SESSION_ID=sid)
-    recs = [json.loads(f.read_text()) for f in sorted((STATE / "done").glob("*.json"), key=lambda f: f.stat().st_mtime)]
-    mine = [r for r in recs if r.get("what") == "deploy check"]
-    check(mine and mine[-1].get("session") == sid, f"and so does its done record: {mine[-1:]}")
-    rc, out = heavy("a-project", "no session", "--", "true")
-    mine = [json.loads(f.read_text()) for f in (STATE / "done").glob("*.json")]
-    mine = [r for r in mine if r.get("what") == "no session"]
-    check(mine and mine[-1].get("session") is None, "a job no Claude Code session started records none")
-    got = h.streaks([{**r, "session": f"s{r['end']}"} for r in cap])
-    check(got and got[0]["session"] == "s3", f"a run of failures names the session of its last run: {got}")
-    check([n for n in range(1, 30) if h.worth_saying(n)] == [3, 6, 12, 24],
-          "it is said at the third failure and each time the count doubles")
-    told2 = STATE / "told-again.txt"
-    fake2 = STATE / "later-again.sh"
-    fake2.write_text(f'printf "%s|" "$@" >> {told2}; echo >> {told2}\n')
-    outs = [heavy("r-chat", "flaky", "--notify", "--", "bash", "-c", "exit 7", HEAVY_NOTIFY=f"bash {fake2}")[1]
-            for _ in range(3)]
-    said = told2.read_text() if told2.exists() else ""
-    check("AGAIN" not in outs[0] + outs[1] and "AGAIN: flaky has failed the same way 3 times in a row (exit 7)" in outs[2],
-          f"⭐ the third run that fails the same way says so, the first two do not: {outs[2].strip()[-160:]!r}")
-    check("r-chat|From the heavy-job queue: flaky has failed the same way 3 times in a row" in said,
-          f"and with --notify its chat is told: {said[-200:]!r}")
-    rc, st = heavy("status")
-    check("failing the same way: r-chat: flaky (exit 7, 3 times in a row" in st,
-          f"status lists it: {st.strip()[-160:]!r}")
-    rc, st = heavy("status", HEAVY_REPEAT_HOURS="0")
-    check("failing the same way" not in st, "only within HEAVY_REPEAT_HOURS")
-    heavy("r-chat", "flaky", "--", "true")
-    rc, st = heavy("status")
-    check("failing the same way: r-chat: flaky" not in st, "and a success takes it off the list")
-    recs = [j for j in h.done_jobs() if j["what"] == "flaky"]
-    check(h.failing(folder=STATE / "done", within_hours=1, at_least=1)
-          and h.failing(folder=STATE / "nowhere") == [], "a reader may name the done folder")
-    check(len(recs) == 4 and all("end" in j and "how" in j for j in recs)
-          and sum(j["how"] == "exit 7" for j in recs) == 3,
-          f"each record keeps when it ended and how it failed (read from {h.DONE}): {recs}")
-
-    # --- the gate ---------------------------------------------------------------------------------
-    h = module(HEAVY_MIN_FREE_GB="6", HEAVY_MAX_SWAP_GB="14", HEAVY_MIN_DISK_GB="20")
-    check(h.short((20, 2, 50, 1, 500)) == "", "a machine with room is not short")
-    why = h.short((3, 18.5, 8, 1, 15))
-    check("memory free" in why and "swap at 18.5" in why and "disk at 15 GB free" in why,
-          f"a short machine says each reason ({why})")
-    check([k for k, _w in h.reasons((3, 18.5, 8, 4, 15))] == ["memory", "pressure", "swap", "disk"],
-          "and each reason has its kind")
-    check(h.short((20, 19, 50, 1, 500)) == "",
-          "swap far over its limit with memory free and room on the disk holds nothing: swap is history")
-    # ⭐ the room swap needs grows with the swap, not with the size of the disk: 115 GB free of a 1 TB
-    # disk is 11.5%, and a share of the disk held every job there while 19 GB of swap could never fill it
-    check(h.short((20, 17.3, 11.5, 1, 115)) == "",
-          "⭐ high swap with the disk above 3 times the swap passes, whatever share of the disk that is")
-    why = h.short((20, 19, 30, 1, 50))
-    check("swap at 19" in why and "50 GB of disk free" in why and "needs 3 times the swap, 57 GB" in why,
-          f"⭐ high swap with the disk under 3 times the swap holds, and says both sizes ({why})")
-    # ⭐ the floor is in GB for the same reason the swap rule is: 400 GB free of a 4 TB disk is 10%, and
-    # a share of the disk held every job there while no job could write anything like 400 GB
-    check(h.short((20, 2, 9.9, 1, 400)) == "" and h.short((20, 19, 9.9, 1, 400)) == "",
-          "⭐ a small SHARE of a large disk holds nothing, whatever the swap, now the floor is in GB")
-    check("disk at 19 GB free" in h.short((20, 2, 80, 1, 19)) and "disk at 19 GB free" in h.short((20, 19, 80, 1, 19)),
-          "⭐ under HEAVY_MIN_DISK_GB always holds, whatever the swap and whatever share of the disk that is")
-    check(h.short((20, 19, 11)) == "" and h.short((20, 19, 11, 1)) == "",
-          "a reading without the disk's GB has nothing for either disk rule to compare, and holds nothing")
-    # each limit at its edge: a comparison moved by one (`<` to `<=`) must turn a check red
-    check(h.short((6, 2, 50, 1, 500)) == "" and "memory free" in h.short((5.9, 2, 50, 1, 500)),
-          "exactly HEAVY_MIN_FREE_GB free is enough, a little under is not")
-    check(h.short((20, 2, 10, 1, 20)) == "" and "disk at 19.9 GB free" in h.short((20, 2, 10, 1, 19.9)),
-          "exactly HEAVY_MIN_DISK_GB free is enough, a little under is not")
-    check(h.short((20, 14, 30, 1, 20)) == "" and "swap at 14.1" in h.short((20, 14.1, 30, 1, 20)),
-          "swap exactly at HEAVY_MAX_SWAP_GB beside a short disk is allowed, a little over is not")
-    check(h.short((20, 19, 30, 1, 57)) == "" and "swap at 19" in h.short((20, 19, 30, 1, 56.9)),
-          "high swap beside exactly 3 times the swap free is allowed, a little under is not")
-    check("critical" in h.short((20, 2, 50, 4, 500)) and h.short((20, 2, 50, 2, 500)) == "",
-          "macOS rating the pressure critical holds a job; raised does not, the free memory decides")
-    h = module(HEAVY_MAX_SWAP_GB="14", HEAVY_SWAP_DISK_FACTOR="2")
-    check(h.short((20, 19, 30, 1, 38)) == "" and "needs 2 times the swap, 38 GB" in h.short((20, 19, 30, 1, 37.9)),
-          "⭐ HEAVY_SWAP_DISK_FACTOR sets how many times the swap must be free, at its edge too")
-    h = module()
-    if sys.platform == "darwin":        # the memory readings come from macOS's own tools
-        m = h.machine()
-        check(len(m) == 5 and isinstance(m[4], float) and m[4] > 0,
-              f"the machine's own reading has the data volume's free GB ({m})")
-    # ⭐ the note after a long hold names what held the job, in the gate's own words. module() only sets, so the
-    # limits the checks above set are taken away first: a setting in the environment is the job's own limit
-    for k in ("HEAVY_MIN_FREE_GB", "HEAVY_MAX_SWAP_GB", "HEAVY_MIN_DISK_GB", "HEAVY_SWAP_DISK_FACTOR"):
-        monkeypatch.delenv(k, raising=False)
-    h = module()
-    swap_why = h.short((20, 19, 30, 1, 50))
-    note = h.held_note(swap_why, {"swap"}, 400, 20)
-    check(note.startswith("the gate has held this job for") and swap_why in note
-          and "That is the machine, not a limit this job set" in note and "more free disk" in note
-          and "memory free in that time" not in note and "HEAVY_MIN_FREE_GB" not in note,
-          f"⭐ a job the machine's swap and disk held is told so, with no advice about memory ({note})")
-    h = module(HEAVY_MIN_FREE_GB="50")
-    note = h.held_note(h.short((10.6, 2, 50, 1, 500)), {"memory"}, 70, 10.6)
-    check("this job's own limit (HEAVY_MIN_FREE_GB=50)" in note
-          and "in that time was 10.6 GB, 39.4 GB short of the 50 GB it asks for" in note
-          and "a job that asked for 10 GB would have started" in note
-          and "Lower HEAVY_MIN_FREE_GB" in note,
-          f"⭐ a job held by a limit set in its own environment is told that, and which setting to lower ({note})")
-    monkeypatch.delenv("HEAVY_MIN_FREE_GB")
-    h = module()
-    note = h.held_note(h.short((3, 2, 50, 1, 500)), {"memory"}, 70, 3.4)
-    check("That is the machine" in note and "short of the 6 GB it asks for" in note and "more free memory" in note
-          and "a job that asked for 3 GB would have started" in note,
-          f"and a machine short of memory with the default limit is the machine ({note})")
-    rc, out = heavy("t", "swap-history", "--", "echo", "ran-with-swap", HEAVY_FAKE_MACHINE="20 19 50")
-    check(rc == 0 and "ran-with-swap" in out, "and such a job runs")
-    p = start("t", "gated", "--", "true", HEAVY_FAKE_MACHINE="3 2 50")
-    time.sleep(1.5)
-    check(p.poll() is None, "⛔ a job does not start while memory is short")
-    p.terminate(); p.wait(timeout=10)
-    check(not list((STATE / "queue").glob("*.json")), "and a waiter that is stopped takes its ticket with it")
-
-    # --- the cap: a job that grows past it is ended, and told why -----------------------------------
-    grow = ("import time\nb=[]\nfor i in range(60):\n    b.append(bytearray(64*1024*1024)); "
-            "b[-1][::4096]=b'x'*len(b[-1][::4096]); time.sleep(0.25)\nprint('finished')")
-    if sys.platform == "darwin":        # the cap reads proc_pid_rusage
-        rc, out = heavy("t", "grow", "--", sys.executable, "-c", grow, HEAVY_MAX_GB="0.4", HEAVY_CHECK="1",
-                        timeout=120)
-        check(rc == 137 and "ENDED grow" in out and "finished" not in out,
-              f"a job that passes the memory cap is ended and told why (rc={rc}: {out.strip()[-160:]})")
-        check(heavy("status")[1].count("slot: free") == 1, "and the slot is free after it")
-
-    # --- ⭐ the turn: round robin across chats, oldest first within a chat ------------------------
-    log = STATE / "order.log"
-    go = STATE / "go"
-    job = ["bash", "-c", f'echo "$0" >> {log}; sleep 0.6']
-
+    @staticmethod
     def soon(cond, timeout=30.0):
         end = time.time() + timeout
         while time.time() < end and not cond():
             time.sleep(0.05)
         return cond()
 
-    def waiting():
-        return len(list((STATE / "queue").glob("*.json")))     # a job that took the slot has no ticket
+    def waiting(self):
+        return len(list((self.state / "queue").glob("*.json")))     # a job that took the slot has no ticket
 
-    # busy-1 holds the slot until every job below is in the queue, however slow the machine is
-    first = start("busy", "first", "--", "bash", "-c",
-                  f'echo busy-1 >> {log}; until [ -e {go} ]; do sleep 0.1; done')
-    check(soon(lambda: log.exists() and "busy-1" in log.read_text()), "busy-1 holds the slot")
-    a = []
-    for i in (1, 2, 3):
-        # each only once the one before is in the queue: started 0.3 s apart on a slow runner,
-        # a2's ticket was written before a1's, and a2 ran first
-        a.append(start("chat-a", f"a{i}", "--", *job, f"a{i}"))
-        check(soon(lambda i=i: waiting() == i), f"a{i} waits in the queue")
-    b = start("chat-b", "b1", "--", *job, "b1")           # queued after all three of chat-a
-    check(soon(lambda: waiting() == 4), "b1 waits in the queue")
-    go.touch()
-    jobs = {"busy-1": first, "a1": a[0], "a2": a[1], "a3": a[2], "b1": b}
-    for q in jobs.values():
-        try:
-            q.wait(timeout=120)
-        except subprocess.TimeoutExpired:
-            q.kill(); q.wait()
-    order = log.read_text().split()
-    # a job that never ran is named, with its exit code and what it printed, rather than a bare
-    # ValueError from order.index() (it failed about one full run in three on a loaded machine)
-    missing = {n: (q.returncode, q.stdout.read()[-400:]) for n, q in jobs.items() if n not in order}
-    check(not missing, f"every job of the turn ran: the log holds {order}; these did not: {missing}")
-    if not missing:
-        check(order[0] == "busy-1" and order.index("b1") < order.index("a2"),
-              f"⭐ a chat that queues three jobs takes turns with a chat that queued one later: {order}")
-        check(order.index("a1") < order.index("a2") < order.index("a3"), "and each chat's jobs keep their order")
-
-    # --- holds for CI jobs, and release -------------------------------------------------------------
-    worker = subprocess.Popen(["sleep", "30"])
-    rc, out = heavy("hold", "ci-runner", "CI job", "--pid", str(worker.pid))
-    rc2, st = heavy("status")
-    check(rc == 0 and f"ci-runner: CI job (pid {worker.pid}" in st, "a CI job holds the slot for its worker")
-    p = start("t", "behind-ci", "--", "true")
-    # its ticket in the queue, not a second on the clock: under load the waiter took longer than a
-    # second to start, so "it has not finished" was no proof that it waited (a deploy gate, 2026-10-27)
-    check(soon(lambda: waiting() == 1) and p.poll() is None, "and a job waits behind it")
-    heavy("release", "--pid", str(worker.pid))
-    try:
-        said = p.communicate(timeout=60)[0]
-    except subprocess.TimeoutExpired:
-        p.kill()
-        said = p.communicate()[0]
-    check(p.returncode == 0, f"release gives the slot back, and the next job runs "
-                             f"(rc={p.returncode}: {said.strip()[-200:]!r})")
-
-    rc, out = heavy("hold", "ci-runner", "CI job", "--pid", str(worker.pid))
-    worker.kill(); worker.wait()
-    rc, st = heavy("status")
-    check("slot: free" in st, "⛔ a held slot whose worker died is free to the next caller")
-
-    # --- a heavy job inside a heavy job runs at once -------------------------------------------------
-    rc, out = heavy("t", "outer", "--", "bash", "-c", "echo held=$HEAVY_HELD", timeout=30)
-    check(rc == 0 and any(l.startswith("held=") and l[5:].isdigit() for l in out.splitlines()),
-          f"a job is told the slot is held for it (HEAVY_HELD): {out.strip()[-80:]!r}")
-    rc, out = heavy("chat-b", "an emulator", "--", "bash", "-c", 'echo "names=$HEAVY_CHAT|$HEAVY_WHAT"', timeout=30)
-    check(rc == 0 and "names=chat-b|an emulator" in out.splitlines(),
-          f"and the names it was queued under (HEAVY_CHAT, HEAVY_WHAT), so it can say whose its files are: "
-          f"{out.strip()[-80:]!r}")
-    rc, out = heavy("t", "outer", "--", sys.executable, "-m", "claude_ops.heavy", "t", "inner", "--", "bash", "-c",
-                    "echo inner-ran", timeout=30)
-    check(rc == 0 and "inner-ran" in out and "inside t: outer" in out,
-          f"⭐ a heavy.sh called inside a heavy job runs at once instead of waiting on itself (rc={rc})")
-    worker = subprocess.Popen(["bash", "-c", f"sleep 1; {sys.executable} -m claude_ops.heavy t in-ci -- echo ci-nested"],
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                              env=env(HEAVY_HELD=""))
-    rc, _ = heavy("hold", "ci-runner", "CI job", "--pid", str(worker.pid))
-    wout, _ = worker.communicate(timeout=30)
-    check(rc == 0 and "ci-nested" in wout,
-          f"and so does one called by a process whose ancestor holds the slot (a step of a CI job): {wout.strip()[-80:]!r}")
-    heavy("release", "--pid", str(worker.pid))
-    holder_proc = subprocess.Popen(["sleep", "30"])
-    heavy("hold", "other", "unrelated", "--pid", str(holder_proc.pid))
-    p = start("t", "stranger", "--", "true")
-    time.sleep(1)
-    check(p.poll() is None, "a job outside the holder still waits its turn")
-    heavy("release", "--pid", str(holder_proc.pid)); holder_proc.kill(); holder_proc.wait()
-    p.wait(timeout=20)
-
-    def status_until(cond, timeout=30.0, **extra):
+    def status_until(self, cond, timeout=30.0, **extra):
         """status, read again until `cond` holds for it or `timeout` passes. A waiter writes its
         ticket at its first poll, which a loaded machine reaches later than a fixed sleep allowed."""
         end = time.time() + timeout
         while True:
-            st = heavy("status", **extra)[1]
+            st = self.heavy("status", **extra)[1]
             if cond(st) or time.time() > end:
                 return st
             time.sleep(0.2)
 
+    @staticmethod
     def said_until(log, cond, timeout=30.0):
         """A waiter's HEAVY_LOG, read again until `cond` holds for it or `timeout` passes. say() flushes
         each line to the waiter's output before it writes the line to that log, so a line the log holds
@@ -819,87 +556,433 @@ def test_heavy_queue(monkeypatch):
                 return text
             time.sleep(0.2)
 
-    # --- ⭐ a waiter held by its own limits does not hold up the others ---------------------------
-    big = start("big-chat", "needs 50 GB", "--", "true", HEAVY_MIN_FREE_GB="50")
-    st = status_until(lambda s: "held by its gate" in s and "needs 50" in s)
-    check("held by its gate" in st and "needs 50" in st,
-          f"status says a waiter is held by its gate: {st.strip()[-160:]!r}")
-    t0 = time.time()
-    rc, out = heavy("small-chat", "small", "--", "echo", "small-ran", timeout=30)
-    check(rc == 0 and "small-ran" in out and time.time() - t0 < 10,
-          "⭐ a job behind it runs at once while the big one waits for room only it needs")
-    check(big.poll() is None, "and the big one is still waiting")
-    big.terminate(); big.wait(timeout=10)
 
-    # --- a limit out of reach is said once ----------------------------------------------------------
-    note_log = STATE / "out-of-reach.log"
-    out_of_reach = start("big-chat", "needs 50 GB", "--", "true", HEAVY_MIN_FREE_GB="50",
-                         HEAVY_OWN_LIMIT_NOTE_MIN="0.03", HEAVY_FAKE_MACHINE="10.6 2 50",
-                         HEAVY_LOG=str(note_log))
-    st = status_until(lambda s: "in that time was 10.6 GB" in s)
-    # the note is said at the first poll 1.8 s (0.03 min) after its limits began to hold it. A sleep
+@pytest.fixture
+def hq(monkeypatch, tmp_path):
+    for k in [k for k in os.environ if k.startswith("HEAVY_")]:
+        monkeypatch.delenv(k)
+    q = _Queue(monkeypatch, tmp_path)
+    yield q
+    for p in q.procs:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+    sys.modules.pop("claude_ops.heavy", None)     # the tests after import it again with their own folders
+
+
+def test_a_job_runs_its_exit_code_comes_back_and_the_slot_is_free(hq):
+    rc, out = hq.heavy("t", "small", "--", "bash", "-c", "echo hello-from-job; exit 3")
+    hq.check(rc == 3 and "hello-from-job" in out, f"a job runs and its exit code comes back (rc={rc})")
+    rc, out = hq.heavy("status")
+    hq.check(rc == 0 and "slot: free" in out, "and the slot is free after it")
+    rc, out = hq.heavy("nonsense")
+    hq.check(rc == 2 and "usage" in out, "a call it cannot read says how to call it")
+    assert not hq.failures, hq.failures
+
+
+def test_a_finished_job_says_what_it_took_and_tells_its_chat(hq):
+    STATE = hq.state
+    rc, out = hq.heavy("t", "alloc", "--", sys.executable, "-c",
+                       "b = bytearray(300_000_000); b[::4096] = b'x' * len(b[::4096]); print('allocated')")
+    done = sorted((STATE / "done").glob("*.json"))
+    rec = json.loads(done[-1].read_text()) if done else {}
+    hq.check(rc == 0 and "alloc is done: exit 0, peak memory" in out and rec.get("what") == "alloc"
+             and float(rec.get("peak_gb", 0)) >= 0.25 and rec.get("rc") == 0,
+             f"⭐ a finished job says its peak memory, and done/<pid>.json keeps it: {out.strip()[-90:]!r} {rec}")
+    told = STATE / "told.txt"
+    fake = STATE / "later.sh"
+    fake.write_text(f'printf "%s|" "$@" >> {told}; echo >> {told}\n')
+    rc, out = hq.heavy("n-chat", "render", "--notify", "--", "bash", "-c", "echo first; echo the-last-line; exit 5",
+                       HEAVY_NOTIFY=f"bash {fake}")
+    said = told.read_text() if told.exists() else ""
+    hq.check(rc == 5 and "the-last-line" in out
+             and said.startswith("n-chat|From the heavy-job queue: render finished with exit 5")
+             and "its last line: the-last-line" in said,
+             f"--notify runs HEAVY_NOTIFY with the chat and one line: exit code, peak and last line: {said!r}")
+    rc, out = hq.heavy("n-chat", "both", "--max-hold", "5", "--notify", "--", "true", HEAVY_NOTIFY=f"bash {fake}")
+    hq.check(rc == 0 and told.read_text().count("n-chat|From") == 2,
+             "--max-hold and --notify go together, in either order")
+    rc, out = hq.heavy("n-chat", "x", "--loud", "--", "true")
+    hq.check(rc == 2 and "usage" in out, "an option it does not know is refused")
+    assert not hq.failures, hq.failures
+
+
+def _failure(what, end, rc=0, ended=None, chat="r-chat"):
+    return {"chat": chat, "what": what, "rc": rc, "ended": ended, "end": end}
+
+
+#: three runs of one job ended over the memory cap, at different peaks
+_OVER_CAP = [_failure("sheets", t, 137, f"{gb} GB, over the 8 GB cap") for t, gb in ((1, 9.4), (2, 8.8), (3, 9.9))]
+
+
+def test_the_same_failure_again_and_again_is_one_failure_counted(hq):
+    h = hq.module(HEAVY_REPEAT_FAILS="3")
+    rec, cap = _failure, _OVER_CAP
+    got = h.streaks(cap)
+    hq.check(len(got) == 1 and got[0]["count"] == 3 and got[0]["how"] == "over the 8 GB memory cap"
+             and got[0]["first"] == 1 and got[0]["last"] == 3,
+             f"⭐ three runs ended over the cap, at different peaks, are one failure three times: {got}")
+    hq.check(h.streaks(cap[:2]) == [], "two are not yet a run of failures")
+    hq.check(h.streaks([*cap, rec("sheets", 4)]) == [], "a success after them ends the run")
+    hq.check(h.streaks([rec("sheets", 0, 3), *cap]) and h.streaks([rec("sheets", 0, 3), *cap])[0]["count"] == 3,
+             "a failure of another kind before them does not count")
+    mixed = [rec("x", 1, 1), rec("x", 2, 2), rec("x", 3, 1)]
+    hq.check(h.streaks(mixed) == [], "exit codes that differ are not the same failure")
+    hq.check(h.streaks([rec("x", t, 1, chat=c) for t, c in ((1, "a"), (2, "b"), (3, "a"))]) == [],
+             "the same job name from two chats is two jobs")
+    hq.check(h.streaks(list(reversed(cap)))[0]["count"] == 3, "the records may come in any order")
+    hq.check(h.failed_how(rec("m", 1, 124, "its --max-hold of 5 min")) == "ended at its --max-hold"
+             and h.failed_how(rec("m", 1, 0)) is None, "a --max-hold end is its own kind, a success is none")
+    got = h.streaks([{**r, "session": f"s{r['end']}"} for r in cap])
+    hq.check(got and got[0]["session"] == "s3", f"a run of failures names the session of its last run: {got}")
+    hq.check([n for n in range(1, 30) if h.worth_saying(n)] == [3, 6, 12, 24],
+             "it is said at the third failure and each time the count doubles")
+    assert not hq.failures, hq.failures
+
+
+def test_the_third_run_that_fails_the_same_way_is_said_and_listed(hq):
+    STATE = hq.state
+    h = hq.module(HEAVY_REPEAT_FAILS="3")
+    told2 = STATE / "told-again.txt"
+    fake2 = STATE / "later-again.sh"
+    fake2.write_text(f'printf "%s|" "$@" >> {told2}; echo >> {told2}\n')
+    outs = [hq.heavy("r-chat", "flaky", "--notify", "--", "bash", "-c", "exit 7", HEAVY_NOTIFY=f"bash {fake2}")[1]
+            for _ in range(3)]
+    said = told2.read_text() if told2.exists() else ""
+    hq.check("AGAIN" not in outs[0] + outs[1] and "AGAIN: flaky has failed the same way 3 times in a row (exit 7)" in outs[2],
+             f"⭐ the third run that fails the same way says so, the first two do not: {outs[2].strip()[-160:]!r}")
+    hq.check("r-chat|From the heavy-job queue: flaky has failed the same way 3 times in a row" in said,
+             f"and with --notify its chat is told: {said[-200:]!r}")
+    st = hq.heavy("status")[1]
+    hq.check("failing the same way: r-chat: flaky (exit 7, 3 times in a row" in st,
+             f"status lists it: {st.strip()[-160:]!r}")
+    st = hq.heavy("status", HEAVY_REPEAT_HOURS="0")[1]
+    hq.check("failing the same way" not in st, "only within HEAVY_REPEAT_HOURS")
+    # read while flaky still fails: in one shared folder this passed on other jobs' failures, which a test of
+    # its own does not have
+    hq.check(h.failing(folder=STATE / "done", within_hours=1, at_least=1)
+             and h.failing(folder=STATE / "nowhere") == [], "a reader may name the done folder")
+    hq.heavy("r-chat", "flaky", "--", "true")
+    st = hq.heavy("status")[1]
+    hq.check("failing the same way: r-chat: flaky" not in st, "and a success takes it off the list")
+    recs = [j for j in h.done_jobs() if j["what"] == "flaky"]
+    hq.check(len(recs) == 4 and all("end" in j and "how" in j for j in recs)
+             and sum(j["how"] == "exit 7" for j in recs) == 3,
+             f"each record keeps when it ended and how it failed (read from {h.DONE}): {recs}")
+    assert not hq.failures, hq.failures
+
+
+def test_the_session_that_started_a_job_is_kept_beside_its_name(hq):
+    # A script may pass a project's name rather than a chat's; a reader then tells the conversation
+    # from CLAUDE_CODE_SESSION_ID, which the job's records carry (an invented id here)
+    STATE = hq.state
+    sid = "0d0e0f10-1111-4222-8333-444455556666"
+    held = hq.start("a-project", "deploy build", "--", "sleep", "30", CLAUDE_CODE_SESSION_ID=sid)
+    who = STATE / "slot" / "who.json"
+    hq.soon(who.exists, timeout=20)
+    try:
+        slot_rec = json.loads(who.read_text())
+    except (OSError, ValueError):
+        slot_rec = {}
+    held.kill(); held.wait()
+    hq.check(slot_rec.get("chat") == "a-project" and slot_rec.get("session") == sid,
+             f"⭐ the slot names the session that started the job beside the name it was given: {slot_rec}")
+    hq.heavy("a-project", "deploy check", "--", "true", CLAUDE_CODE_SESSION_ID=sid)
+    recs = [json.loads(f.read_text()) for f in sorted((STATE / "done").glob("*.json"), key=lambda f: f.stat().st_mtime)]
+    mine = [r for r in recs if r.get("what") == "deploy check"]
+    hq.check(mine and mine[-1].get("session") == sid, f"and so does its done record: {mine[-1:]}")
+    hq.heavy("a-project", "no session", "--", "true")
+    mine = [json.loads(f.read_text()) for f in (STATE / "done").glob("*.json")]
+    mine = [r for r in mine if r.get("what") == "no session"]
+    hq.check(mine and mine[-1].get("session") is None, "a job no Claude Code session started records none")
+    assert not hq.failures, hq.failures
+
+
+def test_the_gate_holds_a_job_for_each_reason_and_says_it(hq):
+    h = hq.module(HEAVY_MIN_FREE_GB="6", HEAVY_MAX_SWAP_GB="14", HEAVY_MIN_DISK_GB="20")
+    hq.check(h.short((20, 2, 50, 1, 500)) == "", "a machine with room is not short")
+    why = h.short((3, 18.5, 8, 1, 15))
+    hq.check("memory free" in why and "swap at 18.5" in why and "disk at 15 GB free" in why,
+             f"a short machine says each reason ({why})")
+    hq.check([k for k, _w in h.reasons((3, 18.5, 8, 4, 15))] == ["memory", "pressure", "swap", "disk"],
+             "and each reason has its kind")
+    hq.check(h.short((20, 19, 50, 1, 500)) == "",
+             "swap far over its limit with memory free and room on the disk holds nothing: swap is history")
+    # ⭐ the room swap needs grows with the swap, not with the size of the disk: 115 GB free of a 1 TB
+    # disk is 11.5%, and a share of the disk held every job there while 19 GB of swap could never fill it
+    hq.check(h.short((20, 17.3, 11.5, 1, 115)) == "",
+             "⭐ high swap with the disk above 3 times the swap passes, whatever share of the disk that is")
+    why = h.short((20, 19, 30, 1, 50))
+    hq.check("swap at 19" in why and "50 GB of disk free" in why and "needs 3 times the swap, 57 GB" in why,
+             f"⭐ high swap with the disk under 3 times the swap holds, and says both sizes ({why})")
+    # ⭐ the floor is in GB for the same reason the swap rule is: 400 GB free of a 4 TB disk is 10%, and
+    # a share of the disk held every job there while no job could write anything like 400 GB
+    hq.check(h.short((20, 2, 9.9, 1, 400)) == "" and h.short((20, 19, 9.9, 1, 400)) == "",
+             "⭐ a small SHARE of a large disk holds nothing, whatever the swap, now the floor is in GB")
+    hq.check("disk at 19 GB free" in h.short((20, 2, 80, 1, 19)) and "disk at 19 GB free" in h.short((20, 19, 80, 1, 19)),
+             "⭐ under HEAVY_MIN_DISK_GB always holds, whatever the swap and whatever share of the disk that is")
+    hq.check(h.short((20, 19, 11)) == "" and h.short((20, 19, 11, 1)) == "",
+             "a reading without the disk's GB has nothing for either disk rule to compare, and holds nothing")
+    # each limit at its edge: a comparison moved by one (`<` to `<=`) must turn a check red
+    hq.check(h.short((6, 2, 50, 1, 500)) == "" and "memory free" in h.short((5.9, 2, 50, 1, 500)),
+             "exactly HEAVY_MIN_FREE_GB free is enough, a little under is not")
+    hq.check(h.short((20, 2, 10, 1, 20)) == "" and "disk at 19.9 GB free" in h.short((20, 2, 10, 1, 19.9)),
+             "exactly HEAVY_MIN_DISK_GB free is enough, a little under is not")
+    hq.check(h.short((20, 14, 30, 1, 20)) == "" and "swap at 14.1" in h.short((20, 14.1, 30, 1, 20)),
+             "swap exactly at HEAVY_MAX_SWAP_GB beside a short disk is allowed, a little over is not")
+    hq.check(h.short((20, 19, 30, 1, 57)) == "" and "swap at 19" in h.short((20, 19, 30, 1, 56.9)),
+             "high swap beside exactly 3 times the swap free is allowed, a little under is not")
+    hq.check("critical" in h.short((20, 2, 50, 4, 500)) and h.short((20, 2, 50, 2, 500)) == "",
+             "macOS rating the pressure critical holds a job; raised does not, the free memory decides")
+    h = hq.module(HEAVY_MAX_SWAP_GB="14", HEAVY_SWAP_DISK_FACTOR="2")
+    hq.check(h.short((20, 19, 30, 1, 38)) == "" and "needs 2 times the swap, 38 GB" in h.short((20, 19, 30, 1, 37.9)),
+             "⭐ HEAVY_SWAP_DISK_FACTOR sets how many times the swap must be free, at its edge too")
+    h = hq.module()
+    if sys.platform == "darwin":        # the memory readings come from macOS's own tools
+        m = h.machine()
+        hq.check(len(m) == 5 and isinstance(m[4], float) and m[4] > 0,
+                 f"the machine's own reading has the data volume's free GB ({m})")
+    assert not hq.failures, hq.failures
+
+
+def test_the_note_after_a_long_hold_names_what_held_the_job(hq):
+    # module() only sets, so each limit is taken away before the next: a setting in the environment is the
+    # job's own limit
+    h = hq.module()
+    swap_why = h.short((20, 19, 30, 1, 50))
+    note = h.held_note(swap_why, {"swap"}, 400, 20)
+    hq.check(note.startswith("the gate has held this job for") and swap_why in note
+             and "That is the machine, not a limit this job set" in note and "more free disk" in note
+             and "memory free in that time" not in note and "HEAVY_MIN_FREE_GB" not in note,
+             f"⭐ a job the machine's swap and disk held is told so, with no advice about memory ({note})")
+    h = hq.module(HEAVY_MIN_FREE_GB="50")
+    note = h.held_note(h.short((10.6, 2, 50, 1, 500)), {"memory"}, 70, 10.6)
+    hq.check("this job's own limit (HEAVY_MIN_FREE_GB=50)" in note
+             and "in that time was 10.6 GB, 39.4 GB short of the 50 GB it asks for" in note
+             and "a job that asked for 10 GB would have started" in note
+             and "Lower HEAVY_MIN_FREE_GB" in note,
+             f"⭐ a job held by a limit set in its own environment is told that, and which setting to lower ({note})")
+    hq.mp.delenv("HEAVY_MIN_FREE_GB")
+    h = hq.module()
+    note = h.held_note(h.short((3, 2, 50, 1, 500)), {"memory"}, 70, 3.4)
+    hq.check("That is the machine" in note and "short of the 6 GB it asks for" in note and "more free memory" in note
+             and "a job that asked for 3 GB would have started" in note,
+             f"and a machine short of memory with the default limit is the machine ({note})")
+    assert not hq.failures, hq.failures
+
+
+def test_a_job_runs_with_swap_history_and_waits_while_memory_is_short(hq):
+    rc, out = hq.heavy("t", "swap-history", "--", "echo", "ran-with-swap", HEAVY_FAKE_MACHINE="20 19 50")
+    hq.check(rc == 0 and "ran-with-swap" in out, "a job runs while swap is high and memory is free")
+    p = hq.start("t", "gated", "--", "true", HEAVY_FAKE_MACHINE="3 2 50")
+    # its ticket says the gate holds it: proof that it was looked at and held, where a second on the clock
+    # proved only that a slow machine had not reached it yet
+    st = hq.status_until(lambda s: "held by its gate" in s)
+    hq.check("held by its gate" in st and p.poll() is None, f"⛔ a job does not start while memory is short: {st[-160:]!r}")
+    p.terminate(); p.wait(timeout=10)
+    hq.check(not list((hq.state / "queue").glob("*.json")), "and a waiter that is stopped takes its ticket with it")
+    assert not hq.failures, hq.failures
+
+
+def test_a_job_that_grows_past_the_cap_is_ended_and_told_why(hq):
+    if sys.platform != "darwin":        # the cap reads proc_pid_rusage
+        pytest.skip("the memory cap reads proc_pid_rusage, which only macOS has")
+    grow = ("import time\nb=[]\nfor i in range(60):\n    b.append(bytearray(64*1024*1024)); "
+            "b[-1][::4096]=b'x'*len(b[-1][::4096]); time.sleep(0.25)\nprint('finished')")
+    rc, out = hq.heavy("t", "grow", "--", sys.executable, "-c", grow, HEAVY_MAX_GB="0.4", HEAVY_CHECK="1",
+                       timeout=120)
+    hq.check(rc == 137 and "ENDED grow" in out and "finished" not in out,
+             f"a job that passes the memory cap is ended and told why (rc={rc}: {out.strip()[-160:]})")
+    hq.check(hq.heavy("status")[1].count("slot: free") == 1, "and the slot is free after it")
+    assert not hq.failures, hq.failures
+
+
+def test_the_turn_goes_round_robin_across_chats_oldest_first_within_one(hq):
+    STATE = hq.state
+    log = STATE / "order.log"
+    go = STATE / "go"
+    # the order is turn_order's, from the tickets and which chat held the slot last, so a job needs to run
+    # only long enough to write its name
+    job = ["bash", "-c", f'echo "$0" >> {log}; sleep 0.1']
+    # busy-1 holds the slot until every job below is in the queue, however slow the machine is
+    first = hq.start("busy", "first", "--", "bash", "-c",
+                     f'echo busy-1 >> {log}; until [ -e {go} ]; do sleep 0.1; done')
+    hq.check(hq.soon(lambda: log.exists() and "busy-1" in log.read_text()), "busy-1 holds the slot")
+    a = []
+    for i in (1, 2, 3):
+        # each only once the one before is in the queue: started 0.3 s apart on a slow runner,
+        # a2's ticket was written before a1's, and a2 ran first
+        a.append(hq.start("chat-a", f"a{i}", "--", *job, f"a{i}"))
+        hq.check(hq.soon(lambda i=i: hq.waiting() == i), f"a{i} waits in the queue")
+    b = hq.start("chat-b", "b1", "--", *job, "b1")           # queued after all three of chat-a
+    hq.check(hq.soon(lambda: hq.waiting() == 4), "b1 waits in the queue")
+    go.touch()
+    jobs = {"busy-1": first, "a1": a[0], "a2": a[1], "a3": a[2], "b1": b}
+    for q in jobs.values():
+        try:
+            q.wait(timeout=120)
+        except subprocess.TimeoutExpired:
+            q.kill(); q.wait()
+    order = log.read_text().split()
+    # a job that never ran is named, with its exit code and what it printed, rather than a bare
+    # ValueError from order.index() (it failed about one full run in three on a loaded machine)
+    missing = {n: (q.returncode, q.stdout.read()[-400:]) for n, q in jobs.items() if n not in order}
+    hq.check(not missing, f"every job of the turn ran: the log holds {order}; these did not: {missing}")
+    if not missing:
+        hq.check(order[0] == "busy-1" and order.index("b1") < order.index("a2"),
+                 f"⭐ a chat that queues three jobs takes turns with a chat that queued one later: {order}")
+        hq.check(order.index("a1") < order.index("a2") < order.index("a3"), "and each chat's jobs keep their order")
+    assert not hq.failures, hq.failures
+
+
+def test_a_ci_job_holds_the_slot_for_its_worker_and_release_gives_it_back(hq):
+    worker = hq.spawn(["sleep", "30"])
+    rc = hq.heavy("hold", "ci-runner", "CI job", "--pid", str(worker.pid))[0]
+    st = hq.heavy("status")[1]
+    hq.check(rc == 0 and f"ci-runner: CI job (pid {worker.pid}" in st, "a CI job holds the slot for its worker")
+    p = hq.start("t", "behind-ci", "--", "true")
+    # its ticket in the queue, not a second on the clock: under load the waiter took longer than a
+    # second to start, so "it has not finished" was no proof that it waited (a deploy gate, 2026-10-27)
+    hq.check(hq.soon(lambda: hq.waiting() == 1) and p.poll() is None, "and a job waits behind it")
+    hq.heavy("release", "--pid", str(worker.pid))
+    try:
+        said = p.communicate(timeout=60)[0]
+    except subprocess.TimeoutExpired:
+        p.kill()
+        said = p.communicate()[0]
+    hq.check(p.returncode == 0, f"release gives the slot back, and the next job runs "
+                                f"(rc={p.returncode}: {said.strip()[-200:]!r})")
+    hq.heavy("hold", "ci-runner", "CI job", "--pid", str(worker.pid))
+    worker.kill(); worker.wait()
+    rc, st = hq.heavy("status")
+    hq.check("slot: free" in st, "⛔ a held slot whose worker died is free to the next caller")
+    assert not hq.failures, hq.failures
+
+
+def test_a_heavy_job_inside_a_heavy_job_runs_at_once(hq):
+    STATE = hq.state
+    rc, out = hq.heavy("t", "outer", "--", "bash", "-c", "echo held=$HEAVY_HELD", timeout=30)
+    hq.check(rc == 0 and any(l.startswith("held=") and l[5:].isdigit() for l in out.splitlines()),
+             f"a job is told the slot is held for it (HEAVY_HELD): {out.strip()[-80:]!r}")
+    rc, out = hq.heavy("chat-b", "an emulator", "--", "bash", "-c", 'echo "names=$HEAVY_CHAT|$HEAVY_WHAT"', timeout=30)
+    hq.check(rc == 0 and "names=chat-b|an emulator" in out.splitlines(),
+             f"and the names it was queued under (HEAVY_CHAT, HEAVY_WHAT), so it can say whose its files are: "
+             f"{out.strip()[-80:]!r}")
+    rc, out = hq.heavy("t", "outer", "--", sys.executable, "-m", "claude_ops.heavy", "t", "inner", "--", "bash", "-c",
+                       "echo inner-ran", timeout=30)
+    hq.check(rc == 0 and "inner-ran" in out and "inside t: outer" in out,
+             f"⭐ a heavy.sh called inside a heavy job runs at once instead of waiting on itself (rc={rc})")
+    # the worker calls heavy only once the hold for it is in place, which the test says by a file
+    held = STATE / "held-for-worker"
+    worker = hq.spawn(["bash", "-c", (f"until [ -e {held} ]; do sleep 0.05; done; "
+                                     f"{sys.executable} -m claude_ops.heavy t in-ci -- echo ci-nested")],
+                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=hq.env(HEAVY_HELD=""))
+    rc, _ = hq.heavy("hold", "ci-runner", "CI job", "--pid", str(worker.pid))
+    held.touch()
+    wout, _ = worker.communicate(timeout=30)
+    hq.check(rc == 0 and "ci-nested" in wout,
+             f"and so does one called by a process whose ancestor holds the slot (a step of a CI job): {wout.strip()[-80:]!r}")
+    hq.heavy("release", "--pid", str(worker.pid))
+    holder_proc = hq.spawn(["sleep", "30"])
+    hq.heavy("hold", "other", "unrelated", "--pid", str(holder_proc.pid))
+    p = hq.start("t", "stranger", "--", "true")
+    hq.check(hq.soon(lambda: hq.waiting() == 1) and p.poll() is None, "a job outside the holder still waits its turn")
+    hq.heavy("release", "--pid", str(holder_proc.pid)); holder_proc.kill(); holder_proc.wait()
+    p.wait(timeout=20)
+    assert not hq.failures, hq.failures
+
+
+def test_a_waiter_held_by_its_own_limits_does_not_hold_up_the_others(hq):
+    big = hq.start("big-chat", "needs 50 GB", "--", "true", HEAVY_MIN_FREE_GB="50")
+    st = hq.status_until(lambda s: "held by its gate" in s and "needs 50" in s)
+    hq.check("held by its gate" in st and "needs 50" in st,
+             f"status says a waiter is held by its gate: {st.strip()[-160:]!r}")
+    t0 = time.time()
+    rc, out = hq.heavy("small-chat", "small", "--", "echo", "small-ran", timeout=30)
+    hq.check(rc == 0 and "small-ran" in out and time.time() - t0 < 10,
+             "⭐ a job behind it runs at once while the big one waits for room only it needs")
+    hq.check(big.poll() is None, "and the big one is still waiting")
+    big.terminate(); big.wait(timeout=10)
+    assert not hq.failures, hq.failures
+
+
+def test_a_limit_out_of_reach_is_said_once(hq):
+    note_log = hq.state / "out-of-reach.log"
+    out_of_reach = hq.start("big-chat", "needs 50 GB", "--", "true", HEAVY_MIN_FREE_GB="50",
+                            HEAVY_OWN_LIMIT_NOTE_MIN="0.01", HEAVY_FAKE_MACHINE="10.6 2 50",
+                            HEAVY_LOG=str(note_log))
+    st = hq.status_until(lambda s: "in that time was 10.6 GB" in s)
+    # the note is said at the first poll 0.6 s (0.01 min) after its limits began to hold it. A sleep
     # timed from that moment still ended before a loaded machine's poll, so the test waits for the line
-    said_until(note_log, lambda s: "39.4 GB short of the 50 GB it asks for" in s)
-    check("held by its gate" in st and "in that time was 10.6 GB, 39.4 GB short of the 50 GB it asks for" in st,
-          f"status shows how long and the most memory free beside the waiter: {st.strip()[-190:]!r}")
-    check("the 6 GB" not in st,
-          "⭐ and it names the WAITER's ask (50), never its own HEAVY_MIN_FREE_GB: status runs in another "
-          f"process, so a reader that took its own default would print the wrong number: {st.strip()[-190:]!r}")
+    hq.said_until(note_log, lambda s: "39.4 GB short of the 50 GB it asks for" in s)
+    hq.check("held by its gate" in st and "in that time was 10.6 GB, 39.4 GB short of the 50 GB it asks for" in st,
+             f"status shows how long and the most memory free beside the waiter: {st.strip()[-190:]!r}")
+    hq.check("the 6 GB" not in st,
+             "⭐ and it names the WAITER's ask (50), never its own HEAVY_MIN_FREE_GB: status runs in another "
+             f"process, so a reader that took its own default would print the wrong number: {st.strip()[-190:]!r}")
     out_of_reach.terminate()
     said = out_of_reach.communicate(timeout=10)[0]
-    check(said.count("in that time was 10.6 GB, 39.4 GB short of the 50 GB it asks for") == 1
-          and "Lower HEAVY_MIN_FREE_GB" in said,
-          f"⭐ the waiter is told once the most memory it saw free and how to act: {said.strip()[-230:]!r}")
+    hq.check(said.count("in that time was 10.6 GB, 39.4 GB short of the 50 GB it asks for") == 1
+             and "Lower HEAVY_MIN_FREE_GB" in said,
+             f"⭐ the waiter is told once the most memory it saw free and how to act: {said.strip()[-230:]!r}")
+    assert not hq.failures, hq.failures
 
-    # --- what died is cleared ------------------------------------------------------------------------
+
+def test_a_ticket_whose_waiter_died_leaves_the_queue(hq):
     gone = subprocess.Popen(["true"]); gone.wait()
-    (STATE / "queue").mkdir(exist_ok=True)
-    (STATE / "queue" / f"{time.time_ns():020d}.{gone.pid}.json").write_text(json.dumps(
+    (hq.state / "queue").mkdir(exist_ok=True)
+    (hq.state / "queue" / f"{time.time_ns():020d}.{gone.pid}.json").write_text(json.dumps(
         {"chat": "dead", "what": "x", "waiter": gone.pid, "pid": gone.pid, "since": "00:00"}))
-    rc, st = heavy("status")
-    check("dead: x" not in st and not list((STATE / "queue").glob("*.json")),
-          "a ticket whose waiter died leaves the queue")
+    st = hq.heavy("status")[1]
+    hq.check("dead: x" not in st and not list((hq.state / "queue").glob("*.json")),
+             "a ticket whose waiter died leaves the queue")
+    assert not hq.failures, hq.failures
 
-    # --- a turn has an end ---------------------------------------------------------------------------
-    session = subprocess.Popen(["sleep", "120"])
-    rc, out = heavy("hold", "a-chat", "emulator session", "--pid", str(session.pid))
-    check(rc == 0, "a long session holds the slot")
-    rc, st = heavy("status")
-    check("slot: a-chat: emulator session" in st and "held 0 min" in st and "past its turn" not in st,
-          f"status says how long the slot has been held: {st.splitlines()[1][:110]!r}")
-    early = start("b-chat", "next job", "--", "echo", "ran-beside", HEAVY_TURN_MIN="1")
-    time.sleep(1.5)
-    check(early.poll() is None, "before its turn ends, the holder keeps the next job waiting")
+
+def test_a_turn_has_an_end(hq):
+    STATE = hq.state
+    session = hq.spawn(["sleep", "120"])
+    rc, out = hq.heavy("hold", "a-chat", "emulator session", "--pid", str(session.pid))
+    hq.check(rc == 0, "a long session holds the slot")
+    rc, st = hq.heavy("status")
+    hq.check("slot: a-chat: emulator session" in st and "held 0 min" in st and "past its turn" not in st,
+             f"status says how long the slot has been held: {st.splitlines()[1][:110]!r}")
+    early = hq.start("b-chat", "next job", "--", "echo", "ran-beside", HEAVY_TURN_MIN="1")
+    hq.check(hq.soon(lambda: hq.waiting() == 1) and early.poll() is None,
+             "before its turn ends, the holder keeps the next job waiting")
     early.terminate(); early.wait(timeout=10)
-    time.sleep(2.5)                                   # the hold is now about three seconds old
-    rc, st = heavy("status", HEAVY_TURN_MIN="0.02")
-    check("past its turn of 0.02 min" in st, f"status marks a holder past its turn: {st.splitlines()[1][:140]!r}")
-    beside = start("b-chat", "next job", "--", "bash", "-c", f"echo ran-beside; until [ -e {STATE}/stop-beside ]; do sleep 0.2; done",
-                       HEAVY_TURN_MIN="0.02")   # runs until the checks below are done, however slow the machine
-    st = status_until(lambda s: "slot: b-chat: next job" in s, HEAVY_TURN_MIN="0.02")
-    check("slot: b-chat: next job" in st and "past its turn, still running: a-chat: emulator session" in st,
-          f"⭐ past its turn, the next waiter takes the slot and starts beside it: {st.strip()[-170:]!r}")
-    check(session.poll() is None, "and the job past its turn is never stopped for it")
-    rc, out = heavy("release", "--pid", str(session.pid))
-    rc, st = heavy("status", HEAVY_TURN_MIN="0.02")
-    check("slot: b-chat: next job" in st and "a-chat" not in st,
-          "its own release gives back nothing the new holder holds, and it leaves the list")
+    st = hq.status_until(lambda s: "past its turn of 0.02 min" in s, HEAVY_TURN_MIN="0.02")
+    hq.check("past its turn of 0.02 min" in st, f"status marks a holder past its turn: {st.splitlines()[1][:140]!r}")
+    beside = hq.start("b-chat", "next job", "--", "bash", "-c",
+                      f"echo ran-beside; until [ -e {STATE}/stop-beside ]; do sleep 0.2; done",
+                      HEAVY_TURN_MIN="0.02")   # runs until the checks below are done, however slow the machine
+    st = hq.status_until(lambda s: "slot: b-chat: next job" in s, HEAVY_TURN_MIN="0.02")
+    hq.check("slot: b-chat: next job" in st and "past its turn, still running: a-chat: emulator session" in st,
+             f"⭐ past its turn, the next waiter takes the slot and starts beside it: {st.strip()[-170:]!r}")
+    hq.check(session.poll() is None, "and the job past its turn is never stopped for it")
+    rc, out = hq.heavy("release", "--pid", str(session.pid))
+    rc, st = hq.heavy("status", HEAVY_TURN_MIN="0.02")
+    hq.check("slot: b-chat: next job" in st and "a-chat" not in st,
+             "its own release gives back nothing the new holder holds, and it leaves the list")
     (STATE / "stop-beside").touch()
     out = beside.communicate(timeout=30)[0]
-    check(beside.returncode == 0 and "ran-beside" in out and "past its turn" in out,
-          f"the job that started beside it says why: {out.strip()[:150]!r}")
+    hq.check(beside.returncode == 0 and "ran-beside" in out and "past its turn" in out,
+             f"the job that started beside it says why: {out.strip()[:150]!r}")
     session.kill(); session.wait()
-    t0 = time.time()
-    rc, out = heavy("c-chat", "forgotten session", "--max-hold", "0.03", "--", "sleep", "60", timeout=60,
-                    HEAVY_CHECK="0.3")
-    check(rc == 124 and "--max-hold of 0.03 min" in out and time.time() - t0 < 20,
-          f"⭐ a job given --max-hold is ended there and told why (rc={rc}): {out.strip()[-80:]!r}")
-    rc, out = heavy("c-chat", "x", "--max-hold", "soon", "--", "true")
-    check(rc == 2 and "usage" in out, "a --max-hold that is not a number of minutes is refused")
-    rc, st = heavy("status")
-    check("slot: free" in st, "and the slot is free after it")
+    assert not hq.failures, hq.failures
 
-    assert not failures, failures
+
+def test_a_job_given_max_hold_is_ended_there_and_told_why(hq):
+    t0 = time.time()
+    rc, out = hq.heavy("c-chat", "forgotten session", "--max-hold", "0.01", "--", "sleep", "60", timeout=60,
+                       HEAVY_CHECK="0.3")
+    hq.check(rc == 124 and "--max-hold of 0.01 min" in out and time.time() - t0 < 20,
+             f"⭐ a job given --max-hold is ended there and told why (rc={rc}): {out.strip()[-80:]!r}")
+    rc, out = hq.heavy("c-chat", "x", "--max-hold", "soon", "--", "true")
+    hq.check(rc == 2 and "usage" in out, "a --max-hold that is not a number of minutes is refused")
+    rc, st = hq.heavy("status")
+    hq.check("slot: free" in st, "and the slot is free after it")
+    assert not hq.failures, hq.failures
 
 
 def test_heavy_hook(monkeypatch):
