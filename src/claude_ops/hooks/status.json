@@ -85,6 +85,9 @@
     "stray_refs": {
       "status": "in_use"
     },
+    "unwritten_reads": {
+      "status": "in_use"
+    },
     "wide_kill": {
       "status": "in_use"
     },
