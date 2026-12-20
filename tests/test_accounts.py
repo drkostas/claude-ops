@@ -739,3 +739,71 @@ def test_decide_replays_an_afternoon_held_on_one_account_after_the_other_reset()
     # and on the next reading, from the second account, nothing moves the sessions back
     after = {"first": first, "second": {"session": (2.0, NOW + 5 * H), "weekly": (1.0, NOW + 168 * H)}}
     assert ac.decide("second", after, NOW, limits=limits, holds=held).action == "stay"
+
+
+def test_burn_adds_each_accounts_rises_over_the_window_from_where_it_began():
+    # in use: 80 before the window, then 81 and 82 inside it; the other sat at 97 all along
+    rows = {"north": [(82.0, NOW - 1 * H), (80.0, NOW - 5 * H), (81.0, NOW - 2 * H)],
+            "south": [(97.0, NOW - 10 * H)]}
+    assert ac.burn(rows, NOW) == pytest.approx(2 / 3)
+    # a reading taken exactly at the window's start is where the window began
+    assert ac.burn({"north": [(80.0, NOW - 3 * H), (83.0, NOW - 1 * H)]}, NOW) == pytest.approx(1.0)
+    # a fall is a reset and spends nothing; the rise after it does
+    assert ac.burn({"north": [(95.0, NOW - 4 * H), (2.0, NOW - 2 * H), (5.0, NOW - 1 * H)]}, NOW) == pytest.approx(1.0)
+    # a reading after now is not part of the window
+    assert ac.burn({"north": [(80.0, NOW - 4 * H), (90.0, NOW + 1 * H)]}, NOW) == 0.0
+    # an account with nothing that old adds only the rises between its own readings in the window
+    rows["east"] = [(10.0, NOW - 2 * H), (13.0, NOW - 1 * H)]
+    assert ac.burn(rows, NOW) == pytest.approx(5 / 3)
+
+
+def test_burn_is_unknown_when_no_account_covers_the_window():
+    # one minute short of the window's start is not old enough, and a pace from part of it is a guess
+    assert ac.burn({"north": [(80.0, NOW - 3 * H + dt.timedelta(minutes=1)), (82.0, NOW - 1 * H)]}, NOW) is None
+    assert ac.burn({}, NOW) is None and ac.burn({"north": []}, NOW) is None
+
+
+def _week(share: float, resets_in: float) -> dict:
+    return {"session": (10.0, NOW + 2 * H), "weekly": (share, NOW + resets_in * H)}
+
+
+def test_pace_holds_only_when_the_room_cannot_cover_the_burn_until_the_next_reset():
+    # in use at 80% of a week stopped at 90, four days from its reset; the other at 97% of its 98,
+    # nine hours from its reset. With a margin of 5 the room is 5 points (90 - 5 - 80) and 0.
+    usages = {"north": _week(80.0, 96), "south": _week(97.0, 9)}
+    limits = {"north": {"weekly": 90.0}}
+    p = ac.pace(usages, NOW, burn=0.5, limits=limits)
+    assert (p.hold, p.room, p.until) == (False, 5.0, NOW + 9 * H)
+    assert p.need == pytest.approx(4.5) and "south's weekly reset" in p.reason and "within the room" in p.reason
+    assert p.left == {"north": 20.0, "south": 3.0} and p.resets["north"] == NOW + 96 * H
+    # the near miss on each side of 5 points over 9 hours (0.5556 an hour)
+    assert ac.pace(usages, NOW, burn=0.55, limits=limits).hold is False
+    over = ac.pace(usages, NOW, burn=0.56, limits=limits)
+    assert over.hold is True and over.need == pytest.approx(5.04) and "more than the room" in over.reason
+    # nothing spent holds nothing
+    assert ac.pace(usages, NOW, burn=0.0, limits=limits).hold is False
+
+
+def test_pace_counts_every_account_and_none_the_sessions_cannot_move_to():
+    usages = {"north": _week(50.0, 96), "south": _week(40.0, 30)}
+    p = ac.pace(usages, NOW, burn=3.0)
+    assert p.room == pytest.approx((98 - 5 - 50) + (98 - 5 - 40)) and p.until == NOW + 30 * H
+    assert p.hold is False and p.need == pytest.approx(90.0)
+    # south refused the sessions, so its room is not theirs now, and 43 points do not last 30 hours at 3
+    assert ac.pace(usages, NOW, burn=3.0, not_yet=["south"]).hold is True
+    # a reset that has passed empties the share it ended, and the next one ahead is the soonest
+    passed = {"north": _week(95.0, -1), "south": _week(40.0, 30)}
+    p = ac.pace(passed, NOW, burn=1.0)
+    assert p.left["north"] == 100.0 and p.until == NOW + 30 * H
+
+
+def test_pace_holds_nothing_on_a_guess():
+    usages = {"north": _week(80.0, 96), "south": _week(97.0, 9)}
+    p = ac.pace(usages, NOW, burn=None)
+    assert p.hold is None and "not known" in p.reason
+    p = ac.pace({**usages, "south": None}, NOW, burn=1.0)
+    assert p.hold is None and "south's weekly usage is unknown" in p.reason
+    p = ac.pace({**usages, "south": {"session": (5.0, NOW + H), "weekly": (None, None)}}, NOW, burn=1.0)
+    assert p.hold is None
+    p = ac.pace({"north": {"weekly": (80.0, None)}}, NOW, burn=1.0)
+    assert p.hold is None and "no weekly reset ahead" in p.reason

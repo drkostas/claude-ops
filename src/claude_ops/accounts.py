@@ -560,6 +560,100 @@ def decide(current: str, usages: dict[str, dict | None], now: dt.datetime, *, hi
                     f"{what} at {_clock(at)}")
 
 
+#: how far back `burn` measures the pace of the weekly limits
+BURN_WINDOW = dt.timedelta(hours=3)
+#: points of an account's weekly share that `pace` keeps clear of the account's own stop
+PACE_MARGIN = 5.0
+
+
+def burn(readings: Mapping[str, Iterable[tuple[float, dt.datetime]]], now: dt.datetime,
+         window: dt.timedelta = BURN_WINDOW) -> float | None:
+    """Points of weekly share spent per hour over the `window` before `now`, across every account.
+
+    `readings` maps an account to its weekly shares, each with the time it was first read, in any
+    order. A share stands from that time until the next reading, so a store that writes a reading
+    only when it changes is read as it is. Each account adds its rises over the window, measured from
+    the share it stood at when the window began (its newest reading at or before the window's start).
+    A fall is a reset and spends nothing. An account with no reading that old adds only the rises
+    between its readings inside the window. Readings after `now` are left out.
+
+    None when no account has a reading at or before the window's start: the window is then not
+    covered, and a pace from part of it would be a guess."""
+    start = now - window
+    covered, spent = False, 0.0
+    for rows in readings.values():
+        seen = sorted((at, float(share)) for share, at in rows if at <= now)
+        before = [share for at, share in seen if at <= start]
+        steps = [share for at, share in seen if at > start]
+        if before:
+            covered = True
+            steps = [before[-1], *steps]
+        spent += sum(b - a for a, b in zip(steps, steps[1:]) if b > a)
+    return spent / (window.total_seconds() / 3600) if covered else None
+
+
+@dataclass(frozen=True)
+class Pace:
+    """`pace`'s answer. `hold` is True when the room cannot cover the burn until `until`, False when
+    it can, and None when that cannot be told, with `reason` saying why in a line. `room` is the points
+    every account can still spend before its stop less the margin, added up, and `need` is `burn`
+    times the hours until `until`, the soonest weekly reset ahead of any account. `left` gives each
+    account's weekly room left (100 minus its share) and `resets` each account's weekly reset."""
+    hold: bool | None
+    reason: str
+    room: float | None = None
+    need: float | None = None
+    burn: float | None = None
+    until: dt.datetime | None = None
+    left: Mapping[str, float] | None = None
+    resets: Mapping[str, dt.datetime | None] | None = None
+
+
+def pace(usages: dict[str, dict | None], now: dt.datetime, *, burn: float | None,
+         limits: Limits | None = None, threshold: float = THRESHOLD, margin: float = PACE_MARGIN,
+         not_yet: Iterable[str] = ()) -> Pace:
+    """Whether the weekly room left on every account lasts until the next weekly reset at the present
+    pace, so sessions are slowed only when it does not.
+
+    Each account's room is its weekly stop (its own share in `limits`, else `threshold`) less `margin`
+    less its weekly share now, never below 0, and the room is the sum over the accounts. An account in
+    `not_yet` adds none, since the sessions cannot move to it now. The need is `burn` (points an hour,
+    see `burn`) times the hours until the soonest weekly reset ahead of any account, the first time
+    any account has a week to spend again. `hold` is True when the room is less than the need.
+
+    A point is one percent of an account's own week, so accounts whose weeks differ in size are added
+    up as if they were the same size.
+
+    Nothing is held on a guess. `hold` is None when `burn` is None, when an account's usage is
+    unknown or does not report its weekly limit, or when no weekly reset ahead is known."""
+    if burn is None:
+        return Pace(None, "the pace is not known, because no weekly reading is old enough to measure it from")
+    not_yet = set(not_yet or ())
+    left: dict = {}
+    resets: dict = {}
+    room = 0.0
+    for name, u in usages.items():
+        weekly = wide_rows(u).get("weekly")
+        if weekly is None:
+            return Pace(None, f"{name}'s weekly usage is unknown", burn=burn)
+        share = _share(*weekly, now)
+        left[name], resets[name] = 100.0 - share, weekly[1]
+        if name not in not_yet:
+            room += max(0.0, stop_for(limits, name, "weekly", threshold) - margin - share)
+    ahead = {n: r for n, r in resets.items() if r is not None and r > now}
+    if not ahead:
+        return Pace(None, "no weekly reset ahead is known", room=room, burn=burn, left=left, resets=resets)
+    first = min(ahead, key=ahead.get)
+    until = ahead[first]
+    hours = (until - now).total_seconds() / 3600
+    need = burn * hours
+    hold = room < need
+    words = (f"{room:.1f} points of weekly room before the stops, and {burn:.1f} points an hour for the "
+             f"{hours:.1f} hours until {first}'s weekly reset at {_clock(until)} needs {need:.1f}")
+    return Pace(hold, f"{words}, {'more than' if hold else 'within'} the room", room=room, need=need,
+                burn=burn, until=until, left=left, resets=resets)
+
+
 def choose(current: str, usages: dict[str, dict | None], now: dt.datetime, *, hit: bool = False,
            threshold: float = THRESHOLD) -> str | None:
     """The account to switch to now, or None, by the rule before `decide`: the one in use is spent
