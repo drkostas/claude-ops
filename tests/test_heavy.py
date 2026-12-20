@@ -1367,10 +1367,10 @@ def test_what_a_job_leaves_running_is_named_and_ended_unless_it_asks_to_keep_it(
     # a process kept running must not hold the caller's output pipes, or the caller waits for it to end
     kept = tmp_path / "kept.pid"
     r = subprocess.run([sys.executable, "-m", "claude_ops.heavy", "t-chat", "server start", "--",
-                        *_job_with_own_session_child(kept, shape="{child} >/dev/null 2>&1 & sleep 1")],
+                        *_job_with_own_session_child(kept, shape='{child} >/dev/null 2>&1 & "$5" -c "$6" "$1"')],
                        capture_output=True, text=True, timeout=90,
                        env=_heavy_env(tmp_path / "heavy", HEAVY_KEEP_STRAYS="1"))
-    server = _pid_in(kept, timeout=1)
+    server = _pid_in(kept)
     try:
         assert r.returncode == 0 and "left 1 process(es) running, kept as HEAVY_KEEP_STRAYS=1 asks" in r.stderr, \
             r.stderr
@@ -1380,10 +1380,10 @@ def test_what_a_job_leaves_running_is_named_and_ended_unless_it_asks_to_keep_it(
 
     named_kept = tmp_path / "named.pid"
     r = subprocess.run([sys.executable, "-m", "claude_ops.heavy", "t-chat", "device session", "--",
-                        *_job_with_own_session_child(named_kept, shape="{child} & sleep 30 >/dev/null 2>&1 & sleep 1")],
+                        *_job_with_own_session_child(named_kept, shape='{child} & sleep 30 >/dev/null 2>&1 & "$5" -c "$6" "$1"')],
                        capture_output=True, text=True, timeout=90,
                        env=_heavy_env(tmp_path / "heavy", HEAVY_KEEP_STRAYS="sleep", HEAVY_STOP_GRACE="1"))
-    worker = _pid_in(named_kept, timeout=1)
+    worker = _pid_in(named_kept)
     try:
         keep_line = next((x for x in r.stderr.splitlines() if "kept as HEAVY_KEEP_STRAYS=sleep asks" in x), "")
         end_line = next((x for x in r.stderr.splitlines() if "left 1 process(es) running when it ended" in x), "")
@@ -1482,6 +1482,25 @@ def test_a_job_memory_holds_with_no_declared_need_is_told_how_to_declare_one_onc
                   HEAVY_NEED_GB="1")
         assert r.returncode == 3 and "only 0.6 GB of memory free (needs 1)" in r.stderr, (r.returncode, r.stderr)
         assert "--need-gb <GB>" not in r.stderr, r.stderr
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+
+
+def test_a_job_that_gives_up_at_once_has_still_said_why_it_waited(tmp_path):
+    """The waiting line is said before the give-up check, so a job whose whole budget is gone on its first
+    pass still says why it waited and how to declare a need. One pass reads the machine, the waiters, the
+    turn order and the holder, and the memory cause costs about a second on its own, so on a loaded machine
+    that pass can outlast a short --max-wait and the job gave up with no reason and no hint. --max-wait 0 is
+    that case with the timing taken out, so the test holds the ORDER rather than a duration."""
+    state = tmp_path / "heavy"
+    (state / "done").mkdir(parents=True)
+    sleeper = subprocess.Popen(["sleep", "60"])
+    try:
+        r = _hold(state, "short of memory", sleeper.pid, "--max-wait", "0", HEAVY_FAKE_MACHINE="3 2 50")
+        waiting = [ln for ln in r.stderr.splitlines() if "heavy: waiting, " in ln]
+        assert r.returncode == 3 and len(waiting) == 1, (r.returncode, len(waiting), r.stderr)
+        assert "memory" in waiting[0] and "--need-gb <GB>" in r.stderr, r.stderr
     finally:
         sleeper.kill()
         sleeper.wait()

@@ -1256,8 +1256,12 @@ def wait_turn(chat: str, what: str, holder_pid: int, need: float | None = None,
                 ahead = names.index(ticket.name) if ticket.name in names else 0
                 why = (f"the slot is held by {h['chat']}: {h['what']}" if h else
                        f"{ahead} job(s) go first" if ahead else "the slot is being taken")
-            if max_wait is not None and time.time() - began >= max_wait:
-                raise GaveUp(bool(held), sorted({kind for kind, _words in held}), time.time() - began, why)
+            # ⛔ The waiting line is said BEFORE the give-up check, never after. One pass of this loop first
+            # reads the machine, the waiters, the turn order and the holder, and the memory cause below costs
+            # about a second on its own, so on a loaded machine that pass can outlast a short --max-wait. With
+            # the check first, GaveUp was raised before anything was said, and the job gave up with no reason
+            # and no hint. The hint about declaring a need lives in this line, so the one run that most needed
+            # it was the one that never got it.
             key = wait_key(held, why)
             if key != said:
                 # a new waiting line about memory names what holds it (read only then: top takes a second)
@@ -1272,6 +1276,8 @@ def wait_turn(chat: str, what: str, holder_pid: int, need: float | None = None,
                     pointed = True
                 say(line)
                 said = key
+            if max_wait is not None and time.time() - began >= max_wait:
+                raise GaveUp(bool(held), sorted({kind for kind, _words in held}), time.time() - began, why)
             time.sleep(POLL if max_wait is None else max(0.0, min(POLL, began + max_wait - time.time())))
     finally:
         ticket.unlink(missing_ok=True)
