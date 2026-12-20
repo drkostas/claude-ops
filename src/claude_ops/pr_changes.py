@@ -13,8 +13,8 @@ which open pull request already changes the same function, by number.
   {path: [function, ...]}}. A branch is read as `origin/<branch>` in `git_dir` (so fetch first, or
   pass `fetch=True` and the missing branches are fetched once), a function appears when a changed
   line falls inside its definition, and a change outside any definition leaves the file with an
-  empty list. A pull request git could not read (its branch is not fetched, `git_dir` is not a
-  working tree) comes back with `files` {} and `unread`, the reason, and is never mistaken for one
+  empty list. A pull request git could not read (its branch is not fetched, `git_dir` is no git
+  repository) comes back with `files` {} and `unread`, the reason, and is never mistaken for one
   that changes nothing; when gh could not list the pull requests at all, the reason goes into the
   `unread` list the caller passes. The answer is cached in a JSON file for ten minutes, per
   repository and per repository folder (the worktrees of one clone share an entry, and the
@@ -195,12 +195,16 @@ def _git(git_dir: str, *args: str, run=subprocess.run) -> tuple[str | None, str]
 
 
 def folder_of(git_dir: str, *, run=subprocess.run) -> tuple[str | None, str | None, str]:
-    """(the working tree's top folder, the repository's common .git folder, "") for `git_dir`, or
-    (None, None, why) when it is not inside a git working tree: a folder that is no repository, or
-    a .git folder itself, where a diff of two refs prints nothing and exits 0."""
+    """(the folder git reads in, the repository's common .git folder, "") for `git_dir`, or
+    (None, None, why) when it is no git repository. A working tree answers its top folder. A bare
+    clone, or a .git folder itself, answers that folder, because every read here (diff, show,
+    merge-base, for-each-ref, fetch) reads refs and objects and never a checked-out file, so it
+    reads the same files and functions there as in a working tree of the same repository."""
     top, why = _git(git_dir, "rev-parse", "--show-toplevel", run=run)
     if top is None:
-        return None, None, f"{os.path.abspath(git_dir)} is not a git working tree ({why})"
+        top, _ = _git(git_dir, "rev-parse", "--absolute-git-dir", run=run)
+        if top is None:
+            return None, None, f"{os.path.abspath(git_dir)} is not a git repository ({why})"
     top = top.strip()
     common, _ = _git(top, "rev-parse", "--path-format=absolute", "--git-common-dir", run=run)
     return top, (common or "").strip() or top, ""

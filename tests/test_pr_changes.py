@@ -158,17 +158,29 @@ def test_a_branch_git_cannot_read_is_unread_with_the_reason_never_empty(repo, tm
     assert rc == 2 and rows[2]["unread"] == f"gone is not in {repo}" and "unread" not in rows[0]
 
 
-def test_a_folder_that_is_no_working_tree_reads_nothing_and_says_so(repo, tmp_path, capsys):
+def test_a_bare_clone_and_a_git_folder_read_the_same_as_the_working_tree(repo, tmp_path):
+    # every read is of refs and objects, so a bare clone (a server's or a cache's) and a .git folder
+    # answer the same files and functions as the working tree, and neither is refused as unread
+    bare = tmp_path / "bare.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(repo), str(bare)], check=True, capture_output=True)
+    tree = pc.changes(None, str(repo), prs=PRS, cache=None, ref_prefix="")
+    assert all(r["files"] and "unread" not in r for r in tree)
+    for folder in (bare, repo / ".git"):
+        rows = pc.changes(None, str(folder), prs=PRS, cache=None, ref_prefix="")
+        assert [r.get("unread") for r in rows] == [None, None], folder
+        assert [r["files"] for r in rows] == [r["files"] for r in tree], folder
+        top, common, why = pc.folder_of(str(folder))
+        assert (top, why) == (str(folder.resolve()), "") and common == str(folder.resolve())
+
+
+def test_a_folder_that_is_no_repository_reads_nothing_and_says_so(repo, tmp_path, capsys):
     nowhere = tmp_path / "nowhere"
     nowhere.mkdir()
     rows = pc.changes(None, str(nowhere), prs=PRS, cache=None, ref_prefix="")
     assert [r["files"] for r in rows] == [{}, {}]
-    assert all(r["unread"].startswith(f"{nowhere} is not a git working tree (fatal: not a git repository") for r in rows)
+    assert all(r["unread"].startswith(f"{nowhere} is not a git repository (fatal: not a git repository") for r in rows)
     assert pc.unread_lines(rows) == [f"open pull request #12 (Keep open questions) could not be read: {rows[0]['unread']}",
                                      f"open pull request #13 (The board renders) could not be read: {rows[1]['unread']}"]
-    # a .git folder itself: a diff of two refs there prints nothing and exits 0, so it is refused as a folder
-    dot = pc.changes(None, str(repo / ".git"), prs=PRS, cache=None, ref_prefix="")
-    assert all(r["unread"].startswith(f"{repo / '.git'} is not a git working tree (fatal:") for r in dot)
     # more than three unread: one line naming the first few and the first reason
     many = pc.changes(None, str(nowhere), prs=[{"number": n, "branch": f"b{n}", "base": "main", "title": ""} for n in range(1, 8)],
                       cache=None, ref_prefix="")
