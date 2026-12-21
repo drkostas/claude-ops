@@ -464,6 +464,43 @@ def top_folder(path: Path, env=None) -> Path | None:
     return Path(top).resolve() if r.returncode == 0 and top else None
 
 
+def settle_file(f: str, merged: str | None, base: str | None, ours: str | None, theirs: str | None, *,
+                ordered: tuple = (), journals: tuple = (), sets: tuple = ()) -> str:
+    """Pure. One conflicted file settled the way settle_tree settles it, so a caller that predicts a
+    rebase (from git merge-tree's stages, say) judges a file by the same rules and never by a copy of
+    them. `f` is the path from the top folder, `merged` the file with git's three-way markers, and
+    `base`, `ours` and `theirs` git's stages 1, 2 and 3 of it (None when a side does not have it).
+    Returns the settled text, or raises Refused saying why."""
+    if f.endswith(".json"):
+        if ours is None or theirs is None:
+            raise Refused("one side deleted it")
+        return settle_json(base, ours, theirs, lists_as_sets=f in sets)
+    if f in sets:
+        if ours is None or theirs is None:
+            raise Refused("one side deleted it")
+        text = settle_set(base, ours, theirs)
+        if f.endswith(".py"):
+            try:
+                ast.parse(text)
+            except SyntaxError as e:
+                raise Refused(f"the merged set does not parse ({e.msg}, line {e.lineno})") from None
+            keys = repeated_keys(text, ours, theirs)
+            if keys:
+                raise Refused(f"the merged set holds the key {', '.join(keys)} twice in one dict")
+        return text
+    if merged is None:
+        raise Refused("one side deleted it")
+    text = settle(f, merged, ordered=ordered, journals=journals)
+    if f.endswith(".py"):
+        twice = defined_twice(text, ours, theirs)
+        if twice:
+            raise Refused(f"keeping both sides defines {', '.join(twice)} twice")
+        keys = repeated_keys(text, ours, theirs)
+        if keys:
+            raise Refused(f"keeping both sides holds the key {', '.join(keys)} twice in one dict")
+    return text
+
+
 def settle_tree(wt: Path, *, ordered: tuple = (), journals: tuple = (), sets: tuple = (),
                 env=None, only: str | None = None) -> int:
     """Settle every conflicted file in a stopped rebase in `wt` and stage it. 0 when every one
@@ -476,33 +513,9 @@ def settle_tree(wt: Path, *, ordered: tuple = (), journals: tuple = (), sets: tu
     refused: list[str] = []
     for f in files:
         try:
-            if f.endswith(".json"):
-                ours, theirs = _stage(wt, 2, f, env), _stage(wt, 3, f, env)
-                if ours is None or theirs is None:
-                    raise Refused("one side deleted it")
-                settled[f] = settle_json(_stage(wt, 1, f, env), ours, theirs, lists_as_sets=f in sets)
-            elif f in sets:
-                ours, theirs = _stage(wt, 2, f, env), _stage(wt, 3, f, env)
-                if ours is None or theirs is None:
-                    raise Refused("one side deleted it")
-                settled[f] = settle_set(_stage(wt, 1, f, env), ours, theirs)
-                if f.endswith(".py"):
-                    try:
-                        ast.parse(settled[f])
-                    except SyntaxError as e:
-                        raise Refused(f"the merged set does not parse ({e.msg}, line {e.lineno})") from None
-                    keys = repeated_keys(settled[f], ours, theirs)
-                    if keys:
-                        raise Refused(f"the merged set holds the key {', '.join(keys)} twice in one dict")
-            else:
-                settled[f] = settle(f, (wt / f).read_text(), ordered=ordered, journals=journals)
-                if f.endswith(".py"):
-                    twice = defined_twice(settled[f], _stage(wt, 2, f, env), _stage(wt, 3, f, env))
-                    if twice:
-                        raise Refused(f"keeping both sides defines {', '.join(twice)} twice")
-                    keys = repeated_keys(settled[f], _stage(wt, 2, f, env), _stage(wt, 3, f, env))
-                    if keys:
-                        raise Refused(f"keeping both sides holds the key {', '.join(keys)} twice in one dict")
+            merged = (wt / f).read_text() if (wt / f).is_file() else None
+            settled[f] = settle_file(f, merged, _stage(wt, 1, f, env), _stage(wt, 2, f, env), _stage(wt, 3, f, env),
+                                     ordered=ordered, journals=journals, sets=sets)
         except Refused as e:
             settled.pop(f, None)
             refused.append(f)

@@ -156,3 +156,34 @@ def test_the_same_rebase_without_set_is_refused_and_left_as_git_left_it(tmp_path
     assert union.settle_tree(wt, env=ENV) == 1
     assert (wt / "owners.json").read_text() == before
     assert "owners.json: refused" in capsys.readouterr().err
+
+
+# ---- settle_file, the one set of rules settle_tree and a predicting caller share -------------------
+
+def test_settle_file_merges_a_json_file_named_as_a_set_and_refuses_it_unnamed():
+    base = owners("src/a.py")
+    ours, theirs = owners("src/a.py", "src/c.py"), owners("src/a.py", "src/d.py")
+    out = union.settle_file("owners.json", None, base, ours, theirs, sets=("owners.json",))
+    assert json.loads(out)["areas"]["core"]["patterns"] == ["src/a.py", "src/c.py", "src/d.py"]
+    with pytest.raises(union.Refused):
+        union.settle_file("owners.json", None, base, ours, theirs)
+
+
+def test_settle_file_refuses_a_file_one_side_deleted_on_every_path():
+    for f, sets in (("owners.json", ("owners.json",)), ("ledger.py", ("ledger.py",)), ("notes.txt", ())):
+        with pytest.raises(union.Refused, match="one side deleted it"):
+            union.settle_file(f, None, "a\n", "a\nb\n", None, sets=sets)
+    with pytest.raises(union.Refused, match="one side deleted it"):
+        union.settle_file("notes.txt", None, "a\n", "a\nb\n", "a\nc\n")
+
+
+def test_settle_file_refuses_a_set_ledger_that_does_not_parse():
+    base = "X = [\n    'a',\n]\n"
+    with pytest.raises(union.Refused, match="does not parse"):
+        union.settle_file("ledger.py", None, base, base.replace("]\n", "]\n)\n"), base.replace("'a',\n", "'a',\n    'b',\n"),
+                          sets=("ledger.py",))
+
+
+def test_settle_file_keeps_both_sides_of_a_plain_block_as_settle_tree_does():
+    merged = "a\n<<<<<<< ours\nb\n||||||| base\n=======\nc\n>>>>>>> theirs\n"
+    assert union.settle_file("notes.txt", merged, "a\n", "a\nb\n", "a\nc\n") == "a\nb\nc\n"
