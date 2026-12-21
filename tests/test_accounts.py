@@ -767,6 +767,77 @@ def _week(share: float, resets_in: float) -> dict:
     return {"session": (10.0, NOW + 2 * H), "weekly": (share, NOW + resets_in * H)}
 
 
+def _wk(share, resets=NOW + 60 * H, session=10.0):
+    return {"session": (session, NOW + 3 * H), "weekly": (share, resets)}
+
+
+def test_level_rises_at_each_point_before_the_last_accounts_own_stop():
+    # the other account is past the floor, so only the one in use has room left
+    gone = _wk(92.0)
+    stops = {"north": {"weekly": 90.0}, "south": {"weekly": 98.0}}
+    for share, want in ((64.9, 0), (65.0, 1), (79.9, 1), (80.0, 2), (86.9, 2), (87.0, 3), (95.0, 3)):
+        lv = ac.level("north", {"north": _wk(share), "south": gone}, NOW, holds=HOLDS, limits=stops)
+        assert lv.level == want, (share, lv)
+    for share, want in ((72.9, 0), (73.0, 1), (88.0, 2), (95.0, 3)):
+        lv = ac.level("south", {"south": _wk(share), "north": _wk(91.0)}, NOW, holds=HOLDS, limits=stops)
+        assert lv.level == want, (share, lv)
+    lv = ac.level("north", {"north": _wk(80.0), "south": gone}, NOW, holds=HOLDS, limits=stops)
+    assert lv.left == 10.0 and lv.counted == ("north",) and "level 2" in lv.reason
+
+
+def test_level_adds_the_room_of_every_account_a_switch_at_the_stop_still_reaches():
+    stops = {"north": {"weekly": 90.0}, "south": {"weekly": 98.0}}
+    # both are past their holds, and south is under the floor, so it is switched to at north's stop
+    lv = ac.level("north", {"north": _wk(85.0), "south": _wk(85.0)}, NOW, holds=HOLDS, limits=stops)
+    assert (lv.level, lv.left, lv.counted) == (1, 18.0, ("north", "south"))
+    # near miss: an account at the floor is never switched to, so its room is not counted
+    lv = ac.level("north", {"north": _wk(85.0), "south": _wk(90.0)}, NOW, holds=HOLDS, limits=stops)
+    assert (lv.level, lv.left, lv.counted) == (2, 5.0, ("north",))
+    lv = ac.level("north", {"north": _wk(85.0), "south": _wk(89.9)}, NOW, holds=HOLDS, limits=stops)
+    assert lv.left == pytest.approx(13.1) and lv.counted == ("north", "south")
+
+
+def test_level_is_zero_while_another_account_is_under_its_own_share():
+    lv = ac.level("north", {"north": _wk(85.0), "south": _wk(79.9)}, NOW, holds=HOLDS)
+    assert (lv.level, lv.to) == (0, "south") and "south has room" in lv.reason
+    # an account in use still under its hold is not moved, so its own room is counted
+    lv = ac.level("north", {"north": _wk(70.0), "south": _wk(10.0)}, NOW, holds=HOLDS)
+    assert (lv.level, lv.to, lv.counted) == (0, None, ("north", "south"))
+    # another account whose session limit is spent has no room now, so nothing moves to it
+    lv = ac.level("north", {"north": _wk(85.0), "south": _wk(10.0, session=99.0)}, NOW, holds=HOLDS)
+    assert (lv.to, lv.counted) == (None, ("north", "south"))
+    lv = ac.level("north", {"north": _wk(96.0), "south": _wk(10.0, session=99.0)}, NOW, holds=HOLDS,
+                  limits={"north": {"weekly": 98.0}})
+    assert (lv.level, lv.left, lv.to) == (0, 90.0, None)   # 2 points on north and 88 on south (stop 98)
+    # a weekly reset that has passed empties the other account
+    assert ac.level("north", {"north": _wk(85.0), "south": _wk(95.0, NOW - H)}, NOW, holds=HOLDS).level == 0
+    # an account in use that is not held is never moved at the hold, so its room is counted instead
+    lv = ac.level("north", {"north": _wk(85.0), "south": _wk(10.0)}, NOW, holds={"south": ac.HOLD})
+    assert (lv.level, lv.left, lv.to) == (0, 101.0, None)
+
+
+def test_level_agrees_with_decide_on_when_the_sessions_move_at_the_hold():
+    stops = {"north": {"weekly": 98.0}}
+    for mine in (70.0, ac.HOLD, 85.0, 96.0):
+        for share in (10.0, 79.9, 80.0, 85.0, 89.9, 90.0):
+            for session in (5.0, 99.0):
+                usages = {"north": _wk(mine), "south": _wk(share, session=session)}
+                d = ac.decide("north", usages, NOW, holds=HOLDS, limits=stops)
+                want = d.account if d.action == "switch" else None
+                got = ac.level("north", usages, NOW, holds=HOLDS, limits=stops).to
+                assert got == want, (mine, share, session, d)
+
+
+def test_level_counts_no_room_on_an_unknown_or_not_yet_account_and_says_so():
+    lv = ac.level("north", {"north": _wk(90.0), "south": None}, NOW, holds=HOLDS)
+    assert (lv.level, lv.left) == (2, 8.0) and "south not counted, since its usage is unknown" in lv.reason
+    lv = ac.level("north", {"north": _wk(90.0), "south": _wk(10.0)}, NOW, holds=HOLDS, not_yet=["south"])
+    assert (lv.level, lv.left, lv.counted) == (2, 8.0, ("north",))
+    lv = ac.level("north", {"north": None, "south": _wk(10.0)}, NOW, holds=HOLDS)
+    assert lv.level is None and "north's weekly usage is unknown" in lv.reason
+    assert ac.level("north", {"north": _wk(90.0)}, NOW, points=(50.0, 5.0)).level == 1
+
+
 def test_pace_holds_only_when_the_room_cannot_cover_the_burn_until_the_next_reset():
     # in use at 80% of a week stopped at 90, four days from its reset; the other at 97% of its 98,
     # nine hours from its reset. With a margin of 5 the room is 5 points (90 - 5 - 80) and 0.
