@@ -252,6 +252,11 @@ def forgotten_shells(pid: int, procs: dict[int, dict], screen: str | None, now: 
     out = []
     helpers = own_helpers(shells, commands)
     for s in shells:
+        # a shell whose command line could not be read is not known to be forgotten: it may be Claude
+        # Code's own helper (own_helpers can only tell from the line), and one that exited between the
+        # listing and ps is gone anyway
+        if s not in commands:
+            continue
         if s in helpers or s in waiting_shells(shells, procs, commands):
             continue
         started = procs[s].get("started")

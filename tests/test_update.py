@@ -1294,6 +1294,19 @@ def test_forgotten_shells_names_an_old_shell_under_an_idle_prompt():
     assert cu.forgotten_shells(100, waiting, PROMPT, NOW, commands=wait) == []
 
 
+
+def test_forgotten_shells_names_no_shell_whose_command_is_unread():
+    # an hour-old helper shell under an idle prompt, and a ps that timed out: nothing is named, because
+    # the line that would say it is Claude Code's own helper was never read
+    procs = {**MCP_ONLY, 103: {"ppid": 100, "comm": "/bin/sh", "started": ago(2 * 3600)},
+             104: {"ppid": 103, "comm": "git", "started": ago(2 * 3600)}}
+
+    def slow(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, kw.get("timeout"))
+    assert cu.forgotten_shells(100, procs, PROMPT, NOW, commands=cu.command_lines([103], run=slow)) == []
+    # the near miss: the same shell with its command read is still named
+    assert [f["pid"] for f in cu.forgotten_shells(100, procs, PROMPT, NOW, commands={103: GREP})] == [103]
+
 # the shell Claude Code keeps under a chat for its own git, as ps shows it
 HELPER = (cu.CLAUDE_CODE_HELPER + "sh /usr/local/bin/git -c protocol.ext.allow=never -c core.fsmonitor=false "
           "fsmonitor--daemon run")
