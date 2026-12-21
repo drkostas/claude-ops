@@ -1125,6 +1125,27 @@ def test_command_lines_reads_one_ps():
     assert cu.command_lines([], run=run) == {}
 
 
+
+def test_command_lines_unreadable_ps_leaves_every_pid_unknown():
+    # a loaded machine kept ps past its limit, and a caller reading many other things in the same pass
+    # must not lose them all: an empty answer is every pid unknown, as a pid missing from any answer is
+    def slow(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, kw.get("timeout"))
+
+    def missing(argv, **kw):
+        raise FileNotFoundError(argv[0])
+    assert cu.command_lines([103, 104], run=slow) == {}
+    assert cu.command_lines([103, 104], run=missing) == {}
+
+    def other(argv, **kw):   # the near miss: an error that is not about reading ps still surfaces
+        raise ValueError("not a ps failure")
+    try:
+        cu.command_lines([103], run=other)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("an error that is not ps failing to answer must not be swallowed")
+
 def _err(text, error="server_error", **extra):
     return {"type": "assistant", "isApiErrorMessage": True, "error": error, "uuid": "E1",
             "timestamp": "2026-10-16T18:50:28.314Z",
