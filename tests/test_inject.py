@@ -4,6 +4,7 @@ import subprocess
 import pytest
 
 from claude_ops import inject
+from claude_ops import waiting
 
 ITERM = {"S1": {"name": "alpha-login (node)"}, "S2": {"name": "zsh"}, "S3": {"name": "beta (claude)"}}
 EMPTY = lambda transport, session: "───\n❯ \n───\n  ⏵⏵ accept edits on"  # noqa: E731
@@ -140,7 +141,6 @@ def test_a_long_message_reaches_tmux(tmp_path):
     import os
     import shutil
     import tempfile
-    import time
     if not shutil.which("tmux"):
         pytest.skip("no tmux")
     # a private server. ⛔ Without $TMUX: inside a tmux pane tmux follows $TMUX before TMUX_TMPDIR,
@@ -156,10 +156,7 @@ def test_a_long_message_reaches_tmux(tmp_path):
         text = ("x" * 99 + "\n") * 200   # 20,000 bytes
         ok, why = inject.send_tmux("claude-x", text, False, env=env)
         assert ok, why
-        for _ in range(50):
-            if out.exists() and out.stat().st_size >= len(text):
-                break
-            time.sleep(0.1)
+        waiting.until(lambda: out.exists() and out.stat().st_size >= len(text), most=30)
         assert out.read_text() == text
     finally:
         subprocess.run(["tmux", "kill-server"], env=env, capture_output=True)
@@ -171,7 +168,6 @@ def test_press_sends_one_escape_to_a_tmux_session(tmp_path):
     import os
     import shutil
     import tempfile
-    import time
     if not shutil.which("tmux"):
         pytest.skip("no tmux")
     env = {k: v for k, v in os.environ.items() if k != "TMUX"}   # a private server, as above
@@ -182,21 +178,15 @@ def test_press_sends_one_escape_to_a_tmux_session(tmp_path):
                     f"stty raw -echo; head -c 3 > {out}"], check=True, env=env)
     try:
         # the key must arrive after stty, or the terminal keeps it waiting for a whole line
-        for _ in range(50):
-            now = subprocess.run(["tmux", "display-message", "-p", "-t", "claude-k", "#{pane_current_command}"],
-                                 capture_output=True, text=True, env=env).stdout.strip()
-            if now == "head":
-                break
-            time.sleep(0.1)
+        waiting.until(lambda: subprocess.run(["tmux", "display-message", "-p", "-t", "claude-k",
+                                              "#{pane_current_command}"], capture_output=True, text=True,
+                                             env=env).stdout.strip() == "head", most=30)
         ok, why = inject.press("claude-k", "Escape", env=env)
         assert ok, why
         ok, why = inject.press("claude-k", "Enter", env=env)
         assert ok, why
         subprocess.run(["tmux", "send-keys", "-t", "claude-k", "-l", "z"], env=env)   # marks the end
-        for _ in range(50):
-            if out.exists() and out.stat().st_size >= 3:
-                break
-            time.sleep(0.1)
+        waiting.until(lambda: out.exists() and out.stat().st_size >= 3, most=30)
         assert out.read_bytes() == b"\x1b\rz"
     finally:
         subprocess.run(["tmux", "kill-server"], env=env, capture_output=True)
@@ -208,7 +198,6 @@ def test_press_paste_end_sends_the_end_marker_alone(tmp_path):
     import os
     import shutil
     import tempfile
-    import time
     if not shutil.which("tmux"):
         pytest.skip("no tmux")
     env = {k: v for k, v in os.environ.items() if k != "TMUX"}   # a private server, as above
@@ -218,19 +207,13 @@ def test_press_paste_end_sends_the_end_marker_alone(tmp_path):
     subprocess.run(["tmux", "-u", "new-session", "-d", "-s", "claude-k",
                     f"stty raw -echo; head -c 7 > {out}"], check=True, env=env)
     try:
-        for _ in range(50):
-            now = subprocess.run(["tmux", "display-message", "-p", "-t", "claude-k", "#{pane_current_command}"],
-                                 capture_output=True, text=True, env=env).stdout.strip()
-            if now == "head":
-                break
-            time.sleep(0.1)
+        waiting.until(lambda: subprocess.run(["tmux", "display-message", "-p", "-t", "claude-k",
+                                              "#{pane_current_command}"], capture_output=True, text=True,
+                                             env=env).stdout.strip() == "head", most=30)
         ok, why = inject.press("claude-k", "PasteEnd", env=env)
         assert ok, why
         subprocess.run(["tmux", "send-keys", "-t", "claude-k", "-l", "z"], env=env)   # marks the end
-        for _ in range(50):
-            if out.exists() and out.stat().st_size >= 7:
-                break
-            time.sleep(0.1)
+        waiting.until(lambda: out.exists() and out.stat().st_size >= 7, most=30)
         assert out.read_bytes() == b"\x1b[201~z"
     finally:
         subprocess.run(["tmux", "kill-server"], env=env, capture_output=True)

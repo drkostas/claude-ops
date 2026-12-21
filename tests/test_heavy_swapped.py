@@ -8,11 +8,11 @@ import os
 import signal
 import subprocess
 import sys
-import time
 
 import pytest
 
 from claude_ops.stand_in import stand_in
+from claude_ops import waiting
 
 
 def _fresh(monkeypatch, tmp_path, **extra):
@@ -185,10 +185,7 @@ def test_resident_size_is_read_for_a_real_process():
     p = subprocess.Popen([sys.executable, "-c", "import time; x = b'1' * (300 * 1024 * 1024); time.sleep(20)"],
                          start_new_session=True)
     try:
-        for _ in range(100):
-            if (footprint_gb(p.pid) or 0) > 0.25:
-                break
-            time.sleep(0.05)
+        waiting.until(lambda: (footprint_gb(p.pid) or 0) > 0.25, most=15)    # the child keeps its 300 MB for 20 s
         assert (footprint_gb(p.pid) or 0) > 0.25 and (resident_gb(p.pid) or 0) > 0
     finally:
         p.kill()

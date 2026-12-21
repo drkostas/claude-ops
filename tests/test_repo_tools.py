@@ -6,12 +6,12 @@ import signal
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 import pytest
 
 from claude_ops import cli, mutate, plan_apply, secret_shapes, union
+from claude_ops import waiting
 
 ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.org", "GIT_COMMITTER_NAME": "t",
        "GIT_COMMITTER_EMAIL": "t@example.org", "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -459,10 +459,7 @@ def test_mutate_stopped_by_term_removes_its_copy_and_ends_what_it_started(tmp_pa
                              "--mutations", str(listed)], env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
-        for _ in range(600):
-            if started.exists() and started.read_text():
-                break
-            time.sleep(0.05)
+        waiting.until(lambda: (started.exists() and started.read_text()) or proc.poll() is not None, most=60)
         grandchild = int(started.read_text())
         assert list(scratch.glob("*/wt")), "the copy exists while the run goes on"
         proc.send_signal(signal.SIGTERM)
@@ -472,13 +469,13 @@ def test_mutate_stopped_by_term_removes_its_copy_and_ends_what_it_started(tmp_pa
     assert proc.returncode == 128 + signal.SIGTERM, err
     assert "STOPPED by signal" in err
     assert list(scratch.glob("*/wt")) == []
-    for _ in range(200):
+    def gone():
         try:
             os.kill(grandchild, 0)
         except ProcessLookupError:
-            break
-        time.sleep(0.05)
-    else:
+            return True
+        return False
+    if not waiting.until(gone, most=30):
         release.touch()  # let it end by itself
         raise AssertionError("what the command started was left running")
 
