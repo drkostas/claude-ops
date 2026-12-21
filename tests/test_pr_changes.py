@@ -2,6 +2,7 @@
 repository, its branches and the pull requests are invented in a temporary folder; gh is stood in
 for by a listing."""
 import json
+import os
 import subprocess
 
 import pytest
@@ -689,3 +690,49 @@ def test_the_command_lists_the_pull_requests_alike_to_one(repo, tmp_path, capsys
     out = capsys.readouterr().out.splitlines()
     assert code == 1 and out[0].startswith("open pull request #15 (The board again) also changes "), out
     assert pc.main(["--repo", "o/r", "--git-dir", str(repo), "--prs-file", str(prs), "--ref-prefix", "", "--same-as", "99"]) == 2
+
+
+class Envs(Timed):
+    """A `run` that records the environment each call was given (None when it named none)."""
+
+    def __init__(self):
+        super().__init__(cost=0.0)
+        self.envs = []
+
+    def run(self, argv, **kw):
+        self.envs.append((argv[0], kw.get("env")))
+        return super().run(argv, **kw)
+
+
+def test_env_reaches_every_git_and_gh_process_the_read_starts(repo, tmp_path):
+    e = Envs()
+    env = {**os.environ, "CLAUDE_OPS_TEST_ENV": "1"}
+    rows = pc.changes("o/r", str(repo), run=e.run, cache=None, ref_prefix="", env=env)
+    assert rows and all("unread" not in r for r in rows), rows
+    assert {name for name, _ in e.envs} == {"git", "gh"}, "the listing and the reads are both counted"
+    assert all(got is env for _, got in e.envs), [n for n, got in e.envs if got is not env]
+
+
+def test_without_env_no_call_is_given_one(repo, tmp_path):
+    e = Envs()
+    pc.changes("o/r", str(repo), run=e.run, cache=None, ref_prefix="")
+    assert e.envs and all(got is None for _, got in e.envs), "None inherits, as it always did"
+
+
+def test_env_reaches_the_reads_under_a_deadline_and_through_warnings(repo, tmp_path):
+    e = Envs()
+    env = {**os.environ, "CLAUDE_OPS_TEST_ENV": "2"}
+    lines = pc.warnings("fix kept_by_owner in src/dispatch.py", repo="o/r", git_dir=str(repo), run=e.run,
+                        cache=None, ref_prefix="", deadline_s=60.0, clock=e.clock, env=env)
+    assert any("#12" in line for line in lines), lines
+    assert e.envs and all(got is env for _, got in e.envs)
+
+
+def test_a_call_that_names_its_own_env_keeps_it():
+    seen = []
+    run = pc.with_env(lambda argv, **kw: seen.append(kw.get("env")), {"A": "1"})
+    run(["git"], env={"B": "2"})
+    run(["git"])
+    run(["git"], env=None)
+    assert seen == [{"B": "2"}, {"A": "1"}, {"A": "1"}]
+    assert pc.with_env(print, None) is print

@@ -109,6 +109,21 @@ def within(run, seconds: float, *, clock=time.monotonic):
         return run(argv, *args, timeout=remaining if timeout is None else min(timeout, remaining), **kw)
 
     return bounded, left
+
+
+def with_env(run, env: dict | None):
+    """`run` with `env` given to every call that names no environment of its own, or `run` itself
+    when `env` is None. Every git and gh process a read starts goes through the one `run`, so one
+    wrap at the top of `changes` sets the environment of all of them, the listing's included."""
+    if env is None:
+        return run
+
+    def run_env(argv, *args, **kw):
+        if kw.get("env") is None:
+            kw["env"] = env
+        return run(argv, *args, **kw)
+
+    return run_env
 #: the extensions of files whose functions are read, and whose paths count when a text names them
 CODE = (".py", ".sql", ".sh", ".bash", ".ts", ".tsx", ".js", ".mjs")
 #: words a text uses that are not the name of something a pull request changes
@@ -533,7 +548,7 @@ def pr_files(git_dir: str, base: str, branch: str, *, run=subprocess.run, ref_pr
 def changes(repo: str | None, git_dir: str = ".", *, run=subprocess.run, prs: list[dict] | None = None,
             cache: Path | None = CACHE, max_age: float = CACHE_S, now=time.time,
             ref_prefix: str = "origin/", fetch: bool = False, unread: list[str] | None = None,
-            deadline_s: float | None = None, clock=time.monotonic) -> list[dict]:
+            deadline_s: float | None = None, clock=time.monotonic, env: dict | None = None) -> list[dict]:
     """The open pull requests with what each changes: [{number, branch, base, title, files}], and
     `unread` (the reason) on one git could not read, whose `files` is {}. From the cache while it is
     younger than `max_age` seconds, for the same repository read in the same repository folder; a
@@ -547,7 +562,11 @@ def changes(repo: str | None, git_dir: str = ".", *, run=subprocess.run, prs: li
     back unread with that reason and `files` {}, is kept that way in the cache, and is the only
     kind the next call within the cache's age reads. So a caller with a wait of its own gets an
     answer in time, and the answer completes over a few calls. None leaves only the limit of each
-    call."""
+    call.
+
+    `env` is the environment of every git and gh process the read starts (None inherits this
+    process's, as before)."""
+    run = with_env(run, env)
     left = None
     if deadline_s is not None:
         run, left = within(run, deadline_s, clock=clock)
@@ -780,19 +799,20 @@ def unread_lines(listing: list[dict], problems=()) -> list[str]:
 
 
 def warnings(text: str, *, repo: str | None = None, git_dir: str = ".", exclude=(), listing: list[dict] | None = None,
-             with_unread: bool = True, **kw) -> list[str]:
+             with_unread: bool = True, env: dict | None = None, **kw) -> list[str]:
     """One line per overlap: "open pull request #12 (A title) already changes spawn_helpers in
     src/pkg/dispatch.py", then `unread_lines` for what could not be read (`with_unread=False` leaves
     those out). `listing` stands in for `changes` (a test's, or one already in hand).
     A text that names no file and no function (`names_in`) can match no pull request, so with no
     `listing` it returns [] before anything is read: no reading could name an overlap, and a line
     about a pull request that could not be read says nothing about such a text. A `listing` already
-    in hand still gives its unread lines."""
+    in hand still gives its unread lines. `env` is the environment of every process the read
+    starts (`changes`)."""
     named = names_in(text)
     if listing is None and not named["files"] and not named["functions"]:
         return []
     problems: list[str] = []
-    rows = changes(repo, git_dir, unread=problems, **kw) if listing is None else listing
+    rows = changes(repo, git_dir, unread=problems, env=env, **kw) if listing is None else listing
     out = []
     for o in overlaps(rows, text, exclude=exclude):
         what = f"{o['function']} in {o['path']}" if o["function"] else o["path"]
