@@ -654,6 +654,68 @@ def pace(usages: dict[str, dict | None], now: dt.datetime, *, burn: float | None
                 burn=burn, until=until, left=left, resets=resets)
 
 
+#: points before the weekly stop at which `level` rises to 1, 2 and 3: a first warning, a time to finish
+#: what is open, and a last margin in which only what is already done is delivered
+LEVELS = (25.0, 10.0, 3.0)
+
+
+@dataclass(frozen=True)
+class Level:
+    """`level`'s answer. `level` is 0 while another account can still take the sessions at the hold,
+    then 1 up to len(points) as the weekly room left comes within each of the points, and None when
+    that cannot be told, with `reason` saying why in a line. `left` is the points of weekly room the
+    sessions can still use before the stops, `counted` the accounts that room is on, and `to` the
+    account the sessions move to at the hold when the level is 0 for that reason."""
+    level: int | None
+    reason: str
+    left: float | None = None
+    counted: tuple[str, ...] = ()
+    to: str | None = None
+
+
+def level(current: str, usages: dict[str, dict | None], now: dt.datetime, *,
+          holds: Mapping[str, float] | None = None, limits: "Limits | None" = None,
+          threshold: float = THRESHOLD, floor: float = FLOOR, points: Iterable[float] = LEVELS,
+          not_yet: Iterable[str] = ()) -> Level:
+    """How close the sessions are to the end of the weekly room they can still use, as a level, so a
+    caller can slow down in steps rather than at a projected pace.
+
+    The level is 0 while the account in use is named in `holds` and another account reads under its own
+    share there (and under `floor`, which is all one not named needs), because `decide` with the same
+    `holds` moves the sessions to it once the account in use is held.
+    Otherwise the room left is the points before the weekly stop (its share in `limits`, else
+    `threshold`) of the account in use, plus those of every other account `decide` would still switch
+    to when the one in use reaches its stop (its weekly limit under `floor`), so the room on an account
+    the sessions will reach is never left out. The level is then how many of `points` the room is at
+    or under: with the default LEVELS, 1 at 25 points, 2 at 10 and 3 at 3.
+
+    Only the weekly limit counts, since the session limit resets within hours either way. An account
+    whose usage is unknown, or in `not_yet`, adds no room, as `decide` never switches to it. The level
+    is None when the account in use has no known weekly usage."""
+    marks = sorted((float(p) for p in points), reverse=True)
+    not_yet = set(not_yet or ())
+    holds = holds or {}
+    weekly = wide_rows(usages.get(current)).get("weekly")
+    if weekly is None:
+        return Level(None, f"{current}'s weekly usage is unknown")
+    others = {n: wide_rows(u).get("weekly") for n, u in usages.items() if n != current and n not in not_yet}
+    shares = {n: _share(*w, now) for n, w in others.items() if w is not None}
+    # decide's held switch: only when the account in use is held, to one under its own share and the floor
+    fresh = [n for n, sh in shares.items() if sh < min(floor, holds.get(n, floor))] if current in holds else []
+    if fresh:
+        to = _most_room_first({n: usages[n] for n in fresh}, fresh, now)[0]
+        return Level(0, f"{to} is under its own share, so the sessions move there when {current} is held",
+                     counted=(current, *sorted(fresh)), to=to)
+    room = {current: _share(*weekly, now), **{n: sh for n, sh in shares.items() if sh < floor}}
+    left = sum(max(0.0, stop_for(limits, n, "weekly", threshold) - sh) for n, sh in room.items())
+    reached = sum(1 for m in marks if left <= m)
+    unknown = sorted(n for n, w in others.items() if w is None)
+    words = f"{left:.1f} points of weekly room before the stops, on {', '.join(room)}"
+    if unknown:
+        words += f" ({', '.join(unknown)} not counted, since its usage is unknown)"
+    return Level(reached, f"{words}, level {reached}", left=left, counted=tuple(room))
+
+
 def choose(current: str, usages: dict[str, dict | None], now: dt.datetime, *, hit: bool = False,
            threshold: float = THRESHOLD) -> str | None:
     """The account to switch to now, or None, by the rule before `decide`: the one in use is spent
