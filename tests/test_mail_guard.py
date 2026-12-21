@@ -136,3 +136,134 @@ def test_a_log_that_cannot_be_written_still_refuses(cfg, monkeypatch, tmp_path):
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(call(to="stranger@example.net"))))
     monkeypatch.setattr(mg, "load", lambda argv: cfg)
     assert mg.main([]) == 2
+
+
+def files(tmp_path, **contents):
+    """Files in a folder of their own, by name, and the {name, sha256} list an approval records for them."""
+    folder = tmp_path / "files"
+    folder.mkdir(exist_ok=True)
+    paths, listed = {}, []
+    for name, data in contents.items():
+        path = folder / name
+        path.write_bytes(data)
+        paths[name] = str(path)
+        listed.append({"name": name, "sha256": hashlib.sha256(data).hexdigest()})
+    return paths, listed
+
+
+def approve_with_files(cfg, name, listed, **kw):
+    path = approve(cfg, name, **kw)
+    with open(path) as f:
+        rec = json.load(f)
+    rec["attachments"] = listed
+    with open(path, "w") as f:
+        json.dump(rec, f)
+    return path
+
+
+def send_with(*paths, **ti):
+    return call(to="someone@example.org", thread_id=None, attachments=list(paths), **ti)
+
+
+def test_an_approval_with_files_lets_those_files_through_in_any_order(cfg, tmp_path):
+    paths, listed = files(tmp_path, **{"invoice.pdf": b"%PDF invoice", "notes.txt": b"notes"})
+    approve_with_files(cfg, "a1", listed)
+    msg = send_with(paths["notes.txt"], {"path": paths["invoice.pdf"], "filename": "Invoice.pdf"})
+    assert mg.decide(cfg, msg, NOW) == ("approval", "a1.json")
+
+
+def test_a_changed_file_is_refused_naming_it_and_the_approval_stays(cfg, tmp_path):
+    paths, listed = files(tmp_path, **{"invoice.pdf": b"%PDF invoice"})
+    approve_with_files(cfg, "a1", listed)
+    other = tmp_path / "files" / "other.pdf"
+    other.write_bytes(b"%PDF invoice, one byte more")
+    decision, why = mg.decide(cfg, send_with(str(other)), NOW)
+    assert decision == "refused" and str(other) in why and "not one of the approved files" in why
+    assert "this body exists" in why, "the body was right, so the refusal says the files are what differ"
+    assert mg.decide(cfg, send_with(paths["invoice.pdf"]), NOW) == ("approval", "a1.json")
+
+
+def test_an_extra_or_a_missing_file_is_refused_by_count(cfg, tmp_path):
+    paths, listed = files(tmp_path, **{"a.txt": b"a", "b.txt": b"b"})
+    approve_with_files(cfg, "a1", listed[:1])
+    decision, why = mg.decide(cfg, send_with(paths["a.txt"], paths["b.txt"]), NOW)
+    assert decision == "refused" and "lists 1 file(s) and the send attaches 2" in why
+    decision, why = mg.decide(cfg, send_with(), NOW)
+    assert decision == "refused" and "lists 1 file(s) and the send attaches 0" in why
+
+
+def test_the_same_file_twice_is_not_two_approved_files(cfg, tmp_path):
+    paths, listed = files(tmp_path, **{"a.txt": b"a", "b.txt": b"b"})
+    approve_with_files(cfg, "a1", listed)
+    decision, why = mg.decide(cfg, send_with(paths["a.txt"], paths["a.txt"]), NOW)
+    assert decision == "refused" and "not one of the approved files" in why
+
+
+def test_a_file_that_cannot_be_read_is_refused(cfg, tmp_path):
+    _, listed = files(tmp_path, **{"a.txt": b"a"})
+    approve_with_files(cfg, "a1", listed)
+    gone = str(tmp_path / "files" / "gone.txt")
+    decision, why = mg.decide(cfg, send_with(gone), NOW)
+    assert decision == "refused" and f"{gone} cannot be read" in why
+
+
+def test_an_empty_list_approves_a_message_with_no_files_only(cfg, tmp_path):
+    paths, _ = files(tmp_path, **{"a.txt": b"a"})
+    approve_with_files(cfg, "a1", [])
+    assert mg.decide(cfg, send_with(paths["a.txt"]), NOW)[0] == "refused"
+    assert mg.decide(cfg, call(to="someone@example.org", thread_id=None), NOW) == ("approval", "a1.json")
+
+
+def test_an_approval_without_the_field_does_not_look_at_attachments(cfg, tmp_path):
+    paths, _ = files(tmp_path, **{"a.txt": b"a"})
+    approve(cfg, "a1")
+    assert mg.decide(cfg, send_with(paths["a.txt"]), NOW) == ("approval", "a1.json")
+
+
+def test_attachments_are_read_in_every_shape_the_send_tool_takes(cfg, tmp_path):
+    paths, listed = files(tmp_path, **{"a.txt": b"a"})
+    assert mg.attachment_paths({"attachments": json.dumps([{"path": paths["a.txt"]}])}) == [paths["a.txt"]]
+    assert mg.attachment_paths({"attachments": paths["a.txt"]}) == [paths["a.txt"]]
+    assert mg.attachment_paths({"attachments": ""}) == [] and mg.attachment_paths({}) == []
+    assert mg.attachment_paths({"attachments": "[not json"}) is None
+    assert mg.attachment_paths({"attachments": [{"filename": "a.txt"}]}) is None
+    approve_with_files(cfg, "a1", listed)
+    msg = call(to="someone@example.org", thread_id=None, attachments=json.dumps([paths["a.txt"]]))
+    assert mg.decide(cfg, msg, NOW) == ("approval", "a1.json")
+
+
+def test_an_unreadable_attachments_argument_matches_no_approval_with_files(cfg, tmp_path):
+    _, listed = files(tmp_path, **{"a.txt": b"a"})
+    approve_with_files(cfg, "a1", listed)
+    decision, why = mg.decide(cfg, call(to="someone@example.org", thread_id=None, attachments={"path": "x"}), NOW)
+    assert decision == "refused" and "cannot be read as a list of files" in why
+
+
+def test_observe_mode_says_a_file_differs_and_keeps_the_approval(cfg, tmp_path):
+    cfg["mode"] = "observe"
+    paths, listed = files(tmp_path, **{"a.txt": b"a", "b.txt": b"b"})
+    path = approve_with_files(cfg, "a1", listed[:1])
+    assert mg.decide(cfg, send_with(paths["b.txt"]), NOW)[0] == "would-refuse"
+    with open(path) as f:
+        assert "used" not in json.load(f)
+
+
+def test_the_log_line_carries_each_attached_file_and_its_digest(cfg, tmp_path, monkeypatch):
+    paths, listed = files(tmp_path, **{"a.txt": b"a"})
+    approve_with_files(cfg, "a1", listed, minutes=60 * 24 * 365 * 20)   # main() reads the real clock
+    monkeypatch.setattr(mg, "load", lambda argv: cfg)
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(send_with(paths["a.txt"]))))
+    assert mg.main([]) == 0
+    with open(cfg["log"]) as f:
+        line = json.loads(f.read().splitlines()[-1])
+    assert line["decision"] == "approval"
+    assert line["attachments"] == [{"path": paths["a.txt"], "sha256": listed[0]["sha256"]}]
+
+
+def test_a_relative_path_is_refused_since_its_folder_is_unknown(cfg, tmp_path, monkeypatch):
+    paths, listed = files(tmp_path, **{"a.txt": b"a"})
+    approve_with_files(cfg, "a1", listed)
+    monkeypatch.chdir(tmp_path / "files")
+    decision, why = mg.decide(cfg, send_with("a.txt"), NOW)
+    assert decision == "refused" and "a.txt is not an absolute path" in why
+    assert mg.decide(cfg, send_with(paths["a.txt"]), NOW) == ("approval", "a1.json")
