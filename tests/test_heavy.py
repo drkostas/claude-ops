@@ -16,6 +16,7 @@ import pytest
 
 import claude_ops
 from claude_ops.stand_in import stand_in
+from claude_ops import waiting
 
 ROOMY = "20 2 50"          # free GB, swap GB, disk %: a machine with room
 #: the package under test, for the child processes: an installed claude-ops elsewhere must not answer
@@ -246,13 +247,12 @@ def test_a_running_job_writes_its_sample_and_takes_it_away(tmp_path):
            "PYTHONPATH": SRC}
     job = subprocess.Popen([sys.executable, "-m", "claude_ops.heavy", "t-chat", "sampled", "--", "sleep", "3"],
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
-    seen = None
-    for _ in range(100):
+    def sample():
         files = list((state / "taking").glob("*.json")) if (state / "taking").is_dir() else []
-        if files:
-            seen = json.loads(files[0].read_text())
-            break
-        time.sleep(0.05)
+        return json.loads(files[0].read_text()) if files else None
+    # the job keeps its sample for its 3 s, so the wait also ends when the job does
+    seen = waiting.until(lambda: sample() or (job.poll() is not None and "ended"), most=30)
+    seen = seen if isinstance(seen, dict) else None
     job.communicate(timeout=30)
     assert seen is not None and {"now_gb", "peak_gb", "at"} <= set(seen) and seen["peak_gb"] >= seen["now_gb"], seen
     assert not list((state / "taking").glob("*.json")), "and the sample goes when the job ends"
@@ -426,11 +426,10 @@ def test_a_job_that_declares_its_need_starts_where_an_undeclared_one_waits(tmp_p
                                "--", "echo", "ran"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                               env={**env, "HEAVY_FAKE_MACHINE": "0.8 0 50"})
     try:
-        for _ in range(100):
+        def status():
             st = heavy("status", HEAVY_FAKE_MACHINE="0.8 0 50").stdout
-            if "asks 1 GB free" in st and "(needs 1)" in st:     # the ticket first, then its gate's words
-                break
-            time.sleep(0.1)
+            return st if "asks 1 GB free" in st and "(needs 1)" in st else ""    # the ticket first, then its gate's words
+        st = waiting.until(status, most=30) or heavy("status", HEAVY_FAKE_MACHINE="0.8 0 50").stdout
         assert "t-chat: small part" in st and "asks 1 GB free" in st and "(needs 1)" in st, st
     finally:
         waiter.terminate()
