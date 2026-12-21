@@ -8,20 +8,29 @@ send through only when
 
 - a rule allows it: the account, the thread and every recipient (To, Cc and Bcc) match one rule, or
 - a one-time approval allows it: an approval record for exactly this message (the account, the
-  recipients, the thread and a hash of the body) that is not used yet and has not expired. The hook
-  marks the record used, so one approval lets one message through.
+  recipients, the thread and a hash of the body, and of each attached file when the record lists
+  them) that is not used yet and has not expired. The hook marks the record used, so one approval
+  lets one message through.
 
 Anything else is refused, with the reason and what would let it through. The hook does not decide
 who may approve. An approval record is a JSON file that whatever the person approves with writes
 into the approvals folder, for example:
 
     {"account": "work", "recipients": ["someone@example.org"], "thread": "",
-     "body_sha256": "<hex digest of the body as UTF-8>", "expires": "2026-01-01T12:30:00+00:00"}
+     "body_sha256": "<hex digest of the body as UTF-8>", "expires": "2026-01-01T12:30:00+00:00",
+     "attachments": [{"name": "invoice.pdf", "sha256": "<hex digest of the file's bytes>"}]}
+
+`attachments` is optional. When a record has it, the send must attach exactly those files: the hook
+reads each file the send names, and refuses on a different number of files, a file whose digest is
+not an approved one, or a file it cannot read. The order and the file names do not matter, the
+contents do. A path must be absolute (`~` is the home folder), since the hook cannot know which folder a
+send tool reads a relative one against. An empty list approves a message with no files. A record without the field does not
+look at attachments at all, as before the field existed.
 
 `mode` "observe" checks and logs every call the same way but refuses nothing, which shows what a
 rule set would refuse before it is enforced. Each log line is one JSON object with the time, the
 tool, the decision (draft, rule, approval, refused, would-refuse), the account, the recipients, the
-thread, the subject and the body's hash.
+thread, the subject, the body's hash and each attached file's path and hash.
 
 The configuration is a JSON file:
 
@@ -37,7 +46,8 @@ The configuration is a JSON file:
     }
 
 A rule without `account` or `thread` matches any. The tool's input is read as `account`, `to`, `cc`,
-`bcc`, `thread_id`, `subject` and `body`. The file is `--config`, else `CLAUDE_OPS_MAIL_GUARD_CONFIG`,
+`bcc`, `thread_id`, `subject`, `body` and `attachments` (a list of paths or of `{"path": ...}` objects,
+that list as a JSON string, or one path). The file is `--config`, else `CLAUDE_OPS_MAIL_GUARD_CONFIG`,
 else `~/.config/claude-ops/mail-guard.json`. With no readable configuration nothing is checked: a
 broken hook must never stop work.
 
@@ -94,6 +104,87 @@ def body_hash(tool_input: dict) -> str:
     return hashlib.sha256(str(tool_input.get("body") or "").encode("utf-8")).hexdigest()
 
 
+def attachment_paths(tool_input: dict) -> list[str] | None:
+    """The files a call names in `attachments`, in order. None when the argument cannot be read as files
+    (not a list, an item with no path, a string that is not valid JSON), which no approval can match."""
+    value = tool_input.get("attachments")
+    if value is None:
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        if not text.startswith("["):
+            return [text]
+        try:
+            value = json.loads(text)
+        except ValueError:
+            return None
+    if not isinstance(value, list):
+        return None
+    out: list[str] = []
+    for item in value:
+        path = item if isinstance(item, str) else item.get("path") if isinstance(item, dict) else None
+        if not isinstance(path, str) or not path.strip():
+            return None
+        out.append(path.strip())
+    return out
+
+
+def file_digest(path: str) -> str | None:
+    """The SHA-256 of a file's bytes, or None when it cannot be read."""
+    h = hashlib.sha256()
+    try:
+        with open(os.path.expanduser(path), "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
+class Attachments:
+    """The files one call attaches, each read at most once, and how they compare with an approval."""
+
+    def __init__(self, tool_input: dict):
+        self.paths = attachment_paths(tool_input)
+        self._digests: list[str | None] | None = None
+
+    def digests(self) -> list[str | None]:
+        if self._digests is None:
+            self._digests = [file_digest(p) for p in self.paths or []]
+        return self._digests
+
+    def differs(self, rec: dict) -> str | None:
+        """Why these files are not the ones `rec` approved, or None when they are, or when `rec` lists none."""
+        if "attachments" not in rec:
+            return None
+        approved = rec.get("attachments")
+        if not isinstance(approved, list):
+            return "the approval's list of files cannot be read"
+        want = sorted(str((a or {}).get("sha256") or "").lower() for a in approved if isinstance(a, dict))
+        if len(want) != len(approved):
+            return "the approval's list of files cannot be read"
+        if self.paths is None:
+            return "the send's attachments cannot be read as a list of files"
+        for path in self.paths:
+            if not os.path.isabs(os.path.expanduser(path)):
+                # which file a relative path names depends on the send tool's own folder, which the guard cannot know
+                return f"the attached file {path} is not an absolute path, so which file it names is unknown"
+        for path, got in zip(self.paths, self.digests()):
+            if got is None:
+                return f"the attached file {path} cannot be read"
+        if len(self.paths) != len(want):
+            return f"the approval lists {len(want)} file(s) and the send attaches {len(self.paths)}"
+        left = list(want)
+        for path, got in zip(self.paths, self.digests()):
+            if got in left:
+                left.remove(got)
+            else:
+                return f"the attached file {path} is not one of the approved files (its contents differ)"
+        return None
+
+
 def rule_for(cfg: dict, account: str, thread: str, to: list[str]) -> str | None:
     """The name of the first rule that allows this send, or None."""
     if not to:
@@ -136,10 +227,13 @@ def _open_approvals(cfg: dict, account: str, thread: str, to: list[str], now: da
 
 
 def use_approval(cfg: dict, account: str, thread: str, to: list[str], digest: str, now: datetime,
-                 *, mark: bool = True) -> str | None:
-    """The file name of an unused, unexpired approval for exactly this message, marked used; or None."""
+                 *, mark: bool = True, files: Attachments | None = None) -> str | None:
+    """The file name of an unused, unexpired approval for exactly this message (its files too, when the
+    approval lists them), marked used; or None."""
     for f, rec in _open_approvals(cfg, account, thread, to, now):
         if rec.get("body_sha256") != digest:
+            continue
+        if (files or Attachments({})).differs(rec):
             continue
         if mark:
             rec["used"] = now.isoformat()
@@ -166,9 +260,17 @@ def decide(cfg: dict, payload: dict, now: datetime | None = None) -> tuple[str, 
     if name:
         return "rule", name
     observe = cfg.get("mode") == "observe"
-    used = use_approval(cfg, account, thread, to, body_hash(ti), now, mark=not observe)
+    files = Attachments(ti)
+    used = use_approval(cfg, account, thread, to, body_hash(ti), now, mark=not observe, files=files)
     if used:
         return "approval", used
+    same_body = [rec for _, rec in _open_approvals(cfg, account, thread, to, now)
+                 if rec.get("body_sha256") == body_hash(ti)]
+    if same_body:
+        # the approved text, and the files are what differ: say which, so the session attaches the approved files
+        why = ("an unused approval for this account, these recipients, this thread and this body exists, but "
+               f"{files.differs(same_body[0])}. Attach exactly the approved files, or ask for a new approval")
+        return ("would-refuse" if observe else "refused"), why
     if next(_open_approvals(cfg, account, thread, to, now), None) is not None:
         # an approval for this account, thread and these recipients waits, so the body is what differs. Saying so
         # tells the session to send the approved text exactly, never to retry a send with its own wording
@@ -185,6 +287,10 @@ def write_log(cfg: dict, payload: dict, decision: str, detail: str, now: datetim
     line = {"time": now.isoformat(timespec="seconds"), "tool": payload.get("tool_name"), "decision": decision,
             "detail": detail, "account": ti.get("account"), "recipients": recipients(ti),
             "thread": ti.get("thread_id"), "subject": ti.get("subject"), "body_sha256": body_hash(ti)}
+    paths = attachment_paths(ti)
+    if paths is None or paths:
+        line["attachments"] = (None if paths is None
+                               else [{"path": p, "sha256": file_digest(p)} for p in paths])
     path = Path(os.path.expanduser(cfg.get("log") or DEFAULT_LOG))
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a") as f:
