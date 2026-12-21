@@ -680,9 +680,10 @@ def level(current: str, usages: dict[str, dict | None], now: dt.datetime, *,
     """How close the sessions are to the end of the weekly room they can still use, as a level, so a
     caller can slow down in steps rather than at a projected pace.
 
-    The level is 0 while the account in use is named in `holds` and another account reads under its own
-    share there (and under `floor`, which is all one not named needs), because `decide` with the same
-    `holds` moves the sessions to it once the account in use is held.
+    The level is 0 while `decide`'s held switch would move the sessions now, which is when the account in
+    use is at or over its share in `holds` and another account has room under its own share (its weekly
+    limit under that share and `floor`, and its session limit under `threshold`). That answer is asked of
+    the same code `decide` uses, so `Level.to` is always the account `decide` would switch to.
     Otherwise the room left is the points before the weekly stop (its share in `limits`, else
     `threshold`) of the account in use, plus those of every other account `decide` would still switch
     to when the one in use reaches its stop (its weekly limit under `floor`), so the room on an account
@@ -700,12 +701,11 @@ def level(current: str, usages: dict[str, dict | None], now: dt.datetime, *,
         return Level(None, f"{current}'s weekly usage is unknown")
     others = {n: wide_rows(u).get("weekly") for n, u in usages.items() if n != current and n not in not_yet}
     shares = {n: _share(*w, now) for n, w in others.items() if w is not None}
-    # decide's held switch: only when the account in use is held, to one under its own share and the floor
-    fresh = [n for n, sh in shares.items() if sh < min(floor, holds.get(n, floor))] if current in holds else []
-    if fresh:
-        to = _most_room_first({n: usages[n] for n in fresh}, fresh, now)[0]
-        return Level(0, f"{to} is under its own share, so the sessions move there when {current} is held",
-                     counted=(current, *sorted(fresh)), to=to)
+    move = _held_move(current, usages.get(current) or {}, usages, now, threshold=threshold, floor=floor,
+                      limits=limits, not_yet=not_yet, holds=holds)
+    if move.action == "switch":
+        return Level(0, f"{move.reason}, so the sessions move there now", counted=(current, move.account),
+                     to=move.account)
     room = {current: _share(*weekly, now), **{n: sh for n, sh in shares.items() if sh < floor}}
     left = sum(max(0.0, stop_for(limits, n, "weekly", threshold) - sh) for n, sh in room.items())
     reached = sum(1 for m in marks if left <= m)

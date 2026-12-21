@@ -799,7 +799,16 @@ def test_level_adds_the_room_of_every_account_a_switch_at_the_stop_still_reaches
 
 def test_level_is_zero_while_another_account_is_under_its_own_share():
     lv = ac.level("north", {"north": _wk(85.0), "south": _wk(79.9)}, NOW, holds=HOLDS)
-    assert (lv.level, lv.to) == (0, "south") and "south is under its own share" in lv.reason
+    assert (lv.level, lv.to) == (0, "south") and "south has room" in lv.reason
+    # an account in use still under its hold is not moved, so its own room is counted
+    lv = ac.level("north", {"north": _wk(70.0), "south": _wk(10.0)}, NOW, holds=HOLDS)
+    assert (lv.level, lv.to, lv.counted) == (0, None, ("north", "south"))
+    # another account whose session limit is spent has no room now, so nothing moves to it
+    lv = ac.level("north", {"north": _wk(85.0), "south": _wk(10.0, session=99.0)}, NOW, holds=HOLDS)
+    assert (lv.to, lv.counted) == (None, ("north", "south"))
+    lv = ac.level("north", {"north": _wk(96.0), "south": _wk(10.0, session=99.0)}, NOW, holds=HOLDS,
+                  limits={"north": {"weekly": 98.0}})
+    assert (lv.level, lv.left, lv.to) == (0, 90.0, None)   # 2 points on north and 88 on south (stop 98)
     # a weekly reset that has passed empties the other account
     assert ac.level("north", {"north": _wk(85.0), "south": _wk(95.0, NOW - H)}, NOW, holds=HOLDS).level == 0
     # an account in use that is not held is never moved at the hold, so its room is counted instead
@@ -808,12 +817,15 @@ def test_level_is_zero_while_another_account_is_under_its_own_share():
 
 
 def test_level_agrees_with_decide_on_when_the_sessions_move_at_the_hold():
-    north = _wk(ac.HOLD)
-    for share in (10.0, 79.9, 80.0, 85.0, 89.9, 90.0):
-        usages = {"north": north, "south": _wk(share, session=5.0)}
-        moved = ac.decide("north", usages, NOW, holds=HOLDS).action == "switch"
-        d = ac.decide("north", usages, NOW, holds=HOLDS)
-        assert ac.level("north", usages, NOW, holds=HOLDS).to == (d.account if moved else None), share
+    stops = {"north": {"weekly": 98.0}}
+    for mine in (70.0, ac.HOLD, 85.0, 96.0):
+        for share in (10.0, 79.9, 80.0, 85.0, 89.9, 90.0):
+            for session in (5.0, 99.0):
+                usages = {"north": _wk(mine), "south": _wk(share, session=session)}
+                d = ac.decide("north", usages, NOW, holds=HOLDS, limits=stops)
+                want = d.account if d.action == "switch" else None
+                got = ac.level("north", usages, NOW, holds=HOLDS, limits=stops).to
+                assert got == want, (mine, share, session, d)
 
 
 def test_level_counts_no_room_on_an_unknown_or_not_yet_account_and_says_so():
