@@ -200,11 +200,19 @@ def own_helpers(shells: list[int], commands: Mapping[int, str]) -> list[int]:
 def command_lines(pids: list[int], *, run=subprocess.run,
                   env: Mapping[str, str] | None = None) -> dict[int, str]:
     """{pid: its full command line} for the given processes, from one `ps`. `env` is the
-    environment ps runs with, for callers that build their child environment themselves."""
+    environment ps runs with, for callers that build their child environment themselves.
+
+    A pid missing from the answer is unknown, and every caller reads it that way (`.get(pid)`). So
+    when ps cannot be read at all (it could not start, or a loaded machine kept it past its limit),
+    the answer is empty, every pid unknown, rather than an exception that ends the caller's whole
+    pass over all its other readings."""
     if not pids:
         return {}
-    r = run(["/bin/ps", "-o", "pid=,command=", "-p", ",".join(str(p) for p in pids)],
-            capture_output=True, text=True, timeout=10, env=env)
+    try:
+        r = run(["/bin/ps", "-o", "pid=,command=", "-p", ",".join(str(p) for p in pids)],
+                capture_output=True, text=True, timeout=10, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
     out = {}
     for line in (getattr(r, "stdout", "") or "").splitlines():
         head, _, rest = line.strip().partition(" ")
@@ -244,6 +252,11 @@ def forgotten_shells(pid: int, procs: dict[int, dict], screen: str | None, now: 
     out = []
     helpers = own_helpers(shells, commands)
     for s in shells:
+        # a shell whose command line could not be read is not known to be forgotten: it may be Claude
+        # Code's own helper (own_helpers can only tell from the line), and one that exited between the
+        # listing and ps is gone anyway
+        if s not in commands:
+            continue
         if s in helpers or s in waiting_shells(shells, procs, commands):
             continue
         started = procs[s].get("started")

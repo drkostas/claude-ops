@@ -1125,6 +1125,27 @@ def test_command_lines_reads_one_ps():
     assert cu.command_lines([], run=run) == {}
 
 
+
+def test_command_lines_unreadable_ps_leaves_every_pid_unknown():
+    # a loaded machine kept ps past its limit, and a caller reading many other things in the same pass
+    # must not lose them all: an empty answer is every pid unknown, as a pid missing from any answer is
+    def slow(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, kw.get("timeout"))
+
+    def missing(argv, **kw):
+        raise FileNotFoundError(argv[0])
+    assert cu.command_lines([103, 104], run=slow) == {}
+    assert cu.command_lines([103, 104], run=missing) == {}
+
+    def other(argv, **kw):   # the near miss: an error that is not about reading ps still surfaces
+        raise ValueError("not a ps failure")
+    try:
+        cu.command_lines([103], run=other)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("an error that is not ps failing to answer must not be swallowed")
+
 def _err(text, error="server_error", **extra):
     return {"type": "assistant", "isApiErrorMessage": True, "error": error, "uuid": "E1",
             "timestamp": "2026-10-16T18:50:28.314Z",
@@ -1272,6 +1293,19 @@ def test_forgotten_shells_names_an_old_shell_under_an_idle_prompt():
     wait = {103: WRAP.format("until [ -f /tmp/x ]; do sleep 30; done")}
     assert cu.forgotten_shells(100, waiting, PROMPT, NOW, commands=wait) == []
 
+
+
+def test_forgotten_shells_names_no_shell_whose_command_is_unread():
+    # an hour-old helper shell under an idle prompt, and a ps that timed out: nothing is named, because
+    # the line that would say it is Claude Code's own helper was never read
+    procs = {**MCP_ONLY, 103: {"ppid": 100, "comm": "/bin/sh", "started": ago(2 * 3600)},
+             104: {"ppid": 103, "comm": "git", "started": ago(2 * 3600)}}
+
+    def slow(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, kw.get("timeout"))
+    assert cu.forgotten_shells(100, procs, PROMPT, NOW, commands=cu.command_lines([103], run=slow)) == []
+    # the near miss: the same shell with its command read is still named
+    assert [f["pid"] for f in cu.forgotten_shells(100, procs, PROMPT, NOW, commands={103: GREP})] == [103]
 
 # the shell Claude Code keeps under a chat for its own git, as ps shows it
 HELPER = (cu.CLAUDE_CODE_HELPER + "sh /usr/local/bin/git -c protocol.ext.allow=never -c core.fsmonitor=false "
