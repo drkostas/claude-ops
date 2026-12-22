@@ -3,6 +3,7 @@
 Nothing here signals a process or reads the real process table. The processes `pgrep` would list
 are a fake, and the one test that sends a signal starts its own child.
 """
+import errno
 import io
 import json
 import subprocess
@@ -224,8 +225,9 @@ def test_the_process_listing_leaves_out_only_the_hook_and_its_parent(monkeypatch
 
 @pytest.mark.parametrize("failure, said", [
     (subprocess.TimeoutExpired(["pgrep"], 3), "pgrep ran past its 3 s limit"),
-    # a fork the system refuses for want of processes (EAGAIN), which Python names by its subclass
-    (OSError(35, "Resource temporarily unavailable"), "pgrep could not be started (BlockingIOError: [Errno 35]"),
+    # a fork the system refuses for want of processes (EAGAIN, whose number differs by platform), which
+    # Python names by its subclass
+    (OSError(errno.EAGAIN, "Resource temporarily unavailable"), "pgrep could not be started (BlockingIOError: "),
     (subprocess.CompletedProcess(["pgrep"], 3, "", "pgrep: Cannot get process list\n"),
      "pgrep exited 3 (pgrep: Cannot get process list)"),
     (subprocess.CompletedProcess(["pgrep"], 2, "", ""), "pgrep exited 2 (nothing on stderr)"),
