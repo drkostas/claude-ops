@@ -30,12 +30,13 @@ def ran(name, status="completed", conclusion="success", run_id=None, title=""):
 class Rest:
     """gh over the REST API for one pull request. Each read of the pull request takes the next entry of
     `looks` (the last one stays): the head's check runs, or a CompletedProcess the read answers with
-    instead. `statuses` are the head's commit statuses and `in_flight` its unfinished workflow runs. A
+    instead. An entry (sha, runs) is a look at which GitHub still named another commit as the head.
+    `statuses` are the head's commit statuses and `in_flight` its unfinished workflow runs. A
     read of the checks of any commit but the head fails the test."""
 
     def __init__(self, looks, statuses=(), in_flight=()):
         self.looks, self.statuses, self.in_flight = list(looks), list(statuses), list(in_flight)
-        self.now, self.calls = [], []
+        self.now, self.head, self.calls = [], HEAD, []
 
     def __call__(self, args):
         self.calls.append(args)
@@ -44,14 +45,14 @@ class Rest:
             look = self.looks.pop(0) if len(self.looks) > 1 else self.looks[0]
             if isinstance(look, subprocess.CompletedProcess):
                 return look
-            self.now = look
-            return run(out=json.dumps({"state": "open", "merged": False, "head": {"sha": HEAD},
+            self.head, self.now = look if isinstance(look, tuple) else (HEAD, look)
+            return run(out=json.dumps({"state": "open", "merged": False, "head": {"sha": self.head},
                                        "base": {"ref": "main"}, "merge_commit_sha": "feedface0000"}))
         if "check-runs" in path:
-            assert f"/commits/{HEAD}/" in path, path
+            assert f"/commits/{self.head}/" in path, path
             return run(out=json.dumps({"check_runs": self.now}))
         if path.split("?")[0].endswith("/status"):
-            assert f"/commits/{HEAD}/" in path, path
+            assert f"/commits/{self.head}/" in path, path
             return run(out=json.dumps({"state": "pending", "statuses": self.statuses,
                                        "total_count": len(self.statuses)}))
         if "actions/runs" in path:
@@ -83,6 +84,27 @@ def test_one_failed_gives_3_and_names_it_with_its_own_words():
     gh = Rest([[ran("lint"), ran("tests", conclusion="failure", run_id=9, title="2 tests failed")]])
     code, said, _ = judge(gh)
     assert code == 3 and "tests: failure (2 tests failed)" in said and "lint" not in said, said
+
+
+def test_a_failure_of_the_commit_before_a_push_is_not_the_new_ones():
+    """GitHub can name the previous commit as the head for a few seconds after a push."""
+    before = ("0" * 40, [ran("tests", conclusion="failure", title="2 tests failed")])
+    code, said, sleeps = judge(Rest([before, [], [ran("tests", status="queued", conclusion=None)], [ran("tests")]]))
+    assert code == 0 and HEAD[:12] in said, said
+    code, said, _ = judge(Rest([before, [ran("lint", conclusion="failure", title="1 error")]]))
+    assert code == 3 and "lint: failure (1 error)" in said and "tests" not in said, said
+
+
+def test_a_failure_is_read_twice_before_it_ends_the_wait():
+    failed = [ran("tests", conclusion="failure")]
+    code, _, sleeps = judge(Rest([failed]))
+    assert code == 3 and sleeps == [checks.INTERVAL_S], "one interval more, and no longer"
+    code, said, sleeps = judge(Rest([failed, [ran("tests", status="in_progress", conclusion=None)], [ran("tests")]]))
+    assert code == 0, f"a check run again after it failed is waited for: {said}"
+    code, _, sleeps = judge(Rest([failed]), timeout_s=0)
+    assert code == 3 and sleeps == [], "with no time left the first look decides"
+    code, _, sleeps = judge(Rest([failed]), wait=False)
+    assert code == 3 and sleeps == [], "without --wait there is one look"
 
 
 def test_a_rate_limit_then_green_gives_0():
