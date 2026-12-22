@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `service_check.changed_since_load(plist, text)` names the keys where a launchd service's plist and the service launchd holds differ, and `service_check.loaded_job(text)` reads `launchctl print`'s output into the names a plist uses. launchd reads a plist only when it loads the service, so a file written again later changes nothing until then, and nothing said so.
 - `killguard.process_table(commands=False)` lists every process with its parent and group in about 2 milliseconds on macOS, from libproc and with no `ps` started. A `ps` with the command lines took 100 on the same Mac, and more than 5 seconds on it at 40 times its load. `killguard.command(pid)` reads one command line the same way. `heavy`, `headless` and `wide-kill` use both, so on a loaded machine a session is no longer told that a job it had started is not its own.
 - `wide-kill` says when the processes could not be listed. Such a reading was taken for a session that owns no groups. The group is still refused, and the reason says to run the command again.
 - `pr_changes.changes` and `pr_changes.warnings` take `env`, the environment of every git and gh process the read starts, the listing's included. A call that names an environment of its own keeps it, and None inherits this process's environment as before. `pr_changes.with_env(run, env)` is the wrap they use.

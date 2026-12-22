@@ -17,6 +17,9 @@ never aimed at a service that is working.
     print(service_check.check(spec).state)
 
 Only a connection is made. Nothing is sent to the service and nothing is signalled or restarted.
+
+launchd reads a service's plist once, when it loads it. A file written again later changes nothing until the
+service is loaded again, and nothing says so. `changed_since_load(plist, text)` names the keys where the two differ.
 """
 from __future__ import annotations
 
@@ -63,6 +66,57 @@ def parse_launchd(text: str) -> str:
     if re.search(r"^\s*pid\s*=\s*\d+", text, re.M):
         return "running"
     return "waiting"
+
+
+def loaded_job(text: str) -> dict:
+    """What launchd holds for one loaded service, read from `launchctl print`'s output and named as a plist names it:
+    ProgramArguments, EnvironmentVariables, WorkingDirectory, StandardOutPath, StandardErrorPath, StartInterval,
+    ProcessType and KeepAlive. A key the output does not show is left out, except ProcessType and KeepAlive, which
+    launchd shows for every service."""
+    job: dict = {}
+    for name, key in (("working directory", "WorkingDirectory"), ("stdout path", "StandardOutPath"),
+                      ("stderr path", "StandardErrorPath")):
+        m = re.search(rf"^\t{name} = (.*)$", text, re.M)
+        if m:
+            job[key] = m[1]
+    m = re.search(r"^\targuments = \{\n(.*?)^\t\}", text, re.M | re.S)
+    if m:
+        job["ProgramArguments"] = [line[2:] for line in m[1].splitlines()]
+    m = re.search(r"^\tenvironment = \{\n(.*?)^\t\}", text, re.M | re.S)
+    if m:
+        pairs = (line[2:].split(" => ", 1) for line in m[1].splitlines() if " => " in line)
+        job["EnvironmentVariables"] = {k: v for k, v in pairs if k not in _LAUNCHD_OWN}
+    m = re.search(r"^\trun interval = (\d+) seconds", text, re.M)
+    if m:
+        job["StartInterval"] = int(m[1])
+    m = re.search(r"^\tspawn type = (\w+)", text, re.M)
+    if m:
+        job["ProcessType"] = m[1].capitalize()
+    m = re.search(r"^\tproperties = (.*)$", text, re.M)
+    if m:
+        job["KeepAlive"] = "keepalive" in m[1].split(" | ")
+    return job
+
+
+#: variables launchd puts into a service's environment itself, which no plist names
+_LAUNCHD_OWN = frozenset({"OSLogRateLimit", "XPC_SERVICE_NAME", "XPC_FLAGS"})
+
+
+def changed_since_load(plist: dict, text: str) -> list[str]:
+    """The keys where a service's plist (as `plistlib` reads it) and the service launchd holds (`text`, the output of
+    `launchctl print`) differ, sorted. An empty list says the file as it is now is the one launchd runs. Only the keys
+    `loaded_job` reads are compared, so a change to another key is not seen here."""
+    job = loaded_job(text)
+    want: dict = {k: plist.get(k) for k in ("ProgramArguments", "WorkingDirectory", "StandardOutPath",
+                                             "StandardErrorPath", "StartInterval")}
+    want["EnvironmentVariables"] = plist.get("EnvironmentVariables") or {}
+    out = [k for k, v in want.items() if v != job.get(k, {} if k == "EnvironmentVariables" else None)]
+    if "ProcessType" in job and (plist.get("ProcessType") == "Interactive") != (job["ProcessType"] == "Interactive"):
+        out.append("ProcessType")
+    keep = plist.get("KeepAlive", False)              # a dictionary of conditions is not shown, so it is not compared
+    if "KeepAlive" in job and isinstance(keep, bool) and keep != job["KeepAlive"]:
+        out.append("KeepAlive")
+    return sorted(out)
 
 
 def launchd_state(spec: Spec, run: Callable[..., "subprocess.CompletedProcess[str]"] = subprocess.run) -> str | None:
