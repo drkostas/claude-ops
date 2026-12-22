@@ -785,16 +785,37 @@ def test_level_rises_at_each_point_before_the_last_accounts_own_stop():
     assert lv.left == 10.0 and lv.counted == ("north",) and "level 2" in lv.reason
 
 
-def test_level_adds_the_room_of_every_account_a_switch_at_the_stop_still_reaches():
+def test_level_adds_the_room_of_an_account_with_no_hold_that_a_switch_at_the_stop_still_reaches():
     stops = {"north": {"weekly": 90.0}, "south": {"weekly": 98.0}}
-    # both are past their holds, and south is under the floor, so it is switched to at north's stop
-    lv = ac.level("north", {"north": _wk(85.0), "south": _wk(85.0)}, NOW, holds=HOLDS, limits=stops)
+    # no holds, so south under the floor is switched to at north's stop, and its room counts
+    lv = ac.level("north", {"north": _wk(85.0), "south": _wk(85.0)}, NOW, limits=stops)
     assert (lv.level, lv.left, lv.counted) == (1, 18.0, ("north", "south"))
     # near miss: an account at the floor is never switched to, so its room is not counted
-    lv = ac.level("north", {"north": _wk(85.0), "south": _wk(90.0)}, NOW, holds=HOLDS, limits=stops)
+    lv = ac.level("north", {"north": _wk(85.0), "south": _wk(90.0)}, NOW, limits=stops)
     assert (lv.level, lv.left, lv.counted) == (2, 5.0, ("north",))
-    lv = ac.level("north", {"north": _wk(85.0), "south": _wk(89.9)}, NOW, holds=HOLDS, limits=stops)
+    lv = ac.level("north", {"north": _wk(85.0), "south": _wk(89.9)}, NOW, limits=stops)
     assert lv.left == pytest.approx(13.1) and lv.counted == ("north", "south")
+
+
+def test_level_counts_the_account_in_use_alone_once_every_other_is_past_its_hold():
+    stops = {"north": {"weekly": 98.0}, "south": {"weekly": 90.0}}
+    # south is past its hold though under the floor, so it is room kept back and adds nothing
+    lv = ac.level("north", {"north": _wk(89.0), "south": _wk(88.0)}, NOW, holds=HOLDS, limits=stops)
+    assert (lv.level, lv.left, lv.counted) == (2, 9.0, ("north",))
+    lv = ac.level("north", {"north": _wk(95.0), "south": _wk(88.0)}, NOW, holds=HOLDS, limits=stops)
+    assert (lv.level, lv.left, lv.counted) == (3, 3.0, ("north",))
+    # so the marks fall at the account in use's own stop minus the points, 73, 88 and 95 for a stop of 98
+    for share, want in ((72.9, 0), (73.0, 1), (87.9, 1), (88.0, 2), (94.9, 2), (95.0, 3)):
+        lv = ac.level("north", {"north": _wk(share), "south": _wk(80.0)}, NOW, holds=HOLDS, limits=stops)
+        assert lv.level == want, (share, lv)
+    # near miss: south under its hold with its session spent is not moved to, and its weekly room counts
+    lv = ac.level("north", {"north": _wk(89.0), "south": _wk(70.0, session=99.0)}, NOW, holds=HOLDS,
+                  limits=stops)
+    assert (lv.level, lv.left, lv.counted, lv.to) == (0, 29.0, ("north", "south"), None)
+    # a hold higher than the floor still stops at the floor, which decide never switches past
+    lv = ac.level("north", {"north": _wk(89.0), "south": _wk(90.0)}, NOW, holds={"south": 95.0},
+                  limits=stops)
+    assert lv.counted == ("north",)
 
 
 def test_level_is_zero_while_another_account_is_under_its_own_share():
