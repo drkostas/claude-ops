@@ -259,7 +259,7 @@ def kill_targets(args: list[str], stdin: bool = False) -> list[str]:
 def session_groups() -> set[int] | None:
     """The process groups this session started (read once, when a command names a group), or None
     when the process table cannot be read, so nobody knows whose group it is."""
-    table = killguard.process_table()
+    table = killguard.process_table(commands=False)
     if not table:
         return None
     # a command detach started has left the session's process tree, so detach recorded its group
@@ -268,8 +268,8 @@ def session_groups() -> set[int] | None:
 
 GROUP_HINT = "write the group's number; a group this session started is allowed"
 #: an unread table refuses a group as a table without it does, and the reason says which it was: the
-#: same command goes through once ps answers, and never for a group another caller started
-UNREAD = (f"may be yours or another caller's, because ps did not list the processes in {killguard.PS_TIMEOUT_S} s. "
+#: same command goes through once the list is there, and never for a group another caller started
+UNREAD = ("may be yours or another caller's, because the running processes could not be listed. "
           "Run it again")
 
 

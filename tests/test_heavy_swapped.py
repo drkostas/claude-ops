@@ -163,7 +163,7 @@ def test_the_sample_is_one_line_that_a_text_reader_can_match(monkeypatch, tmp_pa
 def test_group_memory_reads_footprint_and_resident_over_the_same_processes(monkeypatch, tmp_path):
     h = _fresh(monkeypatch, tmp_path)
     try:
-        monkeypatch.setattr(h.killguard, "process_table", lambda: {})
+        monkeypatch.setattr(h.killguard, "process_table", lambda **_k: {})
         monkeypatch.setattr(h, "job_tree", lambda _pgid, _table=None: ([10, 11], {12: 99}))
         monkeypatch.setattr(h, "still_running", lambda seen, _table=None: sorted(seen))
         asked = []

@@ -21,10 +21,11 @@ from __future__ import annotations
 
 import os
 import signal
-import subprocess
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
+
+from claude_ops import killguard
 
 
 def process_id(browser: Any) -> int | None:
@@ -42,11 +43,7 @@ def process_id(browser: Any) -> int | None:
 
 def _parents() -> dict[int, int]:
     """Every process's parent."""
-    try:
-        out = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, timeout=10, check=False).stdout
-    except (OSError, subprocess.SubprocessError):
-        return {}
-    return {int(a): int(b) for a, b in (line.split() for line in out.splitlines() if line.strip())}
+    return {pid: row[0] for pid, row in (killguard.process_table(commands=False) or {}).items()}
 
 
 def started_here(pid: int, parents: dict[int, int] | None = None) -> bool:

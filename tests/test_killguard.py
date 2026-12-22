@@ -3,6 +3,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -324,3 +325,40 @@ def test_the_sweep_stamp_is_not_itself_a_record(tmp_path, monkeypatch):
     killguard.sweep(table={10: (1, 10, "/usr/local/bin/claude")}, now=10 * 86400.0, keep_days=7.0,
                     start_of=_starts({10: "t10"}))
     assert stamp.exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="libproc is macOS")
+def test_the_tree_is_the_one_ps_prints_and_starts_nothing(monkeypatch):
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)  # tree-test-marker"], start_new_session=True)
+    ended = subprocess.Popen(["/usr/bin/true"])     # not waited for, so it stays in the table as ps lists it
+    try:
+        time.sleep(0.3)
+        out = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,pgid="], capture_output=True, text=True, check=True).stdout
+        ps = {int(a): (int(b), int(c)) for a, b, c in (ln.split() for ln in out.splitlines())}
+        with monkeypatch.context() as m:
+            m.setattr(killguard.subprocess, "run", None)     # a reader that starts a process fails here
+            tree = killguard.process_table(commands=False)
+            said, gone = killguard.command(child.pid), killguard.command(ended.pid)
+            assert killguard.command(child.pid, {child.pid: (1, 1, "from the row")}) == "from the row"
+    finally:
+        child.kill()
+        child.wait()
+        ended.wait()
+    assert tree[child.pid] == (os.getpid(), child.pid, "") and tree[ended.pid][0] == os.getpid()
+    assert tree[1][0] == 0, "another user's process is in it"
+    both = set(ps) & set(tree)
+    assert len(both) > 0.8 * len(ps) and sum(tree[p][:2] != ps[p] for p in both) <= 3
+    assert said.startswith(sys.executable) or "tree-test-marker" in said
+    assert said.endswith("# tree-test-marker") and gone == ""
+
+
+def test_the_tree_falls_back_to_ps_where_there_is_no_libproc(monkeypatch):
+    monkeypatch.setattr(killguard, "_libproc_tree", lambda: None)
+    row = killguard.process_table(commands=False)[os.getpid()]
+    assert row[0] == os.getppid() and row[2], "a list from ps has the commands too"
+
+
+def test_a_session_is_found_when_the_table_holds_no_commands(monkeypatch):
+    monkeypatch.setattr(killguard, "command", lambda pid, table=None: "claude --resume x" if pid == 10 else "zsh")
+    tree = {pid: (row[0], row[1], "") for pid, row in TABLE.items()}
+    assert killguard.session_root(tree, start=11) == 10

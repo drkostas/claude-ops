@@ -1313,7 +1313,7 @@ def job_tree(pgid: int, table: dict | None = None) -> tuple[list[int], dict[int,
     if pgid <= 1:
         return [], {}
     if table is None:
-        table = killguard.process_table() or {}
+        table = killguard.process_table(commands=False) or {}
     kids: dict[int, list[int]] = {}
     for pid, (ppid, _group, _cmd) in table.items():
         kids.setdefault(ppid, []).append(pid)
@@ -1333,7 +1333,7 @@ def still_running(strays: dict[int, int], table: dict | None = None) -> list[int
     """The pids of `strays` (pid -> the group each was seen in) that still run in that group. A pid that
     ended and came back as another process is in another group, and is not one of them."""
     if table is None:
-        table = killguard.process_table() or {}
+        table = killguard.process_table(commands=False) or {}
     return sorted(pid for pid, group in strays.items() if pid in table and table[pid][1] == group)
 
 
@@ -1349,7 +1349,7 @@ def group_memory(pgid: int, seen: dict[int, int] | None = None) -> tuple[float, 
     sample to the next), each process found outside the group is added to it, and every one seen before
     that still runs in its group counts too: a worker whose parent in the job's group has ended is the
     init process's child, and a walk from the group no longer finds it."""
-    table = killguard.process_table() or {}
+    table = killguard.process_table(commands=False) or {}
     members, outside = job_tree(pgid, table)
     if seen is None:
         pids = members + list(outside)
@@ -1376,7 +1376,7 @@ def swapped_words(what: str, resident: float, peak_resident: float, footprint: f
 
 def program(pid: int, table: dict) -> str:
     """The name of the program a process runs (its command's first word, without the path), or ''."""
-    cmd = table.get(pid, (0, 0, ""))[2].split()
+    cmd = killguard.command(pid, table).split()
     return Path(cmd[0]).name if cmd else ""
 
 
@@ -1392,10 +1392,10 @@ def kept(pids: list[int], table: dict, keep: str = "") -> list[int]:
 def named(pids: list[int], table: dict | None = None) -> str:
     """Each pid with the start of its command line, the program's path cut to its name, for one line."""
     if table is None:
-        table = killguard.process_table() or {}
+        table = killguard.process_table(commands=False) or {}
     said = []
     for pid in pids:
-        cmd = table.get(pid, (0, 0, ""))[2].split()
+        cmd = killguard.command(pid, table).split()
         words = " ".join([Path(cmd[0]).name, *cmd[1:]]) if cmd else "?"
         said.append(f"{pid} {words[:60]}")
     return ", ".join(said)
@@ -1801,7 +1801,7 @@ def run(chat: str, what: str, cmd: list[str], max_hold: float | None = None, aga
         """
         deadline, table, seen = time.time() + bound, {}, None
         while True:
-            table = killguard.process_table() or {}
+            table = killguard.process_table(commands=False) or {}
             members, outside = job_tree(job.pid, table)
             now = set(members) | set(outside)
             if seen is not None and now <= seen:
