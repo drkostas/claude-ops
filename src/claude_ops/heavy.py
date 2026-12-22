@@ -1160,8 +1160,6 @@ def wait_turn(chat: str, what: str, holder_pid: int, need: float | None = None,
             f"waits for {ask:g} GB free")
         if declared:
             declared = (declared[0], f"{declared[1]}, raised to {ask:g} GB by its last run's peak")
-    ticket = _ticket(chat, what, holder_pid, ask if need is not None else None)
-    hook("asked", chat, what, holder_pid)
     took = False
     said: tuple | None = None
     # A long hold is said, once: a job that asks for more free memory than the machine ever has, or
@@ -1182,7 +1180,12 @@ def wait_turn(chat: str, what: str, holder_pid: int, need: float | None = None,
             last.append(last_peak(what))
         return last[0]
 
+    # ⛔ From the ticket on, everything stands under the `finally` that takes it back. "asked" was told before it,
+    # and that runs a program, which on a loaded machine takes seconds. A waiter stopped meanwhile left its ticket
+    # and was never told withdrawn, so whoever watches the hook saw it wait for ever.
+    ticket = _ticket(chat, what, holder_pid, ask if need is not None else None)
     try:
+        hook("asked", chat, what, holder_pid)
         while True:
             if not alive(holder_pid):
                 return False
