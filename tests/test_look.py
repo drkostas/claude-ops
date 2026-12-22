@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from claude_ops import look
+from claude_ops import headless, look
 
 PAGES = {
     # a fixed narrow box holding a long word, two buttons on top of each other, and one past the right edge
@@ -213,8 +213,8 @@ def site(tmp_path_factory):
     pytest.importorskip("playwright.sync_api")
     from playwright.sync_api import sync_playwright
     try:
-        with sync_playwright() as p:
-            p.chromium.launch(headless=True).close()
+        with sync_playwright() as p, headless.chromium(p):
+            pass
     except Exception as e:   # noqa: BLE001
         pytest.skip(f"no Chromium for Playwright: {e}")
     root = tmp_path_factory.mktemp("site")
