@@ -256,19 +256,25 @@ def kill_targets(args: list[str], stdin: bool = False) -> list[str]:
     return targets
 
 
-def session_groups() -> set[int]:
-    """The process groups this session started (read once, when a command names a group)."""
+def session_groups() -> set[int] | None:
+    """The process groups this session started (read once, when a command names a group), or None
+    when the process table cannot be read, so nobody knows whose group it is."""
     table = killguard.process_table()
     if not table:
-        return set()
+        return None
     # a command detach started has left the session's process tree, so detach recorded its group
     return killguard.started_groups(table) | killguard.recorded_groups(table=table)
 
 
 GROUP_HINT = "write the group's number; a group this session started is allowed"
+#: an unread table refuses a group as a table without it does, and the reason says which it was: the
+#: same command goes through once ps answers, and never for a group another caller started
+UNREAD = (f"may be yours or another caller's, because ps did not list the processes in {killguard.PS_TIMEOUT_S} s. "
+          "Run it again")
 
 
-def check_kill(args: list[str], cfg: dict, stdin: bool = False, owns: Callable[[], set[int]] = session_groups) -> str | None:
+def check_kill(args: list[str], cfg: dict, stdin: bool = False,
+               owns: Callable[[], set[int] | None] = session_groups) -> str | None:
     targets = kill_targets(args, stdin)
     literal: list[int] = []
     for t in targets:
@@ -276,7 +282,10 @@ def check_kill(args: list[str], cfg: dict, stdin: bool = False, owns: Callable[[
             literal.append(int(t))
         elif t.startswith("-") and "$" in t and t != "-$!":
             return f"`kill {t}` signals a process group this command did not start ({GROUP_HINT})"
-    own = owns() if any(p < -1 for p in literal) else set()
+    groups = [p for p in literal if p < -1]
+    own = owns() if groups else set()
+    if own is None:
+        return f"{groups[0]} {UNREAD}"
     why = killguard.check(literal, own_groups=own, max_targets=max_targets(cfg))
     if why:
         return why
@@ -408,7 +417,7 @@ def shell_script(words: list[str]) -> str | None:
 
 
 def check_command(command: str, cfg: dict, resolve: Resolver, depth: int = 0,
-                  owns: Callable[[], set[int]] = session_groups) -> str | None:
+                  owns: Callable[[], set[int] | None] = session_groups) -> str | None:
     if "kill" not in command or depth > MAX_DEPTH:
         return None
     text, subs = split_substitutions(command)
@@ -464,7 +473,7 @@ def check_command(command: str, cfg: dict, resolve: Resolver, depth: int = 0,
 
 
 def check(payload: dict, cfg: dict, resolve: Resolver = processes,
-          owns: Callable[[], set[int]] = session_groups) -> str | None:
+          owns: Callable[[], set[int] | None] = session_groups) -> str | None:
     if payload.get("tool_name", "") != "Bash":
         return None
     return check_command(str((payload.get("tool_input") or {}).get("command", "")), cfg, resolve, owns=owns)

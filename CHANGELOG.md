@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `wide-kill` says when it could not read whose process group a `kill -- -N` names. An unread process table read as no groups at all, so a session on a loaded machine was told that a job it had started was not its own. The group is still refused, and the reason says to run the command again.
 - `pr_changes.changes` and `pr_changes.warnings` take `env`, the environment of every git and gh process the read starts, the listing's included. A call that names an environment of its own keeps it, and None inherits this process's environment as before. `pr_changes.with_env(run, env)` is the wrap they use.
 - `killguard.process_table` gives `ps` 20 seconds (`PS_TIMEOUT_S`) where it had 5. On a Mac at 25 times its load the listing took longer, and `heavy` then read a running job as having no processes.
 - `public-voice` gives git 15 seconds to name a folder's repository and to say whether a file is ignored, as it already did for the rest of a commit, where these two reads had 4. On a loaded machine git was slower than that, the repository read as unknown, and a commit with a private term went through.

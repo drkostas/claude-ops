@@ -243,6 +243,19 @@ def test_a_process_table_that_cannot_be_read_says_which_way_it_failed(monkeypatc
     assert hook.processes(["-f", "x"]) is None
 
 
+def test_a_group_is_refused_as_unread_when_ps_did_not_answer(monkeypatch):
+    """A slow ps once read as no groups at all, and a session was told that the job it had started
+    itself was not its own."""
+    monkeypatch.setattr(hook.killguard, "process_table", lambda: None)
+    assert hook.session_groups() is None
+    why = hook.check_kill(["-TERM", "-9001"], {})
+    assert "ps did not list the processes" in why and "-9001" in why and "did not start" not in why
+    assert hook.check_kill(["-TERM", "9001"], {}) is None, "one process needs no table"
+    # a table that was read and does not hold the group is another caller's, and says so
+    monkeypatch.setattr(hook.killguard, "process_table", lambda: {1: (0, 1, "/sbin/launchd")})
+    assert "did not start" in hook.check_kill(["-TERM", "-9001"], {})
+
+
 def test_a_process_table_that_was_read_carries_no_reason(monkeypatch):
     monkeypatch.setattr(hook.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, "", ""))
     assert hook.read_processes(["-f", "x"]) == ([], "")
