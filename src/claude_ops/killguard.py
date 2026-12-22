@@ -24,6 +24,7 @@ started, and `--max N` changes the number of targets allowed.
 """
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
@@ -90,8 +91,60 @@ Table = dict
 PS_TIMEOUT_S = 20
 
 
-def process_table() -> Table | None:
-    """Every process as pid -> (ppid, pgid, command), or None when `ps` cannot be read."""
+def _libproc_tree() -> Table | None:
+    """Every process as pid -> (ppid, pgid, "") from macOS's libproc, with no process started, or None
+    when there is no libproc or it gives no list. A process that has ended and is not collected yet is
+    in it, as `ps` lists one (the 1 passed to proc_pidinfo asks for those)."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    except OSError:
+        return None
+    pids = (ctypes.c_int * (max(lib.proc_listallpids(None, 0), 0) + 512))()   # room for ones that start meanwhile
+    found = lib.proc_listallpids(pids, ctypes.sizeof(pids))
+    info = (ctypes.c_uint32 * 16)()   # struct proc_bsdshortinfo: pid, ppid, pgid, ...
+    size, tree = ctypes.sizeof(info), {}
+    for pid in pids[:max(found, 0)]:
+        if lib.proc_pidinfo(pid, 13, ctypes.c_uint64(1), info, size) == size:   # PROC_PIDT_SHORTBSDINFO
+            tree[pid] = (info[1], info[2], "")
+    return tree or None
+
+
+def command(pid: int, table: Table | None = None) -> str:
+    """The command line of one process: from its row of `table` when that holds one, else read for this
+    process alone. Empty when it has ended or belongs to another user."""
+    row = (table or {}).get(pid)
+    if row and row[2]:
+        return row[2]
+    if sys.platform != "darwin":
+        try:
+            return subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+                                  timeout=PS_TIMEOUT_S, check=False).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return ""
+    libc = ctypes.CDLL(None, use_errno=True)
+    raw = ctypes.create_string_buffer(1 << 20)   # ARG_MAX, the most a command line and its environment take
+    size = ctypes.c_size_t(len(raw))
+    if libc.sysctl((ctypes.c_int * 3)(1, 49, pid), 3, raw, ctypes.byref(size), None, 0):   # KERN_PROCARGS2
+        return ""
+    # the number of arguments, the program's path, padding, then the arguments; the environment after them is not read
+    held = raw.raw[:size.value]
+    words = held[4:].partition(b"\0")[2].lstrip(b"\0").split(b"\0")[:int.from_bytes(held[:4], sys.byteorder)]
+    return b" ".join(words).decode(errors="replace")
+
+
+def process_table(commands: bool = True) -> Table | None:
+    """Every process as pid -> (ppid, pgid, command), or None when the processes cannot be listed.
+
+    `commands=False` is for a caller that asks who started whom, or which group a process is in. The
+    commands are then empty on macOS, where the list comes from libproc in about 2 milliseconds and no
+    `ps` is started. A `ps` with the command lines took 100 on the same Mac, and more than 5 seconds on
+    it at 40 times its load. `command(pid)` reads one command line."""
+    if not commands:
+        tree = _libproc_tree()
+        if tree is not None:
+            return tree
     try:
         out = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,command="], capture_output=True, text=True,
                              timeout=PS_TIMEOUT_S, check=False).stdout
@@ -124,7 +177,7 @@ def _is_claude(command: str) -> bool:
 def session_root(table: Table, start: int | None = None) -> int | None:
     """The Claude Code process that runs the caller: the nearest ancestor whose program is `claude`."""
     for pid in ancestors(os.getpid() if start is None else start, table):
-        if _is_claude(table[pid][2]):
+        if _is_claude(command(pid, table)):
             return pid
     return None
 
@@ -278,7 +331,7 @@ def record_group(group: int, root: int | None = None, *, table: Table | None = N
     process group `group`, whose leader is the process of that number. Returns whether it was
     recorded; it is not when there is no such session, and a failure to write is not an error."""
     start_of = start_of or process_start
-    table = process_table() if table is None else table
+    table = process_table(commands=False) if table is None else table
     root = (session_root(table) if table else None) if root is None else root
     led = start_of(group)
     path = _session_file(root, start_of, conv_of) if root is not None else None
@@ -305,7 +358,7 @@ def recorded_groups(root: int | None = None, *, table: Table | None = None,
     started. A group whose leader has gone, or whose pid now belongs to another process, is not one."""
     start_of = start_of or process_start
     if root is None:
-        table = process_table() if table is None else table
+        table = process_table(commands=False) if table is None else table
         root = session_root(table) if table else None
     if root is None:
         return set()
