@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `clone_tree.clone_tree(src, dst)` clones a folder of many small files on macOS with one call for each entry directly inside it. A `node_modules` of 58,354 entries took 3.9 seconds, where `cp -cR` took over 14 minutes on a busy Mac. Where a folder cannot be cloned it is copied, with the same result.
 - `killguard.process_table(commands=False)` lists every process with its parent and group in about 2 milliseconds on macOS, from libproc and with no `ps` started. A `ps` with the command lines took 100 on the same Mac, and more than 5 seconds on it at 40 times its load. `killguard.command(pid)` reads one command line the same way. `heavy`, `headless` and `wide-kill` use both, so on a loaded machine a session is no longer told that a job it had started is not its own.
 - `wide-kill` says when the processes could not be listed. Such a reading was taken for a session that owns no groups. The group is still refused, and the reason says to run the command again.
 - `pr_changes.changes` and `pr_changes.warnings` take `env`, the environment of every git and gh process the read starts, the listing's included. A call that names an environment of its own keeps it, and None inherits this process's environment as before. `pr_changes.with_env(run, env)` is the wrap they use.

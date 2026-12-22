@@ -720,6 +720,18 @@ only mDNS announces, so a machine on another network cannot find it. `adb-reach`
 port, and when that refuses it scans the address for the wireless-debugging port, connects there and
 runs `tcpip`, so the fixed port listens again. It needs a key the device already accepts.
 
+## Copy a folder of many small files in seconds
+
+`cp -cR` clones each file of a folder by itself. That is slow for a `node_modules` with tens of thousands of files, and much slower on a busy Mac. `clone_tree` makes one call for each entry directly inside the folder.
+
+```python
+from claude_ops.clone_tree import clone_tree
+
+clone_tree("node_modules", "/tmp/other/node_modules")   # {'cloned': 644, 'copied': 0}
+```
+
+The destination must not exist. Links stay links, and modes and times are kept. On a file system that cannot clone, the entries are copied. A failure raises `OSError` and removes the part that was made.
+
 ## Write a log line only when its state changes
 
 A job that runs every minute writes the same "still waiting" line every minute. `state_log` reads the log back and writes such a line only when what it says changes.
