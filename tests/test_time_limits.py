@@ -14,7 +14,7 @@ def test_a_program_over_its_limit_ends_while_os_kill_is_replaced(monkeypatch):
 
     def run():
         try:
-            subprocess.run(["sleep", "600"], capture_output=True, timeout=0.2)
+            subprocess.run(["sleep", "600"], capture_output=True, timeout=0.2, check=False)
         except subprocess.TimeoutExpired:
             said.append("over its limit")
 
