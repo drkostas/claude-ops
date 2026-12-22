@@ -685,10 +685,14 @@ def level(current: str, usages: dict[str, dict | None], now: dt.datetime, *,
     limit under that share and `floor`, and its session limit under `threshold`). That answer is asked of
     the same code `decide` uses, so `Level.to` is always the account `decide` would switch to.
     Otherwise the room left is the points before the weekly stop (its share in `limits`, else
-    `threshold`) of the account in use, plus those of every other account `decide` would still switch
-    to when the one in use reaches its stop (its weekly limit under `floor`), so the room on an account
-    the sessions will reach is never left out. The level is then how many of `points` the room is at
-    or under: with the default LEVELS, 1 at 25 points, 2 at 10 and 3 at 3.
+    `threshold`) of the account in use, plus those of every other account still under its own share
+    in `holds` (and under `floor`). An account past its hold is room the user keeps back, so once no
+    other account is under its hold the levels count the account in use alone, and reach each mark
+    at that account's own stop minus the points. An account with no share in `holds` counts while
+    its weekly limit is under `floor`, the room `decide` still switches to at the stop. The level is
+    then how many of `points` the room is at or under: with the default LEVELS, 1 at 25 points, 2
+    at 10 and 3 at 3. When `decide` does switch at the stop to an account past its hold, the room
+    that account still has is counted from then on, so the level can step back down once.
 
     Only the weekly limit counts, since the session limit resets within hours either way. An account
     whose usage is unknown, or in `not_yet`, adds no room, as `decide` never switches to it. The level
@@ -706,7 +710,8 @@ def level(current: str, usages: dict[str, dict | None], now: dt.datetime, *,
     if move.action == "switch":
         return Level(0, f"{move.reason}, so the sessions move there now", counted=(current, move.account),
                      to=move.account)
-    room = {current: _share(*weekly, now), **{n: sh for n, sh in shares.items() if sh < floor}}
+    room = {current: _share(*weekly, now),
+            **{n: sh for n, sh in shares.items() if sh < min(floor, holds.get(n, floor))}}
     left = sum(max(0.0, stop_for(limits, n, "weekly", threshold) - sh) for n, sh in room.items())
     reached = sum(1 for m in marks if left <= m)
     unknown = sorted(n for n, w in others.items() if w is None)
