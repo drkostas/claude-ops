@@ -2,6 +2,8 @@
 import json
 import subprocess
 
+import pytest
+
 from claude_ops import config as cc
 
 
@@ -115,6 +117,7 @@ def test_project_claude_mds_walk_up_and_skip_the_global_one(tmp_path):
     assert got == [tmp_path / "a" / "b" / "CLAUDE.md"]
 
 
+@pytest.mark.usefixtures("ps_only")
 def test_processes_and_running_version_carry_the_env(monkeypatch):
     seen = []
 
@@ -131,6 +134,7 @@ def test_processes_and_running_version_carry_the_env(monkeypatch):
     assert seen == [env, env]
 
 
+@pytest.mark.usefixtures("ps_only")
 def test_an_unread_ps_is_none_never_an_empty_table(monkeypatch):
     def slow(argv, **k):
         raise subprocess.TimeoutExpired(argv, 10)
@@ -146,6 +150,7 @@ def test_an_unread_ps_is_none_never_an_empty_table(monkeypatch):
     assert cc.processes_read() is None
 
 
+@pytest.mark.usefixtures("ps_only")
 def test_a_read_table_without_a_pid_is_a_table(monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda argv, **k: subprocess.CompletedProcess(
         argv, 0, "  100     1 Thu Oct  9 12:00:00 2026 claude\n", ""))
@@ -234,6 +239,7 @@ def test_an_mcp_change_counts_only_for_a_session_it_changes_something_for(tmp_pa
     assert cc.mcp_change_affects(then, then, shadowing) is None
 
 
+@pytest.mark.usefixtures("ps_only")
 def test_resume_ids_reads_the_session_id_a_claude_was_resumed_with(monkeypatch):
     sid = "0d0e0f10-1111-4222-8333-444455556666"
     seen = []
@@ -256,6 +262,7 @@ def test_resume_ids_reads_the_session_id_a_claude_was_resumed_with(monkeypatch):
     assert cc.resume_ids([]) == {}
 
 
+@pytest.mark.usefixtures("ps_only")
 def test_resume_ids_tells_none_running_from_an_unread_ps(monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda argv, **k: subprocess.CompletedProcess(argv, 1, "", ""))
     assert cc.resume_ids([99990]) == {}            # none of them runs: an answer

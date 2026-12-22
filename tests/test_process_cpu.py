@@ -6,6 +6,8 @@ reads the start time, so these tests also pin that it stays ONE call.
 """
 import datetime as dt
 
+import pytest
+
 from claude_ops import config as cc
 
 
@@ -61,6 +63,7 @@ def test_the_reader_and_the_parser_cannot_drift():
     assert cc.PS_FIELDS.endswith("comm=")      # comm stays last: it is the one field holding spaces
 
 
+@pytest.mark.usefixtures("ps_only")
 def test_it_is_still_one_ps_call():
     """The whole argument for reading processor time is that it costs nothing, which is only true
     while it comes from the call that was already being made."""

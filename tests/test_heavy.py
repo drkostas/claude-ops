@@ -997,6 +997,34 @@ def test_a_job_given_max_hold_is_ended_there_and_told_why(hq):
     assert not hq.failures, hq.failures
 
 
+def test_a_waiter_stopped_while_it_tells_asked_takes_its_ticket_with_it(tmp_path):
+    """The hook is a program, so on a busy machine telling it "asked" takes seconds. A waiter stopped in that time is
+    told withdrawn and leaves no ticket, as one stopped later. The hook here stays until the test has stopped it."""
+    told, go, hook = tmp_path / "told.txt", tmp_path / "go", tmp_path / "hook.sh"
+    hook.write_text(f'echo "$1 $2" >> {told}\n'
+                    f'[ "$1 $2" = "asked two" ] && while [ ! -e {go} ] && kill -0 $PPID; do sleep 0.05; done\nexit 0\n')
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp_path), "HEAVY_DIR": str(tmp_path / "heavy"),
+           "HEAVY_FAKE_MACHINE": ROOMY, "HEAVY_POLL": "0.2", "PYTHONPATH": SRC, "HEAVY_HOOK": f"bash {hook}",
+           "HEAVY_HOOK_TIMEOUT": "60"}
+    holds = [subprocess.Popen(["sleep", "120"]) for _ in range(2)]
+    argv = [sys.executable, "-m", "claude_ops.heavy", "hold"]
+    try:
+        subprocess.run([*argv, "one", "first", "--pid", str(holds[0].pid)], env=env, check=True, timeout=60,
+                       capture_output=True)
+        waiter = subprocess.Popen([*argv, "two", "second", "--pid", str(holds[1].pid)], env=env,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        waiting.until(lambda: "asked two" in told.read_text(), most=60)
+        waiter.terminate()
+        assert waiter.wait(timeout=60) == 128 + signal.SIGTERM
+    finally:
+        go.touch()
+        for p in holds:
+            p.kill()
+            p.wait()
+    assert told.read_text().splitlines() == ["asked one", "admitted one", "asked two", "withdrawn two"]
+    assert [p.name for p in (tmp_path / "heavy").rglob(f"*.{waiter.pid}.json")] == []
+
+
 def test_heavy_hook(monkeypatch):
     """HEAVY_HOOK is told asked, admitted, released and withdrawn, and never holds up a job."""
     failures = []
@@ -1014,7 +1042,7 @@ def test_heavy_hook(monkeypatch):
     def env(**extra):
         e = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp"),
              "HEAVY_DIR": str(STATE), "HEAVY_FAKE_MACHINE": ROOMY, "HEAVY_POLL": "0.2", "PYTHONPATH": SRC,
-             "HEAVY_HOOK": f"bash {fake}"}
+             "HEAVY_HOOK": f"bash {fake}", "HEAVY_HOOK_TIMEOUT": "60"}
         e.update(extra)
         return e
 

@@ -73,6 +73,13 @@ def _no_real_meter_store(monkeypatch, tmp_path):
     monkeypatch.setattr(meter, "DB", store)
 
 
+@pytest.fixture
+def ps_only(monkeypatch):
+    """The kernel gives no list of processes, as off macOS, so the readers ask `ps`, which a test can stand in for."""
+    from claude_ops import proclist
+    monkeypatch.setattr(proclist, "_libraries", lambda: None)
+
+
 def write_chat(root: Path, folder: str, sid: str, records: list[dict]) -> Path:
     d = root / folder
     d.mkdir(parents=True, exist_ok=True)

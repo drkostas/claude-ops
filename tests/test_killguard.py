@@ -353,7 +353,7 @@ def test_the_tree_is_the_one_ps_prints_and_starts_nothing(monkeypatch):
 
 
 def test_the_tree_falls_back_to_ps_where_there_is_no_libproc(monkeypatch):
-    monkeypatch.setattr(killguard, "_libproc_tree", lambda: None)
+    monkeypatch.setattr(killguard, "_kernel_table", lambda commands: None)
     row = killguard.process_table(commands=False)[os.getpid()]
     assert row[0] == os.getppid() and row[2], "a list from ps has the commands too"
 
