@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `clone_tree.clone_tree(src, dst)` clones a folder of many small files on macOS with one call for each entry directly inside it. A `node_modules` of 58,354 entries took 3.9 seconds, where `cp -cR` took over 14 minutes on a busy Mac. Where a folder cannot be cloned it is copied, with the same result.
 - `heavy` takes back the ticket of a job that is stopped while it tells `HEAVY_HOOK` that it `asked`, and tells it `withdrawn`. The hook is a program, so on a loaded machine that moment is seconds long, and a job stopped in it left its ticket behind and read as waiting for ever.
 - `proclist` reads the processes from the macOS kernel with no `ps` started, and `config.processes`, `config.processes_read`, `config.resume_ids`, `update.command_lines` and `killguard.process_table` use it. On a Mac with 1,150 processes at 25 times its load, a `ps` limited to 10 seconds held its caller for 35 and gave nothing, and the caller then read that as no process running. The list now takes about 2 milliseconds, and 30 of processor time with every program's name and words. Parents, groups, start times and the names of the user's own programs are what `ps` prints. Another user's process has the path of its program for a name and None for `cpu`. Off macOS, and when the kernel gives no list, `ps` is asked as before.
 - `wide-kill` says when the processes could not be listed. Such a reading was taken for a session that owns no groups. The group is still refused, and the reason says to run the command again.
