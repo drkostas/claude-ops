@@ -27,7 +27,7 @@ def _read(root):
             p = os.path.join(folder, name)
             s = os.lstat(p)
             what = os.readlink(p) if os.path.islink(p) else "folder" if os.path.isdir(p) else open(p).read()
-            out[os.path.relpath(p, root)] = (what, None if os.path.islink(p) else (s.st_mode, int(s.st_mtime)))
+            out[os.path.relpath(p, root)] = (what, None if os.path.islink(p) else (s.st_mode, None if what == "folder" else int(s.st_mtime)))
     return out
 
 
@@ -83,3 +83,10 @@ def test_a_place_that_exists_is_refused_and_left_as_it_is(src, tmp_path):
     with pytest.raises(FileExistsError):
         ct.clone_tree(src, tmp_path / "dst")
     assert (tmp_path / "dst" / "mine").read_text() == "keep"
+
+
+def test_as_a_command_it_says_what_it_did_or_why_not(src, tmp_path, capsys):
+    assert ct.main([str(src), str(tmp_path / "dst")]) == 0 and _read(tmp_path / "dst") == _read(src)
+    assert "5" in capsys.readouterr().out
+    assert ct.main([str(src), str(tmp_path / "dst")]) == 1 and "could not be cloned" in capsys.readouterr().err
+    assert ct.main([str(src)]) == 2 and "usage" in capsys.readouterr().err

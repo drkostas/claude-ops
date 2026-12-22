@@ -47,7 +47,8 @@ def clone_tree(src: str | os.PathLike, dst: str | os.PathLike) -> dict[str, int]
     """Clone the folder `src` to `dst`, which must not exist. Returns how many of its entries were `cloned` and how
     many were `copied` because they could not be cloned.
 
-    Symbolic links stay links, and modes and times are kept. A failure raises OSError and removes what was made, so
+    Symbolic links stay links, modes are kept, and so are the times of files. A folder inside a cloned entry gets the time
+    of the clone. A failure raises OSError and removes what was made, so
     `dst` is either whole or absent. A reader who looks at `dst` while it is made can still see a part of it: clone
     beside the place and rename when that matters."""
     src, dst = Path(src), Path(dst)
@@ -73,3 +74,22 @@ def clone_tree(src: str | os.PathLike, dst: str | os.PathLike) -> dict[str, int]
         shutil.rmtree(dst, ignore_errors=True)
         raise
     return did
+
+
+def main(argv: list[str] | None = None) -> int:
+    """`python3 -m claude_ops.clone_tree SRC DST`, for a script: exit 0 and the counts, or exit 1 and the reason."""
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) != 2:
+        print("usage: python3 -m claude_ops.clone_tree SRC DST", file=sys.stderr)
+        return 2
+    try:
+        did = clone_tree(*argv)
+    except (OSError, shutil.Error) as e:
+        print(f"{argv[0]} could not be cloned to {argv[1]}: {e}", file=sys.stderr)
+        return 1
+    print(f"{did['cloned']} entries cloned, {did['copied']} copied")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

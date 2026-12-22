@@ -730,7 +730,9 @@ from claude_ops.clone_tree import clone_tree
 clone_tree("node_modules", "/tmp/other/node_modules")   # {'cloned': 644, 'copied': 0}
 ```
 
-The destination must not exist. Links stay links, and modes and times are kept. On a file system that cannot clone, the entries are copied. A failure raises `OSError` and removes the part that was made.
+A script can run `python3 -m claude_ops.clone_tree SRC DST`, which exits 1 with the reason when it fails.
+
+The destination must not exist. Links stay links, and modes and the times of files are kept. Folders get the time of the copy. On a file system that cannot clone, the entries are copied. A failure raises `OSError` and removes the part that was made.
 
 ## Write a log line only when its state changes
 
