@@ -3,6 +3,7 @@
 Nothing here signals a process or reads the real process table. The processes `pgrep` would list
 are a fake, and the one test that sends a signal starts its own child.
 """
+import errno
 import io
 import json
 import subprocess
@@ -185,8 +186,8 @@ def test_main_fails_open_on_garbage(monkeypatch, capsys, tmp_path):
 def test_the_real_process_table_is_read_for_a_throwaway_child():
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)  # wide-kill-test-marker"])
     try:
-        lines = hook.processes(["-f", "wide-kill-test-marker"])
-        assert lines is not None and any("wide-kill-test-marker" in ln for ln in lines)
+        lines, why = hook.read_processes(["-f", "wide-kill-test-marker"])
+        assert lines is not None and any("wide-kill-test-marker" in ln for ln in lines), why or lines
     finally:
         child.kill()
         child.wait()
@@ -220,6 +221,31 @@ def test_the_process_listing_leaves_out_only_the_hook_and_its_parent(monkeypatch
     out = f"{os.getpid()} python3 -m claude_ops.hooks.chain\n{os.getppid()} claude\n7 python3 -m claude_ops.tavily\n"
     monkeypatch.setattr(hook.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, out, ""))
     assert hook.processes(["-f", "x"]) == ["python3 -m claude_ops.tavily"]
+
+
+@pytest.mark.parametrize("failure, said", [
+    (subprocess.TimeoutExpired(["pgrep"], 3), "pgrep ran past its 3 s limit"),
+    # a fork the system refuses for want of processes (EAGAIN, whose number differs by platform), which
+    # Python names by its subclass
+    (OSError(errno.EAGAIN, "Resource temporarily unavailable"), "pgrep could not be started (BlockingIOError: "),
+    (subprocess.CompletedProcess(["pgrep"], 3, "", "pgrep: Cannot get process list\n"),
+     "pgrep exited 3 (pgrep: Cannot get process list)"),
+    (subprocess.CompletedProcess(["pgrep"], 2, "", ""), "pgrep exited 2 (nothing on stderr)"),
+])
+def test_a_process_table_that_cannot_be_read_says_which_way_it_failed(monkeypatch, failure, said):
+    def run(*a, **k):
+        if isinstance(failure, BaseException):
+            raise failure
+        return failure
+    monkeypatch.setattr(hook.subprocess, "run", run)
+    lines, why = hook.read_processes(["-f", "x"])
+    assert lines is None and why.startswith(said), why
+    assert hook.processes(["-f", "x"]) is None
+
+
+def test_a_process_table_that_was_read_carries_no_reason(monkeypatch):
+    monkeypatch.setattr(hook.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, "", ""))
+    assert hook.read_processes(["-f", "x"]) == ([], "")
 
 
 # --- a group `claude-ops detach` started is the session's own ---------------------------------------
