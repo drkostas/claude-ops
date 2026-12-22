@@ -1335,7 +1335,10 @@ def test_what_a_job_leaves_running_is_named_and_ended_unless_it_asks_to_keep_it(
     """A job that exits on its own and leaves a child in a session of its own and a background process in
     its group has both named in one line and ended before the slot is free. One that ignores SIGTERM gets
     SIGKILL after HEAVY_STOP_GRACE. With HEAVY_KEEP_STRAYS=1 they are named and kept."""
-    shape = "{child} & sleep 30 & sleep 1"
+    # the job ends once heavy has sampled the child (_SAMPLED), never after a fixed second: on a loaded machine
+    # the child's start lagged past that second, the job ended before any sample saw it, and only the group's
+    # sleep was counted ("left 1 process(es)")
+    shape = '{child} & sleep 30 & "$5" -c "$6" "$1"'
     pidfile = tmp_path / "child.pid"
     r = subprocess.run([sys.executable, "-m", "claude_ops.heavy", "t-chat", "daemon build", "--",
                         *_job_with_own_session_child(pidfile, deaf="deaf", shape=shape)],
