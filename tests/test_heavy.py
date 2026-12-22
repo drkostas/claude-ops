@@ -404,16 +404,18 @@ def test_a_job_that_declares_its_need_starts_where_an_undeclared_one_waits(tmp_p
         return subprocess.run([sys.executable, "-m", "claude_ops.heavy", *args], capture_output=True,
                               text=True, timeout=60, env={**env, **extra})
 
-    undeclared = subprocess.Popen([sys.executable, "-m", "claude_ops.heavy", "t-chat", "small part", "--",
-                                   "echo", "ran"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                  env=env)
+    said = tmp_path / "undeclared.log"
+    with said.open("w") as log:
+        undeclared = subprocess.Popen([sys.executable, "-m", "claude_ops.heavy", "t-chat", "small part", "--",
+                                       "echo", "ran"], stdout=log, stderr=subprocess.STDOUT, env=env)
     try:
-        time.sleep(1.5)
+        # it has read the machine once it says why it waits, which a loaded machine reaches late
+        waiting.until(lambda: "GB of memory free" in said.read_text() or undeclared.poll() is not None, most=60)
         assert undeclared.poll() is None, "an undeclared job waits for 6 GB with 4.4 free"
     finally:
         undeclared.terminate()
-        out = undeclared.communicate(timeout=30)[0]
-    assert "only 4.4 GB of memory free (needs 6)" in out, out
+        undeclared.wait(timeout=30)
+    assert "only 4.4 GB of memory free (needs 6)" in said.read_text(), said.read_text()
     r = heavy("t-chat", "small part", "--need-gb", "1", "--", "echo", "ran-declared")
     assert r.returncode == 0 and "ran-declared" in r.stdout and "declared need 1 GB" in r.stderr, r.stdout + r.stderr
     r = heavy("t-chat", "small part", "--", "echo", "ran-by-env", HEAVY_NEED_GB="1")
@@ -896,10 +898,9 @@ def test_a_waiter_held_by_its_own_limits_does_not_hold_up_the_others(hq):
     st = hq.status_until(lambda s: "held by its gate" in s and "needs 50" in s)
     hq.check("held by its gate" in st and "needs 50" in st,
              f"status says a waiter is held by its gate: {st.strip()[-160:]!r}")
-    t0 = time.time()
-    rc, out = hq.heavy("small-chat", "small", "--", "echo", "small-ran", timeout=30)
-    hq.check(rc == 0 and "small-ran" in out and time.time() - t0 < 10,
-             "⭐ a job behind it runs at once while the big one waits for room only it needs")
+    rc, out = hq.heavy("small-chat", "small", "--", "echo", "small-ran", timeout=120)
+    hq.check(rc == 0 and "small-ran" in out,
+             "⭐ a job behind it runs while the big one waits for room only it needs")
     hq.check(big.poll() is None, "and the big one is still waiting")
     big.terminate(); big.wait(timeout=10)
     assert not hq.failures, hq.failures
@@ -972,10 +973,10 @@ def test_a_turn_has_an_end(hq):
 
 
 def test_a_job_given_max_hold_is_ended_there_and_told_why(hq):
-    t0 = time.time()
-    rc, out = hq.heavy("c-chat", "forgotten session", "--max-hold", "0.01", "--", "sleep", "60", timeout=60,
+    # it would sleep ten minutes, so an answer inside the timeout is the proof that it was ended
+    rc, out = hq.heavy("c-chat", "forgotten session", "--max-hold", "0.01", "--", "sleep", "600", timeout=120,
                        HEAVY_CHECK="0.3")
-    hq.check(rc == 124 and "--max-hold of 0.01 min" in out and time.time() - t0 < 20,
+    hq.check(rc == 124 and "--max-hold of 0.01 min" in out,
              f"⭐ a job given --max-hold is ended there and told why (rc={rc}): {out.strip()[-80:]!r}")
     rc, out = hq.heavy("c-chat", "x", "--max-hold", "soon", "--", "true")
     hq.check(rc == 2 and "usage" in out, "a --max-hold that is not a number of minutes is refused")
@@ -1097,10 +1098,10 @@ def test_heavy_hook(monkeypatch):
     check(rc == 0 and "ran-anyway" in out and out.count("was not told") == 1 and "nobody home" in out,
           f"⭐ a hook that fails is said once, and the job runs: {out.strip()[-200:]!r}")
     slow = STATE / "slow.sh"
-    slow.write_text("sleep 30\n")
+    slow.write_text("sleep 600\n")     # longer than heavy() below waits, so an answer means it was left behind
     t0 = time.time()
     rc, out = heavy("h-chat", "job three", "--", "true", HEAVY_HOOK=f"bash {slow}", HEAVY_HOOK_TIMEOUT="0.3")
-    check(rc == 0 and time.time() - t0 < 15 and "longer than 0.3 s" in out,
+    check(rc == 0 and "longer than 0.3 s" in out,
           f"and one that hangs is left behind after HEAVY_HOOK_TIMEOUT ({time.time() - t0:.1f} s): {out.strip()[-120:]!r}")
     rc, out = heavy("h-chat", "job four", "--", "true", HEAVY_HOOK="")
     check(rc == 0 and not told.exists() and "HEAVY_HOOK" not in out, "without HEAVY_HOOK nobody is told and nothing is said")
@@ -1442,13 +1443,11 @@ def test_hold_max_wait_gives_up_on_the_gate_and_withdraws_its_ask(tmp_path):
     hook = tmp_path / "hook.sh"
     hook.write_text(f'#!/bin/bash\necho "$@" >> {told}\n')
     hook.chmod(0o755)
-    sleeper = subprocess.Popen(["sleep", "60"])
+    sleeper = subprocess.Popen(["sleep", "600"])
     try:
-        t0 = time.time()
         r = _hold(state, "short of memory", sleeper.pid, "--max-wait", "1", HEAVY_FAKE_MACHINE="3 2 50",
                   HEAVY_HOOK=str(hook))
         assert r.returncode == 3, (r.returncode, r.stdout, r.stderr)
-        assert time.time() - t0 < 20
         assert "gave up after" in r.stderr and "gate (memory)" in r.stderr, r.stderr
         gave = [ln for ln in r.stderr.splitlines() if "gave up after" in ln][-1]
         assert gave.endswith("; the biggest process is bigapp (pid 4242) at 3.2 GB, and 2.5 GB is wired"), gave

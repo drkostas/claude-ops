@@ -85,11 +85,16 @@ def kill(targets: Iterable[int], sig: int = _signal.SIGTERM, own_groups: Iterabl
 Table = dict
 
 
+#: how long `ps` may take to list every process. On a machine at 25 times its load it took more than 5 s, and a job's
+#: processes then read as none
+PS_TIMEOUT_S = 20
+
+
 def process_table() -> Table | None:
     """Every process as pid -> (ppid, pgid, command), or None when `ps` cannot be read."""
     try:
         out = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,command="], capture_output=True, text=True,
-                             timeout=5, check=False).stdout
+                             timeout=PS_TIMEOUT_S, check=False).stdout
     except (OSError, subprocess.SubprocessError):
         return None
     table: Table = {}
