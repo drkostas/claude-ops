@@ -508,6 +508,11 @@ def wait_until_green(number: str, repo: str | None = None, *, timeout_s: float =
     read can change (no such pull request, no access) ends it at once, with 4. A look that could not be
     read restarts `settle_s`, since it saw nothing that could hold.
 
+    A failed check ends the wait only when a second look, `poll_s` later, reads the same head and still a
+    failure. For a few seconds after a push GitHub can answer with the commit before it, whose checks have
+    long ended, and a wait started at once would report that commit's failure as the new one's. The second
+    look costs a real failure one `poll_s`, and nothing is waited for once the timeout has passed.
+
     "Passed" means more than the reported checks passing (see `merge_when_green` and `gate_blockers`).
     With `give_up_without_checks` a head that reports no checks after `settle_s` ends with 2; without it
     the wait goes on to the timeout, for a caller that starts waiting before any check exists."""
@@ -515,6 +520,7 @@ def wait_until_green(number: str, repo: str | None = None, *, timeout_s: float =
     where = _rest_where(repo)
     t0 = clock()
     ready_at = None
+    failed_head = None                     # the head the last look saw fail
     pinned = None if follow_head else expect_head
     while True:
         pr = read_pull_request(number, repo, gh)
@@ -538,7 +544,12 @@ def wait_until_green(number: str, repo: str | None = None, *, timeout_s: float =
         rollup = pr.get("statusCheckRollup") or []
         state, names = verdict(rollup)
         if state == "failed":
-            return 3, why_not_merged(rollup, where, head, gh), pr
+            if head == failed_head or waited >= timeout_s:
+                return 3, why_not_merged(rollup, where, head, gh), pr
+            failed_head, ready_at = head, None
+            sleep(poll_s)
+            continue
+        failed_head = None
         if state == "passed" or (state == "none" and allow_no_checks and waited >= settle_s):
             blockers = gate_blockers(rollup, where, pr.get("baseRefName") or "", head, gh)
             if blockers:
