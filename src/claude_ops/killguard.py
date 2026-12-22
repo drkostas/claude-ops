@@ -24,7 +24,6 @@ started, and `--max N` changes the number of targets allowed.
 """
 from __future__ import annotations
 
-import ctypes
 import json
 import os
 import re
@@ -33,6 +32,8 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterable, Mapping
+
+from claude_ops import proclist
 
 MAX_TARGETS = 3
 
@@ -91,24 +92,17 @@ Table = dict
 PS_TIMEOUT_S = 20
 
 
-def _libproc_tree() -> Table | None:
-    """Every process as pid -> (ppid, pgid, "") from macOS's libproc, with no process started, or None
-    when there is no libproc or it gives no list. A process that has ended and is not collected yet is
-    in it, as `ps` lists one (the 1 passed to proc_pidinfo asks for those)."""
-    if sys.platform != "darwin":
-        return None
-    try:
-        lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
-    except OSError:
-        return None
-    pids = (ctypes.c_int * (max(lib.proc_listallpids(None, 0), 0) + 512))()   # room for ones that start meanwhile
-    found = lib.proc_listallpids(pids, ctypes.sizeof(pids))
-    info = (ctypes.c_uint32 * 16)()   # struct proc_bsdshortinfo: pid, ppid, pgid, ...
-    size, tree = ctypes.sizeof(info), {}
-    for pid in pids[:max(found, 0)]:
-        if lib.proc_pidinfo(pid, 13, ctypes.c_uint64(1), info, size) == size:   # PROC_PIDT_SHORTBSDINFO
-            tree[pid] = (info[1], info[2], "")
-    return tree or None
+def _kernel_table(commands: bool) -> Table | None:
+    """Every process as pid -> (ppid, pgid, command) from the macOS kernel, with no process started, or
+    None when it gives no list. A process that has ended and is not collected yet is in it, as `ps` lists
+    one."""
+    if not commands:
+        rows = proclist.listing()
+        return None if rows is None else {pid: (row.ppid, row.pgid, "") for pid, row in rows.items()}
+    table = proclist.snapshot()
+    return None if table is None else {
+        pid: (row.ppid, row.pgid, " ".join(words) if words else proclist.program(pid, row, words))
+        for pid, (row, words) in table.items()}
 
 
 def command(pid: int, table: Table | None = None) -> str:
@@ -123,28 +117,20 @@ def command(pid: int, table: Table | None = None) -> str:
                                   timeout=PS_TIMEOUT_S, check=False).stdout.strip()
         except (OSError, subprocess.SubprocessError):
             return ""
-    libc = ctypes.CDLL(None, use_errno=True)
-    raw = ctypes.create_string_buffer(1 << 20)   # ARG_MAX, the most a command line and its environment take
-    size = ctypes.c_size_t(len(raw))
-    if libc.sysctl((ctypes.c_int * 3)(1, 49, pid), 3, raw, ctypes.byref(size), None, 0):   # KERN_PROCARGS2
-        return ""
-    # the number of arguments, the program's path, padding, then the arguments; the environment after them is not read
-    held = raw.raw[:size.value]
-    words = held[4:].partition(b"\0")[2].lstrip(b"\0").split(b"\0")[:int.from_bytes(held[:4], sys.byteorder)]
-    return b" ".join(words).decode(errors="replace")
+    return " ".join(proclist.arguments(pid) or [])
 
 
 def process_table(commands: bool = True) -> Table | None:
     """Every process as pid -> (ppid, pgid, command), or None when the processes cannot be listed.
 
-    `commands=False` is for a caller that asks who started whom, or which group a process is in. The
-    commands are then empty on macOS, where the list comes from libproc in about 2 milliseconds and no
-    `ps` is started. A `ps` with the command lines took 100 on the same Mac, and more than 5 seconds on
-    it at 40 times its load. `command(pid)` reads one command line."""
-    if not commands:
-        tree = _libproc_tree()
-        if tree is not None:
-            return tree
+    On macOS the list comes from the kernel (`proclist`) and no `ps` is started, so a loaded machine
+    answers too. `commands=False` is for a caller that asks who started whom, or which group a process is
+    in: about 2 milliseconds, with every command empty. With the commands it is 30 of processor time at
+    1,150 processes. Another user's process has the path of its program for a command, because its words
+    are not readable. `command(pid)` reads one command line."""
+    table = _kernel_table(commands)
+    if table is not None:
+        return table
     try:
         out = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,command="], capture_output=True, text=True,
                              timeout=PS_TIMEOUT_S, check=False).stdout
