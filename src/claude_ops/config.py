@@ -23,6 +23,8 @@ import tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
+from . import proclist
+
 HOME = Path.home()
 CLAUDE_BIN = HOME / ".local/bin/claude"
 SETTINGS = HOME / ".claude/settings.json"
@@ -342,21 +344,37 @@ def _run(argv: list[str], env: Mapping[str, str] | None) -> str | None:
 
 
 def processes(*, env: Mapping[str, str] | None = None) -> dict[int, dict]:
-    """Every process, from ps: {pid: {ppid, started, cpu, comm}}, where `cpu` is the processor seconds
-    it has used so far. Empty when ps could not be read; a caller that concludes anything from a pid
-    being absent uses `processes_read`."""
+    """Every process: {pid: {ppid, started, cpu, comm}}, where `cpu` is the processor seconds it has used
+    so far, None for another user's process on macOS. Empty when the processes could not be read; a
+    caller that concludes anything from a pid being absent uses `processes_read`."""
     return processes_read(env=env) or {}
 
 
 def processes_read(*, env: Mapping[str, str] | None = None) -> dict[int, dict] | None:
-    """Every process, as `processes`, or None when ps could not be read (it failed, or did not answer
-    within its time on a loaded machine).
+    """Every process, as `processes`, or None when they could not be read.
+
+    On macOS they come from the kernel (`proclist`) and no program is started, so a loaded machine
+    answers too. Elsewhere, and when the kernel gives no list, one `ps` with `env` is asked, and it can
+    fail or pass its time limit.
 
     An unread table and a table without some pid are different answers. A check that asks whether a
     process is still running, or whether a caller descends from it, reads "absent" from an empty
-    table, so when ps cannot be read it has to say it cannot tell rather than no."""
+    table, so when the processes cannot be read it has to say it cannot tell rather than no."""
+    table = _from_kernel()
+    if table is not None:
+        return table
     out = _run(["/bin/ps", "-A", "-o", PS_FIELDS], env)
     return None if out is None else parse_ps(out)
+
+
+def _from_kernel() -> dict[int, dict] | None:
+    """`processes_read` with no program started, or None when the kernel gives no list."""
+    table = proclist.snapshot()
+    if table is None:
+        return None
+    return {pid: {"ppid": row.ppid, "started": dt.datetime.fromtimestamp(int(row.started)).astimezone(),
+                  "cpu": proclist.processor_seconds(pid), "comm": proclist.program(pid, row, words)}
+            for pid, (row, words) in table.items()}
 
 
 #: the conversation a `claude --resume <id>` process was started for: only a session id, never a title
@@ -400,11 +418,14 @@ def owned_conversations(pids, *, env=None) -> dict[int, str] | None:
 
 
 def _command_lines(pids, *, env=None) -> dict[int, str] | None:
-    """{pid: command line} for the given processes, in one ps call. None when ps could not be read,
-    which is not the same answer as "none of them runs"."""
+    """{pid: command line} for the given processes, from the kernel on macOS and else in one ps call. None
+    when they could not be read, which is not the same answer as "none of them runs"."""
     wanted = sorted({int(p) for p in pids})
     if not wanted:
         return {}
+    lines = proclist.command_lines(wanted)
+    if lines is not None:
+        return lines
     argv = ["/bin/ps", "-o", "pid=,args=", "-p", ",".join(map(str, wanted))]
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=10, env=env)

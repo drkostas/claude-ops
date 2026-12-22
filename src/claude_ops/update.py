@@ -53,6 +53,7 @@ AGENT_QUIET_S = 120
 #: a workflow with no final state whose journal was written this recently is still running
 WORKFLOW_QUIET_S = 1800
 from . import paths as _paths
+from . import proclist
 from .paths import PROJECTS  # noqa: E402
 
 
@@ -199,8 +200,9 @@ def own_helpers(shells: list[int], commands: Mapping[int, str]) -> list[int]:
 
 def command_lines(pids: list[int], *, run=subprocess.run,
                   env: Mapping[str, str] | None = None) -> dict[int, str]:
-    """{pid: its full command line} for the given processes, from one `ps`. `env` is the
-    environment ps runs with, for callers that build their child environment themselves.
+    """{pid: its full command line} for the given processes, from the kernel on macOS (`proclist`, no
+    program started) and else from one `ps`. `env` is the environment ps runs with, for callers that build
+    their child environment themselves, and a caller that gives its own `run` always gets the ps.
 
     A pid missing from the answer is unknown, and every caller reads it that way (`.get(pid)`). So
     when ps cannot be read at all (it could not start, or a loaded machine kept it past its limit),
@@ -208,6 +210,9 @@ def command_lines(pids: list[int], *, run=subprocess.run,
     pass over all its other readings."""
     if not pids:
         return {}
+    lines = proclist.command_lines(pids) if run is subprocess.run else None
+    if lines is not None:
+        return {pid: line.strip() for pid, line in lines.items()}
     try:
         r = run(["/bin/ps", "-o", "pid=,command=", "-p", ",".join(str(p) for p in pids)],
                 capture_output=True, text=True, timeout=10, env=env)
