@@ -203,7 +203,7 @@ def slug_of(directory: str) -> str | None:
         d = parent
     if not d:
         return None
-    return github_remote.of_folder(d, timeout_s=4)
+    return github_remote.of_folder(d, timeout_s=GIT_TIMEOUT_S)
 
 
 def repo_visibility(slug: str) -> str | None:
@@ -275,7 +275,7 @@ def not_published(path: str) -> bool:
         d = parent
     try:
         r = subprocess.run(["git", "-C", d, "check-ignore", "-q", path],
-                           capture_output=True, timeout=4)
+                           capture_output=True, timeout=GIT_TIMEOUT_S)
     except (OSError, subprocess.SubprocessError):
         return False
     return r.returncode == 0

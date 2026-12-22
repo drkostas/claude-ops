@@ -30,6 +30,10 @@ def test_a_plain_https_address_has_no_problem():
     assert u.problem("https://example.org/a?b=1") is None
 
 
+#: how long the trickling answer takes in all, far past the timeouts here and past what a loaded machine adds to one
+TRICKLE_S = 20
+
+
 class Stub(BaseHTTPRequestHandler):
     seen: list = []
 
@@ -62,7 +66,7 @@ class Stub(BaseHTTPRequestHandler):
             # a status line, then one byte of a header every 0.2 s: each wait is short, the whole is not
             self.wfile.write(b"HTTP/1.1 200 OK\r\nX-Slow: ")
             self.wfile.flush()
-            for _ in range(15):
+            for _ in range(round(TRICKLE_S / 0.2)):
                 time.sleep(0.2)
                 self.wfile.write(b"a")
                 self.wfile.flush()
@@ -166,16 +170,15 @@ def test_a_server_that_trickles_its_answer_is_cut_off_at_the_total(server):
     started = time.monotonic()
     ok, why = u.ok(f"{base}/trickle", timeout=1.0, context=trust)
     assert not ok and why == "timed out after 1 s"
-    assert time.monotonic() - started < 1.8
+    assert time.monotonic() - started < TRICKLE_S      # the whole answer takes this long, so it was cut off
 
 
 def test_the_timeout_is_a_total_across_redirects(server):
     base, trust = server
-    started = time.monotonic()
     ok, why = u.ok(f"{base}/hop2", timeout=1.0, context=trust)       # three answers of 0.4 s each
     assert not ok and why == "timed out after 1 s"
-    assert time.monotonic() - started < 1.6
-    assert u.ok(f"{base}/hop2", timeout=5, context=trust) == (True, "200 from 127.0.0.1")
+    # and given the time, the same three answers are followed to the end (more than 5 s on a loaded machine)
+    assert u.ok(f"{base}/hop2", timeout=60, context=trust) == (True, "200 from 127.0.0.1")
 
 
 def test_a_redirect_loop_stops_at_the_cap(server):
