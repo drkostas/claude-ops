@@ -1335,7 +1335,10 @@ def test_what_a_job_leaves_running_is_named_and_ended_unless_it_asks_to_keep_it(
     """A job that exits on its own and leaves a child in a session of its own and a background process in
     its group has both named in one line and ended before the slot is free. One that ignores SIGTERM gets
     SIGKILL after HEAVY_STOP_GRACE. With HEAVY_KEEP_STRAYS=1 they are named and kept."""
-    shape = "{child} & sleep 30 & sleep 1"
+    # the job ends once heavy has sampled the child (_SAMPLED), never after a fixed second: on a loaded machine
+    # the child's start lagged past that second, the job ended before any sample saw it, and only the group's
+    # sleep was counted ("left 1 process(es)")
+    shape = '{child} & sleep 30 & "$5" -c "$6" "$1"'
     pidfile = tmp_path / "child.pid"
     r = subprocess.run([sys.executable, "-m", "claude_ops.heavy", "t-chat", "daemon build", "--",
                         *_job_with_own_session_child(pidfile, deaf="deaf", shape=shape)],
@@ -1686,12 +1689,23 @@ def test_a_cause_that_cannot_be_read_is_said_never_raised(monkeypatch):
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="top -l and vm_stat are macOS's")
 def test_the_standing_cause_reads_this_machine(monkeypatch):
-    """On macOS the cause is read from top and vm_stat: a process with its pid and size, and the wired memory."""
+    """On macOS the cause is read from top and vm_stat: a process with its pid and size, and the wired memory.
+
+    A loaded machine can keep top from answering inside _try_out's ten seconds, and standing_cause then says the
+    process could not be read, which is the honest answer and not a fault. So the sentence must be one of the two
+    honest shapes, and the parsing is proved on a reading of top's own, taken here: when that reading came back, it
+    must name a process. Only when this machine's top answers nothing at all is the parse left unproved, and then
+    the test says so rather than passing in silence."""
     from claude_ops import heavy as h
     monkeypatch.delenv("HEAVY_FAKE_CAUSE", raising=False)
     monkeypatch.delenv("HEAVY_FAKE_MACHINE", raising=False)
     said = h.standing_cause()
-    assert re.fullmatch(r"the biggest process is .+ \(pid \d+\) at [\d.]+ GB, and [\d.]+ GB is wired", said), said
+    read = r"the biggest process is .+ \(pid \d+\) at [\d.]+ GB"
+    assert re.fullmatch(rf"(?:{read}|the biggest process could not be read), and [\d.]+ GB is wired", said), said
+    out = h._try_out(["/usr/bin/top", "-l", "1", "-o", "mem", "-n", "1", "-stats", "pid,command,mem"])
+    if not out:
+        pytest.skip("top gave no answer within ten seconds on this machine, so its parsing is not proved here")
+    assert h.biggest_process(out) is not None, out[-400:]
 
 
 def _inside_a_hold(tmp_path, job, **extra):

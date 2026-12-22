@@ -15,11 +15,17 @@ from the remote's default branch on a branch `chat/<name>`.
   name may hold "_", so the worktree's own folder is made under the newest spelling.
 - The name is used as given. A disk that ignores case would let `Fix` and `fix` share a folder, so
   a folder is reused only when its branch is `chat/<name>`, and refused otherwise.
+
+`made_by(transcript)` answers the other way round: which folders under the worktrees folder one
+session made or wrote in, read from that session's own tool calls. A program that ends a finished
+session can then check every folder of its work, not only the one the session runs in.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
+import shlex
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
@@ -300,3 +306,107 @@ def remove(wt: Path, *, projects: Path = PROJECTS, env: Env = None) -> None:
         m = d / "memory"
         if m.is_symlink():
             m.unlink()
+
+
+# ------------------------------------------------------------------ the folders a session made
+
+#: the tools whose input names a file the session writes, and the key that names it
+WRITE_TOOLS = {"Edit": "file_path", "MultiEdit": "file_path", "Write": "file_path", "NotebookEdit": "notebook_path"}
+#: `git worktree add` options that take the next word as their value
+_ADD_VALUE = frozenset({"-b", "-B", "--reason"})
+_ADD = re.compile(r"\bworktree\s+add\b([^;&|\n]*)")
+_ASSIGN = re.compile(r"(?:^|[\s;&|(])([A-Za-z_][A-Za-z0-9_]*)=(\"[^\"]*\"|'[^']*'|[^\s;&|)]+)")
+_VAR = re.compile(r"^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))(.*)$")
+
+
+def _spellings(worktrees: Path) -> list[str]:
+    """How a command can write the worktrees folder: whole, and from the home folder as ~ or $HOME."""
+    out = [str(worktrees)]
+    try:
+        rel = worktrees.relative_to(Path.home())
+    except ValueError:
+        return out
+    return out + [f"~/{rel}", f"$HOME/{rel}", f"${{HOME}}/{rel}"]
+
+
+def _child(path: str, spellings: list[str]) -> str | None:
+    """The name of the folder directly under the worktrees folder that `path` is in, or None."""
+    for s in spellings:
+        if path.startswith(s + "/"):
+            name = path[len(s) + 1:].split("/", 1)[0]
+            return name if name not in ("", ".", "..") else None
+    return None
+
+
+def _added(command: str) -> list[str]:
+    """The path each `git worktree add` in one shell command line creates, as written: the first word after
+    `add` that is not an option or an option's value, with a $NAME or ${NAME} read from an assignment in the
+    same line. Only the path is taken, so the repository named by -C, which a line names as well, is not."""
+    assigned = {k: v.strip("\"'") for k, v in _ASSIGN.findall(command)}
+    out = []
+    for m in _ADD.finditer(command):
+        try:
+            words = shlex.split(m.group(1))
+        except ValueError:
+            words = m.group(1).split()
+        skip = False
+        for w in words:
+            if skip:
+                skip = False
+            elif w in _ADD_VALUE:
+                skip = True
+            elif not w.startswith("-"):
+                v = _VAR.match(w)
+                name = (v.group(1) or v.group(2)) if v else None
+                out.append(assigned[name] + v.group(3) if name in assigned else w)
+                break
+    return out
+
+
+def _made_in(line: bytes, spellings: list[str]) -> set[str]:
+    """The folders one transcript line's own tool calls made or wrote in (made_by), by name."""
+    try:
+        record = json.loads(line)
+    except ValueError:
+        return set()
+    message = record.get("message") if isinstance(record, dict) else None
+    content = message.get("content") if isinstance(message, dict) else None
+    out: set[str] = set()
+    for part in content if isinstance(content, list) else []:
+        if not isinstance(part, dict) or part.get("type") != "tool_use":
+            continue
+        given = part.get("input") if isinstance(part.get("input"), dict) else {}
+        tool = part.get("name")
+        if tool == "Bash":
+            paths = _added(str(given.get("command") or ""))
+        elif tool in WRITE_TOOLS:
+            paths = [str(given.get(WRITE_TOOLS[tool]) or "")]
+        else:
+            continue
+        out.update(n for n in (_child(p, spellings) for p in paths) if n)
+    return out
+
+
+def made_by(transcript: Path | str, *, worktrees: Path = WORKTREES) -> list[Path]:
+    """The folders directly under `worktrees` that the session whose Claude Code transcript this is made or
+    wrote in, read from its own tool calls: the path of a `git worktree add` in one of its Bash commands
+    (written whole, from ~ or $HOME, or as a $NAME the same command assigns), or a file its own Edit,
+    MultiEdit, Write or NotebookEdit call wrote under one. Sorted, and whether each still exists is the
+    caller's to ask. [] when the transcript cannot be read.
+
+    Only the session's own calls count. A folder named in a message, in a tool's output, or by a command that
+    only reads it (a review of another session's work, a `cd` and a `git status`) is not its work, and a
+    folder named by -C is the repository a worktree is added to, not the new one. A relative path is
+    resolved against a folder the line may have changed to, so it is not guessed at and is left out.
+    It reads only the lines that hold a tool call, about 0.1 s for a 57 MB transcript."""
+    root = Path(worktrees)
+    spellings = _spellings(root)
+    found: set[str] = set()
+    try:
+        with open(transcript, "rb") as f:
+            for line in f:
+                if b'"tool_use"' in line:
+                    found.update(_made_in(line, spellings))
+    except OSError:
+        return []
+    return [root / name for name in sorted(found)]

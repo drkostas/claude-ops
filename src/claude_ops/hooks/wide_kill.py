@@ -92,17 +92,23 @@ def max_targets(cfg: dict) -> int:
         return killguard.MAX_TARGETS
 
 
-def processes(args: list[str]) -> list[str] | None:
-    """The processes `pgrep args` lists (a line each, after the pid), or None when it cannot be read.
+def read_processes(args: list[str]) -> tuple[list[str] | None, str]:
+    """The processes `pgrep args` lists (a line each, after the pid), and an empty reason. When the
+    table cannot be read the lines are None and the reason says which way it failed: pgrep ran past
+    RESOLVE_TIMEOUT_S, could not be started, or exited with an error of its own. These three need
+    different fixes, so a caller or a test that only saw None could not tell them apart.
     Only this hook's own process and its parent are left out (`pgrep` never lists itself)."""
     flag = "-l" if sys.platform == "darwin" else "-a"
     try:
         out = subprocess.run(["pgrep", flag, *args], capture_output=True, text=True,
                              timeout=RESOLVE_TIMEOUT_S, check=False)
-    except (OSError, subprocess.SubprocessError):
-        return None
+    except subprocess.TimeoutExpired:
+        return None, f"pgrep ran past its {RESOLVE_TIMEOUT_S} s limit"
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, f"pgrep could not be started ({type(e).__name__}: {e})"
     if out.returncode not in (0, 1):
-        return None
+        said = " ".join(out.stderr.split())[:200] or "nothing on stderr"
+        return None, f"pgrep exited {out.returncode} ({said})"
     mine = {str(os.getpid()), str(os.getppid())}
     lines = []
     for line in out.stdout.splitlines():
@@ -110,7 +116,12 @@ def processes(args: list[str]) -> list[str] | None:
         if pid in mine:
             continue
         lines.append(rest)
-    return lines
+    return lines, ""
+
+
+def processes(args: list[str]) -> list[str] | None:
+    """The processes `pgrep args` lists, or None when they cannot be read (read_processes says why)."""
+    return read_processes(args)[0]
 
 
 Resolver = Callable[[list[str]], "list[str] | None"]
