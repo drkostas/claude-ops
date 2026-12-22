@@ -1,10 +1,32 @@
+import contextlib
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 
 import pytest
+
+_real_kill = os.kill
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _a_time_limit_ends_its_program():
+    """A program over its time limit is ended whatever a test puts in place of `os.kill`. subprocess.run ends it
+    through `os.kill` and then waits for it with no limit, so while a test's stand-in was there nothing was sent, and
+    on a slow machine the whole run waited for ever on one `ps` nobody read. A test that watches `os.kill` still sees
+    every call the package makes itself."""
+    def send_signal(self, sig):
+        self.poll()
+        if self.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                _real_kill(self.pid, sig)
+
+    before = subprocess.Popen.send_signal
+    subprocess.Popen.send_signal = send_signal
+    yield
+    subprocess.Popen.send_signal = before
 
 
 @pytest.fixture(autouse=True, scope="session")

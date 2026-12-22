@@ -146,12 +146,23 @@ def test_a_held_job_says_a_new_waiting_line_only_when_the_kinds_of_reason_change
     sys.modules.pop("claude_ops.heavy", None)
 
 
+def waits_saying(job, log, words, most=90):
+    """Wait until `log` holds `words`, which `job` writes as it waits, or until it ends. A machine that takes many
+    seconds to start a program is slow and not wrong, so the test goes on at the words and never after a fixed time."""
+    end = time.time() + most
+    while time.time() < end and job.poll() is None:
+        if log.exists() and words in log.read_text():
+            return True
+        time.sleep(0.05)
+    return False
+
+
 def test_a_waiter_beside_a_job_past_its_turn_counts_the_room_that_job_may_take_again(tmp_path):
     """A build past its turn that shrank between two steps let a second job in, then grew back, and both
     crawled on swap. A waiter beside it counts the room it may take again (its sampled peak less what it
     uses now) as memory that is not free."""
     state = tmp_path / "heavy"
-    holder = subprocess.Popen(["sleep", "120"])
+    holder = subprocess.Popen(["sleep", "900"])
     try:
         (state / "slot").mkdir(parents=True)
         (state / "slot" / "who.json").write_text(json.dumps(
@@ -164,10 +175,10 @@ def test_a_waiter_beside_a_job_past_its_turn_counts_the_room_that_job_may_take_a
                "HEAVY_LOG": str(tmp_path / "heavy.log"), "HEAVY_FAKE_STARTED": PROCESSES_STARTED}
         waiter = subprocess.Popen([sys.executable, "-m", "claude_ops.heavy", "t-chat", "second", "--", "echo", "ran"],
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
-        time.sleep(2)
-        assert waiter.poll() is None, "with 10 GB free and 7 GB the build may take again, the second job waits"
+        assert waits_saying(waiter, tmp_path / "heavy.log", "waiting, only 3 GB of memory free"), (
+            "with 10 GB free and 7 GB the build may take again, the second job waits")
         sample.write_text(json.dumps({"now_gb": 8.5, "peak_gb": 9.0, "at": time.time()}))
-        out = waiter.communicate(timeout=30)[0]
+        out = waiter.communicate(timeout=120)[0]
         assert ("waiting, only 3 GB of memory free once s-chat: big build, past its turn, takes back the 7 GB "
                 "under its peak of 9 GB (needs 6)") in out, out
         assert waiter.returncode == 0 and "ran" in out and "past its turn" in out, out
@@ -192,7 +203,7 @@ def test_a_job_that_gave_the_slot_up_still_counts_for_the_next_waiter(tmp_path):
     """Once a waiter takes over, the job past its turn moves to past/<pid>.json and the slot's holder is within its
     turn. A third waiter still counts what the job in past/ may take again, and every such job together."""
     state = tmp_path / "heavy"
-    old, new, other = (subprocess.Popen(["sleep", "120"]) for _ in range(3))
+    old, new, other = (subprocess.Popen(["sleep", "900"]) for _ in range(3))
     try:
         (state / "slot").mkdir(parents=True)
         (state / "slot" / "who.json").write_text(json.dumps(
@@ -205,7 +216,8 @@ def test_a_job_that_gave_the_slot_up_still_counts_for_the_next_waiter(tmp_path):
         sample.write_text(json.dumps({"now_gb": 2.0, "peak_gb": 9.0, "at": time.time()}))
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp"),
                "HEAVY_DIR": str(state), "HEAVY_FAKE_MACHINE": "10 0 50", "HEAVY_POLL": "0.2", "PYTHONPATH": SRC,
-               "HEAVY_TURN_MIN": "60", "HEAVY_FAKE_STARTED": PROCESSES_STARTED}
+               "HEAVY_TURN_MIN": "60", "HEAVY_FAKE_STARTED": PROCESSES_STARTED,
+               "HEAVY_LOG": str(tmp_path / "heavy.log")}
         os.environ["HEAVY_DIR"] = str(state)   # the words for two jobs, read in this process, with this folder
         os.environ["HEAVY_FAKE_STARTED"] = PROCESSES_STARTED
         sys.modules.pop("claude_ops.heavy", None)
@@ -223,10 +235,10 @@ def test_a_job_that_gave_the_slot_up_still_counts_for_the_next_waiter(tmp_path):
         new.kill(); new.wait()
         waiter = subprocess.Popen([sys.executable, "-m", "claude_ops.heavy", "t-chat", "third", "--", "echo", "ran"],
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
-        time.sleep(2)
-        assert waiter.poll() is None, "with 10 GB free and 7 GB the job in past/ may take again, the third job waits"
+        assert waits_saying(waiter, tmp_path / "heavy.log", "only 3 GB of memory free"), (
+            "with 10 GB free and 7 GB the job in past/ may take again, the third job waits")
         sample.write_text(json.dumps({"now_gb": 9.0, "peak_gb": 9.0, "at": time.time()}))
-        out = waiter.communicate(timeout=30)[0]
+        out = waiter.communicate(timeout=120)[0]
         assert ("only 3 GB of memory free once s-chat: big build, past its turn, takes back the 7 GB under its "
                 "peak of 9 GB (needs 6)") in out, out
         assert waiter.returncode == 0 and "ran" in out, out
@@ -1415,10 +1427,10 @@ def test_heavy_log_holds_every_line_a_job_says_and_never_stops_the_job(tmp_path)
         waiter = subprocess.Popen([sys.executable, "-m", "claude_ops.heavy", "b-chat", "second", "--", "true"],
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                   env={**env, "HEAVY_LOG": str(log), "HEAVY_POLL": "0.2"})
-        time.sleep(2)
+        waits_saying(waiter, log, "waiting, the slot is held by a-chat: first")
         holder.terminate()
-        holder.wait(timeout=10)
-        out = waiter.communicate(timeout=30)[0]
+        holder.wait(timeout=60)
+        out = waiter.communicate(timeout=120)[0]
     finally:
         holder.kill()
     lines = log.read_text().splitlines() if log.exists() else []
