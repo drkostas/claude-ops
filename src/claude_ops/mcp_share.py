@@ -101,7 +101,8 @@ def _ended(proc: subprocess.Popen) -> bool:
     if not hasattr(os, "waitid"):
         return proc.poll() is not None
     try:
-        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+        said = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        return said is not None and said.si_code in (os.CLD_EXITED, os.CLD_KILLED, os.CLD_DUMPED)    # macOS says a paused one too
     except ChildProcessError:                    # reaped just now, by _end in another thread
         return True
 

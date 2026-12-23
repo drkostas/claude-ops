@@ -194,6 +194,22 @@ def test_a_call_that_takes_long_is_not_idle(fake, tmp_path):
     assert fake.stop_if_idle()
 
 
+def test_a_paused_server_has_not_ended(fake):
+    """macOS answers the question for ended children with a paused one as well."""
+    call(fake, say="before")
+    pid = fake.pid
+    os.kill(pid, signal.SIGSTOP)
+    time.sleep(0.2)
+    try:
+        assert fake.pid == pid and not fake.stop_if_idle()
+        said = waiting(fake, say="after") if fake.pid else None
+    finally:
+        os.kill(pid, signal.SIGCONT)
+    assert text(said()[0]) == "after" and fake.starts() == 1
+    os.kill(pid, signal.SIGKILL)
+    until(lambda: fake.pid is None)                      # and one that was killed has ended
+
+
 def test_a_server_that_dies_is_said_and_the_call_is_not_made_again(fake):
     said = call(fake, die=True)
     assert "ended (exit 7)" in said["error"]["message"]
