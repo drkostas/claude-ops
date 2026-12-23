@@ -62,6 +62,7 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 
+from . import ending
 from claude_ops import markdown
 from claude_ops.hooks.commandline import read_note
 from claude_ops.hooks.public_voice import GH_FILE_FLAGS, GITHUB_READS, published_from
@@ -109,7 +110,8 @@ def load(argv: list[str]) -> Config:
         with open(path) as f:
             data = json.load(f)
         cfg = Config(data.get("patterns") or [], data.get("allow") or [], data.get("quoted_log"))
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError) as e:
+        ending.unread(e, path, DEFAULT_CONFIG)
         cfg = Config()
         cfg.tried = path
         return cfg
@@ -457,6 +459,7 @@ def check(payload: dict, cfg: Config) -> str | None:
     return review(payload, cfg)[0]
 
 
+@ending.ends
 def main(argv: list[str] | None = None) -> int:
     """As a hook, the tool call on stdin. With `--file PATH`, the text in that file: a script that
     posts to GitHub itself (no tool call a hook could see) checks its body before it sends it. A file
@@ -482,12 +485,9 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         log_quoted(cfg)
         return 0
-    try:
-        cfg = load(argv)
-        payload = json.load(sys.stdin)
-        why, updated, note = review(payload, cfg)
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    cfg = load(argv)
+    payload = json.load(sys.stdin)
+    why, updated, note = review(payload, cfg)
     if why:
         print(f"Blocked: {why}.", file=sys.stderr)
         return 2

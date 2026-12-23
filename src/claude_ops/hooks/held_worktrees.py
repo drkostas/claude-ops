@@ -52,7 +52,7 @@ import os
 import subprocess
 import sys
 
-from . import commandline
+from . import commandline, ending
 
 DEFAULT_CONFIG = "~/.config/claude-ops/held-worktrees.json"
 #: git subcommands that rewrite or move a branch, or send it
@@ -88,7 +88,8 @@ def options(argv: list[str]) -> tuple[str | None, str, str]:
                 data = json.load(f)
             holders, message = data.get("holders"), message or str(data.get("message") or "")
             commits = commits or str(data.get("commits") or "")
-        except (OSError, ValueError, AttributeError):
+        except (OSError, ValueError, AttributeError) as e:
+            ending.unread(e, path, DEFAULT_CONFIG)
             return None, "", "allow"
     commits = "refuse" if commits.strip().lower() == "refuse" else "allow"
     return (os.path.expanduser(holders) if holders else None), message, commits
@@ -209,13 +210,11 @@ def check(payload: dict, folders: dict[str, int], holders: str | None = None,
     return None
 
 
+@ending.ends
 def main(argv: list[str] | None = None) -> int:
-    try:
-        holders, message, commits = options(list(sys.argv[1:] if argv is None else argv))
-        payload = json.load(sys.stdin)
-        why = check(payload, held(holders), holders, commits=commits)
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    holders, message, commits = options(list(sys.argv[1:] if argv is None else argv))
+    payload = json.load(sys.stdin)
+    why = check(payload, held(holders), holders, commits=commits)
     if why:
         print(f"Blocked: {why}. A tool works on this branch in the background and puts it back as it "
               "recorded it, so this change would be undone or mixed into its work."

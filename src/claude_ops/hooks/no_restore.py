@@ -48,7 +48,7 @@ import re
 import subprocess
 import sys
 
-from . import commandline
+from . import commandline, ending
 
 DEFAULT_CONFIG = "~/.config/claude-ops/no-restore.json"
 CONFIG_ENV = "CLAUDE_OPS_NO_RESTORE_CONFIG"
@@ -66,7 +66,8 @@ def rules(argv: list[str]) -> list[dict]:
     try:
         with open(os.path.expanduser(path), encoding="utf-8") as f:
             got = json.load(f)
-    except (OSError, ValueError):
+    except (OSError, ValueError) as e:
+        ending.unread(e, path, DEFAULT_CONFIG)
         return []
     out = []
     listed = got.get("rules") if isinstance(got, dict) else None
@@ -150,13 +151,11 @@ def check(payload: dict, argv: list[str] | None = None) -> str | None:
     return None
 
 
+@ending.ends
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    try:
-        payload = json.load(sys.stdin)
-        why = check(payload, args)
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    payload = json.load(sys.stdin)
+    why = check(payload, args)
     if why:
         print(f"Blocked: {why}", file=sys.stderr)
         return 2

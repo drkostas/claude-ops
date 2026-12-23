@@ -50,7 +50,7 @@ import os
 import subprocess
 import sys
 
-from . import commandline
+from . import commandline, ending
 
 #: the ref namespaces a person can list and remove with a command of their own (`git branch`,
 #: `git tag`, `git notes`, `git replace`), so a ref put there is one somebody meets again
@@ -208,13 +208,11 @@ def check(payload: dict, argv: list[str] | None = None) -> str | None:
     return why(found) if found else None
 
 
+@ending.ends
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    try:
-        payload = json.load(sys.stdin)
-        refused = check(payload, args)
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    payload = json.load(sys.stdin)
+    refused = check(payload, args)
     if refused:
         print(f"Blocked: {refused}", file=sys.stderr)
         return 2

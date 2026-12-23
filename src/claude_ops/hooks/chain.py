@@ -35,10 +35,11 @@ The file is `--config`, else `CLAUDE_OPS_HOOK_CHAIN_CONFIG`, else
       {"command": ["~/.claude/hooks/rewrite.sh"], "tools": "Bash", "timeout": 10}
     ]}
 
-A step is broken when its module cannot be imported or raises, when its command cannot start or runs past
+A step is broken when its module cannot be imported or raises, when its `main` says that it could not judge the
+call (`claude_ops.hooks.ending`, which every judging hook here uses), when its command cannot start or runs past
 its `timeout`, when either exits 2 without a "Blocked:" reason, and when the file its own `--config` names is
-missing or is no JSON (a hook reads such a file as one without rules, and would let every call go on). A broken step is skipped, because a
-broken hook must never stop all work. A skipped check looks the same as one that found nothing, so two
+missing or is no JSON and the step refused nothing without it. A broken step is skipped, because a broken hook
+must never stop all work. A skipped check looks the same as one that found nothing, so two
 things say that it was skipped:
 
 - the chain leaves a note, one line for each skipped call, in the file `<step>.log` of `--state`, else
@@ -86,6 +87,8 @@ import sys
 import time
 import zlib
 from typing import NamedTuple
+
+from . import ending
 
 DEFAULT_CONFIG = "~/.config/claude-ops/hook-chain.json"
 PASSED_ENV = "CLAUDE_OPS_CHAIN_PASSED"
@@ -355,6 +358,7 @@ def unreadable_settings(step: dict) -> str | None:
 
 
 def _takes_arguments(main: object) -> bool:
+    main = getattr(main, "__wrapped__", main)                  # `ending.ends` puts itself around it
     code = getattr(main, "__code__", None)
     if code is not None:
         return bool(code.co_argcount or code.co_kwonlyargcount or code.co_flags & 0x0C)     # or *args, **kwargs
@@ -375,6 +379,8 @@ def run_module(name: str, args: list[str], raw: str) -> tuple[int, str, str] | B
                 rc = mod.main(list(args)) if takes_argv else mod.main()
             except SystemExit as e:
                 rc = _code(e)
+        if isinstance(rc, ending.Unjudged):
+            return Broken(rc.why)
         return (rc if isinstance(rc, int) else 0), out.getvalue(), err.getvalue()
     except Exception as e:  # noqa: BLE001 - a broken hook must never stop work
         return Broken(type(e).__name__)
@@ -496,15 +502,16 @@ class _Run:
     def step(self, i: int, tool: str) -> tuple[int, str, str] | None:
         """The chain's answer when this step ends it, else None."""
         step, name = self.steps[i], step_name(self.steps[i])
-        why = unreadable_settings(step)
-        if why:
-            got: tuple[int, str, str] | Broken = Broken(why)
-        elif step.get("module"):
+        got: tuple[int, str, str] | Broken
+        if step.get("module"):
             got = run_module(str(step["module"]), [os.path.expanduser(str(a)) for a in step.get("args") or []], self.raw)
         else:
             got = run_command(step, self.raw, self.passed)
         if not isinstance(got, Broken) and got[0] == 2 and not got[2].lstrip().startswith("Blocked:"):
             got = Broken("exit 2 without a reason")
+        why = None if isinstance(got, Broken) or got[0] == 2 else unreadable_settings(step)
+        if why:                                                 # what it knows without them refused nothing
+            got = Broken(why)
         self.changed = False
         if isinstance(got, Broken):
             note(self.state, name, got.why)

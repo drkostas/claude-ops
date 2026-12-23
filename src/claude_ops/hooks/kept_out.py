@@ -46,7 +46,7 @@ import os
 import re
 import sys
 
-from . import commandline
+from . import commandline, ending
 
 DEFAULT_CONFIG = "~/.config/claude-ops/kept-out.json"
 CONFIG_ENV = "CLAUDE_OPS_KEPT_OUT_CONFIG"
@@ -114,14 +114,15 @@ def load(path: str) -> list[Rule]:
     try:
         with open(path) as f:
             data = json.load(f)
-    except Exception:  # noqa: BLE001 - no configuration, no rules
+    except Exception as e:  # noqa: BLE001 - no configuration, no rules
+        ending.unread(e, path, DEFAULT_CONFIG)
         return []
     rules = []
     for d in (data.get("rules") or []) if isinstance(data, dict) else []:
         try:
             rules.append(Rule(d))
         except Exception:  # noqa: BLE001 - one bad rule does not take the others with it
-            continue
+            ending.fault("a rule of its settings cannot be read")
     return rules
 
 
@@ -165,16 +166,14 @@ def check(payload: dict, rules: list[Rule]) -> str | None:
     return None
 
 
+@ending.ends
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     path = None
     if argv[:1] == ["--config"] and len(argv) > 1:
         path = argv[1]
-    try:
-        payload = json.load(sys.stdin)
-        why = check(payload, load(config_path(path)))
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    payload = json.load(sys.stdin)
+    why = check(payload, load(config_path(path)))
     if why:
         print(f"Blocked: {why}", file=sys.stderr)
         return 2

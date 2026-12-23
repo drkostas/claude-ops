@@ -60,6 +60,8 @@ import subprocess
 import sys
 from typing import Callable
 
+from . import ending
+
 #: the characters POSIX's [[:space:]] matches
 _SP = r"[ \t\n\v\f\r]"
 _END = rf"(?:{_SP}|\Z)"
@@ -266,15 +268,13 @@ def answer(payload: dict, allow: bool = False, rtk: str = "rtk",
     return {"hookSpecificOutput": spec}
 
 
+@ending.ends
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     allow = "--allow" in args
     rtk = args[args.index("--rtk") + 1] if "--rtk" in args[:-1] else "rtk"
-    try:
-        payload = json.loads(sys.stdin.read())
-        out = answer(payload, allow=allow, rtk=rtk) if isinstance(payload, dict) else None
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    payload = json.loads(sys.stdin.read())
+    out = answer(payload, allow=allow, rtk=rtk) if isinstance(payload, dict) else None
     if out is not None:
         print(json.dumps(out))
     return 0

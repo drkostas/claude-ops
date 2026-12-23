@@ -37,6 +37,7 @@ import os
 import re
 import sys
 
+from . import ending
 from claude_ops.hooks import commandline
 
 #: shell characters that make a word a glob
@@ -69,7 +70,8 @@ def flags(argv: list[str]) -> dict[str, tuple[str, ...]]:
     try:
         with open(os.path.expanduser(path), encoding="utf-8") as fh:
             got = json.load(fh)
-    except Exception:  # noqa: BLE001 - a hook with no config still does its job
+    except Exception as e:  # noqa: BLE001 - a hook with no config still does its job
+        ending.unread(e, path)
         return table
     for name, got_flags in (got.get("programs") or {}).items():
         if isinstance(got_flags, list):
@@ -143,13 +145,11 @@ def check(payload: dict, argv: list[str] | None = None) -> str | None:
     return None
 
 
+@ending.ends
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    try:
-        payload = json.load(sys.stdin)
-        why = check(payload, args)
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    payload = json.load(sys.stdin)
+    why = check(payload, args)
     if why:
         print(f"Blocked: {why}", file=sys.stderr)
         return 2

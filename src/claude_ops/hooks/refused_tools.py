@@ -26,6 +26,8 @@ import os
 import re
 import sys
 
+from . import ending
+
 CONFIG_ENV = "CLAUDE_OPS_REFUSED_TOOLS_CONFIG"
 
 
@@ -40,7 +42,8 @@ def entries(argv: list[str]) -> list[dict]:
     try:
         with open(os.path.expanduser(path), encoding="utf-8") as fh:
             raw = json.load(fh)
-    except (OSError, ValueError):
+    except (OSError, ValueError) as e:
+        ending.unread(e, path)
         return []
     out = []
     for e in (raw.get("refuse") if isinstance(raw, dict) else None) or []:
@@ -49,7 +52,7 @@ def entries(argv: list[str]) -> list[dict]:
         try:
             out.append({"pattern": re.compile(str(e["tools"])), "message": " ".join(str(e["message"]).split())})
         except re.error:
-            continue
+            ending.fault("a pattern of its settings does not compile")
     return out
 
 
@@ -64,13 +67,11 @@ def check(payload: dict, configured: list[dict]) -> str | None:
     return None
 
 
+@ending.ends
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    try:
-        payload = json.load(sys.stdin)
-        why = check(payload, entries(argv))
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    payload = json.load(sys.stdin)
+    why = check(payload, entries(argv))
     if why:
         print(f"Blocked: {payload.get('tool_name')} is not used here. {why}", file=sys.stderr)
         return 2

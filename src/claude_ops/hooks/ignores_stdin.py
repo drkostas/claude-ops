@@ -43,7 +43,7 @@ import json
 import os
 import sys
 
-from . import commandline
+from . import commandline, ending
 
 #: the command this exists for, when nothing is configured
 DEFAULT_COMMANDS = ("rtk proxy",)
@@ -70,7 +70,8 @@ def config(argv: list[str]) -> tuple[list[list[str]], str]:
                 loaded = json.load(fh)
             commands = [str(c) for c in (loaded.get("commands") or [])]
             message = str(loaded.get("message") or "")
-        except Exception:  # noqa: BLE001 - no file, or an unreadable one, leaves the default
+        except Exception as e:  # noqa: BLE001 - no file, or an unreadable one, leaves the default
+            ending.unread(e, path, DEFAULT_CONFIG)
             commands = []
     if not commands:
         commands = list(DEFAULT_COMMANDS)
@@ -130,13 +131,11 @@ def check(payload: dict, commands: list[list[str]]) -> str | None:
     return check_bash(str(ti.get("command", "")), commands)
 
 
+@ending.ends
 def main(argv: list[str] | None = None) -> int:
-    try:
-        commands, message = config(list(sys.argv[1:] if argv is None else argv))
-        payload = json.load(sys.stdin)
-        why = check(payload, commands)
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    commands, message = config(list(sys.argv[1:] if argv is None else argv))
+    payload = json.load(sys.stdin)
+    why = check(payload, commands)
     if why:
         print(f"Blocked: {why}, which does not read its standard input, so this prints nothing at "
               "all and an empty result is indistinguishable from a search that found nothing. Put "

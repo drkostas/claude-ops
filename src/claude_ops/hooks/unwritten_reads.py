@@ -41,6 +41,7 @@ import json
 import os
 import sys
 
+from . import ending
 from claude_ops.hooks import commandline
 
 #: Each pair is a flag that suppresses a write, and the names whose appearance on the same command
@@ -73,7 +74,8 @@ def pairs(argv: list[str]) -> tuple[dict, ...]:
     try:
         with open(os.path.expanduser(path), encoding="utf-8") as fh:
             got = json.load(fh)
-    except Exception:  # noqa: BLE001 - a hook with no readable config still does its job
+    except Exception as e:  # noqa: BLE001 - a hook with no readable config still does its job
+        ending.unread(e, path)
         return tuple(out)
     for p in got.get("pairs") or []:
         if isinstance(p, dict) and p.get("program") and p.get("flag") and p.get("reads"):
@@ -153,13 +155,11 @@ def check(payload: dict, argv: list[str] | None = None) -> str | None:
     return None
 
 
+@ending.ends
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    try:
-        payload = json.load(sys.stdin)
-        why = check(payload, args)
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    payload = json.load(sys.stdin)
+    why = check(payload, args)
     if why:
         print(f"Blocked: {why}", file=sys.stderr)
         return 2

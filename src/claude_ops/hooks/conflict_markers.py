@@ -52,6 +52,7 @@ import os
 import re
 import sys
 
+from . import ending
 from .commandline import (
     NOT_FILES, READ_LIMIT, SCRIPT_FLAGS, SCRIPT_PROGRAM, Git, Row, add_plan, code_write_targets,
     commit_plan, diff_rows, expand,
@@ -286,12 +287,10 @@ def check(payload: dict) -> str | None:
     return review(payload)[0]
 
 
+@ending.ends
 def main(argv: list[str] | None = None) -> int:
-    try:
-        payload = json.load(sys.stdin)
-        why, todo = review(payload)
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    payload = json.load(sys.stdin)
+    why, todo = review(payload)
     if why:
         print(f"Blocked: {why}. {todo}", file=sys.stderr)
         return 2

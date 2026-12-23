@@ -65,7 +65,7 @@ import shutil
 import subprocess
 import sys
 
-from . import commandline
+from . import commandline, ending
 from .. import github_remote
 
 DEFAULT_CONFIG = "~/.config/claude-ops/merge-gate.json"
@@ -109,7 +109,8 @@ def config(argv: list[str]) -> tuple[set[str], str]:
                 data = json.load(f)
             repos = list(data.get("repositories") or [])
             message = message or str(data.get("message") or "")
-        except (OSError, ValueError):
+        except (OSError, ValueError) as e:
+            ending.unread(e, path, DEFAULT_CONFIG)
             return set(), ""
     return {r.strip().lower() for r in repos if r and "/" in r}, message
 
@@ -124,7 +125,8 @@ def _config_file(argv: list[str]) -> dict | None:
     try:
         with open(os.path.expanduser(path)) as f:
             data = json.load(f)
-    except (OSError, ValueError):
+    except (OSError, ValueError) as e:
+        ending.unread(e, path, DEFAULT_CONFIG)
         return None
     return data if isinstance(data, dict) else None
 
@@ -353,16 +355,15 @@ def check(payload: dict, repos: set[str]) -> str | None:
     return None
 
 
+@ending.ends
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    try:
-        payload = json.load(sys.stdin)
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    payload = json.load(sys.stdin)
     try:
         repos, message = config(argv)
         why = check(payload, repos)
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
+    except Exception as e:  # noqa: BLE001 - the approval list below is judged all the same
+        ending.fault(type(e).__name__)
         why = None
     if why:
         print(f"Blocked: {why}. This repository merges only through its ship script, which runs the "
@@ -372,7 +373,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         gate = approval_config(argv)
-    except Exception:  # noqa: BLE001 - no list can be read, so none is set
+    except Exception as e:  # noqa: BLE001 - no list can be read, so none is set
+        ending.fault(type(e).__name__)
         gate = None
     if not gate:
         return 0

@@ -61,7 +61,7 @@ import os
 import re
 import sys
 
-from . import commandline
+from . import commandline, ending
 
 #: a first line that runs sh or bash, directly or through env (with env's own options)
 SHEBANG = re.compile(r"^#!\s*(?:\S*/)?(?:env\s+(?:-\S+\s+)*)?(?:sh|bash)(?:\s|$)")
@@ -757,12 +757,10 @@ def check(payload: dict) -> str | None:
             "same way, out=$(cmd); rc=$?")
 
 
+@ending.ends
 def main(argv: list[str] | None = None) -> int:
-    try:
-        payload = json.load(sys.stdin)
-        why = check(payload)
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    payload = json.load(sys.stdin)
+    why = check(payload)
     if why:
         print(f"Blocked: {why}", file=sys.stderr)
         return 2

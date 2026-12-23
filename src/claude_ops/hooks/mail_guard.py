@@ -89,6 +89,7 @@ from datetime import datetime, timezone
 from email.utils import getaddresses
 from pathlib import Path
 
+from . import ending
 from .permission_request import verified
 
 DEFAULT_CONFIG = "~/.config/claude-ops/mail-guard.json"
@@ -105,7 +106,8 @@ def load(argv: list[str]) -> dict | None:
     try:
         with open(os.path.expanduser(path)) as f:
             cfg = json.load(f)
-    except (OSError, ValueError):
+    except (OSError, ValueError) as e:
+        ending.unread(e, path, DEFAULT_CONFIG)
         return None
     return cfg if isinstance(cfg, dict) else None
 
@@ -394,15 +396,13 @@ def _is_enforced_send(cfg: dict, payload) -> bool:
         return False
 
 
+@ending.ends
 def main(argv: list[str] | None = None) -> int:
-    try:
-        cfg = load(list(sys.argv[1:] if argv is None else argv))
-        if cfg is None:
-            return 0
-        payload = json.load(sys.stdin)
-        now = datetime.now(timezone.utc)
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
+    cfg = load(list(sys.argv[1:] if argv is None else argv))
+    if cfg is None:
         return 0
+    payload = json.load(sys.stdin)
+    now = datetime.now(timezone.utc)
     try:
         decision, detail = decide(cfg, payload, now)
     except Exception as e:  # noqa: BLE001 - except a send: nothing else looks at it, and it cannot be taken back
@@ -410,7 +410,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Blocked: the mail guard could not read this send ({type(e).__name__}), so nothing checked it. "
                   "Give each argument the kind of value the tool describes and send it again.", file=sys.stderr)
             return 2
-        return 0
+        raise
     if decision != "pass":
         try:
             write_log(cfg, payload, decision, detail, now)
