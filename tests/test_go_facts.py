@@ -1,5 +1,6 @@
 """go-facts reads the facts about a tested commit and a rebased one from git. Each fact has a planted fault."""
 import json
+import os
 import subprocess
 
 import pytest
@@ -305,3 +306,74 @@ def test_a_branch_with_no_test_file_reports_empty_lists_and_an_unreadable_commit
     one = gf.facts(repo, head, head, ["main"])["tests"]["tested"]
     assert one == {"added": [], "changed": [], "removed": [], "unread": []}
     assert gf.facts(repo, head, "0" * 40, ["main"])["tests"] == "unknown"
+
+
+def _dated(repo, name, text, when):
+    """Write and commit a file with a commit date of its own."""
+    (repo / name).write_text(text)
+    git(repo, "add", name)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", f"write {name}"],
+                   check=True, capture_output=True, env={**os.environ, "GIT_COMMITTER_DATE": when, "GIT_AUTHOR_DATE": when})
+    return git(repo, "rev-parse", "HEAD")
+
+
+def test_a_branch_that_sets_a_file_back_to_the_bases_older_version_is_named_with_the_commit_it_undoes(repo):
+    write(repo, "f.txt", "one\n")
+    newer = write(repo, "f.txt", "two\n")
+    write(repo, "g.txt", "untouched\n")
+    topic(repo)
+    write(repo, "own.txt", "the branch's own work\n")
+    head = write(repo, "f.txt", "one\n")                     # the older version, as a copy from an old tree carries it
+    assert gf.taken_back(repo, head, "main") == [("f.txt", "older version", newer)]
+
+
+def test_a_branchs_own_change_and_a_branch_that_is_only_behind_take_nothing_back(repo):
+    start = write(repo, "f.txt", "one\n")
+    topic(repo)
+    own = write(repo, "f.txt", "one, and the branch's own line\n")       # a new content the base never held
+    assert gf.taken_back(repo, own, "main") == []
+    topic(repo, "behind", start)
+    behind = write(repo, "b.txt", "b\n")
+    git(repo, "checkout", "-q", "main")
+    write(repo, "f.txt", "two\n")                              # the base moves on, and the branch never changes f.txt
+    assert gf.taken_back(repo, behind, "main") == []
+
+
+def test_what_a_merge_brought_into_the_base_counts_as_the_bases_own_work(repo):
+    write(repo, "f.txt", "one\n")
+    topic(repo, "side")
+    write(repo, "f.txt", "two\n")
+    git(repo, "checkout", "-q", "main")
+    git(repo, "merge", "-q", "--no-ff", "side", "-m", "merge side")
+    merge = git(repo, "rev-parse", "HEAD")
+    topic(repo)
+    head = write(repo, "f.txt", "one\n")
+    assert gf.taken_back(repo, head, "main") == [("f.txt", "older version", merge)]
+
+
+def test_deleting_a_file_the_base_just_added_is_named_and_deleting_an_old_one_is_not(repo):
+    _dated(repo, "old name.txt", "long here\n", "2020-01-01T12:00:00+00:00")
+    added = write(repo, "new.txt", "just added\n")
+    topic(repo)
+    git(repo, "rm", "-q", "new.txt", "old name.txt")
+    git(repo, "commit", "-qm", "delete both")
+    head = git(repo, "rev-parse", "HEAD")
+    assert gf.taken_back(repo, head, "main") == [("new.txt", "deleted", added)]
+
+
+def test_a_version_from_before_the_window_is_named_only_when_the_window_reaches_it(tmp_path):
+    r = tmp_path / "aged"
+    r.mkdir()
+    git(r, "init", "-q", "-b", "main")
+    _dated(r, "f.txt", "one\n", "2020-01-01T12:00:00+00:00")
+    undone = _dated(r, "f.txt", "two\n", "2020-01-02T12:00:00+00:00")
+    write(r, "g.txt", "the base's work inside the window\n")
+    topic(r)
+    head = write(r, "f.txt", "one\n")
+    assert gf.taken_back(r, head, "main") == []
+    assert gf.taken_back(r, head, "main", since="2019-12-31") == [("f.txt", "older version", undone)]
+
+
+def test_a_commit_git_cannot_read_is_unknown_and_never_an_empty_list(repo):
+    assert gf.taken_back(repo, "no-such-commit", "main") is None
+    assert gf.taken_back(repo, "main", "no-such-base") is None
