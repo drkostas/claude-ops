@@ -286,6 +286,7 @@ def breaks(body):
     (500_000, FAST[:3000], None),                            # the marker of its first part is in what came
     (500_000, breaks(FAST[:3000]), None),                    # the server's length still counts when it breaks
     (None, breaks(FAST[:3000]), None),
+    (None, breaks(FAST.replace(b"/L 9000", b"/X 9000")[:3000]), None),
     (None, FAST[:3000], None),                               # no length from the server, but the PDF names its own
     (None, FAST.replace(b"/L 9000", b"/X 9000")[:3000], 3000),     # and the limit the module's text names
     (len(FAST), FAST, 9000),
