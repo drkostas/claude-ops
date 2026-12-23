@@ -1,0 +1,1 @@
+`claude_ops.kernel_memory.read_compressor()` reads how full macOS's store of compressed memory is, in pages and in segments, each against the kernel's own limit, and how many pages have been compressed and decompressed since the machine started. It answers `None` when a figure is missing, never a zero.
