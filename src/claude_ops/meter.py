@@ -14,7 +14,7 @@ this keeps a small store of its own, and labels every figure by how it is known:
 
 One API response is written as several transcript lines, each repeating the same usage, so a response
 is counted by its message id, or every figure comes out about twice too big. A session's subagents write
-their own files under `<session>/subagents/`, and those count too.
+their own files under `<session>/subagents/`, a workflow's one folder deeper, and those count too.
 
 What a chat spent on each piece of work (`attribute`) comes from the work item ids its turns name. The caller
 says what an id looks like and which tools carry one (`Marks`), and the reader keeps only the ids it matched
@@ -650,6 +650,7 @@ def read_file(conn: sqlite3.Connection, path: Path, marks: "Marks | None" = None
     holds the store's write lock for long (_Pace), and a read stopped between two pieces goes on from the last one.
     A piece ends only where a new response begins, so the lines of one response are always saved together (their
     `shown` adds up within a piece, and two pieces would keep only the larger part)."""
+    from .paths import chat_of  # noqa: PLC0415
     from .sessions import _seam  # noqa: PLC0415 - a status line render must not import this
     marks = Marks() if marks is None else marks
     pace = _Pace() if pace is None else pace
@@ -657,7 +658,7 @@ def read_file(conn: sqlite3.Connection, path: Path, marks: "Marks | None" = None
     row = conn.execute("SELECT read_to, seam, size FROM positions WHERE path = ?", (str(path),)).fetchone()
     if row and row[2] == st.st_size:
         return 0
-    side = path.parent.name == "subagents"
+    chat, side = chat_of(path)
     agent = path.name[:-len(".jsonl")].removeprefix("agent-") if side else None
     piece, saved, last = _Piece(), 0, None
     with path.open("rb") as fh:
@@ -698,7 +699,7 @@ def read_file(conn: sqlite3.Connection, path: Path, marks: "Marks | None" = None
         seam = _seam(fh, read_to)
     use = _started_by(path) if side else None
     _save_piece(conn, path, piece, read_to, seam, st.st_size, pace,
-                (path.parent.parent.name, agent, use) if use else None)
+                (chat, agent, use) if use else None)
     return saved + len(piece.found)
 
 
@@ -720,29 +721,27 @@ def _settle(conn: sqlite3.Connection, marks: Marks) -> None:
 
 def read_all(*, root: "Path | None" = None, db: "Path | str | None" = None, since: "float | None" = None,
              marks: "Marks | None" = None) -> dict:
-    """Read every transcript under `root` that changed, a session's subagents included. With `since`, files
+    """Read every transcript under `root` that changed, a session's subagents and its workflows' included. With `since`, files
     last written before it are passed over. Each file is committed when it is read, so a read stopped halfway keeps
     what it finished (read_file commits each piece of a file). `marks` says what the turns name (`Marks.load()` when None). After it
     changes, every file is read again, and the ids in a file older than `since` come back with a read that has no
     `since`. Returns {"files", "responses", "longest_hold_s"}, the last the longest any commit held the write lock."""
-    from .paths import PROJECTS  # noqa: PLC0415
-    root = Path(root or PROJECTS)
+    from .paths import transcripts  # noqa: PLC0415
     marks = Marks.load() if marks is None else marks
     files = responses = 0
     pace = _Pace()
     conn = connect(db)
     try:
         _settle(conn, marks)
-        for pattern in ("*/*.jsonl", "*/*/subagents/*.jsonl"):
-            for path in root.glob(pattern):
-                try:
-                    if since is not None and path.stat().st_mtime < since:
-                        continue
-                    got = read_file(conn, path, marks, pace)
-                except OSError:
+        for path in transcripts(root):
+            try:
+                if since is not None and path.stat().st_mtime < since:
                     continue
-                files += 1
-                responses += got
+                got = read_file(conn, path, marks, pace)
+            except OSError:
+                continue
+            files += 1
+            responses += got
     finally:
         conn.close()
     return {"files": files, "responses": responses, "longest_hold_s": round(pace.longest, 3)}

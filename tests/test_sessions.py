@@ -356,11 +356,14 @@ def test_calls_near_finds_the_call_seconds_before_a_request(tmp_path):
             _call(at - 1, "ls", tool="Read"), _call(at + 5, "osascript Finder late")], mtime=at + 5)
     _write(tmp_path / "-work-a" / "s1" / "subagents" / "agent-x.jsonl",
            [_call(at - 4, "OSASCRIPT finder from a helper", cwd="/work/a/helper")], mtime=at - 4)
+    _write(tmp_path / "-work-a" / "s1" / "subagents" / "workflows" / "wf_1-ab" / "agent-y.jsonl",
+           [_call(at - 5, "osascript finder from a workflow", cwd="/work/a/run")], mtime=at - 4)
     _write(tmp_path / "-work-b" / "s2.jsonl", [_call(at - 3, "osascript Finder")], mtime=at - 3600)
     got = sessions.calls_near(at, ["osascript", "Finder"], tmp_path, chunk=64)
     # newest first; the call a minute before, the one after the window and a call without the words are left out
     assert [(c["session"], c["time"], c["tool"], c["folder"]) for c in got] == [
-        ("s1", at - 2, "Bash", "/work/a"), ("s1", at - 4, "Bash", "/work/a/helper")]
+        ("s1", at - 2, "Bash", "/work/a"), ("s1", at - 4, "Bash", "/work/a/helper"),
+        ("s1", at - 5, "Bash", "/work/a/run")]
     assert "get bounds of window of desktop" in got[0]["input"]["command"]
     # a transcript not changed since the window began is never read
     assert all(c["session"] != "s2" for c in got)
