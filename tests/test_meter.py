@@ -1107,6 +1107,26 @@ def test_each_response_goes_to_the_item_its_turn_names_and_says_how_sure(tmp_pat
     assert turns["m0"] is None and turns["sa1"] == turns["m1"] == BASE.timestamp()
 
 
+def test_a_window_with_no_response_reads_none_of_the_sessions_history(tmp_path, monkeypatch):
+    root, db = tmp_path / "projects", tmp_path / "m.sqlite3"
+    chat(root)
+    meter.read_all(root=root, db=db, marks=MARKS)
+    read = []
+
+    class Turns(meter._Turns):
+        def __init__(self, conn, session_id, key):
+            read.append(session_id)
+            super().__init__(conn, session_id, key)
+
+    monkeypatch.setattr(meter, "_Turns", Turns)
+    first = meter.assignments("s-1", since=0, until=NOW * 2, db=db)[0]["at"]
+    read.clear()
+    assert meter.assignments("s-1", since=0, until=first, db=db) == [] and meter.assignments("s-9", since=0, until=NOW * 2, db=db) == []
+    assert read == []
+    # a window that holds one response, by a hair, is read in full
+    assert len(meter.assignments("s-1", since=0, until=first + 0.001, db=db)) == 1 and read == ["s-1"]
+
+
 def test_turns_that_background_jobs_woke_are_worked_out_once_each(tmp_path, monkeypatch):
     # each turn is woken by the five jobs the turn before it started, so there are 5 ** 7 ways back to the first
     root, db = tmp_path / "projects", tmp_path / "m.sqlite3"
