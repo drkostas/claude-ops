@@ -525,6 +525,26 @@ def test_an_id_inside_any_file_the_command_sends_is_refused(sent, tmp_path, temp
 
 
 @pytest.mark.parametrize("template", [
+    'D={plain}; ' + ISSUE + ' --body-file "$D/with-id.md"',
+    "D={plain}; " + ISSUE + " --body-file=$D/with-id.md",
+    "D={plain}\n" + ISSUE + " -F ${{D}}/with-id.md",
+    "export D={plain} && gh release create v1 -R example-owner/thing --notes-file $D/with-id.md",
+    "D={plain}; " + API + " -F body=@$D/with-id.md",
+    "D={plain}; " + API + " --input $D/with-id.md",
+    "D={plain}; git commit -F $D/with-id.md",
+    "D={plain}; git commit -aF $D/with-id.md",
+    "D={plain}; git tag v1 --file=$D/with-id.md",
+    "D={plain}; M=$D/with-id.md; git commit -F $M",
+])
+def test_a_sent_file_named_through_a_variable_of_the_line_is_read(sent, tmp_path, template):
+    named, plain = sent
+    assert nsl.check(bash(template.format(plain=plain), tmp_path)) is not None
+    # the same line with a clean file in a folder named for an id is let through: that name is not sent
+    clean = template.format(plain=named).replace("with-id.md", "clean.md")
+    assert nsl.check(bash(clean, tmp_path)) is None
+
+
+@pytest.mark.parametrize("template", [
     API + " -f body={named}/clean.md",                        # -f sends the path itself as text
     API + " -f body=@{named}/clean.md",                       # raw text, so the @ and the path go as typed
     API + " -f body=" + FAKE_ID,

@@ -602,6 +602,19 @@ def test_a_single_term_written_without_its_list(tmp_path):
     assert c.terms == ["zorblax"] and c.allow == ["zorblax-public"]
 
 
+@pytest.mark.parametrize("line", [
+    "D={d}; gh pr create --title t --body-file $D/body.md",
+    'D={d}; git commit -F "$D/body.md"',
+    'D={d}; git commit -m "$(cat $D/body.md)"',
+    "D={d}; gh api repos/example-owner/thing/issues/1/comments -F body=@$D/body.md",
+])
+def test_a_term_in_a_file_named_through_a_variable_of_the_line_is_refused(tmp_path, cfg, public, line):
+    (tmp_path / "body.md").write_text("made for zorblax\n")
+    assert pv.check(bash(line.format(d=tmp_path), public), cfg) is not None
+    (tmp_path / "body.md").write_text("made for everybody\n")
+    assert pv.check(bash(line.format(d=tmp_path), public), cfg) is None
+
+
 def test_a_term_in_a_file_the_command_names_says_the_file_is_read_before_the_command_runs(cfg, public, monkeypatch,
                                                                                           capsys):
     (public / "body.md").write_text("built for quuxcorp\n")
