@@ -437,6 +437,20 @@ accounts.write_account(accounts.CLAUDE_JSON, block, backup="/path/to/claude.json
   screen: when `update.rc_menu(screen)` says the menu is open, `inject.press(target, "Escape")`
   closes it and Remote Control stays on.
 
+## Put a running chat on another model
+
+`/model <id>` typed into a chat answers with a box ("Switch model?") that holds the chat until somebody
+chooses, and it changes the default model of every new chat. Never type it by hand from a script. Use
+
+```python
+from claude_ops import model_switch
+model_switch.switch_model("claude-build", "claude-sonnet-5-6", ready=...)   # Switch(outcome, words)
+```
+
+It confirms only a box that names that model, refuses paid credits, puts the default back, and says
+"unanswered" when it saw no answer. It works on chats in tmux, between turns, and never on the chat that
+calls it. Hold the chat's other messages back while it runs.
+
 ## Give a chat its own worktree
 
 Several chats in one checkout switch branches under each other. `claude_ops.worktree` gives each a
