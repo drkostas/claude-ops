@@ -338,9 +338,51 @@ def test_verify_is_told_every_attached_file_and_is_not_asked_when_one_cannot_be_
 
     assert send([str(bill)])[0] == "approval"
     assert json.loads(asked.read_text())["attachments"] == [
-        {"path": str(bill), "sha256": hashlib.sha256(b"a bill").hexdigest()}]
+        {"path": str(bill), "sha256": hashlib.sha256(b"a bill").hexdigest(), "options": {}}]
     assert send(None)[0] == "approval" and json.loads(asked.read_text())["attachments"] == []
     for attachments, words in ((["bill.pdf"], "not an absolute path"), ([str(tmp_path / "gone")], "cannot be read"),
                                ("[not json", "cannot be read as a list")):
         decision, why = send(attachments)
         assert decision == "refused" and words in why and not asked.exists()
+
+
+def test_verify_is_told_which_field_each_person_is_in(cfg, tmp_path):
+    cfg["verify"] = _verifier(tmp_path, "print('allow')\n")
+
+    def asked(**fields):
+        assert mg.decide(cfg, call(**{"to": "Ann <ann@example.org>", "thread_id": None, **fields}), NOW)[0] == "approval"
+        return json.loads((tmp_path / "asked.json").read_text())
+
+    hidden, shown = asked(bcc="Bo@example.org"), asked(cc="Bo@example.org")
+    assert hidden["recipients"] == shown["recipients"] == ["ann@example.org", "bo@example.org"]
+    assert (hidden["to"], hidden["cc"], hidden["bcc"]) == (["ann@example.org"], [], ["bo@example.org"])
+    assert (shown["to"], shown["cc"], shown["bcc"]) == (["ann@example.org"], ["bo@example.org"], [])
+    twice = asked(to="ann@example.org, Ann <ANN@example.org>", bcc="ann@example.org")
+    assert twice["to"] == twice["bcc"] == twice["recipients"] == ["ann@example.org"]
+
+
+def test_verify_is_told_the_subject_and_every_other_argument_as_given(cfg, tmp_path):
+    cfg["verify"] = _verifier(tmp_path, "print('allow')\n")
+    bill = tmp_path / "bill.pdf"
+    bill.write_bytes(b"a bill")
+    files = [{"path": str(bill), "filename": "other.pdf"}, str(bill)]
+    for given in (files, json.dumps(files)):
+        mg.decide(cfg, call(to="ann@example.org", thread_id=None, subject="Re:  Two", html=True, note={"a": [1]},
+                            attachments=given), NOW)
+        asked = json.loads((tmp_path / "asked.json").read_text())
+        assert asked["subject"] == "Re:  Two" and asked["options"] == {"html": True, "note": {"a": [1]}}
+        assert [f["options"] for f in asked["attachments"]] == [{"filename": "other.pdf"}, {}]
+
+
+def test_the_log_names_the_options_and_never_holds_their_text(cfg, tmp_path):
+    bill = tmp_path / "bill.pdf"
+    bill.write_bytes(b"a bill")
+    ti = call(html=True, quote_original=False, in_reply_to="<private words>",
+              attachments=[{"path": str(bill), "filename": "private words.pdf"}])
+    mg.write_log(cfg, ti, "draft", "", NOW)
+    mg.write_log(cfg, call(), "draft", "", NOW)
+    text = open(cfg["log"]).read()
+    first, second = map(json.loads, text.splitlines())
+    assert first["options"] == {"html": True, "quote_original": False, "in_reply_to": "str"}
+    assert first["attachments"][0]["options"] == {"filename": "str"}
+    assert "private words" not in text and "options" not in second
