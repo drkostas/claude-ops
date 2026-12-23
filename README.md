@@ -571,6 +571,7 @@ claude-ops plan-apply PLAN.md 'Step 1' 'Step 2'                       # --steps 
 claude-ops pr-changes --repo owner/name --text "fix spawn_helpers"     # which open PR changes it
 claude-ops pr-changes --repo owner/name --same-as 12                   # the open PRs most alike to #12
 claude-ops pr-list --json number,headRefName --lines                    # every open PR, or exit 1 and why
+claude-ops removed-work origin/main                                     # recent commits this branch would mostly remove
 ```
 
 - `union` settles a rebase conflict where both sides only added lines, by keeping both, the
@@ -630,6 +631,21 @@ claude-ops pr-list --json number,headRefName --lines                    # every 
   read. The pull requests are read in batches, with a few git calls for each batch rather than
   two or more for each pull request, so a repository with about 400 open ones is read in about a
   hundred calls.
+- `removed-work BASE [HEAD]` names the recent commits a change would mostly take away, for the person
+  who reviews it. A branch built from an older copy of a file removes whatever was added to that file
+  since, and when the newer work's own test goes with it, every remaining test passes, so no test run
+  can see the loss. The command takes the lines the change removes from each file (against the merge
+  base), asks `git blame` which commit wrote them, and prints one sentence for each commit of the last
+  14 days that loses at least 8 of its lines in a file and at least half of its lines that were still
+  in that file. A line whose text comes back in the same file is not counted, so a moved or re-indented
+  block and a renamed file stay quiet, and code older than the window may be rewritten freely. It
+  reports and never refuses: the exit status is 0 whatever it finds and 2 for wrong usage only. What it
+  could not read (a base git does not know, a file whose blame did not answer in time, the files left
+  once `--budget` seconds have passed) is printed as `unknown`, never as nothing found. In a shallow
+  clone git gives every older line to the commit where the history is cut, so such lines are nobody's
+  there, and a file that loses many of them is `unknown` too. `--days`,
+  `--min-lines`, `--min-share` and `--path` change the rule, `--json` prints the reading, and in Python
+  `removed_work.removed_work(base, head, repo=...)` returns it, with `env` for the git processes.
 - `github_remote` (Python only) is the one reading of which GitHub repository an address names.
   `slug("git@github.com:owner/app.git")` gives `owner/app`, for every form git writes a remote
   in (https, ssh, `git://`, git's short ssh form, with a user name, a token or a port), with the
