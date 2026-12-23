@@ -1028,9 +1028,13 @@ def said(mid, s, *, output=7, calls=(), sid="s-1", side=False, agent=None):
     return compact(d)
 
 
+def told(use):
+    return (f"<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>{use}</tool-use-id>\n"
+            "<status>completed</status>\n<summary>done</summary>\n</task-notification>")
+
+
 def notice(use, s):
-    return ask(f"<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>{use}</tool-use-id>\n"
-               "<status>completed</status>\n<summary>done</summary>\n</task-notification>", s)
+    return ask(told(use), s)
 
 
 def chat(root):
@@ -1072,6 +1076,28 @@ def test_each_response_goes_to_the_item_its_turn_names_and_says_how_sure(tmp_pat
     }
     turns = {a["message_id"]: a["turn"] for a in meter.assignments("s-1", since=0, until=NOW * 2, db=db)}
     assert turns["m0"] is None and turns["sa1"] == turns["m1"] == BASE.timestamp()
+
+
+def test_turns_that_background_jobs_woke_are_worked_out_once_each(tmp_path, monkeypatch):
+    # each turn is woken by the five jobs the turn before it started, so there are 5 ** 7 ways back to the first
+    root, db = tmp_path / "projects", tmp_path / "m.sqlite3"
+    (root / "p").mkdir(parents=True)
+    lines = [ask("Ticket TKT-1", 0)]
+    for turn in range(8):
+        if turn:  # the first of the five starts the turn, and the others arrive while it runs
+            lines.append(notice(f"toolu_{turn - 1}_0", turn * 100))
+            lines += [queued(told(f"toolu_{turn - 1}_{n}"), turn * 100 + n) for n in range(1, 5)]
+        job = {"command": "make", "run_in_background": True}
+        lines.append(said(f"r{turn}", turn * 100 + 10, calls=[("Bash", job, f"toolu_{turn}_{n}") for n in range(5)]))
+        lines.append(said(f"r{turn}b", turn * 100 + 20))
+    (root / "p" / "s-1.jsonl").write_bytes(b"".join(lines))
+    meter.read_all(root=root, db=db, marks=MARKS)
+    asked, real = [], meter._Turns.at
+    monkeypatch.setattr(meter._Turns, "at", lambda self, *a: asked.append(1) or real(self, *a))
+    got = {a["message_id"]: (tuple(a["items"]), a["kind"]) for a in meter.assignments("s-1", since=0, until=NOW * 2, db=db)}
+    assert got["r0"] == (("TKT-1",), "measured")
+    assert {got[f"r{turn}{part}"] for turn in range(1, 8) for part in ("", "b")} == {(("TKT-1",), "linked")}
+    assert len(asked) < 500, f"{len(asked)} moments were asked about for {len(got)} responses"
 
 
 def test_the_items_and_the_rest_add_up_to_the_report_to_the_token(tmp_path):
