@@ -372,9 +372,62 @@ def _from_kernel() -> dict[int, dict] | None:
     table = proclist.snapshot()
     if table is None:
         return None
-    return {pid: {"ppid": row.ppid, "started": dt.datetime.fromtimestamp(int(row.started)).astimezone(),
-                  "cpu": proclist.processor_seconds(pid), "comm": proclist.program(pid, row, words)}
-            for pid, (row, words) in table.items()}
+    return {pid: _row(pid, row, words) for pid, (row, words) in table.items()}
+
+
+def _row(pid: int, row: proclist.Process, words: list[str] | None) -> dict:
+    return {"ppid": row.ppid, "started": dt.datetime.fromtimestamp(int(row.started)).astimezone(),
+            "cpu": proclist.processor_seconds(pid), "comm": proclist.program(pid, row, words)}
+
+
+class _Asked(Mapping):
+    """The table of `processes_read`, read as far as it is asked for. A lookup reads that one process and keeps it, so
+    two questions about one process get one answer. Going through the table, or counting it, reads all of it once."""
+
+    def __init__(self, env: Mapping[str, str] | None) -> None:
+        self._env, self._rows, self._whole = env, {}, False
+
+    def __getitem__(self, pid) -> dict:
+        if not self._whole and pid not in self._rows:
+            try:
+                row = proclist.one(pid) if isinstance(pid, int) and pid >= 0 else None
+                self._rows[pid] = row and _row(pid, row, None if row.ended else proclist.arguments(pid))
+            except OSError:                     # no answer for this one is not the answer that it does not run
+                self._all()
+        got = self._rows.get(pid)
+        if got is None:
+            raise KeyError(pid)
+        return got
+
+    def _all(self) -> dict:
+        if not self._whole:
+            self._rows, self._whole = processes(env=self._env), True
+        return self._rows
+
+    def __iter__(self):
+        return iter(self._all())
+
+    def __len__(self) -> int:
+        return len(self._all())
+
+    def __bool__(self) -> bool:
+        return True                             # it holds this process, and to count the others would read them all
+
+
+def processes_asked(*, env: Mapping[str, str] | None = None) -> Mapping[int, dict]:
+    """`processes` for a caller that mostly looks up a few processes, such as one of them and its parents.
+
+    The whole table holds the command line of every process, and on a Mac with 1,700 of them at 20 times its load
+    that took from 4 to 16 seconds, where one process takes less than a millisecond. So each is read when it is asked
+    for, and the whole table only for a caller that goes through it. The kernel is believed when it knows this
+    process. Otherwise, and off macOS, the answer is `processes`."""
+    try:
+        me = proclist.one(os.getpid())
+    except OSError:
+        me = None
+    if me is not None and me[:3] == (os.getppid(), os.getpgrp(), os.getuid()):
+        return _Asked(env)
+    return processes(env=env)
 
 
 #: the conversation a `claude --resume <id>` process was started for: only a session id, never a title
