@@ -39,12 +39,19 @@ folder, so it could write a record for the message it wants to send and then sen
 configuration has a `verify` command, the hook never reads the folder. It asks `verify` instead, with
 one JSON object on its standard input:
 
-    {"account": "work", "recipients": ["someone@example.org"], "thread": "", "body_sha256": "...",
-     "attachments": [{"path": "/path/to/invoice.pdf", "sha256": "..."}], "tool": "mcp__mail__send_email",
-     "time": "2026-01-01T12:10:00+00:00", "spend": true}
+    {"account": "work", "recipients": ["someone@example.org"], "to": ["someone@example.org"], "cc": [],
+     "bcc": [], "thread": "", "subject": "Invoice 12", "body_sha256": "...",
+     "attachments": [{"path": "/path/to/invoice.pdf", "sha256": "...", "options": {"filename": "12.pdf"}}],
+     "options": {"html": true}, "tool": "mcp__mail__send_email", "time": "2026-01-01T12:10:00+00:00",
+     "spend": true}
 
 `attachments` always lists every file the send names, so the verifier can refuse one that was not
-approved, and a send whose files the hook cannot read is refused without asking. `spend` is false in
+approved, and a send whose files the hook cannot read is refused without asking. `recipients` is every
+address once, and `to`, `cc` and `bcc` say which field each one is in, since moving a hidden copy to Cc shows
+that person to everybody. `options` is every other argument of the call exactly as it was given, and the same
+for each file, because a send tool may take more than the hook has a name for (send the body as HTML, show a
+file under another name, leave out the quoted message). The hook judges none of them: a verifier that wants
+to hold the whole message refuses an option it does not know. `spend` is false in
 observe mode, where the question must use nothing up. A send goes through only when `verify` exits 0
 with `allow` as its first line within its time (the same contract as the permission_request hook).
 Anything else refuses it, a crash and a `verify` that is no command included. The verifier has to answer
@@ -53,7 +60,8 @@ from something only the person can change, and to let one approval through once.
 `mode` "observe" checks and logs every call the same way but refuses nothing, which shows what a
 rule set would refuse before it is enforced. Each log line is one JSON object with the time, the
 tool, the decision (draft, rule, approval, refused, would-refuse), the account, the recipients, the
-thread, the subject, the body's hash and each attached file's path and hash.
+thread, the subject, the body's hash, each attached file's path and hash, and the other arguments by name
+(`options`), with the value only when it is true, false, a number or null, and else the word for its type.
 
 The configuration is a JSON file:
 
@@ -110,9 +118,13 @@ def load(argv: list[str]) -> dict | None:
     return cfg if isinstance(cfg, dict) else None
 
 
-def recipients(tool_input: dict) -> list[str]:
-    """Every address in To, Cc and Bcc, in lower case, once each, in order."""
-    fields = [str(tool_input.get(k) or "").replace(";", ",") for k in ("to", "cc", "bcc")]
+#: the arguments the request names one by one. Every other argument of a call is one of its options
+NAMED = ("account", "to", "cc", "bcc", "thread_id", "subject", "body", "attachments")
+
+
+def recipients(tool_input: dict, fields: tuple[str, ...] = ("to", "cc", "bcc")) -> list[str]:
+    """Every address in To, Cc and Bcc (or in the `fields` given), in lower case, once each, in order."""
+    fields = [str(tool_input.get(k) or "").replace(";", ",") for k in fields]
     fields = [f for f in fields if f.strip()]
     try:
         # strict parsing (the default since Python 3.13) turns a whole list into one empty pair when
@@ -186,6 +198,25 @@ def attachment_paths(tool_input: dict) -> list[str] | None:
             return None
         out.append(path.strip())
     return out
+
+
+def options(tool_input: dict) -> dict:
+    """Every argument of a call that the request has no name of its own for, exactly as given."""
+    return {k: v for k, v in tool_input.items() if k not in NAMED}
+
+
+def file_options(tool_input: dict) -> list[dict]:
+    """For each file `attachment_paths` lists, what the call says about it beside its path."""
+    value = tool_input.get("attachments")
+    if isinstance(value, str) and value.strip().startswith("["):
+        value = json.loads(value)
+    items = value if isinstance(value, list) else [value] if value else []
+    return [{k: v for k, v in i.items() if k != "path"} if isinstance(i, dict) else {} for i in items]
+
+
+def shown(given: dict) -> dict:
+    """The options for a log: a flag, a number or null as it is, anything else only as the name of its type."""
+    return {k: v if v is None or isinstance(v, (bool, int, float)) else type(v).__name__ for k, v in given.items()}
 
 
 def file_digest(path: str) -> str | None:
@@ -308,16 +339,20 @@ def use_approval(cfg: dict, account: str, thread: str, to: list[str], digest: st
     return None
 
 
-def ask_verify(cfg: dict, tool: str, account: str, thread: str, to: list[str], digest: str, now: datetime,
-               files: Attachments, *, spend: bool) -> tuple[bool, str]:
+def ask_verify(cfg: dict, tool: str, tool_input: dict, now: datetime, files: Attachments, *,
+               spend: bool) -> tuple[bool, str]:
     """(whether the configured `verify` allows exactly this message, what it said)."""
     why = files.unreadable()
     if why:
         return False, f"{why}, so the approval check cannot be asked about this message"
     ok, said = verified(cfg, {
-        "account": account, "recipients": to, "thread": thread, "body_sha256": digest,
-        "attachments": [{"path": p, "sha256": d} for p, d in zip(files.paths or [], files.digests())],
-        "tool": tool, "time": now.isoformat(), "spend": spend})
+        "account": str(tool_input.get("account") or ""), "recipients": recipients(tool_input),
+        **{k: recipients(tool_input, (k,)) for k in ("to", "cc", "bcc")},
+        "thread": str(tool_input.get("thread_id") or ""), "subject": str(tool_input.get("subject") or ""),
+        "body_sha256": body_hash(tool_input),
+        "attachments": [{"path": p, "sha256": d, "options": o} for p, d, o in
+                        zip(files.paths or [], files.digests(), file_options(tool_input))],
+        "options": options(tool_input), "tool": tool, "time": now.isoformat(), "spend": spend})
     return ok, said if ok else f"the approval check did not allow this exact message ({said})"
 
 
@@ -345,7 +380,7 @@ def decide(cfg: dict, payload: dict, now: datetime | None = None) -> tuple[str, 
         return "rule", name
     files = Attachments(ti)
     if "verify" in cfg:                        # even one that names no command: it refuses, and never opens the folder
-        ok, said = ask_verify(cfg, tool, account, thread, to, body_hash(ti), now, files, spend=not observe)
+        ok, said = ask_verify(cfg, tool, ti, now, files, spend=not observe)
         if ok:
             return "approval", said
         why = (f"no rule allows a send from {account or 'this account'} to {', '.join(to) or 'nobody'}"
@@ -380,10 +415,13 @@ def write_log(cfg: dict, payload: dict, decision: str, detail: str, now: datetim
     paths = attachment_paths(ti)
     if paths is None or paths:
         line["attachments"] = (None if paths is None
-                               else [{"path": p, "sha256": file_digest(p)} for p in paths])
+                               else [{"path": p, "sha256": file_digest(p), **({"options": shown(o)} if o else {})}
+                                     for p, o in zip(paths, file_options(ti))])
+    if options(ti):
+        line["options"] = shown(options(ti))
     path = Path(os.path.expanduser(cfg.get("log") or DEFAULT_LOG))
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a") as f:
+    with open(path, "a", encoding="utf-8", errors="backslashreplace") as f:   # half a character loses no line
         f.write(json.dumps(line, ensure_ascii=False) + "\n")
 
 
@@ -408,7 +446,9 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as e:  # noqa: BLE001 - except a send: nothing else looks at it, and it cannot be taken back
         if _is_enforced_send(cfg, payload):
             print(f"Blocked: the mail guard could not read this send ({type(e).__name__}), so nothing checked it. "
-                  "Give each argument the kind of value the tool describes and send it again.", file=sys.stderr)
+                  "Give each argument the kind of value the tool describes and send it again. When every argument is "
+                  "right, the guard's own settings or an approval record may be what it cannot read, and changing the "
+                  "send does not help then.", file=sys.stderr)
             return 2
         return 0
     if decision != "pass":

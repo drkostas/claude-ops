@@ -338,7 +338,7 @@ def test_verify_is_told_every_attached_file_and_is_not_asked_when_one_cannot_be_
 
     assert send([str(bill)])[0] == "approval"
     assert json.loads(asked.read_text())["attachments"] == [
-        {"path": str(bill), "sha256": hashlib.sha256(b"a bill").hexdigest()}]
+        {"path": str(bill), "sha256": hashlib.sha256(b"a bill").hexdigest(), "options": {}}]
     assert send(None)[0] == "approval" and json.loads(asked.read_text())["attachments"] == []
     for attachments, words in ((["bill.pdf"], "not an absolute path"), ([str(tmp_path / "gone")], "cannot be read"),
                                ("[not json", "cannot be read as a list")):
@@ -382,6 +382,8 @@ HIDDEN = "\nBcc: eve@example.org"
     ("attachments", {"path": "/tmp/a.pdf", "filename": "a.pdf" + HIDDEN}),
     ("attachments", json.dumps({"path": "/tmp/a.pdf", "content_type": "text/plain" + HIDDEN})),
     ("attachments", "/tmp/a.pdf" + HIDDEN),
+    ("attachments", [{"path": "/tmp/a.pdf", "filename" + HIDDEN: "a.pdf"}]),
+    ("subject", {"Week 43" + HIDDEN: 1}),
 ])
 def test_a_line_break_is_found_inside_a_list_or_an_object(cfg, name, value):
     decision, why = mg.decide(cfg, call(**{name: value}), NOW)
@@ -420,3 +422,70 @@ def test_a_refusal_stands_when_its_log_line_cannot_be_made(cfg, monkeypatch):
     monkeypatch.setattr(mg, "load", lambda argv: cfg)
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(call(subject="a" + HIDDEN, body="\ud800"))))
     assert mg.main([]) == 2
+
+
+def test_verify_is_told_which_field_each_person_is_in(cfg, tmp_path):
+    cfg["verify"] = _verifier(tmp_path, "print('allow')\n")
+
+    def asked(**fields):
+        assert mg.decide(cfg, call(**{"to": "Ann <ann@example.org>", "thread_id": None, **fields}), NOW)[0] == "approval"
+        return json.loads((tmp_path / "asked.json").read_text())
+
+    hidden, shown = asked(bcc="Bo@example.org"), asked(cc="Bo@example.org")
+    assert hidden["recipients"] == shown["recipients"] == ["ann@example.org", "bo@example.org"]
+    assert (hidden["to"], hidden["cc"], hidden["bcc"]) == (["ann@example.org"], [], ["bo@example.org"])
+    assert (shown["to"], shown["cc"], shown["bcc"]) == (["ann@example.org"], ["bo@example.org"], [])
+    twice = asked(to="ann@example.org, Ann <ANN@example.org>", bcc="ann@example.org")
+    assert twice["to"] == twice["bcc"] == twice["recipients"] == ["ann@example.org"]
+
+
+def test_verify_is_told_the_subject_and_every_other_argument_as_given(cfg, tmp_path):
+    cfg["verify"] = _verifier(tmp_path, "print('allow')\n")
+    bill = tmp_path / "bill.pdf"
+    bill.write_bytes(b"a bill")
+    files = [{"path": str(bill), "filename": "other.pdf"}, str(bill)]
+    for given in (files, json.dumps(files)):
+        mg.decide(cfg, call(to="ann@example.org", thread_id=None, subject="Re:  Two", html=True, note={"a": [1]},
+                            attachments=given), NOW)
+        asked = json.loads((tmp_path / "asked.json").read_text())
+        assert asked["subject"] == "Re:  Two" and asked["options"] == {"html": True, "note": {"a": [1]}}
+        assert [f["options"] for f in asked["attachments"]] == [{"filename": "other.pdf"}, {}]
+
+
+def test_the_log_names_the_options_and_never_holds_their_text(cfg, tmp_path):
+    bill = tmp_path / "bill.pdf"
+    bill.write_bytes(b"a bill")
+    ti = call(html=True, quote_original=False, in_reply_to="<private words>",
+              attachments=[{"path": str(bill), "filename": "private words.pdf"}])
+    mg.write_log(cfg, ti, "draft", "", NOW)
+    mg.write_log(cfg, call(), "draft", "", NOW)
+    text = open(cfg["log"]).read()
+    first, second = map(json.loads, text.splitlines())
+    assert first["options"] == {"html": True, "quote_original": False, "in_reply_to": "str"}
+    assert first["attachments"][0]["options"] == {"filename": "str"}
+    assert "private words" not in text and "options" not in second
+
+
+def test_an_error_s_own_text_is_never_shown_and_broken_settings_are_named(cfg, monkeypatch, capsys):
+    def fails(*_a):
+        raise KeyError("a private word")
+
+    monkeypatch.setattr(mg, "load", lambda argv: cfg)
+    monkeypatch.setattr(mg, "decide", fails)
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(call())))
+    assert mg.main([]) == 2
+    said = capsys.readouterr().err
+    assert "(KeyError)" in said and "private" not in said and "settings or an approval record" in said
+
+
+@pytest.mark.parametrize("given", [{"subject": "Hi \ud83d"}, {"note": "\ud83d"}, {"body": "\ud83d"}])
+def test_half_a_character_is_never_a_way_past_the_guard(cfg, tmp_path, monkeypatch, capsys, given):
+    cfg["verify"] = _verifier(tmp_path, "print('allow')\n")     # it would allow what it is asked about
+    monkeypatch.setattr(mg, "load", lambda argv: cfg)
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(call(to="ann@example.org", thread_id=None, **given))))
+    assert mg.main([]) == 2 and capsys.readouterr().err.startswith("Blocked:")
+
+
+def test_the_log_keeps_the_line_of_a_message_with_half_a_character(cfg):
+    mg.write_log(cfg, call(subject="Hi \ud83d"), "rule", "", NOW)
+    assert json.loads(open(cfg["log"]).read())["decision"] == "rule"
