@@ -36,17 +36,20 @@ def call(m):
     if a.get("ask"):
         say({"jsonrpc": "2.0", "id": "s1", "method": "roots/list"})
     if a.get("changed"):
-        say({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+        say({"jsonrpc": "2.0", "method": "notifications/%s/list_changed" % a["changed"]})
     say({"jsonrpc": "2.0", "id": m["id"], "result": {"content": [{"type": "text", "text": str(a.get("say"))}]}})
 for line in sys.stdin:
     m = json.loads(line)
     log.write("got %s\\n" % (m.get("method") or "answer " + json.dumps(m.get("error"))))
     if m.get("method") == "initialize":
         say({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": "2025-06-18", "serverInfo": {"name": "fake"},
-             "capabilities": {"tools": {"listChanged": True}}, "instructions": "read me"}})
+             "capabilities": {"tools": {"listChanged": True}, "prompts": {}, "resources": {"subscribe": True}}, "instructions": "read me"}})
     elif m.get("method") == "tools/list":
         page = (m.get("params") or {}).get("cursor")
         say({"jsonrpc": "2.0", "id": m["id"], "result": {"tools": [{"name": page or "first"}]}})
+    elif m.get("method", "").endswith("/list"):
+        starts = sum(l.startswith("got " + m["method"]) for l in open(os.environ["FAKE_LOG"]))
+        say({"jsonrpc": "2.0", "id": m["id"], "result": {m["method"].split("/")[-2]: ["asked %d" % starts]}})
     elif m.get("method") == "tools/call":
         threading.Thread(target=call, args=(m,)).start()
     elif m.get("method") == "nothing/here":
@@ -113,6 +116,18 @@ def test_many_sessions_share_one_copy_and_ask_it_who_it_is_once(fake):
     assert fake.log().count("got initialize") == 1 and fake.log().count("got tools/list") == 1
 
 
+def test_what_a_session_asks_when_it_connects_starts_nothing(fake):
+    """A new session asks who the server is and what it lists. None of that may start a stopped server."""
+    call(fake)
+    fake.stop()
+    assert ask(fake, "server/discover")["error"]["code"] == -32601     # so the client goes on with initialize
+    for method in ("initialize", "tools/list", "prompts/list", "resources/list", "resources/templates/list"):
+        assert "result" in ask(fake, method), method
+    assert fake.starts() == 1 and fake.pid is None
+    call(fake, changed="prompts")
+    assert ask(fake, "prompts/list")["result"] == {"prompts": ["asked 3"]}     # at each start, and after the change
+
+
 def test_a_later_page_of_tools_is_asked_for_and_never_kept(fake):
     ask(fake, "tools/list")
     assert ask(fake, "tools/list", {"cursor": "second"})["result"]["tools"] == [{"name": "second"}]
@@ -120,7 +135,7 @@ def test_a_later_page_of_tools_is_asked_for_and_never_kept(fake):
 
 
 def test_it_does_not_promise_announcements_it_cannot_deliver(fake):
-    assert ask(fake, "initialize")["result"]["capabilities"] == {"tools": {}}
+    assert ask(fake, "initialize")["result"]["capabilities"] == {"tools": {}, "prompts": {}, "resources": {}}
 
 
 def test_two_sessions_using_the_same_id_each_get_their_own_answer(fake, tmp_path):
@@ -197,7 +212,7 @@ def test_the_servers_own_error_is_passed_on(fake):
 
 def test_a_changed_tool_list_is_asked_for_again(fake):
     ask(fake, "tools/list")
-    call(fake, changed=True)
+    call(fake, changed="tools")
     ask(fake, "tools/list")
     assert fake.log().count("got tools/list") == 2
 

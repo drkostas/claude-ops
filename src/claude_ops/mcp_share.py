@@ -10,8 +10,8 @@ behind an HTTP address that all sessions share:
 
 The server is started at the first request that needs it and stopped after `--idle` seconds without one
 (15 minutes by default), so a server nobody uses holds no memory. What it said about itself and its tools
-is kept, so a new session that only asks which tools there are starts nothing. They are asked for again
-each time the server starts, and when it says that its tools changed.
+is kept, and so are its prompts and resources, so a new session that only connects starts nothing. They are
+asked for again each time the server starts, and when it says that they changed.
 
 What it suits: a server that offers tools and answers each call by itself. Every session talks to the same
 copy, with the environment and the folder this command was started with, so a server that must know which
@@ -49,8 +49,12 @@ IDLE_S = 15 * 60
 CALL_S = 10 * 60
 #: how long a server has to end by itself before it is killed
 STOP_S = 5
-#: requests answered from what the server said when it started
-KEPT = ("initialize", "tools/list")
+#: what a session asks when it connects, by the capability that offers it. Each is asked of the server when it
+#: starts and answered from that, so that a session which only connects starts nothing
+LISTS = {"tools": ("tools/list",), "prompts": ("prompts/list",), "resources": ("resources/list", "resources/templates/list")}
+KEPT = ("initialize", *(m for methods in LISTS.values() for m in methods))
+#: a newer way for a client to ask who the server is. It is refused here, and the client goes on with initialize
+DISCOVER = "server/discover"
 
 
 def _signal_group(group: int, sig: int) -> bool:
@@ -126,11 +130,11 @@ class Shared:
                     offer.pop("subscribe", None)
             with self._lock:
                 self._kept["initialize"] = {"result": said["result"]}
-            if "tools" in (said["result"].get("capabilities") or {}):
-                tools = self._ask(proc, "tools/list", {})    # so a session that only looks starts nothing later
-                if "result" in tools:
+            for method in [m for offer in (said["result"].get("capabilities") or {}) for m in LISTS.get(offer, ())]:
+                listed = self._ask(proc, method, {})
+                if "result" in listed:
                     with self._lock:
-                        self._kept["tools/list"] = tools
+                        self._kept[method] = listed
             return proc
 
     def _send(self, proc: subprocess.Popen, msg: dict) -> None:
@@ -172,9 +176,11 @@ class Shared:
             if not isinstance(msg, dict):
                 continue
             if "method" in msg:
-                if msg["method"] == "notifications/tools/list_changed":
+                changed = msg["method"].split("/")       # notifications/tools/list_changed
+                if changed[0] == "notifications" and changed[-1] == "list_changed":
                     with self._lock:
-                        self._kept.pop("tools/list", None)
+                        for method in LISTS.get(changed[1], ()):
+                            self._kept.pop(method, None)
                 elif "id" in msg:                # it asks the session something, and no session can be told apart
                     try:
                         self._send(proc, {"jsonrpc": "2.0", "id": msg["id"], "error": {
@@ -243,6 +249,8 @@ class Shared:
             return None                          # a cancel names an id of the session's own, which tells nothing here
         if method == "ping":
             return {"jsonrpc": "2.0", "id": theirs, "result": {}}
+        if method == DISCOVER:
+            return {"jsonrpc": "2.0", "id": theirs, "error": {"code": -32601, "message": "method not found"}}
         try:
             said = self._kept_or_asked(method, msg.get("params"))
         except (Ended, TimeoutError) as e:
@@ -250,7 +258,7 @@ class Shared:
         return {"jsonrpc": "2.0", "id": theirs, **said}
 
     def _kept_or_asked(self, method: str, params: dict | None) -> dict:
-        first_page = method in KEPT and not (method == "tools/list" and (params or {}).get("cursor"))
+        first_page = method in KEPT and not (params or {}).get("cursor")
         if first_page:
             with self._lock:
                 if method in self._kept:
