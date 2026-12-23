@@ -108,11 +108,13 @@ def _try_again(stderr: str, write: bool) -> bool:
 
 
 class BoardError(RuntimeError):
-    """A write or read GitHub refused. `had` is the record's state as far as it was written."""
+    """A write or read GitHub refused. `had` is the record's state as far as it was written, and `done` the answers a
+    run over several records (`delete`) had before the refusal."""
 
-    def __init__(self, message: str, had: dict | None = None):
+    def __init__(self, message: str, had: dict | None = None, done: list[dict] | None = None):
         super().__init__(message)
         self.had = had
+        self.done = done or []
 
 
 class OutOfBudget(BoardError):
@@ -762,7 +764,8 @@ class Board:
         outcome is "deleted", "gone" (GitHub no longer knows the node, which a caller counts as deleted) or "refused"
         (with why). Each deletion is one write, so it stops quietly when the write budget or the seconds bound is
         spent, and the issues it did not reach are left for the next run. Any other refusal from GitHub is raised,
-        so a token without admin rights on the repository stops the run on its first issue."""
+        so a token without admin rights on the repository stops the run on its first issue. The error's `done` holds
+        the answers so far, since what was deleted before the refusal is gone all the same."""
         done: list[dict] = []
         for key, had in issues:
             had = had or {}
@@ -783,6 +786,7 @@ class Board:
                          ... on Issue { number body repository { nameWithOwner } } } }""", {"id": node}).get("issue")
             except BoardError as e:
                 if "could not resolve to a node" not in str(e).lower():
+                    e.done = done
                     raise
                 found = None
             if found is None:
@@ -799,6 +803,7 @@ class Board:
                 break
             except BoardError as e:
                 if "could not resolve to a node" not in str(e).lower():
+                    e.done = done
                     raise
                 done.append({**answer, "outcome": "gone", "why": "GitHub no longer knows this node"})
                 continue
