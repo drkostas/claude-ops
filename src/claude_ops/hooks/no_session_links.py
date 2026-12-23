@@ -238,7 +238,7 @@ def _why(payload: dict) -> str | tuple[str, str] | None:
             if parts is None:
                 # judged whole. A gh call the parser cannot read (inside a shell given a string) has no sent
                 # file to leave out, and no path word is left out of it either: a path there may be text that is sent
-                unread = bool(GH_PUBLISHING.search(cmd)) and not sent_texts and not any(
+                unread = bool(GH_PUBLISHING.search(cmd)) and not published_from(cmd, cwd, inside=False) and not any(
                     inv["sub"] in ("commit", "tag", "notes") for inv in invs)
                 parts = [(without_sent_files(cmd, cwd), unread)]
             why = next(filter(None, (offending(text) or real_session(text, paths_ok=not exact)

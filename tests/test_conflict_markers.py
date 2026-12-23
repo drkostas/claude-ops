@@ -337,6 +337,9 @@ GOES_ON = [                                 # the commit runs whatever it finds,
     f"! grep -qE '{EACH}' a.txt; ",                                        # one ; in between
     f"! grep -qE '{EACH}' a.txt\n",                                         # one newline in between
     f"! grep -qE '{EACH}' a.txt || ",
+    f"grep -qE '{EACH}' a.txt && ",                                        # goes on only when it FOUND one, quietly
+    f"! grep -qE -v '{EACH}' a.txt && ",                                   # an option as a word of its own
+    f"! grep -qE -w '{EACH}' a.txt && ",
     f"! grep -qE '{EACH}' b.txt && ",                                      # another file
     f"! grep -q '^{OPEN}' a.txt && ",                                      # one kind of three
     f"! grep -q '^{OPEN}\\|^{MID}\\|^{CLOSE}' a.txt && ",                    # without -E a \\| is not the same everywhere
@@ -379,6 +382,7 @@ def test_a_check_that_lets_the_commit_run_is_not_believed(repo, checks):
     conflicted(repo)
     (repo / "b.txt").write_text("plain\n")
     assert "a.txt:2" in cm.check(bash(SCRIPT + checks + "git add a.txt && git commit -m x", repo))
+    assert not (repo / "c.txt").exists(), "a check that writes a file is never run to judge it"
 
 
 def test_a_check_inside_the_program_does_not_stop_the_shell(repo):

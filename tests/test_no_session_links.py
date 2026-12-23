@@ -839,6 +839,59 @@ def test_a_sent_file_named_by_a_loop_an_output_or_a_default_is_read(repo, tmp_pa
     assert nsl.check(bash(line, repo)) is None
 
 
+HANDED_OVER = [                             # how the text of a file may reach the command that sends it
+    "gh pr comment 5 -R o/r -F - < $K/m.txt",
+    "cat $K/m.txt | gh pr comment 5 -R o/r -F -",
+    "cat $K/ok.txt $K/m.txt | gh pr comment 5 -R o/r --body-file -",
+    "cat < $K/m.txt | tee copy.md | gh pr comment 5 -R o/r -F -",
+    "gh api repos/o/r/issues/5/comments --input - < $K/m.txt",
+    "gh api repos/o/r/issues/5/comments -F body=@- < $K/m.txt",
+    "git commit --allow-empty -F - < $K/m.txt",
+    "F=$K/m.txt; gh pr comment 5 -R o/r -F - < $F",
+    "for f in $K/*.txt; do gh pr comment 5 -R o/r -F - < $f; done",
+    'for f in $K/*.txt; do git commit --allow-empty -F - < "${f}"; done',
+    "for f in $K/*.txt; do cat $f | gh pr comment 5 -R o/r -F -; done",
+    "F=$(ls $K/m.txt); gh pr comment 5 -R o/r -F - < $F",
+    # a shell the line starts with a line of its own
+    "bash -c 'gh pr comment 5 -R o/r -F $K/m.txt'",
+    "sh -lc 'cd $K && gh pr comment 5 -R o/r -F m.txt'",
+    "cd $K; bash -c 'gh pr comment 5 -R o/r -F m.txt'",
+    "bash -c 'git commit --allow-empty -F $K/m.txt'",
+    "zsh -c 'gh pr comment 5 -R o/r -F - < $K/m.txt'",
+    'eval "gh pr comment 5 -R o/r -F $K/m.txt"',
+    'F=$K/m.txt; bash -c "gh pr comment 5 -R o/r -F $F"',
+    "F=$K/ok.txt; bash -c 'F=$K/m.txt; gh pr comment 5 -R o/r -F $F'",
+    "bash -c 'gh pr comment 5 -R o/r -F \"$1\"' _ $K/m.txt",
+    "bash -c 'for f in $K/*.txt; do gh pr comment 5 -R o/r -F $f; done'",
+    'for f in $K/*.txt; do bash -c "gh pr comment 5 -R o/r -F $f"; done',
+    "bash -c \"bash -c 'gh pr comment 5 -R o/r -F $K/m.txt'\"",
+    "bash -s <<'END'\ngh pr comment 5 -R o/r -F $K/m.txt\nEND",
+]
+
+
+@pytest.mark.parametrize("line", HANDED_OVER)
+def test_a_file_handed_over_or_sent_by_an_inner_shell_is_read(repo, tmp_path, line):
+    test_a_sent_file_named_by_a_loop_an_output_or_a_default_is_read(repo, tmp_path, line)
+    # this hook has a second reading of the line, and the hooks that judge the words of a text have only this one
+    (tmp_path / "k" / "m.txt").write_text("the words of the file\n")
+    assert any("the words of the file" in text for _where, _target, text, _source
+               in commandline.published_from(line.replace("$K", str(tmp_path / "k")), str(repo)))
+
+
+@pytest.mark.parametrize("line", [
+    "for f in $K/*.txt; do wc -l < $f; done; git commit --allow-empty -m plain",
+    "cat $K/m.txt | wc -l; gh pr comment 5 -R o/r -F $K/ok.txt",
+    "bash -c 'wc -l $K/m.txt'; git commit --allow-empty -m plain",
+    "gh pr comment 5 -R o/r -F - <<'END' < $K/ok.txt\nplain\nEND",
+])
+def test_a_file_that_is_only_read_beside_what_is_sent_goes_through(repo, tmp_path, line):
+    k = tmp_path / "k"
+    k.mkdir()
+    (k / "ok.txt").write_text("plain words\n")
+    (k / "m.txt").write_text(f"see {FAKE_ID}\n")
+    assert nsl.check(bash(line.replace("$K", str(k)), repo)) is None
+
+
 @pytest.mark.parametrize("line, times", [
     ("for f in $K/*.txt; do wc -l $f; done; git commit --allow-empty -m plain", 0),
     ('for f in $K/*.txt; do gh pr comment 5 -R o/r --body "read $f"; done', 0),
