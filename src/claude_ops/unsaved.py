@@ -49,6 +49,10 @@ _SECRET_NAME = re.compile(
     re.IGNORECASE | re.VERBOSE,
 )
 
+#: one whole UTF-8 character outside ASCII: a user name or password may hold letters of any alphabet,
+#: and the random bytes of an image seldom form one
+_WIDE = rb"[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3}"
+
 _SECRET_TEXT = re.compile(
     rb"""(
         -----BEGIN[ A-Z]*PRIVATE\ KEY
@@ -60,8 +64,8 @@ _SECRET_TEXT = re.compile(
       | \bAIza[0-9A-Za-z_-]{35}
       | \btvly-[A-Za-z0-9_-]{16,}
       | \beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}
-      | \b[a-z][a-z0-9+.-]*://[\x21\x23-\x26\x28-\x2e\x30-\x39\x3b-\x3f\x41-\x7e]+
-        :(?![$<{*])[\x21\x23-\x26\x28-\x2e\x30-\x39\x3b\x3d\x3e\x3f\x41-\x7e]{6,}@
+      | \b[a-z][a-z0-9+.-]*://(?:[\x21\x23-\x26\x28-\x2e\x30-\x39\x3b-\x3f\x41-\x7e]|""" + _WIDE + rb""")+
+        :(?![$<{*])(?:[\x21\x23-\x26\x28-\x2e\x30-\x39\x3b\x3d\x3e\x3f\x41-\x7e]|""" + _WIDE + rb"""){6,}@
       | (?i:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)
         ["']?\s*[:=]\s*(["'])[^"'\s$<{*]{8,}\2
     )""",

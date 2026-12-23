@@ -103,6 +103,9 @@ SECRETS = {
     "note.txt": f"token {KEY}\n",
     "conf.py": 'password = "' + "hunter2-hunter2" + '"\n',
     "url.txt": "postgres://app:" + "s3cretvalue" + "@db.example.org/app\n",
+    "dollar.txt": "postgres://app:" + "s3cr$tvalue" + "@db.example.org/app\n",
+    "wide.txt": "mysql://root:" + "pässwörd-ünï" + "@localhost/app\n",
+    "wide_user.txt": "mysql://müller:" + "s3cretvalue" + "@localhost/app\n",
 }
 #: close to a secret and not one, so each must be copied
 NEAR_MISSES = {
