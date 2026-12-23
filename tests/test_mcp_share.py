@@ -241,6 +241,32 @@ def test_an_odd_line_from_the_server_stops_nothing(fake):
     assert text(call(fake, say="again")) == "again" and fake.starts() == 1
 
 
+def test_a_path_outside_the_named_folder_never_reaches_the_server(fake, tmp_path):
+    kept, beside = tmp_path / "kept", tmp_path / "kept-too"
+    for folder in (kept / "sub", beside):
+        folder.mkdir(parents=True)
+        (folder / "a.txt").write_text("x")
+    (kept / "out").symlink_to(beside)
+    (kept / "in").symlink_to(kept / "sub")
+    fake.path_in = mcp_share.Shared([], path_in={"file": str(kept)}).path_in
+    for bad in (beside / "a.txt", kept / ".." / "kept-too" / "a.txt", kept / "out" / "a.txt", "/etc/hosts", "", "a.txt", "a\0b"):
+        said = call(fake, file=str(bad))["error"]
+        assert said["code"] == -32602 and "file must be a file in" in said["message"], bad
+    for bad in (None, 5, ["/etc/hosts"], {"a": 1}):
+        assert call(fake, file=bad)["error"]["code"] == -32602, bad
+    assert fake.starts() == 0
+    for good in (kept / "sub" / "a.txt", kept / "in" / "a.txt", kept / "sub" / ".." / "not-there"):
+        assert text(call(fake, file=str(good), say="read")) == "read", good
+    assert text(call(fake, say="no path")) == "no path"
+
+
+def test_the_folder_of_a_path_is_named_whole(capsys, monkeypatch):
+    monkeypatch.setattr(mcp_http, "serve", lambda *a, **k: 0)    # so a missing refusal opens nothing
+    for bad in ("path", "=/tmp", "path=", "path=some/folder"):
+        assert mcp_share.main(["--listen", "127.0.0.1:0", "--path-in", bad, "--", "true"]) == 2
+        assert "write ARG=FOLDER" in capsys.readouterr().err
+
+
 def test_a_command_that_cannot_start_is_said():
     shared = mcp_share.Shared(["/nonexistent/server"])
     assert "could not be started" in ask(shared, "tools/list")["error"]["message"]
