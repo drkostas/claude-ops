@@ -606,12 +606,12 @@ CHAIN = _lock(
 
 
 def test_review_follows_exact_pins_from_entry_to_entry():
-    v = db.review(KIT, "", [LOCK], BOT, up_to="minor", diff=CHAIN)
+    v = db.review(KIT, "", [LOCK], BOT, up_to="minor", follow=True, diff=CHAIN)
     assert v.ok and "2 pinned to an exact version" in v.reason, v.reason
     # the middle package is asked for by a range, so it is not accounted for, and neither is what
     # only it pins
     ranged = CHAIN.replace('+        "kit-core": "2.2.0"', '+        "kit-core": "^2.2.0"')
-    v = db.review(KIT, "", [LOCK], BOT, up_to="minor", diff=ranged)
+    v = db.review(KIT, "", [LOCK], BOT, up_to="minor", follow=True, diff=ranged)
     assert not v.ok and "kit-core to 2.2.0" in v.reason and "range ^2.2.0" in v.reason, v.reason
     assert "1 more of its changes" in v.reason, v.reason
     # a pin under an entry that does not move at all gives nothing, however exact
@@ -624,14 +624,31 @@ def test_review_follows_exact_pins_from_entry_to_entry():
                  "       }\n"
                  "     },\n",
                  _moved("node_modules/kit-types", "2.1.0", "2.2.0"))
-    v = db.review(KIT, "", [LOCK], BOT, up_to="minor", diff=idle)
+    v = db.review(KIT, "", [LOCK], BOT, up_to="minor", follow=True, diff=idle)
     assert not v.ok and "kit-types" in v.reason and "only bystander, itself not accounted for" in v.reason, v.reason
     # a pinned co-move still has to stay within the level
     far = CHAIN.replace('"=2.2.0"', '"=3.0.0"').replace('kit-types-2.2.0', 'kit-types-3.0.0')
     far = far.replace('+      "version": "2.2.0",\n+      "resolved": "https://registry.example.org/kit-types/',
                       '+      "version": "3.0.0",\n+      "resolved": "https://registry.example.org/kit-types/')
-    v = db.review(KIT, "", [LOCK], BOT, up_to="minor", diff=far)
+    v = db.review(KIT, "", [LOCK], BOT, up_to="minor", follow=True, diff=far)
     assert not v.ok and "major move" in v.reason and "kit-types 2.1.0 to 3.0.0" in v.reason, v.reason
+
+
+def test_the_wider_reading_is_off_unless_asked_for():
+    # a named package's own exact pin is accepted without it, what that pin's package pins is not
+    v = db.review(KIT, "", [LOCK], BOT, up_to="minor", diff=CHAIN)
+    assert not v.ok and "kit-types from 2.1.0 to 2.2.0" in v.reason and "do not name" in v.reason, v.reason
+    first = CHAIN[:CHAIN.index(_moved("node_modules/kit-types", "2.1.0", "2.2.0"))]
+    v = db.review(KIT, "", [LOCK], BOT, up_to="minor", diff=first)
+    assert v.ok and "1 pinned to an exact version" in v.reason, v.reason
+    # another copy is refused however small its step, and the named update alone is accepted
+    v = db.review(RANGE, "", [LOCK], BOT, up_to="minor", diff=COPIES)
+    assert not v.ok and "also moves another copy of parse-range from 7.8.5 to 7.8.6" in v.reason, v.reason
+    v = db.review(RANGE, "", [LOCK], BOT, up_to="minor", diff=_lock(_moved("node_modules/parse-range", "6.3.1", "6.3.2")))
+    assert v.ok and "moves nothing else" in v.reason, v.reason
+    # the same through the reading of a pull request
+    pr = {"title": KIT, "body": "", "author": BOT, "files": [{"path": LOCK}]}
+    assert not db.review_pr(pr, diff=CHAIN).ok and db.review_pr(pr, diff=CHAIN, follow=True).ok
 
 
 RANGE = "chore(deps-dev): bump parse-range from 6.3.1 to 6.3.2 in /web"
@@ -644,17 +661,17 @@ def test_review_accepts_another_copy_moving_no_further_than_the_title():
     assert {(m.where, m.old, m.new) for m in db.moves(COPIES)} == {
         ("node_modules/parse-range", "7.8.5", "7.8.6"),
         ("node_modules/tool/node_modules/parse-range", "6.3.1", "6.3.2")}, "each copy is its own move"
-    v = db.review(RANGE, "", [LOCK], BOT, up_to="minor", diff=COPIES)
+    v = db.review(RANGE, "", [LOCK], BOT, up_to="minor", follow=True, diff=COPIES)
     assert v.ok and "1 another copy of a named package" in v.reason, v.reason
     assert v.copies == (db.Bump("parse-range", "7.8.5", "7.8.6"),), v.copies
     # the other copy moves a minor step where the title names a patch step
     wider = COPIES.replace('"7.8.6"', '"7.9.0"').replace("parse-range-7.8.6", "parse-range-7.9.0")
-    v = db.review(RANGE, "", [LOCK], BOT, up_to="minor", diff=wider)
+    v = db.review(RANGE, "", [LOCK], BOT, up_to="minor", follow=True, diff=wider)
     assert not v.ok and "another copy of parse-range from 7.8.5 to 7.9.0" in v.reason, v.reason
     assert "a minor step where the title and body name a patch step" in v.reason, v.reason
     # no copy lands on the version the title names, so nothing here is the named update
     alone = _lock(_moved("node_modules/parse-range", "7.8.5", "7.8.6"))
-    v = db.review(RANGE, "", [LOCK], BOT, up_to="minor", diff=alone)
+    v = db.review(RANGE, "", [LOCK], BOT, up_to="minor", follow=True, diff=alone)
     assert not v.ok and "moves parse-range to 7.8.6" in v.reason and "name 6.3.2" in v.reason, v.reason
 
 
@@ -663,16 +680,16 @@ def test_review_reads_a_copy_that_another_copy_follows():
     # across a major was never looked at when a later copy landed on the named version
     hidden = _lock(_moved("node_modules/a/node_modules/parse-range", "1.0.0", "9.0.0"),
                    _moved("node_modules/parse-range", "6.3.1", "6.3.2"))
-    v = db.review(RANGE, "", [LOCK], BOT, up_to="minor", diff=hidden)
+    v = db.review(RANGE, "", [LOCK], BOT, up_to="minor", follow=True, diff=hidden)
     assert not v.ok and "major move" in v.reason and "parse-range 1.0.0 to 9.0.0" in v.reason, v.reason
     # the same for where a copy comes from, and for an install script one copy gains
     swap = _lock(_moved("node_modules/a/node_modules/parse-range", "6.3.1", "6.3.2", host="https://evil.example.net"),
                  _moved("node_modules/parse-range", "6.3.1", "6.3.2"))
-    v = db.review(RANGE, "", [LOCK], BOT, up_to="minor", diff=swap)
+    v = db.review(RANGE, "", [LOCK], BOT, up_to="minor", follow=True, diff=swap)
     assert not v.ok and "points parse-range at evil.example.net instead of registry.example.org" in v.reason, v.reason
     script = _lock(_moved("node_modules/a/node_modules/parse-range", "6.3.1", "6.3.2", '+      "hasInstallScript": true,'),
                    _moved("node_modules/parse-range", "6.3.1", "6.3.2"))
-    v = db.review(RANGE, "", [LOCK], BOT, up_to="minor", diff=script)
+    v = db.review(RANGE, "", [LOCK], BOT, up_to="minor", follow=True, diff=script)
     assert not v.ok and "marks parse-range" in v.reason and "install script" in v.reason, v.reason
     # two entries of one name in a lockfile whose entries carry no key of their own are two moves
     cargo = ("diff --git a/Cargo.lock b/Cargo.lock\n--- a/Cargo.lock\n+++ b/Cargo.lock\n"
@@ -688,9 +705,9 @@ def test_moves_joins_an_entry_removed_in_one_place_and_added_in_another():
                    _whole("+", "node_modules/parse-range", "6.3.2"))
     assert [(m.name, m.old, m.new, m.where) for m in db.moves(lifted)] == [
         ("parse-range", "6.3.1", "6.3.2", "node_modules/parse-range")]
-    assert db.review(RANGE, "", [LOCK], BOT, up_to="minor", diff=lifted).ok
+    assert db.review(RANGE, "", [LOCK], BOT, up_to="minor", follow=True, diff=lifted).ok
     same = lifted.replace("6.3.2", "6.3.1") + _moved("node_modules/b/node_modules/parse-range", "6.3.1", "6.3.2")
-    assert db.review(RANGE, "", [LOCK], BOT, up_to="minor", diff=same).ok
+    assert db.review(RANGE, "", [LOCK], BOT, up_to="minor", follow=True, diff=same).ok
     # the closest version is joined first, so two copies moved up are two moves on their own lines
     two = _lock(_whole("-", "node_modules/a/node_modules/parse-range", "7.8.5"),
                 _whole("-", "node_modules/b/node_modules/parse-range", "6.3.1"),
@@ -707,45 +724,23 @@ DROPPED = _lock(
            *_deps('-        "esc-util": "^3.0.0",', '         "util-note": "^1.0.2"')))
 
 
-def test_review_accepts_a_removal_the_update_stops_asking_for():
-    v = db.review(SELECT, "", [LOCK], BOT, up_to="minor", diff=DROPPED)
-    assert v.ok and "1 no longer asked for" in v.reason, v.reason
-    # what a removed entry itself asked for may go with it
-    chain = DROPPED.replace('      "bin": {', '      "dependencies": {').replace(
-        '        "esc-util": "bin/esc-util"', '        "esc-core": "^1.0.0"')
-    chain += _whole("-", "node_modules/esc-core", "1.0.4")
-    v = db.review(SELECT, "", [LOCK], BOT, up_to="minor", diff=chain)
-    assert v.ok and "2 no longer asked for" in v.reason, v.reason
-
-
-def test_review_refuses_a_removal_nothing_accounts_for():
-    # the entry goes, and no entry the update moves stops asking for it
-    bare = DROPPED.replace('-        "esc-util": "^3.0.0",\n', "")
-    v = db.review(SELECT, "", [LOCK], BOT, up_to="minor", diff=bare)
-    assert not v.ok and "removes esc-util from web/package-lock.json" in v.reason, v.reason
-    assert "no package the update moves stops asking for it" in v.reason, v.reason
-    # the updated package asks for it again, by another range
-    again = DROPPED.replace('-        "esc-util": "^3.0.0",\n',
-                            '-        "esc-util": "^3.0.0",\n+        "esc-util": "^4.0.0",\n')
-    v = db.review(SELECT, "", [LOCK], BOT, up_to="minor", diff=again)
-    assert not v.ok and "removes esc-util" in v.reason and "select-kit newly asks for it" in v.reason, v.reason
-    # only an entry that is itself not accounted for stops asking
-    other = bare + _moved("node_modules/stranger", "1.0.0", "1.0.1", *_deps('-        "esc-util": "^3.0.0"'))
-    v = db.review(SELECT, "", [LOCK], BOT, up_to="minor", diff=other)
-    assert not v.ok and "stranger from 1.0.0 to 1.0.1" in v.reason and "do not name" in v.reason, v.reason
-    # a manifest holds no entry's own asks, so a line removed there is never accounted for
+def test_review_refuses_every_removal():
+    # also one the updated package itself stops asking for, with and without the wider reading
     manifest = ("diff --git a/web/package.json b/web/package.json\n--- a/web/package.json\n+++ b/web/package.json\n"
                 '@@ -5,4 +5,3 @@\n   "dependencies": {\n-    "esc-util": "^3.0.0",\n'
                 '-    "select-kit": "^6.1.5"\n+    "select-kit": "^6.1.6"\n   }\n')
-    v = db.review(SELECT, "", ["web/package.json"], BOT, up_to="minor", diff=manifest)
-    assert not v.ok and "removes esc-util from web/package.json" in v.reason, v.reason
+    for follow in (False, True):
+        v = db.review(SELECT, "", [LOCK], BOT, up_to="minor", diff=DROPPED, follow=follow)
+        assert not v.ok and v.reason == "the diff removes esc-util from web/package-lock.json", v.reason
+        v = db.review(SELECT, "", ["web/package.json"], BOT, up_to="minor", diff=manifest, follow=follow)
+        assert not v.ok and v.reason == "the diff removes esc-util from web/package.json", v.reason
 
 
 def test_review_refuses_a_package_the_diff_adds_even_when_pinned():
     # an exact pin accounts for a package that moves, never for one that was not there before
     added = _lock(_moved("node_modules/app-kit", "2.1.0", "2.2.0", *_deps('+        "new-helper": "1.0.0"')),
                   _whole("+", "node_modules/new-helper", "1.0.0"))
-    v = db.review(KIT, "", [LOCK], BOT, up_to="minor", diff=added)
+    v = db.review(KIT, "", [LOCK], BOT, up_to="minor", follow=True, diff=added)
     assert not v.ok and "adds new-helper 1.0.0 in web/package-lock.json" in v.reason, v.reason
 
 
@@ -777,8 +772,9 @@ def test_an_exact_pin_may_carry_an_equals_sign():
 
 # ---- the commits, the age and the security alerts ----
 
-def _commit(sha, login, verified=True):
+def _commit(sha, login, verified=True, by="web-flow"):
     return {"sha": sha, "author": {"login": login} if login else None,
+            "committer": {"login": by} if by else None,
             "commit": {"verification": {"verified": verified}}}
 
 
@@ -794,6 +790,11 @@ def test_commits_refusal_wants_every_commit_to_be_the_updaters_own():
     assert db.commits_refusal(own + [_commit("d" * 40, "dependabot[bot]", verified=False)], signed=False) is None
     assert "does not know" in db.commits_refusal([_commit("e" * 40, None)])
     assert db.commits_refusal(own, bots=("renovate[bot]",)) is not None
+    # and it is the bot's when the bot or GitHub committed it
+    assert db.commits_refusal([_commit("f" * 40, "renovate[bot]", by="renovate[bot]")]) is None
+    for by, said in (("someone", "someone"), (None, "someone GitHub does not know")):
+        why = db.commits_refusal(own + [_commit("f" * 40, "dependabot[bot]", by=by)])
+        assert why == f"commit fffffffff was committed by {said}, not by GitHub for the bot", why
     # nothing read is nothing known
     for unread in ([], None, "x", [None]):
         assert db.commits_refusal(unread) == "the pull request's commits could not be read", unread

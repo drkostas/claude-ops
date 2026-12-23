@@ -759,3 +759,19 @@ def test_pull_request_commits_and_security_alerts_read_every_page_or_say_why_not
     # GitHub lists a pull request's first commits only, so a full list may be missing some
     full = merge.pull_request_commits("10", "owner/repo", gh=gh)
     assert isinstance(full, merge.Unreadable) and not full.retry and "only the first 250" in full.reason, full
+
+
+def test_the_wider_reading_of_an_update_is_asked_for_by_the_caller(monkeypatch):
+    asked = []
+    real = merge.dependency_bump.review
+
+    def review(*a, **kw):
+        asked.append(kw["follow"])
+        return real(*a, **kw)
+
+    monkeypatch.setattr(merge.dependency_bump, "review", review)
+    for kw in ({}, {"dependency_follow": True}):
+        code, said = go(FakeGh([[check_run("tests")]], pr=BOT_PR), dependency_bump="minor", **kw)
+        assert code == 0, said
+    assert merge.dependency_bump_review(BOT_PR, "minor", "", follow=True).ok
+    assert asked == [False, True, True]

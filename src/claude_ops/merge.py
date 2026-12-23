@@ -468,8 +468,8 @@ def allowed_methods(repo: str | None, gh) -> list[str]:
 def merge_when_green(number: str, repo: str | None = None, *, method: str = "merge",
                      timeout_s: float = 1800, poll_s: float = 20, settle_s: float = 60,
                      allow_no_checks: bool = False, dependency_bump: str | None = None,
-                     dependency_bots=None, expect_head: str | None = None, follow_head: bool = False,
-                     gh=None, env: dict | None = None, sleep=time.sleep,
+                     dependency_bots=None, dependency_follow: bool = False,
+                     expect_head: str | None = None, follow_head: bool = False, gh=None, env: dict | None = None, sleep=time.sleep,
                      clock=time.monotonic) -> tuple[int, str]:
     """Wait for every check on the pull request's head, then merge it if all passed.
 
@@ -483,7 +483,7 @@ def merge_when_green(number: str, repo: str | None = None, *, method: str = "mer
 
     `settle_s` is also how long "no checks yet" counts as waiting. `dependency_bump` ("patch" or
     "minor") merges only a bot's update of lockfiles and manifests within that level, read once
-    before any waiting.
+    before any waiting. `dependency_follow` is dependency_bump.review's `follow`.
 
     It merges only `expect_head`, or the head of its first look when that is None: a head that moves
     while it waits returns 8 with nothing merged. `follow_head` merges the head green at the end.
@@ -500,7 +500,7 @@ def merge_when_green(number: str, repo: str | None = None, *, method: str = "mer
         except RuntimeError as e:
             return 4, f"could not read the pull request: {e}"
         gate = dependency_bump_review(pr, dependency_bump, diff,
-                                      dependency_bots or dependency_bump_mod.UPDATERS)
+                                      dependency_bots or dependency_bump_mod.UPDATERS, follow=dependency_follow)
         if not gate.ok:
             return 6, "not merged on its own: " + gate.reason
     if method == "auto":
@@ -623,9 +623,10 @@ def _diff(number: str, repo: str | None, gh) -> str:
 
 
 def dependency_bump_review(pr: dict, up_to: str, diff: str | None = None,
-                           bots=dependency_bump.UPDATERS) -> dependency_bump.Verdict:
-    """The gate `--dependency-bump` applies, over a pull request read with GATE_FIELDS."""
-    return dependency_bump.review_pr(pr, up_to=up_to, diff=diff, bots=bots)
+                           bots=dependency_bump.UPDATERS, *, follow: bool = False) -> dependency_bump.Verdict:
+    """The gate `--dependency-bump` applies, over a pull request read with GATE_FIELDS. `follow` is
+    dependency_bump.review's."""
+    return dependency_bump.review_pr(pr, up_to=up_to, diff=diff, bots=bots, follow=follow)
 
 
 def decision_comment(merged: bool, reason: str) -> str:

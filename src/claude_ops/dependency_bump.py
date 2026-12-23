@@ -14,27 +14,25 @@ gh prints for them; a caller may name more), never any bot: every GitHub App wit
 is a bot too. Every changed file is a lockfile or a dependency manifest (LOCKFILES, MANIFESTS,
 `requirements*.txt`). Every bump the title or body names ("bump X from A to B", "Updates `X` from
 A to B") moves at most by the level asked, and, when the diff is given, every package entry a manifest
-or a lockfile changes is accounted for by the update itself. There are four ways an entry is.
+or a lockfile changes is accounted for by the update itself. It is a package the text names, moving
+to the version the text names. Or it is a co-move, a package the text does not name, that a named
+package's own lockfile entry pins to exactly the version it lands on, an exact version and not a range.
 
-It is a package the text names, moving to the version the text names. It is another copy of a named
-package (a lockfile can hold several, each on its own version line), moving by no larger a step than
-the text names for that package, while one copy does land on the named version. It is a co-move, a
-package the text does not name, that an accounted-for entry pins to exactly the version it lands on,
-an exact version and not a range. Or it is an entry the diff removes because an accounted-for entry
-stops asking for it and nothing in the diff newly asks for it.
+`follow=True` (`--dependency-follow`) accounts for two more. A pin is followed from entry to entry: a
+named package pins a co-move, and that co-move's entry may pin the next. And another copy of a named
+package (a lockfile can hold several, each on its own version line) may move by no larger a step than
+the text names for that package, while one copy does land on the named version. It is off unless
+asked for, and a caller that turns it on should make the first two readings below as well.
 
-Pins and asks are read from a package's own lockfile entry, which lists its dependencies and the
-versions it asks for, and they are followed from entry to entry: a named package pins a co-move, and
-that co-move's entry may pin the next. They are read where a lockfile carries them, npm's
-package-lock.json and npm-shrinkwrap.json, whose entries hold a dependencies map. A lockfile format
-that carries no such map gives a co-move or a removal no evidence, so it stays refused, never allowed
-by a shared name between a package and a scope of the same spelling. Every move stays within the
-level and on the same registry host.
+Pins are read where a lockfile carries them, npm's package-lock.json and npm-shrinkwrap.json, whose
+entries hold a dependencies map. A lockfile format that carries no such map gives a co-move no
+evidence, so it stays refused, never allowed by a shared name between a package and a scope of the
+same spelling. Every move stays within the level and on the same registry host.
 
-Everything else is refused, with the reason naming what was not expected: a package the diff adds, a
-package it moves that nothing pins exactly (a transitive dependency asked for by a range), a version
-neither the text nor a pin names, a removal nothing accounts for, another registry host, a package
-newly marked to run an install script.
+Everything else is refused, with the reason naming what was not expected: a package the diff adds or
+removes, a package it moves that nothing pins exactly (a transitive dependency asked for by a range), a
+version neither the text nor a pin names, another registry host, a package newly marked to run an
+install script.
 The formats read are npm's (package.json, package-lock.json, npm-shrinkwrap.json), yarn.lock, Python's
 (pyproject.toml, requirements*.txt, uv.lock, poetry.lock, pdm.lock), Cargo's, go.mod and composer's;
 a lockfile in another format contributes nothing, so for it the text is the only check. A version is
@@ -45,8 +43,8 @@ backwards) is refused, because the reader does not know what it would be merging
 Dockerfile or any source file in the change is refused too: those run code, a manifest only names it.
 
 Three more readings a caller can make before it merges, each pure, with what it reads handed in.
-`commits_refusal` says whether every commit of the pull request is the updater's own: the author of
-the pull request only opened it, and anyone who can push to its branch can add to it afterwards.
+`commits_refusal` says whether every commit of the pull request is the updater's own, made by GitHub
+for the updater: the author of the pull request only opened it, and its branch can gain more later.
 `age` says whether the versions the update lands on have been published for some days, from each
 registry's own record of the time (`published`), and answers unknown when that cannot be read. Unknown
 is never old enough. `fixes` names the open security alerts the update closes, with their severity.
@@ -495,19 +493,17 @@ def _install_hazard(diff: str) -> str | None:
 
 
 class _Asks(NamedTuple):
-    """What one npm-lockfile entry's own maps newly ask for and stop asking for in the diff, each a
-    (package, spec) pair."""
+    """What one npm-lockfile entry's own maps newly ask for in the diff, each a (package, spec) pair."""
     name: str
     added: list
-    dropped: list
 
 
 def _asks(diff: str) -> dict[tuple[str, str], _Asks]:
     """For each npm-lockfile entry the diff shows, by (file, entry key), what its dependencies,
-    optionalDependencies and peerDependencies maps gain and lose. A co-move is expected only when an
-    accounted-for entry gains a pin to exactly where it lands, a removal only when one stops asking for
-    it. Reads package-lock.json and npm-shrinkwrap.json. A format without such a map yields nothing,
-    so a co-move or a removal there carries no evidence and stays refused. `section` is dropped at
+    optionalDependencies and peerDependencies maps gain. A co-move is expected only when an
+    accounted-for entry gains a pin to exactly where it lands. Reads package-lock.json and
+    npm-shrinkwrap.json. A format without such a map yields nothing, so a co-move there carries no
+    evidence and stays refused. `section` is dropped at
     every hunk boundary but the enclosing entry is carried across, so a line counts under the entry
     whose header the diff last showed, even when its map sits in a later hunk. That is sound because
     an npm entry's maps change only when its version does, and the version line follows the entry's
@@ -543,11 +539,10 @@ def _asks(diff: str) -> dict[tuple[str, str], _Asks]:
             name, section = m.group("name"), None
             where = where or name
             continue
-        if section in DEP_SECTIONS and where and line[:1] in "+-":
+        if section in DEP_SECTIONS and where and line[:1] == "+":
             m = _JSON_PAIR.match(line)
             if m and m.group("name") not in _STRUCTURAL and _SPEC.match(m.group("ver")):
-                mine = out.setdefault((file, where), _Asks(name, [], []))
-                (mine.added if line[0] == "+" else mine.dropped).append((m.group("name"), m.group("ver")))
+                out.setdefault((file, where), _Asks(name, [])).added.append((m.group("name"), m.group("ver")))
     return out
 
 
@@ -587,11 +582,13 @@ def _comove_refusal(mv: Move, old: str, new: str, given: list, others: list) -> 
     return 2, plain
 
 
-def _diff_verdict(found: tuple[Bump, ...], diff: str, up_to: str) -> tuple[Optional[str], tuple, dict]:
-    """Why the diff refuses the update, or None when every entry it changes is accounted for: named,
-    another copy of a named package, a pinned co-move or a removal nothing asks for any more, each
-    within the level, from the same registry, and the diff adds no install script. With None come the
-    other copies it accepted and how many entries each way accounted for."""
+def _diff_verdict(found: tuple[Bump, ...], diff: str, up_to: str,
+                  follow: bool = False) -> tuple[Optional[str], tuple, dict]:
+    """Why the diff refuses the update, or None when every entry it changes is accounted for: named or
+    a co-move a named package pins, and with `follow` also another copy of a named package and a pin
+    an accounted-for entry carries on, each within the level, from the same registry, and the diff
+    adds no install script. With None come the other copies it accepted and how many entries each way
+    accounted for."""
     named_new: dict[str, set] = {}
     named_step: dict[str, str] = {}     # the largest step the text names for each package
     for b in found:
@@ -631,15 +628,15 @@ def _diff_verdict(found: tuple[Bump, ...], diff: str, up_to: str) -> tuple[Optio
         if (mv.file, key) not in landed:
             want = " or ".join(dict.fromkeys(b.new for b in found if b.name.lower() == key))
             no[i] = (0, f"the diff moves {mv.name} to {new} in {mv.file}, but the title and body name {want}")
+        elif not follow:
+            no[i] = (0, f"the diff also moves another copy of {mv.name} from {old} to {new} in {mv.file}")
         elif key in named_step and LEVELS.index(lv) <= LEVELS.index(named_step[key]):
             ok[i] = "copy"
         else:
             no[i] = (0, f"the diff also moves another copy of {mv.name} from {old} to {new} in {mv.file}, "
                         f"a {lv} step where the title and body name a {named_step.get(key, 'smaller')} step")
-    # what the accounted-for entries themselves ask for, followed from entry to entry until nothing new
-    asked_anew = {(f, dep.lower()) for (f, _), a in asks.items() for dep, _ in a.added}
+    # what the accounted-for entries themselves ask for, with `follow` from entry to entry until nothing new
     given: dict[tuple[str, str], list] = {}
-    dropped: set[tuple[str, str]] = set()
     read: set[int] = set()
     grew = True
     while grew:
@@ -652,7 +649,6 @@ def _diff_verdict(found: tuple[Bump, ...], diff: str, up_to: str) -> tuple[Optio
             if mine:
                 for dep, spec in mine.added:
                     given.setdefault((todo[i][0].file, dep.lower()), []).append((mine.name, spec))
-                dropped.update((todo[i][0].file, dep.lower()) for dep, _ in mine.dropped)
         for i, (mv, old, new) in enumerate(todo):
             key = mv.name.lower()
             if i in ok or i in no:
@@ -663,9 +659,7 @@ def _diff_verdict(found: tuple[Bump, ...], diff: str, up_to: str) -> tuple[Optio
                     if why:
                         no[i] = (1, why)
                     else:
-                        ok[i], grew = "pinned", True
-            elif new is None and (mv.file, key) in dropped and (mv.file, key) not in asked_anew:
-                ok[i], grew = "dropped", True
+                        ok[i], grew = "pinned", follow
     # the reason for each entry nothing accounted for
     for i, (mv, old, new) in enumerate(todo):
         key = mv.name.lower()
@@ -674,18 +668,7 @@ def _diff_verdict(found: tuple[Bump, ...], diff: str, up_to: str) -> tuple[Optio
         if old is None:
             no[i] = (2, f"the diff adds {mv.name} {new} in {mv.file}")
         elif new is None:
-            anew = [a.name for (f, _), a in asks.items() if f == mv.file
-                    and any(dep.lower() == key for dep, _ in a.added)]
-            lost = [a.name for (f, _), a in asks.items() if f == mv.file
-                    and any(dep.lower() == key for dep, _ in a.dropped)]
-            if anew:
-                no[i] = (2, f"the diff removes {mv.name} from {mv.file} while {anew[0]} newly asks for it")
-            elif lost:
-                no[i] = (3, f"the diff removes {mv.name} from {mv.file}, and only {lost[0]}, itself not "
-                            f"accounted for, stops asking for it")
-            else:
-                no[i] = (2, f"the diff removes {mv.name} from {mv.file}, and no package the update moves "
-                            f"stops asking for it")
+            no[i] = (2, f"the diff removes {mv.name} from {mv.file}")
         else:
             mine = given.get((mv.file, key), [])
             others = [(a.name, spec) for (f, _), a in asks.items() if f == mv.file
@@ -707,10 +690,13 @@ def _diff_verdict(found: tuple[Bump, ...], diff: str, up_to: str) -> tuple[Optio
 
 
 def review(title: str | None, body: str | None, files, author=None, *, up_to: str = "minor",
-           bots_only: bool = True, diff: str | None = None, bots: Sequence[str] = UPDATERS) -> Verdict:
+           bots_only: bool = True, diff: str | None = None, bots: Sequence[str] = UPDATERS,
+           follow: bool = False) -> Verdict:
     """Pure. Whether this pull request is a dependency update a program may merge on its own, and
     why not when it is not. `files` are the changed paths; `up_to` is the largest move allowed;
-    `diff` is the pull request's unified diff, read when given (moves); `bots` the updaters."""
+    `diff` is the pull request's unified diff, read when given (moves); `bots` the updaters.
+    `follow` accepts more of what the update itself asks for (the module's text says what). A caller
+    that turns it on should also ask `commits_refusal` and `age` before it merges."""
     if up_to not in LEVELS:
         return Verdict(False, f"the level is one of {', '.join(LEVELS)}, not {up_to!r}", None, ())
     found = bumps(title, body)
@@ -737,12 +723,11 @@ def review(title: str | None, body: str | None, files, author=None, *, up_to: st
     copies: tuple = ()
     also = ""
     if diff is not None:
-        why, copies, how = _diff_verdict(found, diff, up_to)
+        why, copies, how = _diff_verdict(found, diff, up_to, follow)
         if why:
             return Verdict(False, why, worst, found)
         rest = [f"{how[kind]} {words}" for kind, words in (
-            ("copy", "another copy of a named package"), ("pinned", "pinned to an exact version"),
-            ("dropped", "no longer asked for")) if how.get(kind)]
+            ("copy", "another copy of a named package"), ("pinned", "pinned to an exact version")) if how.get(kind)]
         also = (", and what else the diff changes is what the update itself asks for (" + ", ".join(rest) + ")"
                 if rest else ", and the diff moves nothing else")
     return Verdict(True, f"a bot's {worst} bump of " + ", ".join(b.name for b in found)
@@ -751,17 +736,20 @@ def review(title: str | None, body: str | None, files, author=None, *, up_to: st
 
 # ---- three more readings a caller can make before it merges ----
 
+#: the login GitHub commits under when it makes a commit itself, for an app or for somebody on its web pages
+GITHUB_COMMITTER = "web-flow"
+
+
 def commits_refusal(commits, bots: Sequence[str] = UPDATERS, *, signed: bool = True) -> str | None:
     """Pure. Why the commits of a pull request are not all an updater's own, or None when they are.
     `commits` is the list GitHub's REST API gives for a pull request (GET
     /repos/{owner}/{repo}/pulls/{number}/commits).
 
-    The author of a pull request is who opened it. Anyone who can push to its branch can add a commit
-    afterwards, and the diff then carries a change the updater never made. A commit is the updater's
-    when GitHub attributes it to one of `bots` and, with `signed`, GitHub verified its signature. The
-    author of a commit is a name and an address anyone can write. The verified signature of a commit
-    GitHub made for the updater is not. A list that is empty or is no list is refused: nothing was
-    read, so nothing is known."""
+    The author of a pull request is who opened it, and its branch can gain a commit afterwards that
+    the updater never made. A commit is the updater's own when GitHub made it for the updater: it is
+    attributed to one of `bots`, and with `signed` it was committed by one of them or by GitHub
+    (GITHUB_COMMITTER) and GitHub verified its signature. A list that is empty or is no list is
+    refused: nothing was read, so nothing is known."""
     if not isinstance(commits, (list, tuple)) or not commits:
         return "the pull request's commits could not be read"
     for c in commits:
@@ -774,6 +762,9 @@ def commits_refusal(commits, bots: Sequence[str] = UPDATERS, *, signed: bool = T
         mark = ((c.get("commit") or {}).get("verification") or {}) if isinstance(c.get("commit"), dict) else {}
         if signed and mark.get("verified") is not True:
             return f"commit {sha} carries the bot's name but no signature GitHub verified"
+        by = (c.get("committer") or {}).get("login") if isinstance(c.get("committer"), dict) else None
+        if signed and by != GITHUB_COMMITTER and not is_bot(by, bots):
+            return f"commit {sha} was committed by {by or 'someone GitHub does not know'}, not by GitHub for the bot"
     return None
 
 
@@ -969,9 +960,9 @@ def fixes(landed: Sequence[Bump], files, alerts) -> tuple[Fix, ...]:
 
 
 def review_pr(pr: dict, *, up_to: str = "minor", bots_only: bool = True, diff: str | None = None,
-              bots: Sequence[str] = UPDATERS) -> Verdict:
+              bots: Sequence[str] = UPDATERS, follow: bool = False) -> Verdict:
     """`review` over a pull request as `gh pr view --json title,body,author,files` prints it, with
     `diff` as `gh pr diff` prints it."""
     files = [f.get("path", "") for f in (pr.get("files") or []) if isinstance(f, dict)]
     return review(pr.get("title"), pr.get("body"), files, pr.get("author"), up_to=up_to,
-                  bots_only=bots_only, diff=diff, bots=bots)
+                  bots_only=bots_only, diff=diff, bots=bots, follow=follow)
