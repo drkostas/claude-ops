@@ -1,7 +1,7 @@
 """state_log: a line about a lasting condition is written when the condition changes, read back from the log."""
 from datetime import datetime, timedelta, timezone
 
-from claude_ops.state_log import due, held, over
+from claude_ops.state_log import due, held, over, stamp
 
 BUSY = "the server is busy"
 NOW = datetime(2030, 1, 31, 9, 0, 0, tzinfo=timezone.utc)
@@ -74,3 +74,28 @@ def test_over_is_written_only_while_the_log_says_it_holds(tmp_path):
 
 def test_two_of_the_same_in_one_pass_are_one_line(tmp_path):
     assert due([waits("a"), waits("a")], [tmp_path / "none.log"]) == [waits("a")]
+
+
+def test_only_a_line_about_the_subject_has_its_time_read(tmp_path):
+    log = tmp_path / "job.log"
+    write(log, ["sync a: waits, the server is busy"], at=NOW - timedelta(days=2))
+    write(log, [f"other line {n}" for n in range(500)])
+    read = []
+
+    def time_of(line):
+        read.append(line)
+        return stamp(line)
+    still = held("sync a: waits, the server is busy", "sync a: ", state=BUSY, since=NOW - timedelta(days=3))
+    assert due([still], [log], time_of=time_of) == []
+    again = held("sync a: waits, the server is busy", "sync a: ", state=BUSY, since=NOW - timedelta(days=1))
+    assert due([again], [log], time_of=time_of) == [again]
+    assert len(read) == 2
+
+
+def test_a_line_about_the_subject_with_no_time_is_passed_over(tmp_path):
+    log = tmp_path / "job.log"
+    write(log, ["sync a: waits, the server is busy"])
+    with open(log, "a") as f:
+        f.write("sync a: a line some other program wrote\n")
+    still = held("sync a: waits, the server is busy", "sync a: ", state=BUSY, since=NOW - timedelta(hours=1))
+    assert due([still], [log]) == []

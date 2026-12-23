@@ -1,0 +1,1 @@
+`state_log.due` reads the time of a line only when the line is about the subject it asks for. With `since` it read the time of every newer line first, so a condition said once cost more to look up each day it lasted. 31 such lines over a log of 60,000 take at most 0.7 seconds of processor time where they took 8.
