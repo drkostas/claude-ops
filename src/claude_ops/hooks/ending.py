@@ -12,11 +12,16 @@ An error nobody expected gives an `Unjudged`, which is the exit code 0 for a hoo
 (`claude_ops.hooks.chain`) knows it, leaves a note, and refuses the calls the hook's `when_broken` names.
 
 `fault` is for something the hook can go on without, a rule whose pattern does not compile for example. The hook
-judges the call with all it has. When that refuses nothing, the call counts as not judged."""
+judges the call with all it has. When that refuses nothing, the call counts as not judged.
+
+Some of these programs also answer a person or a script (`plain_voice --file`, `public_voice --terms`). There
+nobody reads a note, and 0 would mean "checked" or "this is the whole list". `ends(by_hand=...)` names the words
+that ask for such an answer. An error then leaves the program as it is, and a `fault` is printed and exits 1."""
 from __future__ import annotations
 
 import functools
 import os
+import sys
 from collections.abc import Callable
 
 _fault: str | None = None
@@ -46,13 +51,31 @@ def unread(error: Exception, path: str, default: str | None = None) -> None:
         fault(f"its settings cannot be read - {type(error).__name__}")
 
 
-def ends(main: Callable[..., int]) -> Callable[..., int]:
+def mapping(data: object) -> dict:
+    """`data`, the content of a settings file, which has to be an object. A ValueError when it is anything else, as
+    for a file that is no JSON, since a list in its place reads as settings without a single rule."""
+    if not isinstance(data, dict):
+        raise ValueError("no object")
+    return data
+
+
+def ends(main: Callable[..., int] | None = None, *, by_hand: tuple[str, ...] = ()) -> Callable[..., int]:
     """The end of a judging hook: its exit code, or an `Unjudged` when it broke or missed something of its own and
-    refused nothing."""
+    refused nothing. With one of the words `by_hand` among its arguments nobody asks about a call."""
+    if main is None:
+        return functools.partial(ends, by_hand=by_hand)
+
     @functools.wraps(main)
     def ended(*args, **kwargs) -> int:
         global _fault
         _fault = None
+        words = args[0] if args and args[0] is not None else sys.argv[1:]
+        if by_hand and any(w in by_hand for w in words):
+            rc = main(*args, **kwargs)
+            if _fault and not rc:
+                print(f"Not complete: {_fault}.", file=sys.stderr)
+                return 1
+            return rc
         try:
             rc = main(*args, **kwargs)
         except Exception as e:  # noqa: BLE001 - the one place where a judging hook catches what it did not expect

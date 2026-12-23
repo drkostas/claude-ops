@@ -41,6 +41,7 @@ so a command that rewrites the file and sends it in the same call is refused aga
 The config folder is `~/.claude`, or `CLAUDE_CONFIG_DIR` when set. On anything unexpected (a file
 that cannot be read, a folder git cannot read, a slow git) the call goes through: a broken hook must
 never stop work.
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 
     claude-ops hook no-session-links     # reads the tool call on stdin
 """

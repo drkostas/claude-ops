@@ -16,6 +16,7 @@ The configuration is a JSON file (`--config`, else `CLAUDE_OPS_REFUSED_TOOLS_CON
 The first entry that matches refuses the call with "Blocked: <message>" and exit 2. A tool no entry
 names goes through. With no readable configuration, or an entry without a message, nothing is
 refused: a broken hook must never stop work.
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 
     python3 -P -m claude_ops.hooks.refused_tools --config FILE
 """
@@ -41,7 +42,7 @@ def entries(argv: list[str]) -> list[dict]:
         return []
     try:
         with open(os.path.expanduser(path), encoding="utf-8") as fh:
-            raw = json.load(fh)
+            raw = ending.mapping(json.load(fh))
     except (OSError, ValueError) as e:
         ending.unread(e, path)
         return []

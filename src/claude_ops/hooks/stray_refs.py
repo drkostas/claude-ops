@@ -42,6 +42,7 @@ prune then keeps clean.
 
 It takes no configuration. On anything unexpected the call goes through, because a broken hook must
 never stop work.
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 """
 from __future__ import annotations
 

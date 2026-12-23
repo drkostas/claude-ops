@@ -36,6 +36,7 @@ The protected folders are regular expressions matched against absolute paths, fr
 The file is `--config`, else `CLAUDE_OPS_PROTECTED_CHECKOUTS_CONFIG`, else
 `~/.config/claude-ops/protected-checkouts.json`. With no patterns nothing is refused. On anything
 unexpected the call goes through: a broken hook must never stop work.
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 
     python3 -P -m claude_ops.hooks.protected_checkouts [--pattern REGEX ...] [--config FILE]
 """
@@ -77,7 +78,7 @@ def config(argv: list[str]) -> tuple[list[re.Pattern], str]:
         path = path or os.environ.get("CLAUDE_OPS_PROTECTED_CHECKOUTS_CONFIG") or DEFAULT_CONFIG
         try:
             with open(os.path.expanduser(path)) as f:
-                data = json.load(f)
+                data = ending.mapping(json.load(f))
             patterns, message = list(data.get("patterns") or []), str(data.get("message") or "")
         except (OSError, ValueError) as e:
             ending.unread(e, path, DEFAULT_CONFIG)

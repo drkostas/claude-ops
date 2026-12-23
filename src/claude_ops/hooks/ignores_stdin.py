@@ -34,6 +34,7 @@ else from a JSON file:
 The file is `--config`, else `CLAUDE_OPS_IGNORES_STDIN_CONFIG`, else
 `~/.config/claude-ops/ignores-stdin.json`, and with neither the default `rtk proxy` is used. On
 anything unexpected the call goes through: a broken hook must never stop work.
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 
     python3 -P -m claude_ops.hooks.ignores_stdin [--command "rtk proxy" ...] [--config FILE]
 """
@@ -67,7 +68,7 @@ def config(argv: list[str]) -> tuple[list[list[str]], str]:
         path = path or os.environ.get("CLAUDE_OPS_IGNORES_STDIN_CONFIG") or DEFAULT_CONFIG
         try:
             with open(os.path.expanduser(path), encoding="utf-8") as fh:
-                loaded = json.load(fh)
+                loaded = ending.mapping(json.load(fh))
             commands = [str(c) for c in (loaded.get("commands") or [])]
             message = str(loaded.get("message") or "")
         except Exception as e:  # noqa: BLE001 - no file, or an unreadable one, leaves the default

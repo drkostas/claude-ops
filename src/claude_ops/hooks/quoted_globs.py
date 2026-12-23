@@ -69,7 +69,7 @@ def flags(argv: list[str]) -> dict[str, tuple[str, ...]]:
         return table
     try:
         with open(os.path.expanduser(path), encoding="utf-8") as fh:
-            got = json.load(fh)
+            got = ending.mapping(json.load(fh))
     except Exception as e:  # noqa: BLE001 - a hook with no config still does its job
         ending.unread(e, path)
         return table

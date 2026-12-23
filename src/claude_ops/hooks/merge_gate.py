@@ -26,6 +26,7 @@ The repositories (owner/name, any case) and the message come from `--repo` (repe
 The file is `--config`, else `CLAUDE_OPS_MERGE_GATE_CONFIG`, else
 `~/.config/claude-ops/merge-gate.json`. With no repositories nothing is refused. On anything
 unexpected the call goes through: a broken hook must never stop work.
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 
 The file may also hold a second list, of repositories whose pull requests merge by hand but only
 once someone approved the head being merged:
@@ -106,7 +107,7 @@ def config(argv: list[str]) -> tuple[set[str], str]:
         path = path or os.environ.get("CLAUDE_OPS_MERGE_GATE_CONFIG") or DEFAULT_CONFIG
         try:
             with open(os.path.expanduser(path)) as f:
-                data = json.load(f)
+                data = ending.mapping(json.load(f))
             repos = list(data.get("repositories") or [])
             message = message or str(data.get("message") or "")
         except (OSError, ValueError) as e:
@@ -124,7 +125,7 @@ def _config_file(argv: list[str]) -> dict | None:
     path = path or os.environ.get("CLAUDE_OPS_MERGE_GATE_CONFIG") or DEFAULT_CONFIG
     try:
         with open(os.path.expanduser(path)) as f:
-            data = json.load(f)
+            data = ending.mapping(json.load(f))
     except (OSError, ValueError) as e:
         ending.unread(e, path, DEFAULT_CONFIG)
         return None

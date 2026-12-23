@@ -145,8 +145,9 @@ def test_a_refused_call_with_an_unreadable_part_is_refused_or_not_judged(name, p
 
 
 @pytest.mark.parametrize("name", sorted(n for n in CASES if CASES[n][0] is not None))
-def test_settings_that_cannot_be_read_are_said(name, place, monkeypatch, capsys):
-    rc, _ = run(name, CASES[name][1], '{"rules": [],,}', place, monkeypatch, capsys)
+@pytest.mark.parametrize("text", ['{"rules": [],,}', '["rules"]', ""], ids=["a comma too many", "a list", "empty"])
+def test_settings_that_cannot_be_read_are_said(name, text, place, monkeypatch, capsys):
+    rc, _ = run(name, CASES[name][1], text, place, monkeypatch, capsys)
     assert rc == 2 or (isinstance(rc, ending.Unjudged) and "settings" in rc.why), (name, rc)
 
 
@@ -183,6 +184,54 @@ def test_public_voice_says_when_a_term_list_or_a_pattern_is_missing(place, monke
         assert isinstance(run("public_voice", clean, {**base, **more}, place, monkeypatch, capsys)[0], ending.Unjudged), more
     rc, _ = run("public_voice", CASES["public_voice"][1], {**base, "term_files": [{"path": "{tmp}/gone.json"}]}, place, monkeypatch, capsys)
     assert rc == 2
+
+
+def test_a_git_or_github_that_does_not_answer_in_time_is_said_and_another_error_is_not(place, monkeypatch, capsys):
+    """What a commit holds is read through git. A slow git left the hook with nothing to read, which passed as clean."""
+    call, settings = bash("git -C {tmp}/repo commit -am x"), {"terms": ["quuxcorp"], "visibility_cache": "{tmp}/vis.json"}
+    real, asked = subprocess.run, []
+
+    def slow(argv, *a, **k):
+        asked.append(argv)
+        if "remote" in argv or "get-url" in argv:
+            return real(argv, *a, **k)
+        raise error
+    monkeypatch.setattr(subprocess, "run", slow)
+    error = subprocess.TimeoutExpired("git", 15)
+    rc, _ = run("public_voice", call, settings, place, monkeypatch, capsys)
+    assert isinstance(rc, ending.Unjudged) and rc.why == "git did not answer in time", (rc, asked)
+    error = FileNotFoundError("a folder the same line makes")
+    assert not isinstance(run("public_voice", call, settings, place, monkeypatch, capsys)[0], ending.Unjudged)
+    error = subprocess.TimeoutExpired("gh", 6)
+    os.remove(os.path.join(place, "vis.json"))
+    rc, _ = run("public_voice", CASES["public_voice"][1], settings, place, monkeypatch, capsys)
+    assert isinstance(rc, ending.Unjudged) and "GitHub did not say in time" in rc.why
+    settings, call = CASES["no_restore"]
+    assert isinstance(run("no_restore", call, settings, place, monkeypatch, capsys)[0], ending.Unjudged)
+
+
+def test_a_line_the_parser_cannot_read_is_said(place, monkeypatch, capsys):
+    """Valid for the shell, and lost here: the quote inside the substitution ends the outer one, and the apostrophe opens another."""
+    line = bash("""gh pr merge 5 -R example-org/service --body "$(printf %s "the user's word")\"""")
+    assert subprocess.run(["bash", "-n", "-c", line[1]["command"]]).returncode == 0
+    rc, _ = run("merge_gate", line, CASES["merge_gate"][0], place, monkeypatch, capsys)
+    assert isinstance(rc, ending.Unjudged) and "a quote of the command line" in rc.why
+    near = bash("""gh pr view 5 -R example-org/service --jq "$(printf %s "the word")\"""")
+    assert not isinstance(run("merge_gate", near, CASES["merge_gate"][0], place, monkeypatch, capsys)[0], ending.Unjudged)
+
+
+def test_an_answer_for_a_person_fails_loudly(tmp_path, capsys):
+    from claude_ops.hooks import plain_voice, public_voice
+    f = tmp_path / "c.json"
+    f.write_text(json.dumps({"terms": ["quuxcorp"], "term_files": [{"path": str(tmp_path / "gone.json")}]}))
+    assert public_voice.main(["--config", str(f), "--terms"]) == 1
+    said = capsys.readouterr()
+    assert said.out == "quuxcorp\n" and "Not complete: its settings cannot be read" in said.err
+    assert public_voice.main(["--config", str(f), "--allow"]) == 0
+    f.write_text(json.dumps({"patterns": [{"regex": "quux("}]}))
+    (tmp_path / "t.txt").write_text("plain words")
+    with pytest.raises(Exception, match="unterminated|missing"):
+        plain_voice.main(["--config", str(f), "--file", str(tmp_path / "t.txt")])
 
 
 def test_the_chain_notes_a_step_that_could_not_judge_and_when_broken_refuses(tmp_path):

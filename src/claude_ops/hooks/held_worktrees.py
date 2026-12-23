@@ -41,6 +41,7 @@ The folder and an extra message come from `--holders` and `--message`, else from
 The file is `--config`, else `CLAUDE_OPS_HELD_WORKTREES_CONFIG`, else
 `~/.config/claude-ops/held-worktrees.json`. With no holders folder nothing is refused. On anything
 unexpected the call goes through: a broken hook must never stop work.
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 
     python3 -P -m claude_ops.hooks.held_worktrees [--holders DIR] [--message TEXT] [--commits allow|refuse]
                                                   [--config FILE]
@@ -85,7 +86,7 @@ def options(argv: list[str]) -> tuple[str | None, str, str]:
         path = path or os.environ.get("CLAUDE_OPS_HELD_WORKTREES_CONFIG") or DEFAULT_CONFIG
         try:
             with open(os.path.expanduser(path)) as f:
-                data = json.load(f)
+                data = ending.mapping(json.load(f))
             holders, message = data.get("holders"), message or str(data.get("message") or "")
             commits = commits or str(data.get("commits") or "")
         except (OSError, ValueError, AttributeError) as e:

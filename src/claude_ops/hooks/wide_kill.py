@@ -75,7 +75,7 @@ def load(path: str | None) -> dict:
     path = path or os.environ.get("CLAUDE_OPS_WIDE_KILL_CONFIG") or DEFAULT_CONFIG
     try:
         with open(os.path.expanduser(path), encoding="utf-8") as fh:
-            cfg = json.load(fh)
+            cfg = ending.mapping(json.load(fh))
     except (OSError, ValueError) as e:
         ending.unread(e, path, DEFAULT_CONFIG)
         return {}
@@ -105,6 +105,7 @@ def read_processes(args: list[str]) -> tuple[list[str] | None, str]:
         out = subprocess.run(["pgrep", flag, *args], capture_output=True, text=True,
                              timeout=RESOLVE_TIMEOUT_S, check=False)
     except subprocess.TimeoutExpired:
+        ending.fault("the list of processes did not come in time")
         return None, f"pgrep ran past its {RESOLVE_TIMEOUT_S} s limit"
     except (OSError, subprocess.SubprocessError) as e:
         return None, f"pgrep could not be started ({type(e).__name__}: {e})"

@@ -32,6 +32,7 @@ and an escaped `\\$?` are text. `rc=$?` on its own statement, a plain `"$?"`, a 
 substitution, a `$?` inside a substitution of its own and a `$?` inside `$(( ... ))` with no substitution
 before it go through. Text with no `$?` or `${?` in it (a Write's, or the file's after an Edit) is not
 scanned at all. On anything unexpected the call goes through: a broken hook must never stop work.
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 
 A command run in the background (a Bash call with `run_in_background`) is reported by its exit status,
 which is the status of the last command it ran. So a watch on a check (`gh pr checks <n> --watch`,

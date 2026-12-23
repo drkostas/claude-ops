@@ -73,7 +73,8 @@ A rule without `account` or `thread` matches any. The tool's input is read as `a
 `bcc`, `thread_id`, `subject`, `body` and `attachments` (a list of paths or of `{"path": ...}` objects,
 that list as a JSON string, or one path). The file is `--config`, else `CLAUDE_OPS_MAIL_GUARD_CONFIG`,
 else `~/.config/claude-ops/mail-guard.json`. With no readable configuration nothing is checked: a
-broken hook must never stop work. A call of a send tool that this hook cannot read is refused, since
+broken hook must never stop work.
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`). A call of a send tool that this hook cannot read is refused, since
 nothing else looks at it.
 
     python3 -P -m claude_ops.hooks.mail_guard [--config FILE]
@@ -105,7 +106,7 @@ def load(argv: list[str]) -> dict | None:
     path = path or os.environ.get("CLAUDE_OPS_MAIL_GUARD_CONFIG") or DEFAULT_CONFIG
     try:
         with open(os.path.expanduser(path)) as f:
-            cfg = json.load(f)
+            cfg = ending.mapping(json.load(f))
     except (OSError, ValueError) as e:
         ending.unread(e, path, DEFAULT_CONFIG)
         return None

@@ -517,7 +517,7 @@ class _Run:
             note(self.state, name, got.why)
             if self.guards[i]:
                 return 2, "", (f"Blocked: the check {name} cannot run ({got.why}), and this call must not go on "
-                               f"without it. Other calls go on, so repair the check and run this again.")
+                               f"without it. Run it once more, and repair the check when it ends the same way. Other calls go on.")
             return None
         works(self.state, name, self.noted)
         rc, out, err = got

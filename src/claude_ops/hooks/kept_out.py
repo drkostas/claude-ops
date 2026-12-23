@@ -35,6 +35,7 @@ name `allow` is checked against. `message` is added to the refusal: say there wh
 The file is `--config`, else `CLAUDE_OPS_KEPT_OUT_CONFIG`, else `~/.config/claude-ops/kept-out.json`.
 With no rules nothing is refused. A rule that cannot be read is skipped, and on anything unexpected the
 call goes through: a broken hook must never stop work.
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 
     claude-ops hook kept-out          # reads the tool call on stdin
     python3 -P -m claude_ops.hooks.kept_out [--config FILE]
@@ -113,7 +114,7 @@ def load(path: str) -> list[Rule]:
     (no `text`, a pattern that does not compile) is left out."""
     try:
         with open(path) as f:
-            data = json.load(f)
+            data = ending.mapping(json.load(f))
     except Exception as e:  # noqa: BLE001 - no configuration, no rules
         ending.unread(e, path, DEFAULT_CONFIG)
         return []

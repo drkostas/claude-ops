@@ -63,6 +63,7 @@ defaults here are used.
 The file is `--config`, else `CLAUDE_OPS_CLOCK_AHEAD_CONFIG`, else `~/.config/claude-ops/clock-ahead.json`.
 With no file nothing is read and nothing is refused. On anything unexpected the call goes through: a
 broken hook must never stop work.
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 
     claude-ops hook clock-ahead          # reads the tool call on stdin
     python3 -P -m claude_ops.hooks.clock_ahead [--config FILE]
@@ -188,7 +189,7 @@ def load(path: str) -> Config:
     """The configuration in this file. A missing or unreadable file reads nothing."""
     try:
         with open(path) as f:
-            return Config(json.load(f))
+            return Config(ending.mapping(json.load(f)))
     except Exception as e:  # noqa: BLE001 - no configuration, nothing read
         ending.unread(e, path, DEFAULT_CONFIG)
         return Config()

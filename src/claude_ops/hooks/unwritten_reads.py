@@ -73,7 +73,7 @@ def pairs(argv: list[str]) -> tuple[dict, ...]:
         return tuple(out)
     try:
         with open(os.path.expanduser(path), encoding="utf-8") as fh:
-            got = json.load(fh)
+            got = ending.mapping(json.load(fh))
     except Exception as e:  # noqa: BLE001 - a hook with no readable config still does its job
         ending.unread(e, path)
         return tuple(out)

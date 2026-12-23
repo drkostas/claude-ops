@@ -112,6 +112,12 @@ def test_offending_removes_allowed_text_ignores_case_and_skips_bad_patterns(cfg)
 
 
 def test_the_lists_are_printed_for_a_ci_secret(cfg, capsys):
+    # one of its term files is missing, so what is printed is not the whole list and a script must not take it for that
+    assert pv.main(["--config", cfg.path, "--terms"]) == 1
+    said = capsys.readouterr()
+    assert said.out.splitlines() == cfg.terms_for(False) and "Not complete" in said.err
+    data = json.loads(open(cfg.path).read())
+    open(cfg.path, "w").write(json.dumps({**data, "term_files": data["term_files"][:2]}))
     assert pv.main(["--config", cfg.path, "--terms"]) == 0
     assert capsys.readouterr().out.splitlines() == cfg.terms_for(False)
     assert pv.main(["--config", cfg.path, "--terms-for", "janedoe/janedoe.github.io"]) == 0

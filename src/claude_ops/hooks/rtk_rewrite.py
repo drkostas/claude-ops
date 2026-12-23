@@ -47,6 +47,7 @@ The answer is an `updatedInput` with the changed command. It gives no permission
 rewritten command then runs without the permission rules being asked. With no `rtk` on PATH (or the
 binary `--rtk` names), or on anything unexpected, it gives no answer and the command runs as written:
 a broken hook must never stop work.
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 
     python3 -P -m claude_ops.hooks.rtk_rewrite [--allow] [--rtk BIN]
 """

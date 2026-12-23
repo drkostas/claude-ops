@@ -34,6 +34,7 @@ The rules come from a JSON file:
 no session may: only a program does. The file is `--config`, else `CLAUDE_OPS_GUARDED_LABELS_CONFIG`,
 else `~/.config/claude-ops/guarded-labels.json`. With no rules nothing is refused. On anything
 unexpected the call goes through: a broken hook must never stop work.
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 
     python3 -P -m claude_ops.hooks.guarded_labels [--config FILE]
 """
@@ -70,7 +71,7 @@ def config(argv: list[str]) -> list[dict]:
     path = path or os.environ.get("CLAUDE_OPS_GUARDED_LABELS_CONFIG") or DEFAULT_CONFIG
     try:
         with open(os.path.expanduser(path)) as f:
-            data = json.load(f)
+            data = ending.mapping(json.load(f))
     except (OSError, ValueError) as e:
         ending.unread(e, path, DEFAULT_CONFIG)
         return []
