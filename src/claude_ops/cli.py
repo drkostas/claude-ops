@@ -393,6 +393,13 @@ def cmd_sqlite_check(a) -> int:
     return sqlite_health.main(argv)
 
 
+def cmd_vec_fill(a) -> int:
+    from . import vec_fill
+    argv = [a.database] + [x for name in (a.table or []) for x in ("--table", name)] \
+        + ["--max-ratio", str(a.max_ratio)] + (["--json"] if a.json else [])
+    return vec_fill.main(argv)
+
+
 def cmd_mcp_containers(a) -> int:
     from . import mcp_containers
     argv = (["--stop"] if a.stop else []) + ["--min-age", str(a.min_age)] + (["--json"] if a.json else [])
@@ -592,6 +599,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--engine", default="docker")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_sqlite_check)
+
+    s = sub.add_parser("vec-fill", help="how much of a sqlite-vec table is empty blocks")
+    s.add_argument("database")
+    s.add_argument("--table", action="append", help="a vec0 table (default: every vec0 table in the database)")
+    s.add_argument("--max-ratio", type=float, default=2.0,
+                   help="exit 1 when a table holds more than this many times the blocks it needs")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_vec_fill)
 
     s = sub.add_parser("meter", help="what each chat spends: keep the status line, read the transcripts, "
                                      "collect telemetry, report")
