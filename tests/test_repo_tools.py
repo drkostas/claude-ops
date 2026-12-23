@@ -153,6 +153,17 @@ def test_union_repeated_keys_measures_each_side():
         union.repeated_keys("X = {\n", None, None)
 
 
+@pytest.mark.parametrize("asked, reader, clean, doubled, side", [
+    ("repeated_keys", "keys_repeated", 'X = {"a": 1}\n', 'X = {"a": 1, "a": 2}\n', 'X = {"a": 1}\n'),
+    ("defined_twice", "top_names", "H = 1\n", "H = 1\nH = 2\n", "H = 1\n")])
+def test_union_reads_the_two_sides_only_when_the_result_repeats_something(monkeypatch, asked, reader, clean, doubled, side):
+    read, real = [], getattr(union, reader)
+    monkeypatch.setattr(union, reader, lambda text: read.append(text) or real(text))
+    assert getattr(union, asked)(clean, side, side) == [] and read == [clean]
+    read.clear()
+    assert getattr(union, asked)(doubled, side, side) and read == [doubled, side, side]
+
+
 DEBT = "DEBT = [\n    (\"a.py\", \"f\"),\n    (\"b.py\", \"g\"),\n    (\"c.py\", \"h\"),\n]\n"
 
 

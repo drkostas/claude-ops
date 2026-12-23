@@ -144,8 +144,11 @@ def defined_twice(result: str, ours: str | None, theirs: str | None) -> list[str
     got = top_names(result)
     if got is None:
         raise Refused("the kept result is not valid Python")
+    twice = [n for n, k in got.items() if k > 1]
+    if not twice:       # the usual answer, and it needs neither side read
+        return []
     sides = [top_names(s) or Counter() for s in (ours, theirs) if s is not None]
-    return sorted(n for n, k in got.items() if k > 1 and all(s[n] < 2 for s in sides))
+    return sorted(n for n in twice if all(s[n] < 2 for s in sides))
 
 
 def keys_repeated(text: str) -> Counter | None:
@@ -170,6 +173,8 @@ def repeated_keys(result: str, ours: str | None, theirs: str | None) -> list[str
     got = keys_repeated(result)
     if got is None:
         raise Refused("the kept result is not valid Python")
+    if not got:         # the usual answer, and it needs neither side read
+        return []
     sides = [keys_repeated(s) or Counter() for s in (ours, theirs) if s is not None]
     return sorted(k for k, n in got.items() if all(n > s[k] for s in sides))
 
