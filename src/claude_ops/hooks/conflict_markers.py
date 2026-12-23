@@ -35,6 +35,16 @@ How far such a rewrite is believed depends on what is known before it runs:
   run. Such a file is left out of a later `git add`, and refused when the same line also commits it or
   continues the rebase. The commit goes in the next command, which reads what was really staged.
 
+A line may check the file itself, and that check is believed when its failure stops the commit:
+
+    ! grep -qE '^(<<<<<<<|=======|>>>>>>>)' FILE && git add FILE && git commit -m "..."
+
+It names the file that is added, finds each kind of marker line, and everything from it to the last add, commit
+or continue of the line is joined by `&&`. With one `;` or one newline in between, or with a check that prints a
+count, the shell goes on to the commit whatever was found, so such a check is not believed. `git diff --check`
+joined the same way is believed for a file when git, asked now, names every marker line the file holds. It says
+nothing about an untracked file, or about a marker that is staged already.
+
 It follows `git -C <dir>`, the options before the subcommand and a `cd` earlier in the same command,
 and when a line cannot be read as words but says `git commit`, it reads what is staged and what `-a`
 would take in the current folder anyway. A refusal names the file and line. A marker inside a line
@@ -55,7 +65,7 @@ import sys
 from .commandline import (
     NOT_FILES, READ_LIMIT, SCRIPT_FLAGS, SCRIPT_PROGRAM, Git, Row, add_plan, code_write_targets,
     commit_plan, diff_rows, expand,
-    hidden_commit_dirs, in_place, module_run, parse_git, recorded, script_literals, steps, untracked_rows,
+    hidden_commit_dirs, in_place, module_run, parse, parse_git, recorded, script_literals, steps, untracked_rows,
 )
 
 #: a conflict marker line, as git writes it: the three of every conflict, and diff3's base marker
@@ -177,6 +187,81 @@ def rewritten_by(cmd: dict, here: str, settled: dict[str, str] | None = None) ->
     return out
 
 
+#: a line of each kind a conflict always leaves, which a check has to find
+EACH_KIND = ("<<<<<<< a", "=======", ">>>>>>> a")
+
+
+def _finds(words: list[str], held: list[str]) -> list[str]:
+    """The files a `grep` looks for the markers in, when it answers by its exit alone whether they hold one: its
+    pattern finds each kind of marker line and those in `held`. None of them for any other grep."""
+    extended, patterns, plain, i = words[0].endswith("egrep"), [], [], 1
+    while i < len(words):
+        w = words[i]
+        if w == "--":
+            plain += words[i + 1:]
+            break
+        if w in ("-e", "-E", "-q", "-s", "-n") or re.fullmatch(r"-[Eqsn]+e?", w):
+            extended = extended or "E" in w
+            if w.endswith("e"):
+                patterns, i = patterns + words[i + 1:i + 2], i + 1
+        elif w.startswith("-"):
+            return []                          # another option may turn the answer around, or look elsewhere
+        else:
+            plain.append(w)
+        i += 1
+    if not patterns:
+        patterns, plain = plain[:1], plain[1:]
+    if not extended and any(re.search(r"[\\+?|(){}]", p) for p in patterns):
+        return []                              # signs that mean something else, or nothing, without -E
+    try:
+        found = [re.compile(p) for p in patterns]
+    except re.error:
+        return []
+    return plain if all(any(p.search(line) for p in found) for line in (*EACH_KIND, *held)) else []
+
+
+def _marker_lines(path: str) -> dict[int, str]:
+    """The marker lines a file holds now, by number."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return {n: row for n, row in enumerate(f.read(READ_LIMIT).split("\n"), 1) if MARKER.match(row)}
+    except OSError:
+        return {}
+
+
+def checked_by(cmd: dict, here: str) -> set[str]:
+    """The files that hold no marker once this command has let the line go on, as absolute paths."""
+    words, names = cmd["words"], cmd["names"]
+    prog = os.path.basename(words[0])
+    if prog in ("grep", "egrep") and cmd["negated"]:
+        out = set()
+        paths = [os.path.realpath(os.path.join(here, expand(f, names))) for f in _finds(words, [])]
+        if not all(map(os.path.isfile, paths)):
+            return out                         # grep then ends with an error, which `!` turns into going on
+        return {p for p in paths if _finds(words, list(_marker_lines(p).values()))}
+    inv = parse_git(words[1:], here, names) if prog == "git" and not cmd["negated"] else None
+    if not inv or inv["sub"] != "diff" or "--check" not in inv["args"]:
+        return set()
+    options = inv["args"][:inv["args"].index("--")] if "--" in inv["args"] else inv["args"]
+    if any(a.startswith("-") and a not in ("--check", "--cached", "--staged") for a in options):
+        return set()                           # it is run below, so only with options that read and print
+    g = Git(inv["dir"], inv["globals"])
+    said: dict[str, set[int]] = {}
+    for row in (g.run("diff", "--no-ext-diff", "--no-textconv", *inv["args"], ok=(0, 2)) or b"").decode(errors="replace").splitlines():
+        m = re.fullmatch(r"(.+):(\d+): leftover conflict marker", row)
+        if m:
+            said.setdefault(m.group(1), set()).add(int(m.group(2)))
+    top = g.toplevel() or g.cwd
+    return {os.path.realpath(p) for name, at in said.items() for p in [os.path.join(top, name)] if set(_marker_lines(p)) == at}
+
+
+def _stops_the_line(lines: list[dict], at: int) -> bool:
+    """Whether the failure of the command at `at` keeps every later add, commit and continue of the line from running."""
+    last = max((i for i, c in enumerate(lines) for said in [" ".join(c["words"])]
+                if "commit" in said or "--continue" in said or "git" in said and "add" in said), default=-1)
+    return at < last and all(c["after"] == "&&" for c in lines[at:last]) and not any(c["frames"] for c in lines[at:last + 1])
+
+
 def would_record(command: str, cwd: str) -> list[Row]:
     """The conflict marker lines the git commands on this line would record, each once, sorted by
     file and line. The steps are followed in order, so a file an earlier one settled is not read as it was."""
@@ -193,6 +278,7 @@ def _recorded_rows(command: str, cwd: str) -> tuple[set[Row], set[Row]]:
     pending: dict[str, list[Row]] = {}        # staged by an add so far after a rewrite nobody can see yet
     added: list[tuple[Git, list[str]]] = []   # what each add so far staged again, so the index is not what it was
     committed = False
+    lines = parse(command)
 
     def is_(*how: str) -> set[str]:
         return {p for p, h in settled.items() if h in how}
@@ -250,6 +336,8 @@ def _recorded_rows(command: str, cwd: str) -> tuple[set[Row], set[Row]]:
                 rows.update(left(g, found, is_(KNOWN, UNSEEN)))
                 unseen.update(r for p, r in paths(g, marker_rows(found)) if settled.get(p) == UNSEEN)
         settled.update(rewritten_by(cmd, here, settled))
+        if _stops_the_line(lines, cmd["at"]):
+            settled.update(dict.fromkeys(checked_by(cmd, here), KNOWN))
     if not committed:
         # the words do not show the commit (a quote in a comment, a wrapper program, a shell given a
         # string), so what is staged and what -a would take in the folder it runs in are read anyway
@@ -262,7 +350,9 @@ def _recorded_rows(command: str, cwd: str) -> tuple[set[Row], set[Row]]:
 SETTLE = ("A rebase, merge or cherry-pick that stopped on a conflict left the markers in the file. Settle the file "
           "(keep one side, or both), stage it, and run the command again.")
 SPLIT = ("The file holds it now, and what the edit on this line makes of the file is known only once it has run. Edit "
-         "and stage the file in this command, and commit or continue in the next one, which reads what was staged.")
+         "and stage the file in this command, and commit or continue in the next one, which reads what was staged. Or "
+         "let a check on the line stop the commit, joined by && all the way: "
+         "! grep -qE '^(<<<<<<<|=======|>>>>>>>)' FILE && git add FILE && git commit -m \"...\"")
 
 
 def review(payload: dict) -> tuple[str | None, str]:

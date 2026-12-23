@@ -98,6 +98,7 @@ ADD_SWEEPING = {"-A", "--all", "-u", "--update", "--no-ignore-removal"}
 def parse(command: str) -> list[dict]:
     """The command line as simple commands (split on &&, ||, ;, |, & and newlines), each as
     {"words": [...], "writes": [files its output is redirected into],
+    "errors": [where its errors are redirected, a file or the descriptor of `2>&1`],
     "appends": [those of them it only adds to], "reads": [files `<` gives it],
     "heredoc": the body of a here-document, or the text of a here-string (`<<<`), or None,
     "piped": whether a pipe feeds it, "after": the operator that ends it (`&&`, `||`, `|`, `;`, `&`,
@@ -123,7 +124,7 @@ def parse(command: str) -> list[dict]:
         return []
 
     def fresh(piped: bool = False) -> dict:
-        return {"words": [], "writes": [], "appends": [], "reads": [], "heredoc": None,
+        return {"words": [], "writes": [], "appends": [], "errors": [], "reads": [], "heredoc": None,
                 "piped": piped, "after": "", "frames": ()}
 
     out = [fresh()]
@@ -141,6 +142,8 @@ def parse(command: str) -> list[dict]:
                     out[-1]["appends"].append(t)
             elif pending == "<":
                 out[-1]["reads"].append(t)
+            elif pending == "2":
+                out[-1]["errors"].append(t)
             elif pending == "<<<":
                 out[-1]["heredoc"] = t + "\n"
             pending = None
@@ -155,7 +158,8 @@ def parse(command: str) -> list[dict]:
             fd = ""
             if words and words[-1].isdigit() and len(words[-1]) <= 2:
                 fd = words.pop()              # the descriptor of `2>&1` or `1>file`
-            pending = t if fd in ("", "1") or t == "<<" or (fd == "0" and t.startswith("<")) else "fd"
+            pending = t if fd in ("", "1") or t == "<<" or (fd == "0" and t.startswith("<")) else (
+                "2" if fd == "2" and ">" in t else "fd")
         elif t == "(":
             count += 1
             opened.append(count)
@@ -414,7 +418,8 @@ SUBSTITUTED = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=\$$")
 
 def steps(command: str, cwd: str):
     """Each simple command on the line (as parse gives it, its words unwrapped) with the folder it
-    runs in, and `names`, the variables the line assigned before it. `cd`, `pushd` and `popd` are
+    runs in, `names`, the variables the line assigned before it, `at`, its place in what parse gives, and
+    `negated`, whether a `!` in front turns its result around. `cd`, `pushd` and `popd` are
     followed and not given out, and neither is a command that only sets variables. `$PWD` is the
     folder the shell is in at that point, as the shell keeps it, not the hook's own. A subshell, `( ... )`
     or `$( ... )`, keeps its `cd` and its variables to itself: once it closes, what follows runs where
@@ -424,7 +429,7 @@ def steps(command: str, cwd: str):
     saved: list = []                          # the folder, pushd stack and names as each open subshell began
     assigned: dict = {}                       # a subshell's number -> the variable `NAME=$(...)` gives its output
     last: dict = {}                           # a subshell's number -> the words of the last command it ran
-    for cmd in parse(command):
+    for at, cmd in enumerate(parse(command)):
         inside = cmd.get("frames", ())
         same = 0
         while same < min(len(frames), len(inside)) and frames[same] == inside[same]:
@@ -462,7 +467,7 @@ def steps(command: str, cwd: str):
         else:
             front = cmd["words"][:len(cmd["words"]) - len(words)]
             env = dict(w.split("=", 1) for w in front if ASSIGNMENT.match(w))
-            yield dict(cmd, words=words, env=env, names=dict(names)), here
+            yield dict(cmd, words=words, env=env, names=dict(names), at=at, negated=front.count("!") % 2 == 1), here
 
 
 def walk(command: str, cwd: str):
@@ -1142,15 +1147,15 @@ class Git:
         self._top: str | None = None
         self._base: str | None = None
 
-    def run(self, *args: str) -> bytes | None:
-        """git's output, or None when it failed, took too long or could not start."""
+    def run(self, *args: str, ok: tuple = (0,)) -> bytes | None:
+        """git's output, or None when it ended with an exit not in `ok`, took too long or could not start."""
         exe = shutil.which("git") or "/usr/bin/git"
         try:
             p = subprocess.run([exe, "--no-pager", *self.globals, "-c", "core.quotePath=false", *args],
                                cwd=self.cwd, capture_output=True, timeout=GIT_TIMEOUT_S)
         except (OSError, subprocess.SubprocessError, ValueError):
             return None
-        return p.stdout[:DIFF_LIMIT] if p.returncode == 0 else None
+        return p.stdout[:DIFF_LIMIT] if p.returncode in ok else None
 
     def toplevel(self) -> str | None:
         if self._top is None:
@@ -1946,3 +1951,118 @@ def may_send(command: str, cwd: str) -> list[tuple[str, bool]] | None:
         feeders = [*feeders, (cmd, here)]
         before.append((cmd, here))
     return out
+
+
+#: programs that print what is in the files they are given and never the files' names, when they are given one
+CONTENT = {"cat", "head", "tail", "grep", "egrep", "fgrep", "sed", "awk", "sort", "uniq", "cut", "tr", "jq"}
+#: what makes one of them print a name it was given: grep over a folder or told to, awk and jq asked for it
+_NAMES_ITS_FILES = {
+    "grep": re.compile(r"(?:^| )-(?:-(?:recursive|dereference|with-filename|files)|(?!-)[a-zA-Z]*[rRHlL])"),
+    "awk": re.compile(r"FILENAME|ARGV|ENVIRON"), "jq": re.compile(r"input_filename|--arg|\$ENV|\benv\b"),
+    "head": re.compile(r"(?:^| )-(?:-verbose|[a-z]*v)"), "tail": re.compile(r"(?:^| )-(?:-verbose|[a-z]*v)"),
+}
+#: an option of git or gh whose value is a file that is sent, before that value and joined to it
+_TAKES_A_FILE = re.compile(r"-[A-Za-z]*F|--(?:body-|notes-)?file|--input")
+#: and one whose value is text, even where that text is a path and nothing else
+_TAKES_TEXT = re.compile(r"-[A-Za-z]*[mbtnf]|--(?:message|body|title|notes|subject|description|(?:raw-)?field|trailer)")
+_NAMES_A_FILE = re.compile(r"--(?:body-|notes-)?file=|--input=|[\w\[\]]+=@")
+_A_FILE = re.compile(r"(?:[/~.]|\$\{?\w+\}?/)[^\s'\"=]*")
+
+
+def _says(cmd: dict, here: str, names: dict, errors: bool) -> str:
+    """The words of this command that its output may hold, with the line's variables filled in. A program that
+    prints only what its one file holds does not print the file's name, unless it cannot open it and its errors
+    go the same way. Any other program may print each word it is given."""
+    words = unwrap(cmd["words"]) or cmd["words"]
+    prog, args = os.path.basename(words[0]), words[1:]
+    said = [*args, cmd["heredoc"] or ""]
+    if prog == "git":
+        while said[:1] == ["-C"]:              # where it works, which it does not print
+            said = said[2:]
+    if prog in CONTENT:
+        named = _NAMES_ITS_FILES.get("grep" if prog.endswith("grep") else prog)
+        files = [a for a in args if _A_FILE.fullmatch(a)]
+        there = all(os.path.exists(os.path.join(here, expand(f, names))) for f in files)
+        if not (named and named.search(" ".join(args))) and (prog in ("cat", "sort", "awk", "sed", "cut", "jq") or len(files) < 2) \
+                and (there or not errors):
+            said = [w for w in said if w not in files]
+    return filled(" ".join(said), names, here)[0]
+
+
+def names_sent(command: str, cwd: str) -> list[str]:
+    """Each text this line makes out of its own words and sends to git or GitHub, or writes into a file that goes
+    there: what `ls /a/b` hands to `gh pr comment -F -`, what `--body "log at $B"` says, the errors of a command
+    written to a body file. A path in one is text a reader sees, where the same path in front of a file that is
+    sent (`-F /a/b/msg.txt`) is only where the file is kept.
+
+    It adds to `published_from`, which gives what is typed and what files hold. A step it does not know counts as
+    one that prints every word it is given, so a doubt adds a text and never leaves one out."""
+    said: list[str] = []
+    given: dict[str, tuple[str, str]] = {}     # a variable -> the command whose output it holds, and its folder
+    for m in re.finditer(r"(?:^|[\s;&|(])(\w+)=\"?\$\(", without_heredoc_bodies(command)):
+        inner = SUBSTITUTION.match(command, m.end() - 2)
+        if inner:
+            given[m.group(1)] = (inner.group(1), cwd)
+
+    def printed(line: str, here: str, names: dict) -> str:
+        return "\n".join(_says(c, h, {**names, **c["names"]}, "1" in c["errors"]) for c, h in steps(line, here))
+
+    def text(t: str, names: dict, here: str) -> str:
+        """A sent text with what its variables and its `$(...)` print filled in."""
+        t = VARIABLE.sub(lambda m: printed(*given[m.group(1) or m.group(2)], names)
+                         if (m.group(1) or m.group(2)) in given else names.get(m.group(1) or m.group(2), m.group(0)), t)
+        return SUBSTITUTION.sub(lambda m: printed(m.group(1), here, names), t)
+
+    found, loops, feeders = [], {}, []         # each step with its folder, its names and those piped into it
+    for cmd, here in steps(command, cwd):
+        words = cmd["words"]
+        if os.path.basename(words[0]) == "for" and words[2:3] == ["in"]:
+            loops[words[1]] = expand(" ".join(words[3:]), cmd["names"])
+        feeders = feeders if cmd["piped"] else []
+        found.append((cmd, here, {**loops, **cmd["names"]}, feeders))
+        feeders = [*feeders, found[-1]]
+        inner = shell_string(words)
+        if inner:
+            said += names_sent(inner, here)
+    repos = {os.path.realpath(Git(inv["dir"], inv["globals"]).toplevel() or inv["dir"])
+             for inv in git_invocations(command, cwd) if inv["sub"] in ("commit", "add")}
+    sent: set[str] = set()                     # the files whose text goes on
+
+    def path(name: str, here: str, names: dict) -> str:
+        return os.path.realpath(os.path.join(here, expand(name, names)))
+
+    def goes(name: str, here: str, names: dict) -> bool:
+        """Whether a file the line writes is sent or committed. One whose name cannot be read may be."""
+        p = path(name, here, names)
+        return "$" in p or p in sent or any(p.startswith(r.rstrip("/") + "/") for r in repos)
+
+    def says(group) -> list[str]:
+        return [_says(c, h, n, "1" in c["errors"]) for c, h, n, _f in group]
+
+    whole = False                              # the output of a group or a loop goes on, so that of every step may
+    for cmd, here, names, feeders in reversed(found):
+        words, prog = cmd["words"], os.path.basename(cmd["words"][0])
+        if _sends(words) or prog == "xargs":
+            sent |= {path(w.rsplit("=", 1)[-1].lstrip("@"), here, names) for w in [*words[1:], *cmd["reads"]]}
+            typed = [text(w, names, here) for before, w in zip(words, words[1:]) if "$" in w and not (
+                _A_FILE.fullmatch(w) and not _TAKES_TEXT.fullmatch(before) or "=" not in w and _TAKES_A_FILE.fullmatch(before) or _NAMES_A_FILE.match(w))]
+            said += typed + says(feeders)
+            # what `read` puts into a variable came through a pipe
+            whole = whole or any("$" in t for t in typed) and any(c["words"][0] == "read" for c, *_ in found)
+        out = [t for t in cmd["writes"] if t not in NOT_FILES]
+        plain = [w for w in words[1:] if not w.startswith("-")]
+        out += plain if prog == "tee" else plain[-1:] if prog in ("cp", "mv", "ln") else []
+        if any(goes(t, here, names) for t in out):
+            if prog not in ("cp", "mv"):
+                said += says([*feeders, (cmd, here, names, [])])
+            sent |= {path(w, here, names) for c, h, _n, _f in [*feeders, (cmd, here, names, [])]
+                     for w in [*c["words"][1:], *c["reads"]]}
+        if any(goes(t, here, names) for t in cmd["errors"] if t not in NOT_FILES and not t.isdigit()):
+            said.append(_says(cmd, here, names, True))
+    lines = parse(command)
+    for cmd, after in zip(lines, [*lines[1:], {"frames": ()}]):
+        ends = unwrap(cmd["words"])[:1] in ([], ["done"], ["fi"]) and not ASSIGNMENT.match(cmd["words"][0])
+        if (ends or len(cmd["frames"]) > len(after["frames"])) and (
+                cmd["after"] == "|" or any(goes(t, cwd, {}) for t in cmd["writes"] if t not in NOT_FILES)):
+            whole = True
+    return said + (says(found) if whole else [])

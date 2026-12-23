@@ -57,7 +57,7 @@ from .commandline import (  # noqa: F401 - the parser's names stay importable fr
     GH_PUBLISHING, GIT_PUBLISHING, GIT_TIMEOUT_S, HEREDOC, MAX_FILES, PATH_WORD, READ_LIMIT, REDIRECT, SEPARATORS,
     SHELLS, push_plans, published_from, pushed, unescape, without_sent_files,
     WRAPPERS, Git, Row, add_plan, added_lines, change_dir, commit_lines, commit_plan, diff_rows,
-    expand, folder, git_invocations, hidden_commit_dirs, may_send, parse_git, read_note, recorded, simple_commands,
+    expand, folder, git_invocations, hidden_commit_dirs, may_send, names_sent, parse_git, read_note, recorded, simple_commands,
     untracked_rows, unwrap, walk,
 )
 
@@ -241,6 +241,9 @@ def _why(payload: dict) -> str | tuple[str, str] | None:
                 parts = [(without_sent_files(cmd, cwd), unread)]
             why = next(filter(None, (offending(text) or real_session(text, paths_ok=not exact)
                                      for text, exact in parts)), None)
+        if not why and publishing and real_session(os.path.expandvars(cmd)):
+            # a path is left out above, since most only say where a file is. Where one becomes text, it is judged
+            why = next(filter(None, map(real_session, names_sent(cmd, cwd))), None)
         if why:
             return f"this would put {why} into git, GitHub or a file"
         # every text and every file the command sends, as the one reading of it gives them
