@@ -668,6 +668,7 @@ TOOLS = {"union": ("union", "settle a rebase conflict where both sides only adde
          "tracebacks": ("tracebacks", "Python tracebacks in log files, new since an offset, grouped"),
          "changelog": ("changelog", "the pull requests merged between two commits, oldest first"),
          "changelog-files": ("changelog_files", "a change says what it does in a file of its own, and a release gathers them"),
+         "mcp-share": ("mcp_share", "run one copy of a stdio MCP server for every session, started when it is used"),
          "mcp-park": ("mcp_park", "move MCP servers between the configuration and a parked file, or keep only some"),
          "instructions": ("instruction_history", "what changed in the instruction files a chat loaded, from kept copies"),
          "go-facts": ("go_facts", "the checkable facts of a branch tested at one commit and merged at another"),

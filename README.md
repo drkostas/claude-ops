@@ -742,6 +742,38 @@ renamed over it only while it still holds those bytes, and read and rebuilt agai
 program wrote meanwhile. A copy of what it replaced is kept unless `--no-backup` is given. The
 parked file is written with mode 0600, since definitions hold keys.
 
+## Run one MCP server for every session
+
+```bash
+claude-ops mcp-share --listen 127.0.0.1:8770 -- node /path/to/server.js
+```
+
+```json
+{"mcpServers": {"docs": {"type": "http", "url": "http://127.0.0.1:8770/mcp"}}}
+```
+
+Claude Code starts its own copy of each stdio MCP server in every session, used or not. `mcp-share` runs one copy
+behind an address that all sessions use, so a session starts no process for that server. The copy starts at the first
+request that needs it and is stopped after 15 minutes without one (`--idle <seconds>`). What it said about its tools
+is kept, so a session that only asks which tools there are starts nothing. A call that was running when the server
+ended is answered with an error and is not made a second time, and the next call starts the server again.
+
+It suits a server that offers tools and answers each call by itself. All sessions share its environment and its
+folder, so a server that must know which session is calling, or that asks the session something back (roots,
+sampling), needs a copy of its own.
+
+It listens on the loopback address and refuses a request that comes from a web page of another site. Other users of
+the machine, and containers, may still reach that address, so when the tools can read private data give each request a
+token. `--token-file <file>` names a file with it, readable by its owner alone, and makes the file with a random token
+when there is none. The entry sends it with `"headers": {"Authorization": "Bearer <token>"}`, or reads it from the file
+with Claude Code's `headersHelper`, so the entry holds no secret. No request is written to a log.
+
+For a server that a plugin brings, `--plugin name@marketplace` makes `${CLAUDE_PLUGIN_ROOT}` in the command that
+plugin's folder, looked up at each start, so an update of the plugin is followed.
+
+Keep it running with a launch agent or any other service manager. From Python it is `claude_ops.mcp_share.Shared`, and
+`claude_ops.mcp_http.serve(answer, host, port)` is the HTTP side alone, for a server written in Python.
+
 ## One Tavily server for several keys
 
 Each Tavily API key has its own usage limit. One MCP server per key means one process per key in every chat, and moving to the next server by hand when one says its limit is reached. `claude_ops.tavily` is one MCP server that holds all the keys and moves to the next by itself when Tavily refuses a key for its limit (HTTP 429, 432 or 433) or as invalid (401). It offers the tools of the tavily-mcp package, with the same names and arguments (`tavily_search`, `tavily_extract`, `tavily_crawl`, `tavily_map`, `tavily_research`), and needs nothing beyond the standard library.
