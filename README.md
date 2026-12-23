@@ -375,6 +375,31 @@ print(answer.status, answer.objective, answer.values, answer.solver)
 
 The status is `optimal`, `feasible` (a solution that is not proved best), `infeasible`, `unbounded` or `time_limit`. Read the status before the values, because a model with no solution is a status and not an error. Install it with `pip install 'claude-ops[solve]'`.
 
+## Save a free copy of a paper
+
+Many papers behind a paywall also have a copy that anyone may read, in arXiv, in Europe PMC or in a university repository. `claude-ops paper` asks OpenAlex and Europe PMC where those copies are, tries them in order and saves the first one that really is a PDF. It takes a DOI, an arXiv id, or an address at doi.org or arxiv.org.
+
+```bash
+claude-ops paper 10.1371/journal.pone.0185809 --out ~/papers
+claude-ops paper arXiv:1505.04597 --json
+```
+
+It exits 0 when the PDF is saved, 3 when both indexes answered and neither knows a free copy, 4 when a copy or an index could not be reached, 2 when the text is not a DOI or the OpenAlex key cannot be sent, and 1 when the file cannot be written. Only the first bytes of an answer decide whether it is a PDF, because a site that refuses programs often answers 200 with a web page. A PDF that ended before its end is not saved.
+
+In Python, the answer says what stopped each copy, so a program with a library subscription knows whether it still has to visit the publisher's page (`landing`).
+
+```python
+from claude_ops import papers
+r = papers.fetch("10.1000/example.5", "/path/to/folder")
+r["status"]     # "saved", "no_free_copy", "not_reached" or "not_a_doi"
+r["tried"]      # [{"address": ..., "status": 403, "why": "bot_check", ...}], one row for each copy
+r["unread"]     # an index that did not answer, which is never counted as one that knows no copy
+```
+
+The reasons are `bot_check`, `sign_in_or_payment`, `not_found`, `not_a_pdf`, `too_large`, `timed_out` and `refused`. A check for a person is named and never passed. `papers.copies(doi)` lists the copies without fetching them, and `papers.doi_of(text)` reads the DOI out of its usual forms.
+
+No account is needed and nothing about you is sent. OpenAlex gives requests without a key a small daily allowance shared by everybody on the same network, so set `OPENALEX_API_KEY` when you look for many papers. Every address, each redirect included, has to lead to the public internet, and a file over 64 MB is not saved.
+
 ## Find general code in a private project
 
 A private project built over public packages tends to grow general code of its own, because that is

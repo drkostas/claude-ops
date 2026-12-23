@@ -696,6 +696,7 @@ TOOLS = {"union": ("union", "settle a rebase conflict where both sides only adde
          "fork-guard": ("fork_guard", "scheduled workflows that act on the repository without a fork guard"),
          "package-coverage": ("package_coverage", "whether a project uses what its packages export, and runs "
                                                   "their newest versions"),
+         "paper": ("papers", "save the first free copy of a scientific paper that is a PDF, or say what stopped each"),
          "email-reply": ("mail_reply", "show the reply to a Gmail thread, and send it only with --send")}
 
 

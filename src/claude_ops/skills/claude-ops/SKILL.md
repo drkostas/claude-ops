@@ -637,6 +637,10 @@ When something you run moves a checkout to a new commit (a deploy, an update of 
 
 In a repository with a `changelog.d` folder, never write in CHANGELOG.md. Add `changelog.d/+a-few-words.change.md` with the line a user reads, and run `claude-ops changelog-files origin/main` before the push. When open pull requests keep conflicting on a changelog, propose this to the person: `claude-ops changelog-files --setup` writes the folder's own files and prints the settings.
 
+## Read a paper from its free copy
+
+When a task needs the text of a scientific paper, run `claude-ops paper <doi> --out <folder> --json` before opening the publisher's page. It saves the first free copy that is a PDF. Exit 3 means that no free copy is known, so the publisher's page (`landing`) is what is left. Exit 4 means that a copy or an index could not be reached, so read `tried` and `unread` before saying that the paper is not free. A `bot_check` is a site asking for a person, so tell the person and never try to pass it.
+
 ## See what recent work a change removes, before asking for its review
 
 A branch rebuilt from an older copy of a file takes away whatever was added to that file since, and when that work's test goes too, every test still passes. Before you ask for a review, and when you review, run `claude-ops removed-work origin/main` in the branch's checkout (or give the head as a second argument). It prints one sentence for each commit of the last 14 days that would lose most of its lines, and says `unknown` for what it could not read. For each commit it names, say in the review request why its lines go (a rewrite on purpose, or a mistake to repair). It only reports, so a quiet answer is no proof that the change is right.
