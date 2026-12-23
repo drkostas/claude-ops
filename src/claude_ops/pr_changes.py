@@ -43,8 +43,7 @@ which open pull request already changes the same function, by number.
 
 - `same_work(listing, files)` lists at most five open pull requests that change the same files or
   functions as `files` (such as a pull request's own entry), most alike first: a shared file weighs
-  more the fewer pull requests change it, and a shared function more still. One that shares only files
-  most of the others change too (a changelog) is no match and is left out. Its answer says whether
+  more the fewer pull requests change it, and a shared function more still. Its answer says whether
   the list is whole, and `same_work_lines` adds a line saying how many could not be read when it is
   not, so a list missing some never reads as all of them.
 
@@ -737,9 +736,8 @@ def same_work(listing: list[dict], files: dict[str, list[str]], *, exclude=(), l
     A shared file weighs log((n + 1) / k) when k of the n other pull requests change it, so a file nearly all of
     them change (a changelog) weighs almost nothing and a file only one other changes weighs most. The sum is
     divided by the square root of how many files the other pull request changes, so one that changes everything is
-    not first for everyone, and each function both change in the same file adds 2. One whose shared files are all
-    files that more than half of the others change (a changelog, an index) is left out, since sharing those says
-    nothing. A pull request `listing` marks unread could change anything, so the answer is {"prs": [{number, title, branch, created, files, functions,
+    not first for everyone, and each function both change in the same file adds 2. A pull request `listing` marks
+    unread could change anything, so the answer is {"prs": [{number, title, branch, created, files, functions,
     score}], "sharing": how many share anything, "open": n, "unread": [their numbers], "complete": no unread}."""
     skip = {str(e) for e in exclude}
     others = [p for p in listing if str(p.get("number")) not in skip and (p.get("branch") or "") not in skip]
@@ -758,8 +756,6 @@ def same_work(listing: list[dict], files: dict[str, list[str]], *, exclude=(), l
         if not shared:
             continue
         fns = sorted((path, fn) for path in shared for fn in theirs[path] if (path, fn) in mine_fns)
-        if n > 2 and not fns and all(df[path] > n / 2 for path in shared):
-            continue                           # among one or two others, "most of them" is no measure of a file
         score = sum(math.log((n + 1) / df[path]) for path in shared) / math.sqrt(len(theirs)) + 2 * len(fns)
         ranked.append({"number": p["number"], "title": p.get("title", ""), "branch": p.get("branch", ""),
                        "created": p.get("created", ""), "files": shared, "functions": [f"{fn} in {path}" for path, fn in fns],
