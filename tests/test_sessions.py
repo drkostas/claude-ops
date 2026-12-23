@@ -366,8 +366,26 @@ def test_calls_near_finds_the_call_seconds_before_a_request(tmp_path):
     assert all(c["session"] != "s2" for c in got)
 
 
-def test_calls_near_reads_backwards_across_chunks(tmp_path):
+def test_calls_near_reads_only_around_a_moment_long_past(tmp_path, monkeypatch):
+    start = 1_800_000_000.0
     p = tmp_path / "-w" / "s.jsonl"
-    _write(p, [{"n": i} for i in range(50)])
-    assert [r["n"] for r in sessions._records_back(p, chunk=7)] == list(range(49, -1, -1))
-    assert sessions.calls_near(1_800_000_000.0, ["x"], tmp_path / "missing") == []
+    # ten days of one call a minute, one of them the write asked about, and a line with no time after each hour
+    calls = [_call(start + 60 * i, "cat > note.md" if i == 7200 else f"ls {i}") for i in range(14_400)]
+    lines = [r for i, c in enumerate(calls) for r in ([c, {"type": "summary"}] if i % 60 == 0 else [c])]
+    _write(p, lines, mtime=start + 60 * 14_400)
+    seen = []
+    real = sessions._record
+    monkeypatch.setattr(sessions, "_record", lambda raw: seen.append(1) or real(raw))
+    at = start + 60 * 7200 + 1
+    got = sessions.calls_near(at, ["note.md"], tmp_path, chunk=4096)
+    assert [(c["session"], c["time"]) for c in got] == [("s", at - 1)]
+    assert len(seen) < 100, f"{len(seen)} of {len(lines)} lines were read for one moment"
+
+
+def test_calls_near_keeps_a_call_written_out_of_order(tmp_path):
+    at = 1_800_000_000.0
+    _write(tmp_path / "-w" / "s.jsonl",
+           [_call(at - 4000 + i, "ls") for i in range(3000)]
+           + [_call(at + 200, "ls"), _call(at - 2, "cat > note.md"), _call(at + 201, "ls")], mtime=at + 201)
+    assert [c["time"] for c in sessions.calls_near(at, ["note.md"], tmp_path, chunk=64)] == [at - 2]
+    assert sessions.calls_near(at, ["x"], tmp_path / "missing") == []
