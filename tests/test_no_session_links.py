@@ -616,6 +616,20 @@ def test_an_id_that_can_reach_what_is_published_is_refused(sent, repo, line):
     "echo \"$(" + ISSUE + " --body {id})\"",
     "echo `" + ISSUE + " --body {id}`",
     "cat <<E\n$(" + ISSUE + " --body {id})\nE",
+    # a program in a file, or behind an option of a command that otherwise only reads
+    "awk -f prog.awk {id}; git commit -am x",
+    "awk --file=prog.awk {id}; git commit -am x",
+    "awk -v n=1 -f prog.awk {id}; git commit -am x",
+    "sed -f edit.sed {id}; git commit -am x",
+    "sed -nf edit.sed {id}; git commit -am x",
+    "sed --file=edit.sed {id}; git commit -am x",
+    "sed -n 's|x|{id}|w a.txt' b.txt; git commit -am x",
+    "sed -n '1!w {id}' b.txt; git add -A; git commit -m x",
+    "git ls-remote -u \"sh -c '" + ISSUE + " --body {id}'\" origin; git commit -m x",
+    "git ls-remote --exec=\"sh -c '" + ISSUE + " --body {id}'\" origin; git commit -m x",
+    "git fetch --upload-p \"sh -c '" + ISSUE + " --body {id}'\" origin; git commit -m x",
+    "git log --outp={id}.txt; git add -A; git commit -m x",
+    "uniq b.txt -c {id}.txt; git add -A; git commit -m x",
     # a variable, a group and a loop carry it on
     "M={id}; echo $M | " + ISSUE + " --body-file -",
     "export M={id}; " + ISSUE + " --body \"$(printenv M)\"",
@@ -646,6 +660,10 @@ def test_a_step_this_cannot_place_leaves_the_whole_line_to_be_judged(sent, repo,
     "for i in 1 2; do tail {named}/$i; done; gh pr view 7",
     "git -C {named} log --oneline | head -3; gh api repos/example-owner/thing/pulls/7 --jq .state",
     "./gen.sh {named}/clean.md; git commit -m ok",
+    "sed -n -e '1,5p' -e '/warning/p' {named}/clean.md; gh pr view 7",
+    "sed 's/the word/a|b/g; $d' {named}/clean.md | head -3; gh pr view 7",
+    "awk -F: -v n=2 '{{print $1}}' {named}/clean.md; gh pr view 7",
+    "git -C {named} fetch -q origin main; git -C {named} log -u -1; gh pr view 7",
 ])
 def test_a_path_a_reading_step_names_is_not_refused(sent, repo, line):
     named, plain = sent

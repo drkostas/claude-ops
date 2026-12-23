@@ -21,12 +21,19 @@ sent back to the model) when a Bash command would record such a line:
 A line that settles the file first is not refused for the markers it takes out. The hook runs before
 the command, so it reads the file as it was, and a step earlier on the same line may have rewritten it
 since: `git checkout --ours FILE`, a `sed -i`, a `perl -i` or a program's inline code that names the
-file and the markers, a `cp`, `mv` or redirection over it, or `claude-ops union FILE`. Such a file is
-left out of what a LATER `git add` or commit on the line is read for. An edit that says nothing about the markers
-leaves them where they are, so it does not count, and neither does a rewrite that comes after the add.
-What an earlier `git add` on the line stages again is read from the working tree and not from the index.
-Whether the rewrite worked is only known once it has run, and what is staged then is read again by the
-next command that commits it.
+file and the markers, a `cp`, `mv` or redirection over it, or `claude-ops union FILE`. An edit that says
+nothing about the markers leaves them where they are, so it does not count, and neither does a rewrite that
+comes after the add. What an earlier `git add` on the line stages again is read from the working tree and not
+from the index.
+
+How far such a rewrite is believed depends on what is known before it runs:
+
+- content that can be read now, or that git or `union` puts over the whole file, is known. A file rewritten
+  with it is left out of a later `git add` and of a later commit. When the content holds a marker, it settles
+  nothing.
+- the result of an edit in place, of inline code or of another program's output is known only once it has
+  run. Such a file is left out of a later `git add`, and refused when the same line also commits it or
+  continues the rebase. The commit goes in the next command, which reads what was really staged.
 
 It follows `git -C <dir>`, the options before the subcommand and a `cd` earlier in the same command,
 and when a line cannot be read as words but says `git commit`, it reads what is staged and what `-a`
@@ -46,7 +53,7 @@ import re
 import sys
 
 from .commandline import (
-    NOT_FILES, SCRIPT_FLAGS, SCRIPT_PROGRAM, Git, Row, add_plan, code_write_targets,
+    NOT_FILES, READ_LIMIT, SCRIPT_FLAGS, SCRIPT_PROGRAM, Git, Row, add_plan, code_write_targets,
     commit_plan, diff_rows, expand,
     hidden_commit_dirs, in_place, module_run, parse_git, recorded, script_literals, steps, untracked_rows,
 )
@@ -80,21 +87,68 @@ def staged_by_add(inv: dict) -> list[Row]:
     return diff_rows(g, g.base(), "--", *specs) + untracked_rows(g, specs, plan["force"])
 
 
-def settled_by(cmd: dict, here: str) -> set[str]:
-    """The files this simple command rewrites in a way that takes conflict markers out of them, as
-    absolute paths: one it puts other content over, and one it edits with a text that names the markers."""
-    words, names = cmd["words"], cmd["names"]
+#: how far a rewrite is believed (see the top of this file)
+KNOWN, UNSEEN, LEFT = "known", "unseen", "left"
+
+
+def _holds_marker(text: str) -> bool:
+    return any(MARKER.match(row) for row in text.splitlines())
+
+
+def _content(name: str, here: str, names: dict, settled: dict[str, str]) -> str:
+    """What is known of the text a file holds at this step: what an earlier step on the line made of it, else
+    what it holds now. A file that cannot be read gives LEFT, since a copy of it fails and changes nothing."""
+    path = os.path.realpath(os.path.join(here, expand(name, names)))
+    if path in settled:
+        return settled[path]
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return LEFT if _holds_marker(f.read(READ_LIMIT)) else KNOWN
+    except OSError:
+        return LEFT
+
+
+def _output(cmd: dict, prog: str, here: str, settled: dict[str, str]) -> str:
+    """What is known of the text this command prints, for a file its output is redirected into."""
+    args, names, body = cmd["words"][1:], cmd["names"], cmd["heredoc"] or ""
+    files = [a for a in args if a != "-" and not a.startswith("-")] + cmd["reads"]
+    if prog in ("echo", "printf"):
+        text = "\n".join(args)
+        return LEFT if _holds_marker(text) else UNSEEN if "$" in text or "`" in text else KNOWN
+    if _holds_marker(body):
+        return LEFT
+    if prog == "git":
+        inv = parse_git(args, here, names)     # what a commit or one side of the conflict holds, as checkout puts it
+        return KNOWN if inv and (inv["sub"] == "show" and any(":" in a for a in inv["args"])
+                                 or inv["sub"] == "cat-file") else UNSEEN
+    if prog == "cat":
+        found = {_content(f, here, names, settled) for f in files}
+        if cmd["piped"] or "$" in body or "`" in body:
+            found.add(UNSEEN)
+        return LEFT if LEFT in found else UNSEEN if UNSEEN in found else KNOWN
+    # a program that prints a file with markers prints them too, unless what it is told names them
+    holding = [f for f in files if os.path.isfile(os.path.join(here, expand(f, names)))
+               and _content(f, here, names, settled) == LEFT]
+    return LEFT if holding and not ABOUT_MARKERS.search(" ".join([*args, body])) else UNSEEN
+
+
+def rewritten_by(cmd: dict, here: str, settled: dict[str, str] | None = None) -> dict[str, str]:
+    """The files this simple command rewrites, as absolute paths, each with how far the result is believed:
+    KNOWN to hold no marker, UNSEEN until it has run, or LEFT with the markers. `settled` is what the steps
+    before it on the line made of the files."""
+    words, names, settled = cmd["words"], cmd["names"], settled or {}
     prog, args = os.path.basename(words[0]), words[1:]
     plain = [a for a in args if not a.startswith("-")]
     ran = module_run(words)
     if ran and ran[0].split(".")[0] == "claude_ops":
         prog, plain = "claude-ops", [a for a in ran[1] if not a.startswith("-")]
-    found = []
+    found: list[str] = []
+    how, at = KNOWN, here
     edit = in_place(words)
     if prog == "git":
         inv = parse_git(args, here, names)
         if inv and inv["sub"] in ("checkout", "restore"):
-            here, given = inv["dir"], inv["args"]
+            at, given = inv["dir"], inv["args"]
             if "--" in given:
                 found = given[given.index("--") + 1:]
             elif inv["sub"] == "restore" or "--ours" in given or "--theirs" in given:
@@ -104,35 +158,53 @@ def settled_by(cmd: dict, here: str) -> set[str]:
     elif prog == "claude-ops" and plain[:1] == ["union"]:
         found = plain[1:]
     elif prog in ("cp", "mv") and len(plain) == 2:
-        found = plain[1:]
+        found, how = plain[1:], _content(plain[0], here, names, settled)
     elif edit is not None:
-        found = edit[1] if ABOUT_MARKERS.search(" ".join(args)) else []
+        found, how = edit[1] if ABOUT_MARKERS.search(" ".join(args)) else [], UNSEEN
     elif SCRIPT_PROGRAM.match(prog):
         code = "\n".join([cmd["heredoc"] or "", *(b for a, b in zip(args, args[1:]) if a in SCRIPT_FLAGS)])
+        how = UNSEEN
         if ABOUT_MARKERS.search(code) and (WRITES_FILE.search(code) or re.search(r"\bopen\([^\n]*['\"][wa+]", code)):
             # what its write calls name, or, when they name nothing literally (a loop, an argument), every
             # file the code or its arguments name
             found = code_write_targets(prog, code) or [
                 x for x in [*script_literals(code), *plain] if x and "\n" not in x and len(x) < 1000]
-    texts = [cmd["heredoc"] or ""] + (args if prog in ("echo", "printf") else [])
-    if not any(MARKER.match(row) for t in texts for row in t.splitlines()):
-        found = [*found, *(t for t in cmd["writes"] if t not in NOT_FILES and t not in cmd["appends"])]
-    return {os.path.realpath(os.path.join(here, expand(f, names))) for f in found}
+    out = {os.path.realpath(os.path.join(at, expand(f, names))): how for f in found}
+    into = [t for t in cmd["writes"] if t not in NOT_FILES and t not in cmd["appends"]]
+    if into:
+        printed = _output(cmd, prog, here, settled)
+        out.update({os.path.realpath(os.path.join(here, expand(t, names))): printed for t in into})
+    return out
 
 
 def would_record(command: str, cwd: str) -> list[Row]:
     """The conflict marker lines the git commands on this line would record, each once, sorted by
     file and line. The steps are followed in order, so a file an earlier one settled is not read as it was."""
+    held, unseen = _recorded_rows(command, cwd)
+    return sorted(held | unseen)
+
+
+def _recorded_rows(command: str, cwd: str) -> tuple[set[Row], set[Row]]:
+    """(the marker lines this line would record, those it may record: they are in a file now that a step on the
+    line rewrites with a result nobody can know before it has run, and that the same line commits)."""
     rows: set[Row] = set()
-    settled: set[str] = set()                 # rewritten by a step so far
+    unseen: set[Row] = set()
+    settled: dict[str, str] = {}              # what the steps so far made of each file they rewrote
+    pending: dict[str, list[Row]] = {}        # staged by an add so far after a rewrite nobody can see yet
     added: list[tuple[Git, list[str]]] = []   # what each add so far staged again, so the index is not what it was
     committed = False
+
+    def is_(*how: str) -> set[str]:
+        return {p for p, h in settled.items() if h in how}
+
+    def paths(g: Git, found: list[Row]) -> list[tuple[str, Row]]:
+        top = g.toplevel() if found else None
+        return [(os.path.realpath(os.path.join(top or g.cwd, r[0])), r) for r in found]
 
     def left(g: Git, found: list[Row], without: set[str]) -> list[Row]:
         """The marker lines among `found`, outside the files `without` names."""
         found = marker_rows(found)
-        top = g.toplevel() if found and without else None
-        return [r for r in found if os.path.realpath(os.path.join(top, r[0])) not in without] if top else found
+        return [r for p, r in paths(g, found) if p not in without] if without else found
 
     def in_index(g: Git, without: set[str]) -> list[Row]:
         """The staged marker lines, without the files `without` names or an add so far staged again."""
@@ -147,13 +219,21 @@ def would_record(command: str, cwd: str) -> list[Row]:
         inv = parse_git(cmd["words"][1:], here, cmd["names"]) if os.path.basename(cmd["words"][0]) == "git" else None
         g = Git(inv["dir"], inv["globals"]) if inv else None
         if inv and inv["sub"] == "add":
-            rows.update(left(g, staged_by_add(inv), settled))
+            for path, row in paths(g, marker_rows(staged_by_add(inv))):
+                how = settled.get(path, LEFT)
+                if how == LEFT:
+                    rows.add(row)
+                elif how == UNSEEN:
+                    pending.setdefault(path, []).append(row)
+                else:
+                    pending.pop(path, None)
             plan = add_plan(inv)
             specs = [":/"] if plan and plan["sweeping"] else plan["paths"] if plan else []
             if specs:
                 added.append((g, specs))
         elif inv and inv["sub"] in CONTINUES and "--continue" in inv["args"]:
             rows.update(in_index(g, set()))
+            unseen.update(r for found in pending.values() for r in found)
         elif inv and inv["sub"] == "commit":
             committed = True
             plan = commit_plan(inv)
@@ -161,43 +241,59 @@ def would_record(command: str, cwd: str) -> list[Row]:
                 continue
             if not plan["paths"] or plan["include"]:
                 # with -a every tracked file is staged again too, so one settled above is not what the index holds
-                rows.update(in_index(g, settled if plan["all"] else set()))
+                rows.update(in_index(g, is_(KNOWN, UNSEEN) if plan["all"] else set()))
+                unseen.update(r for p, found in pending.items() for r in found
+                              if not (plan["all"] and settled.get(p) == KNOWN))
             if plan["all"] or plan["paths"]:
                 specs = [] if plan["all"] else ["--", *plan["paths"]]
-                rows.update(left(g, diff_rows(g, g.base(), *specs), settled))
-        settled |= settled_by(cmd, here)
+                found = diff_rows(g, g.base(), *specs)
+                rows.update(left(g, found, is_(KNOWN, UNSEEN)))
+                unseen.update(r for p, r in paths(g, marker_rows(found)) if settled.get(p) == UNSEEN)
+        settled.update(rewritten_by(cmd, here, settled))
     if not committed:
         # the words do not show the commit (a quote in a comment, a wrapper program, a shell given a
         # string), so what is staged and what -a would take in the folder it runs in are read anyway
         for here in hidden_commit_dirs(command, cwd):
             rows.update(marker_rows(recorded("git commit -a", here)[0]))
-    return sorted(rows)
+    return rows, unseen - rows
+
+
+#: what to do about a refusal, by whether the marker is known to be there
+SETTLE = ("A rebase, merge or cherry-pick that stopped on a conflict left the markers in the file. Settle the file "
+          "(keep one side, or both), stage it, and run the command again.")
+SPLIT = ("The file holds it now, and what the edit on this line makes of the file is known only once it has run. Edit "
+         "and stage the file in this command, and commit or continue in the next one, which reads what was staged.")
+
+
+def review(payload: dict) -> tuple[str | None, str]:
+    """(why this tool call is refused, or None, and what to do about it)."""
+    if payload.get("tool_name") != "Bash":
+        return None, ""
+    ti = payload.get("tool_input") or {}
+    cwd = payload.get("cwd") or os.getcwd()
+    held, unseen = _recorded_rows(str(ti.get("command", "")), cwd)
+    hits = sorted(held or unseen)
+    if not hits:
+        return None, ""
+    path, line, text = hits[0]
+    more = f" (and {len(hits) - 1} more)" if len(hits) > 1 else ""
+    return (f"this {'would' if held else 'may'} record the conflict marker {text.split()[0]} in {path}:{line}{more}",
+            SETTLE if held else SPLIT)
 
 
 def check(payload: dict) -> str | None:
     """Why this tool call is refused, or None."""
-    if payload.get("tool_name") != "Bash":
-        return None
-    ti = payload.get("tool_input") or {}
-    cwd = payload.get("cwd") or os.getcwd()
-    hits = would_record(str(ti.get("command", "")), cwd)
-    if not hits:
-        return None
-    path, line, text = hits[0]
-    more = f" (and {len(hits) - 1} more)" if len(hits) > 1 else ""
-    return f"this would record the conflict marker {text.split()[0]} in {path}:{line}{more}"
+    return review(payload)[0]
 
 
 def main(argv: list[str] | None = None) -> int:
     try:
         payload = json.load(sys.stdin)
-        why = check(payload)
+        why, todo = review(payload)
     except Exception:  # noqa: BLE001 - a broken hook must never stop work
         return 0
     if why:
-        print(f"Blocked: {why}. A rebase, merge or cherry-pick that stopped on a conflict left the "
-              "markers in the file. Settle the file (keep one side, or both), stage it, and run the "
-              "command again.", file=sys.stderr)
+        print(f"Blocked: {why}. {todo}", file=sys.stderr)
         return 2
     return 0
 

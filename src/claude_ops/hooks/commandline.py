@@ -1704,14 +1704,18 @@ READERS = {"cat", "echo", "printf", "grep", "egrep", "fgrep", "rg", "sed", "awk"
            "pwd", "true", "false", ":", "wait", "exit", "break", "continue", "done", "fi"}
 #: what makes one of them run a program, or write a file or a variable its redirections do not show
 _NOT_ONLY_READING = {
-    "rg": re.compile(r"(?:^| )--(?:pre|hostname-bin)\b"),
-    "sort": re.compile(r"(?:^| )(?:-[A-Za-z]*o|--output|--compress-program)"),
-    "uniq": re.compile(r"(?: [^-\s]\S*){2}"),
+    "rg": re.compile(r"(?:^| )--(?:pre|hostname-bin)"),
+    "sort": re.compile(r"(?:^| )(?:-\w*o|--o|--co)"),
+    "uniq": re.compile(r"(?: [^-\s]\S*)(?: .*)? [^-\s]\S*"),
+    "file": re.compile(r"(?:^| )(?:-\w*C|--c)"),
+    "date": re.compile(r"(?:^| )(?:-\w*s|--s)"),
     "find": re.compile(r"(?:^| )-(?:exec|ok|delete|fprint|fls)"),
     "printf": re.compile(r"^printf -v"),
-    "awk": re.compile(r"system|getline|[|>]"),
-    "sed": re.compile(r"(?:^|[ ;{}/\d$])[a-zA-Z]*[wWe]\b"),
 }
+#: what an awk program does beside printing: it runs a command, opens a file, or loads another program
+_AWK_DOES_MORE = re.compile(r"system|getline|[|>@]")
+#: git options that run a program or write a file. git takes any unambiguous start of a long one
+_GIT_DOES_MORE = ("--upload-pack", "--exec", "--config-env", "--output", "--ext-diff", "--exec-path")
 #: programs that change files by name. Their words are read, since a name may be committed or uploaded
 FILE_PROGRAMS = {"tee", "cp", "mv", "rm", "mkdir", "rmdir", "touch", "chmod", "ln", "[["}
 #: git subcommands that only read, and those that send or record names and refs, whose words are read
@@ -1764,17 +1768,79 @@ def _own(cmd: dict) -> str:
     return " ".join([*cmd["words"], cmd["heredoc"] or ""])
 
 
+def _awk_only_prints(args: list[str]) -> bool:
+    """Whether an awk command only prints: its program is on the line and runs, opens and loads nothing. Any
+    option but `-F` and `-v` may name a program in a file, so it is not one."""
+    i = 0
+    while i < len(args) and args[i].startswith("-") and args[i] != "--":
+        if args[i][1:2] not in ("F", "v"):
+            return False
+        i += 1 if len(args[i]) > 2 else 2
+    i += args[i:i + 1] == ["--"]
+    return i < len(args) and not _AWK_DOES_MORE.search(args[i])
+
+
+def _sed_only_prints(args: list[str]) -> bool:
+    """Whether a sed command only prints: every script is on the line, and each command in it is a substitution
+    with plain flags or one that takes no argument. `w`, `W` and `e` write a file or run a command, and `-f` names
+    a script this cannot see."""
+    scripts, plain, i = [], [], 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-e", "--expression"):
+            scripts, i = scripts + args[i + 1:i + 2], i + 1
+        elif a.startswith("-") and a != "-":
+            if not re.fullmatch(r"-[nErsuz]+|--(?:quiet|silent|regexp-extended|null-data|separate|posix)", a):
+                return False
+        else:
+            plain.append(a)
+        i += 1
+    return all(_sed_script_only_prints(s) for s in scripts or plain[:1])
+
+
+def _sed_script_only_prints(script: str) -> bool:
+    i, n = 0, len(script)
+    while i < n:
+        c = script[i]
+        if c in " \t\n;{}!,$~+" or c.isdigit() or c in SED_BARE:
+            i += 1                             # separators, line addresses and commands with no argument
+        elif c in "/\\sy":                    # an address, /re/ or \cREc, a substitution, or y
+            delim = c if c == "/" else script[i + 1:i + 2]
+            end: int | None = i + (0 if c == "/" else 1)
+            if not delim or c != "/" and delim in "\\\n":
+                return False
+            for _part in range(2 if c in "sy" else 1):
+                end = None if end is None else _closing(script, end + 1, delim, delim)
+            if end is None:
+                return False
+            i = end + 1
+            while i < n and script[i] in ("gpiImM0123456789" if c == "s" else "" if c == "y" else "IM"):
+                i += 1
+        else:
+            return False
+    return True
+
+
 def _only_reads(words: list[str]) -> bool:
     """Whether this simple command only reads: a reader, or a git or gh command that changes and sends nothing."""
     prog, line = os.path.basename(words[0]), " ".join(words)
     if prog == "git":
         inv = parse_git(words[1:], os.sep)
-        # a setting given on the line can name a program (an alias, a pager), and so can these options
-        return bool(inv and inv["sub"] in GIT_READS) and "-c" not in words[1:words.index(inv["sub"])] and not any(
-            w.startswith(("--config-env", "--output", "--ext-diff", "--upload-pack")) for w in words)
+        if not inv or inv["sub"] not in GIT_READS:
+            return False
+        options = [w.split("=", 1)[0] for w in words if w.startswith("-")]
+        # a setting given on the line can name a program (an alias, a pager), and so can these options. `-u` is
+        # ls-remote's short form of --upload-pack, and an ext:: address is a command
+        return "-c" not in words[1:words.index(inv["sub"])] and "ext::" not in line and not any(
+            len(o) > 3 and o.startswith("--") and (o.startswith(m) or m.startswith(o)) for o in options for m in _GIT_DOES_MORE
+        ) and not (inv["sub"] == "ls-remote" and any(re.match(r"-[a-z]*u", o) for o in options))
     if prog == "gh":
         words = _gh_words(words)[0]
         return words[1:2] == ["api"] and not _sends(words) or words[2:3] and words[2] in GH_READS
+    if prog == "awk":
+        return _awk_only_prints(words[1:])
+    if prog == "sed":
+        return _sed_only_prints(words[1:])
     unlike = _NOT_ONLY_READING.get(prog)
     return prog in READERS and not (unlike and unlike.search(line)) and in_place(words) is None
 
