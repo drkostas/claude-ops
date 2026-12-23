@@ -14,7 +14,8 @@ queued message into one entry. With `since` it reads each transcript from where 
 whole read and says how far back a cut answer is whole. `around` shows the conversation before
 and after any entry, so a message can be read with what it answered and what was done about it.
 `said_since_person` is what the assistant wrote after the person last spoke, which a question it
-asks often points at.
+asks often points at. `search` is the whole search over files as one call with plain data in and out,
+which `apart.call` can run in another process.
 
     claude-ops messages --since 7d --chat build
     claude-ops messages --around <session id>:<line> --before 6 --after 10
@@ -56,10 +57,22 @@ QUEUE_WINDOW = 6 * 3600
 #: a plain record holding a slash command's bare text, written this many seconds or less before the
 #: command's own record, is that command stored twice (some Claude Code versions do), not a message
 SHADOW_WINDOW = 5.0
-#: the cheap test a line must pass before it is parsed
-_WANT = (b'"type":"user"', b'"type": "user"', b"queue-operation", b"queued_command")
+#: a record that hands a tool's output back to Claude. It is a "user" record that nobody typed, and most
+#: of the bytes of a transcript's "user" records are in these. The quotes are bare, so the words of a
+#: message (where a quote is written \") never match
+_TOOL_RESULT = re.compile(rb'"message":\{(?:"role":"user",)?"content":\[\{(?:"tool_use_id":"[^"\\]*",)?"type":"tool_result"')
 #: the search for where a range starts in a transcript ends when the part left is this many bytes
 SEEK_GAP = 1 << 20
+
+
+def _wanted(raw: bytes) -> bool:
+    """Whether a line can hold something the person typed, or a text that timeline folds. Read from its
+    bytes, so a line that cannot is never parsed. One that can may still turn out to hold neither."""
+    if b"queue" in raw and (b"queue-operation" in raw or b"queued_command" in raw):
+        return True
+    if b'"user"' not in raw or not (b'"type":"user"' in raw or b'"type": "user"' in raw):
+        return False
+    return _TOOL_RESULT.search(raw) is None
 
 
 def _at(ts: str | None) -> float | None:
@@ -246,7 +259,7 @@ def _fold_texts(fh, start: int, *, until_at: float | None = None, end: int | Non
         raw = fh.readline()
         if not raw:
             break
-        if not any(w in raw for w in _WANT):
+        if not _wanted(raw):
             continue
         try:
             d = json.loads(raw.decode("utf-8", errors="replace"))
@@ -363,7 +376,7 @@ def timeline(path: Path | str, *, program_tag: re.Pattern = PROGRAM_TAG,
                 if cut is not None:
                     cut.append(line)
                 break
-            if only_person and not any(w in raw for w in _WANT):
+            if only_person and not _wanted(raw):
                 continue
             try:
                 d = json.loads(raw.decode("utf-8", errors="replace"))
@@ -442,12 +455,18 @@ def person_messages(transcripts: Iterable[dict | Path | str], *, since: float | 
     from it. Every message newer than the last write of every unread transcript is in the answer,
     so `complete_after(unread)` says how far back a cut answer is whole. The call ends within
     DEADLINE_CHECK_LINES lines of `deadline_s`, however large a transcript is."""
+    end = None if deadline_s is None else clock() + deadline_s
+    return _person_messages(transcripts, since, until, grep, commands, program_tag, end, deadline_s, clock, unread)
+
+
+def _person_messages(transcripts, since, until, grep, commands, program_tag, end: float | None,
+                     deadline_s: float | None, clock, unread: list[dict] | None) -> list[dict]:
+    """`person_messages` with the time on `clock` it must end at, for a caller that has already used some of
+    the `deadline_s` it was given."""
     rx = re.compile(grep, re.I) if grep else None
     out = []
     metas = [t if isinstance(t, dict) else {"path": str(t)} for t in transcripts]
-    end = None
-    if deadline_s is not None:
-        end = clock() + deadline_s
+    if end is not None:
         metas.sort(key=_active_at, reverse=True)
     for meta in metas:
         if end is not None and clock() >= end:
@@ -474,6 +493,49 @@ def person_messages(transcripts: Iterable[dict | Path | str], *, since: float | 
             e.update(id=f"{e['session']}:{e['line']}", title=meta.get("title"), cwd=meta.get("cwd"))
             out.append(e)
     return sorted(out, key=lambda e: e["at"] or 0)
+
+
+def search(transcripts: Iterable[dict | str], *, folders: Iterable[str] = (), since: float | None = None,
+           until: float | None = None, grep: str | None = None, commands: bool = False,
+           deadline_s: float | None = None, clock=time.monotonic) -> dict:
+    """Everything `person_messages` needs a transcript's files for, in one call: which transcripts belong to
+    one of `folders`, the messages in them, and the title of each session that gave a message and came
+    without one. {"messages": [...], "unread": [...]}, both as `person_messages` gives them.
+
+    The arguments and the answer are plain data, so `apart.call("claude_ops.messages:search", {...})` runs
+    the same search in a process of its own. A server should, because the read is long and Python runs
+    one thread at a time.
+
+    A transcript's folder and its title may stand anywhere in it, so each costs a read of the whole file.
+    They are read only when a folder narrows the search, and only for a session that gave a message. Those
+    reads count against `deadline_s` too, newest first. A transcript whose folder was not reached is in
+    `unread`, and a message whose title was not reached has the title None."""
+    end = None if deadline_s is None else clock() + deadline_s
+    metas = [dict(t) if isinstance(t, dict) else {"path": str(t)} for t in transcripts]
+    folders, unread = list(folders), []
+    if folders:
+        inside = []
+        for meta in sorted(metas, key=_active_at, reverse=True):
+            if end is not None and clock() >= end:
+                unread.append({"path": meta["path"], "active_at": _active_at(meta),
+                               "unread": f"its folder was not read, the {deadline_s:g} s allowed for the whole "
+                                         "read ran out"})
+                continue
+            own = sessions.read_meta(Path(meta["path"]))
+            inside.append({**meta, "id": own["id"], "cwd": own.get("cwd"),
+                           "title": meta.get("title") or own.get("title")})
+        metas = select(inside, folders=folders)
+    found = _person_messages(metas, since, until, grep, commands, PROGRAM_TAG, end, deadline_s, clock, unread)
+    titles: dict[str, str | None] = {m["path"]: None for m in metas if "cwd" in m}   # read above
+    for e in sorted(found, key=lambda e: e["at"] or 0, reverse=True):
+        if e.get("title"):
+            continue
+        if e["file"] not in titles:
+            if end is not None and clock() >= end:
+                break
+            titles[e["file"]] = sessions.read_meta(Path(e["file"])).get("title")
+        e["title"] = titles[e["file"]]
+    return {"messages": found, "unread": unread}
 
 
 def _active_at(meta: dict) -> float:

@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from claude_ops import messages
+from claude_ops import apart, messages
 
 from conftest import write_chat
 
@@ -398,3 +398,106 @@ def test_a_read_with_no_deadline_never_looks_at_the_clock(tmp_path, monkeypatch)
     assert len(messages.timeline(p, clock=clock)) == 60
     idx = [{"id": "big", "path": str(p), "active_at": messages.parse_when(_iso(7)), "title": "big"}]
     assert [e["text"] for e in messages.person_messages(idx, clock=clock)] == [f"ask {i}" for i in range(6)]
+
+
+def _tool_results(ts, text):
+    """The three ways a tool's output is written as a "user" record."""
+    call = {"tool_use_id": "toolu_1"}
+    for block in ({**call, "type": "tool_result", "content": text},
+                  {"type": "tool_result", "content": text, "is_error": False, **call},
+                  {"type": "tool_result", **call, "content": [{"type": "text", "text": text}]}):
+        yield {"parentUuid": "p", "isSidechain": False, "type": "user", "timestamp": ts, "sessionId": "s1",
+               "message": {"role": "user", "content": [block]}, "toolUseResult": {"stdout": text}}
+
+
+def _compact(root, records, sid="s1"):
+    """A transcript written the way Claude Code writes one, with no space after a colon or a comma."""
+    p = root / "-work-app" / f"{sid}.jsonl"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in records))
+    return p
+
+
+def test_a_tools_output_is_never_parsed_for_the_persons_words(tmp_path, monkeypatch):
+    quote = 'why does it say "message":{"role":"user","content":[{"type":"tool_result" here?'
+    records = [
+        {**_u("2026-01-01T10:00:00Z", "fix the login page"), "cwd": "/work/app"},
+        *_tool_results("2026-01-01T10:01:00Z", "fix the login page"),
+        _u("2026-01-01T10:02:00Z", quote),                       # the person's words quote such a record
+        _q("2026-01-01T10:03:00Z", "and the footer"),
+        *_tool_results("2026-01-01T10:03:30Z", "a queue-operation in a tool's output"),
+        _att("2026-01-01T10:04:00Z", "and the footer"),
+        _u("2026-01-01T10:05:00Z", [{"type": "text", "text": "with a picture"},
+                                    {"type": "image", "source": {}}]),
+    ]
+    p = _compact(tmp_path / "projects", records)
+    parsed, loads = [], json.loads
+    monkeypatch.setattr(messages.json, "loads", lambda s, *a, **kw: parsed.append(s) or loads(s, *a, **kw))
+    got = messages.person_messages([p])
+    monkeypatch.undo()
+    assert [e["text"] for e in got] == ["fix the login page", quote, "and the footer",
+                                        "with a picture [1 image(s)]"]
+    assert [e["line"] for e in got] == [1, 5, 6, 11]
+    # the three outputs with none of a queue's words are not parsed. The three that hold them are read and left out
+    assert len(parsed) == len(records) - 3
+    # the whole conversation still holds every one of them
+    assert sum(e["role"] == "result" for e in messages.timeline(p)) == 6
+
+
+def test_search_reads_folders_and_titles_only_where_it_must(tmp_path, monkeypatch):
+    root = tmp_path / "projects"
+    app = _compact(root, [{**_u("2026-01-01T10:00:00Z", "a word"), "cwd": "/work/app"},
+                          {"customTitle": "build"}], "a")
+    silent = _compact(root, [{**_a("2026-01-01T10:00:00Z", "a word"), "cwd": "/work/app"},
+                             {"customTitle": "silent"}], "b")
+    docs = _compact(root, [{**_u("2026-01-01T11:00:00Z", "a word there"), "cwd": "/work/docs"}], "c")
+    metas = [{"path": str(p), "active_at": float(i)} for i, p in enumerate((app, silent, docs), 1)]
+    read, real = [], messages.sessions.read_meta
+    monkeypatch.setattr(messages.sessions, "read_meta", lambda p, *a: read.append(p.stem) or real(p, *a))
+
+    got = messages.search(metas)
+    assert [(e["text"], e["title"]) for e in got["messages"]] == [("a word", "build"), ("a word there", None)]
+    assert read == ["c", "a"] and got["unread"] == []        # never the one with none of the person's words
+
+    read.clear()
+    named = [{**m, "title": "given"} for m in metas]
+    assert {e["title"] for e in messages.search(named)["messages"]} == {"given"} and read == []
+
+    got = messages.search(metas, folders=["/work/app"], grep="word")
+    assert [(e["text"], e["title"], e["cwd"]) for e in got["messages"]] == [("a word", "build", "/work/app")]
+    assert read == ["c", "b", "a"]                              # each file once, newest first
+
+
+def test_search_counts_every_read_against_its_deadline(tmp_path, monkeypatch):
+    root, now = tmp_path / "projects", [0.0]
+    metas = [{"path": str(_compact(root, [{**_u(f"2026-01-01T1{i}:00:00Z", f"word {n}"), "cwd": "/work/app"},
+                                           {"customTitle": n}], n)), "active_at": float(i)}
+             for i, n in enumerate("abc", 1)]
+    real = messages.sessions.read_meta
+
+    def slow(p, *a):
+        now[0] += 1
+        return real(p, *a)
+
+    monkeypatch.setattr(messages.sessions, "read_meta", slow)
+    got = messages.search(metas, folders=["/work/app"], deadline_s=2, clock=lambda: now[0])
+    left = [Path(u["path"]).stem for u in got["unread"]]
+    # two folders were read in the time, so the third is unread, and so are the two whose words were not reached
+    assert sorted(left) == ["a", "b", "c"] and got["messages"] == []
+    assert messages.complete_after(got["unread"]) == 3.0
+    assert all("the 2 s allowed for the whole read ran out" in u["unread"] for u in got["unread"])
+
+    now[0] = 0.0
+    got = messages.search(metas, deadline_s=2, clock=lambda: now[0])
+    # every message is there, and a title that was not reached is None
+    assert [(e["text"], e["title"]) for e in got["messages"]] == [("word a", None), ("word b", "b"), ("word c", "c")]
+    assert got["unread"] == []
+
+
+def test_search_gives_the_same_answer_in_a_process_of_its_own(tmp_path):
+    p = _compact(tmp_path / "projects", [{**_u("2026-01-01T10:00:00Z", "a wörd"), "cwd": "/work/app"},
+                                         {"customTitle": "build"}])
+    asked = {"transcripts": [{"path": str(p), "active_at": 1.0}], "folders": ["/work/app"], "grep": "w.rd",
+             "deadline_s": 60}
+    here = messages.search(**asked)
+    assert here["messages"] and apart.call("claude_ops.messages:search", asked) == here
