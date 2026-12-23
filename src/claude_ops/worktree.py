@@ -22,6 +22,7 @@ session can then check every folder of its work, not only the one the session ru
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -387,7 +388,8 @@ def _made_in(line: bytes, spellings: list[str]) -> set[str]:
     return out
 
 
-def made_by(transcript: Path | str, *, worktrees: Path = WORKTREES) -> list[Path]:
+def made_by(transcript: Path | str, *, worktrees: Path = WORKTREES,
+            cache: Path | str | None = None) -> list[Path]:
     """The folders directly under `worktrees` that the session whose Claude Code transcript this is made or
     wrote in, read from its own tool calls: the path of a `git worktree add` in one of its Bash commands
     (written whole, from ~ or $HOME, or as a $NAME the same command assigns), or a file its own Edit,
@@ -398,15 +400,40 @@ def made_by(transcript: Path | str, *, worktrees: Path = WORKTREES) -> list[Path
     only reads it (a review of another session's work, a `cd` and a `git status`) is not its work, and a
     folder named by -C is the repository a worktree is added to, not the new one. A relative path is
     resolved against a folder the line may have changed to, so it is not guessed at and is left out.
-    It reads only the lines that hold a tool call, about 0.1 s for a 57 MB transcript."""
+    It reads only the lines that hold a tool call, about 0.1 s for a 57 MB transcript. A long session's
+    transcript grows to gigabytes, so a caller that asks again and again names a `cache` folder: what was
+    found and how far the file was read are kept there, and the next call reads only what was added."""
     root = Path(worktrees)
     spellings = _spellings(root)
     found: set[str] = set()
+    at = 0
+    kept = None
+    if cache is not None:
+        kept = Path(cache) / (hashlib.sha1(os.fsencode(f"{root}\0{transcript}")).hexdigest() + ".json")
+        try:
+            before = json.loads(kept.read_text())
+            at, found = int(before["at"]), set(before["names"])
+        except (OSError, ValueError, KeyError, TypeError):
+            at, found = 0, set()
     try:
         with open(transcript, "rb") as f:
+            if at > os.fstat(f.fileno()).st_size:  # written anew: what was found before no longer holds
+                at, found = 0, set()
+            f.seek(at)
             for line in f:
+                if not line.endswith(b"\n") and kept is not None:
+                    break  # half written: the next call reads it whole
+                at += len(line)
                 if b'"tool_use"' in line:
                     found.update(_made_in(line, spellings))
     except OSError:
         return []
+    if kept is not None:
+        try:
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            part = kept.with_name(f"{kept.name}.{os.getpid()}")
+            part.write_text(json.dumps({"at": at, "names": sorted(found)}))
+            os.replace(part, kept)
+        except OSError:
+            pass  # the next call reads the whole file again
     return [root / name for name in sorted(found)]
