@@ -196,8 +196,87 @@ def test_a_head_that_is_the_base_changes_nothing(repo):
                           "(0 files changed, none with 8 lines or more removed).")
 
 
+def test_a_name_that_git_could_read_as_a_pattern_is_the_file_of_that_name(tmp_path):
+    r = tmp_path / "repo"
+    for folder in ("[ab]", "a"):
+        (r / folder).mkdir(parents=True)
+    git(r, "init", "-q", "-b", "main")
+    old = "".join(f"old_{i} = {i}\n" for i in range(12))
+    commit(r, {"[ab]/f.py": old, "a/f.py": old}, "the first version", -60)
+    ten = "".join(f"new_{i} = {i}\n" for i in range(10))
+    commit(r, {"[ab]/f.py": ten + old}, "ten lines at the top", -2)
+    commit(r, {"note.txt": "a note\n"}, "the base", 0)
+    # the ten new lines stay, and ten old ones go. In a/f.py ten lines go that stand where the new ones stand
+    topic(r, {"[ab]/f.py": ten + "".join(old.splitlines(keepends=True)[10:]), "a/f.py": "".join(old.splitlines(keepends=True)[10:])})
+    got = rw.removed_work("main", "topic", repo=r)
+    assert (found(got), got.unknown, got.files_read) == ([], [], 2)
+    assert rw.removed_work("main", "topic", repo=r, paths=["[ab]/*"]).files_changed == 2      # --path stays a pattern
+
+
+@pytest.mark.parametrize("days", [20_000, 100_000, 999_999, 10 ** 12])
+def test_a_window_longer_than_the_calendar_takes_every_commit(repo, fix, days):
+    topic(repo, {"work.py": NEW, "test_work.py": TEST_OLD})
+    first = sha(repo, "main~2")
+    r = rw.removed_work("main", "topic", repo=repo, days=days)
+    assert sorted(found(r)) == sorted([(first, [("work.py", 20, 20)]), (fix, [("test_work.py", 10, 10), ("work.py", 12, 12)])])
+
+
 # ---------------------------------------------------------------------------------------------------------
 # what cannot be read is unknown, never nothing
+
+
+def shallow(repo, tmp_path, depth):
+    """A clone with the last `depth` commits of each branch, and the commits where its history is cut."""
+    r = tmp_path / f"shallow-{depth}"
+    subprocess.run(["git", "clone", "-q", "--depth", str(depth), "--no-single-branch", f"file://{repo}", str(r)],
+                   check=True, capture_output=True)
+    return r, (r / ".git" / "shallow").read_text().split()
+
+
+def test_a_loss_behind_the_cut_of_a_shallow_clone_is_unknown(repo, fix, tmp_path):
+    topic(repo, {"work.py": OLD})
+    assert found(rw.removed_work("main", "topic", repo=repo)) == [(fix, [("work.py", 12, 12)])]
+    r, _ = shallow(repo, tmp_path, 1)
+    got = rw.removed_work("origin/main", "origin/topic", repo=r)
+    assert not got.readable and "whose older history is not here" in got.unknown[0]    # the two tips alone
+    r, cut = shallow(repo, tmp_path, 2)
+    assert cut == [fix]                                       # the fix is the cut itself: its lines may be older ones
+    got = rw.removed_work("origin/main", "origin/topic", repo=r)
+    assert found(got) == [] and got.unknown == [
+        f"work.py was read in part, because the history here is cut at {fix[:9]} and 12 of the lines it loses were written there or before"]
+    said = rw.said(got).splitlines()
+    assert said[1] == "1 file could not be read whole, so there the answer is unknown and not nothing."
+
+
+def test_old_code_rewritten_in_a_shallow_clone_names_nobody(repo, tmp_path):
+    git(repo, "checkout", "-q", "main")
+    commit(repo, {"other.txt": "another file\n"}, "never touched the code", 1)
+    commit(repo, {"last.txt": "the base\n"}, "the base", 2)
+    topic(repo, {"work.py": FIX}, day=3)
+    assert found(rw.removed_work("main", "topic", repo=repo)) == []
+    r, cut = shallow(repo, tmp_path, 2)
+    got = rw.removed_work("origin/main", "origin/topic", repo=r)
+    assert cut == [sha(repo, "main~1")] and found(got) == []
+    assert len(got.unknown) == 1 and f"cut at {cut[0][:9]} and 20 of the lines" in got.unknown[0]
+
+
+def test_a_cut_outside_the_days_or_with_too_few_lines_leaves_nothing_unknown(repo, fix, tmp_path):
+    commit(repo, {"z.txt": "z\n"}, "the base", 1)
+    git(repo, "checkout", "-q", "-b", "topic", "main")
+    commit(repo, {"work.py": "".join(OLD.splitlines(keepends=True)[9:])}, "the change under review", 2)   # six old lines and the fix go
+    r, cut = shallow(repo, tmp_path, 3)
+    assert cut == [fix]
+    got = rw.removed_work("origin/main", "origin/topic", repo=r, days=5)       # the cut is seven days old
+    assert (found(got), got.unknown, got.files_read) == ([], [], 1)
+    got = rw.removed_work("origin/main", "origin/topic", repo=r, days=7, min_lines=19)
+    assert (found(got), got.unknown, got.files_changed) == ([], [], 1)
+
+
+def test_a_cut_that_cannot_be_read_leaves_the_file_unknown(repo, monkeypatch):
+    topic(repo, {"work.py": OLD})
+    monkeypatch.setattr(rw, "_cut", lambda *a, **k: (None, "no answer"))
+    r = rw.removed_work("main", "topic", repo=repo)
+    assert found(r) == [] and r.files_read == 0 and "could not be told whether the history is cut (no answer)" in r.unknown[0]
 
 
 def test_a_base_or_head_git_cannot_read_and_a_folder_that_is_no_repository_are_unknown(repo, tmp_path):
@@ -237,7 +316,7 @@ def test_a_blame_that_does_not_answer_leaves_its_file_unknown(repo, monkeypatch)
     assert all("git blame did not answer within 10 s" in u for u in r.unknown)
     assert rw.said(r).splitlines()[:2] == [
         "In the 0 files read, no commit of the 14 days before the base loses most of its lines to this change.",
-        "2 files could not be read, so there the answer is unknown and not nothing."]
+        "2 files could not be read whole, so there the answer is unknown and not nothing."]
     assert rw.said(r).count("unknown: ") == 2
 
 

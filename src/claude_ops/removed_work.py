@@ -26,9 +26,14 @@ taken for "nothing found": a folder that is no git repository, a base or head gi
 whose blame did not answer in time, and every file left once the whole reading has used its time
 (`--budget`, 20 seconds unless given). A binary file has no lines and is not read.
 
+A shallow clone holds only the last commits, and git gives every older line to the commit where the history
+is cut. Such lines are nobody's here. When a file loses MIN_LINES of them and the cut lies within the days
+read, it is printed as `unknown`, because the commit that wrote them may be a recent one.
+
 In Python, `removed_work(base, head, repo=...)` returns a `Reading` with `found`, `unknown`,
 `files_changed` and `files_read`, and `judge`, `removed_lines` and `blamed` are the parts that need no git.
-A reading costs three git processes and two more for each file that loses enough lines to matter.
+A reading costs three git processes, one more when any file loses enough lines to matter, and two for each
+such file.
 """
 from __future__ import annotations
 
@@ -126,6 +131,20 @@ def blamed(porcelain: str) -> Blame:
     return b
 
 
+def lost(removed: Sequence[int], added: Counter, blame: Blame) -> Counter:
+    """How many lines of each commit one file loses. A line whose text comes back in the file is not lost."""
+    back, gone = Counter(added), Counter()
+    for at in removed:
+        text, commit = blame.text.get(at), blame.who.get(at)
+        if not text or commit is None:
+            continue
+        if back[text] > 0:                     # moved or kept
+            back[text] -= 1
+            continue
+        gone[commit] += 1
+    return gone
+
+
 def judge(removed: Sequence[int], added: Counter, blame: Blame, *, since: int,
           min_lines: int = MIN_LINES, min_share: float = MIN_SHARE) -> list[tuple[str, int, int]]:
     """The commits one file loses most of to a change: [(commit, its lines the change takes away, its lines
@@ -134,18 +153,8 @@ def judge(removed: Sequence[int], added: Counter, blame: Blame, *, since: int,
     `removed` and `added` are `removed_lines` of the file's diff, `blame` is the file at the base, and
     `since` is the committer time before which a commit is old code."""
     alive = Counter(c for at, c in blame.who.items() if blame.text.get(at))
-    back = Counter(added)
-    gone: Counter = Counter()
-    for at in removed:
-        text, commit = blame.text.get(at), blame.who.get(at)
-        if not text or commit is None:
-            continue
-        if back[text] > 0:                     # moved or kept: the same text comes back in this file
-            back[text] -= 1
-            continue
-        gone[commit] += 1
     out = []
-    for commit, n in gone.items():
+    for commit, n in lost(removed, added, blame).items():
         if commit in blame.boundary or blame.when.get(commit, 0) < since:
             continue
         if n >= min_lines and n >= min_share * alive[commit]:
@@ -201,7 +210,7 @@ class Reading:
     found: list = field(default_factory=list)      # [Removed]
     unknown: list = field(default_factory=list)    # what could not be read, each with why
     files_changed: int = 0                         # the files the change touches
-    files_read: int = 0                            # those that lose `min_lines` lines or more, and were read
+    files_read: int = 0                            # those that lose `min_lines` lines or more, and were read (one read in part too)
     readable: bool = True                          # False when nothing at all could be read
 
     def as_dict(self) -> dict:
@@ -214,13 +223,27 @@ def _git(repo: Path, *args: str, timeout: float, env: Env, names: bool = False) 
         r = subprocess.run([GIT, "-C", str(repo), *args], capture_output=True, text=True, env=env,
                            timeout=max(timeout, 0.1), errors="surrogateescape" if names else "replace")
     except subprocess.TimeoutExpired:
-        return None, f"git {args[0] if args[0] != '-c' else args[2]} did not answer within {timeout:.3g} s"
+        command = next(a for a, before in zip(args, ("", *args)) if before != "-c" and not a.startswith("-"))
+        return None, f"git {command} did not answer within {timeout:.3g} s"
     except OSError as e:
         return None, f"git could not be started ({type(e).__name__})"
     if r.returncode != 0:
         why = (r.stderr.strip().splitlines() or ["no reason given"])[0]
         return None, f"git said: {why[:160]}"
     return r.stdout, ""
+
+
+def _cut(repo: Path, *, timeout: float, env: Env) -> tuple[Optional[set], str]:
+    """The commits where a shallow clone's history is cut, none for a whole one: git keeps their names in a file."""
+    at, why = _git(repo, "rev-parse", "--git-path", "shallow", timeout=timeout, env=env, names=True)
+    if at is None:
+        return None, why
+    try:
+        return set((repo / at.rstrip("\n")).read_text().split()), ""
+    except FileNotFoundError:
+        return set(), ""
+    except OSError as e:
+        return None, f"{type(e).__name__}"
 
 
 def removed_work(base: str, head: str = "HEAD", *, repo: str | Path = ".", days: int = DAYS,
@@ -265,10 +288,11 @@ def removed_work(base: str, head: str = "HEAD", *, repo: str | Path = ".", days:
     (out.base, stamp), (out.head, _) = rows
     fork, why = _git(repo, "merge-base", out.base, out.head, timeout=call_s, env=env)
     if fork is None or not fork.strip():
-        return cannot(f"{base} and {head} share no history in {repo}")
+        cut, _ = _cut(repo, timeout=call_s, env=env)
+        return cannot(f"{base} and {head} share no history in {repo}" + (", whose older history is not here" if cut else ""))
     out.merge_base = fork.strip()
     base_time = int(stamp)
-    since = base_time - days * 86400
+    since = max(0, base_time - days * 86400)       # git reads no date before 1970
     since_iso = datetime.fromtimestamp(since, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
 
     numstat, why = _git(repo, "-c", "core.quotePath=false", "diff", "--numstat", "-z", "-M", out.merge_base, out.head,
@@ -282,6 +306,7 @@ def removed_work(base: str, head: str = "HEAD", *, repo: str | Path = ".", days:
     out.files_changed = len(files)
 
     per_commit: dict = {}
+    cut: Optional[set] = None
     for old, new, gone in files:
         if gone is None or gone < min_lines:       # binary, or too few lines go for any commit to lose enough
             continue
@@ -290,7 +315,13 @@ def removed_work(base: str, head: str = "HEAD", *, repo: str | Path = ".", days:
         if left() <= 0:
             out.unknown.append(late)
             continue
-        diff, why = _git(repo, "-c", "core.quotePath=false", "diff", "-U0", "-M", "--no-color", "--no-ext-diff",
+        if cut is None:                            # once, at the first file that is read
+            cut, why = _cut(repo, timeout=min(call_s, max(left(), 0.1)), env=env)
+            if cut is None:
+                out.unknown.append(f"{shown} was not read, because it could not be told whether the history is cut ({why})")
+                continue
+        # these are names and no patterns: a folder called [id] is not the folders called i and d
+        diff, why = _git(repo, "-c", "core.quotePath=false", "--literal-pathspecs", "diff", "-U0", "-M", "--no-color", "--no-ext-diff",
                          "--no-textconv", out.merge_base, out.head, "--", *dict.fromkeys((old, new)),
                          timeout=min(call_s, max(left(), 0.1)), env=env)
         if diff is None:
@@ -304,6 +335,12 @@ def removed_work(base: str, head: str = "HEAD", *, repo: str | Path = ".", days:
         out.files_read += 1
         lines, added = removed_lines(diff)
         read = blamed(blame)
+        read.boundary |= cut & set(read.when)
+        nobodys = [(c, n) for c, n in lost(lines, added, read).items() if c in cut and read.when[c] >= since]
+        if sum(n for _, n in nobodys) >= min_lines:
+            out.unknown.append(f"{shown} was read in part, because the history here is cut at "
+                               f"{' and '.join(sorted(c[:9] for c, _ in nobodys))} and {sum(n for _, n in nobodys)} of the lines "
+                               "it loses were written there or before")
         for commit, n, alive in judge(lines, added, read, since=since, min_lines=min_lines, min_share=min_share):
             one = per_commit.setdefault(commit, Removed(
                 commit=commit, subject=read.subject.get(commit, ""), committed_at=read.when[commit],
@@ -339,7 +376,7 @@ def said(r: Reading) -> str:
                      f"({_count(r.files_changed, 'file')} changed, {r.files_read or 'none'} with {r.min_lines} lines "
                      "or more removed).")
     if r.unknown:
-        lines.append(f"{_count(len(r.unknown), 'file')} could not be read, so there the answer is unknown and not nothing.")
+        lines.append(f"{_count(len(r.unknown), 'file')} could not be read whole, so there the answer is unknown and not nothing.")
         lines += [f"unknown: {u}" for u in r.unknown]
     return "\n".join(lines)
 

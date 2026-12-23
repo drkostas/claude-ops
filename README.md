@@ -641,7 +641,9 @@ claude-ops removed-work origin/main                                     # recent
   block and a renamed file stay quiet, and code older than the window may be rewritten freely. It
   reports and never refuses: the exit status is 0 whatever it finds and 2 for wrong usage only. What it
   could not read (a base git does not know, a file whose blame did not answer in time, the files left
-  once `--budget` seconds have passed) is printed as `unknown`, never as nothing found. `--days`,
+  once `--budget` seconds have passed) is printed as `unknown`, never as nothing found. In a shallow
+  clone git gives every older line to the commit where the history is cut, so such lines are nobody's
+  there, and a file that loses many of them is `unknown` too. `--days`,
   `--min-lines`, `--min-share` and `--path` change the rule, `--json` prints the reading, and in Python
   `removed_work.removed_work(base, head, repo=...)` returns it, with `env` for the git processes.
 - `github_remote` (Python only) is the one reading of which GitHub repository an address names.
