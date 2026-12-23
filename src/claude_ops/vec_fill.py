@@ -27,7 +27,8 @@ returns the freed pages to the disk.
     claude-ops vec-fill <database> --max-ratio 2    # exit 1 when a table holds more than twice its need
     claude-ops vec-fill <database> --json
 
-Exit 0 when every table is within the ratio, 1 when one is over it, 2 when nothing could be read.
+Exit 0 when every table is within the ratio, 1 when one is over it, 2 when the file or one of its
+tables could not be read. Every table that could be read is still printed.
 """
 from __future__ import annotations
 
@@ -39,8 +40,6 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.parse import quote
 
-#: a table name that is safe to put into a statement
-_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 #: how long to wait for a database another program is writing, in seconds
 TIMEOUT_S = 2.0
 #: a table that holds more than this many times the blocks it needs is worth rebuilding
@@ -59,6 +58,12 @@ class Fill:
     def ratio(self) -> float:
         """Blocks held for each block needed. An empty table that still holds blocks counts its need as one."""
         return self.held / max(self.needed, 1)
+
+
+def _quoted(name: str) -> str:
+    """`name` as a name in a statement. SQLite reads any text between double quotes as a name, with each double
+    quote inside it written twice, so a table called `my-items` is read as well as one called `items`."""
+    return '"' + name.replace('"', '""') + '"'
 
 
 def _open(path: str | Path) -> sqlite3.Connection:
@@ -80,17 +85,16 @@ def tables(path: str | Path) -> list[str] | None:
 
 def fill(path: str | Path, table: str) -> Fill | None:
     """Blocks held and blocks needed for the vec0 table `table` in the database at `path`, read-only.
-    None when the file or the table's shadow tables could not be read."""
-    if not _NAME.match(table):
-        raise ValueError(f"not a table name: {table!r}")
+    None when the file or the table's shadow tables could not be read. Any name SQLite can give a table is
+    taken, and a name it cannot give one is a table that is not there."""
     try:
         con = _open(path)
         try:
-            held, block = con.execute(f"SELECT count(*), max(size) FROM {table}_chunks").fetchone()
-            live = con.execute(f"SELECT count(*) FROM {table}_rowids").fetchone()[0]
+            held, block = con.execute(f"SELECT count(*), max(size) FROM {_quoted(table + '_chunks')}").fetchone()
+            live = con.execute(f"SELECT count(*) FROM {_quoted(table + '_rowids')}").fetchone()[0]
         finally:
             con.close()
-    except sqlite3.Error:
+    except (sqlite3.Error, ValueError):  # ValueError: a name with a NUL in it, on the Pythons that say it that way
         return None
     block = int(block or 0)
     needed = -(-int(live) // block) if block else 0

@@ -10,13 +10,33 @@ import pytest
 from claude_ops import vec_fill
 
 
+def named(name):
+    """`name` written as SQL writes a name, by this file's own rule and not by the reader's."""
+    return '"' + name.replace(chr(34), chr(34) * 2) + '"'
+
+
 def shadow(path, table="items", blocks=3, live=40, block=1024):
     """The two shadow tables the reading uses, built by hand as sqlite-vec lays them out."""
+    chunks, rowids = named(table + "_chunks"), named(table + "_rowids")
     con = sqlite3.connect(path)
-    con.execute(f"CREATE TABLE {table}_chunks (chunk_id INTEGER PRIMARY KEY, size INTEGER, validity BLOB, rowids BLOB)")
-    con.execute(f"CREATE TABLE {table}_rowids (rowid INTEGER PRIMARY KEY, id TEXT, chunk_id INTEGER, chunk_offset INTEGER)")
-    con.executemany(f"INSERT INTO {table}_chunks (size) VALUES (?)", [(block,)] * blocks)
-    con.executemany(f"INSERT INTO {table}_rowids (id) VALUES (?)", [(f"r{i}",) for i in range(live)])
+    con.execute(f"CREATE TABLE {chunks} (chunk_id INTEGER PRIMARY KEY, size INTEGER, validity BLOB, rowids BLOB)")
+    con.execute(f"CREATE TABLE {rowids} (rowid INTEGER PRIMARY KEY, id TEXT, chunk_id INTEGER, chunk_offset INTEGER)")
+    con.executemany(f"INSERT INTO {chunks} (size) VALUES (?)", [(block,)] * blocks)
+    con.executemany(f"INSERT INTO {rowids} (id) VALUES (?)", [(f"r{i}",) for i in range(live)])
+    made = {n for (n,) in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert {table + "_chunks", table + "_rowids"} <= made  # the tables carry the very name that was asked for
+    con.commit()
+    con.close()
+    return path
+
+
+def declared(path, table):
+    """The line sqlite-vec leaves in the schema for a vec0 table, written by hand, so that `tables` finds the
+    table where the extension itself cannot be loaded."""
+    con = sqlite3.connect(path)
+    con.execute("PRAGMA writable_schema = ON")
+    con.execute("INSERT INTO sqlite_master (type, name, tbl_name, rootpage, sql) VALUES ('table', ?, ?, 0, ?)",
+                (table, table, f"CREATE VIRTUAL TABLE {named(table)} USING vec0(id TEXT PRIMARY KEY, embedding FLOAT[4])"))
     con.commit()
     con.close()
     return path
@@ -59,11 +79,35 @@ def test_a_reading_leaves_the_database_unchanged(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["a.db"]
 
 
-def test_a_name_that_is_not_a_table_name_is_refused(tmp_path):
+@pytest.mark.parametrize("name", ["my-items", "two words", 'quo"te', "select", "Ünïcode"])
+def test_a_table_whose_name_needs_quotes_is_read(tmp_path, name):
+    db = shadow(shadow(tmp_path / "a.db"), table=name, blocks=2, live=9, block=8)
+    assert vec_fill.fill(db, name) == vec_fill.Fill(held=2, needed=2, live=9, block=8)
+    assert vec_fill.fill(db, "items").live == 40  # and the table beside it is read as before
+
+
+def test_a_name_that_is_no_table_is_no_observation(tmp_path):
     db = shadow(tmp_path / "a.db")
-    with pytest.raises(ValueError):
-        vec_fill.fill(db, "items; DROP TABLE items_rowids")
+    assert vec_fill.fill(db, "items; DROP TABLE items_rowids") is None
+    assert vec_fill.fill(db, 'items"; DROP TABLE "items_rowids') is None
+    assert vec_fill.fill(db, "it\x00ems") is None
     assert vec_fill.fill(db, "items").live == 40
+
+
+def test_the_command_prints_every_table_and_says_which_it_could_not_read(tmp_path, capsys):
+    db = shadow(shadow(tmp_path / "a.db", blocks=1), table="my-items", blocks=9)
+    declared(declared(db, "items"), "my-items")
+    assert vec_fill.tables(db) == ["items", "my-items"]
+    assert vec_fill.main([str(db)]) == 1  # one of the two is over the ratio
+    out = capsys.readouterr().out
+    assert "items: 1 blocks held, 1 needed for 40 rows (1.0 times)" in out
+    assert "my-items: 9 blocks held, 1 needed for 40 rows (9.0 times)" in out
+    declared(db, "gone")  # a vec0 table whose own bookkeeping tables are not there
+    assert vec_fill.tables(db) == ["gone", "items", "my-items"]
+    assert vec_fill.main([str(db)]) == 2
+    out = capsys.readouterr().out
+    assert "gone: could not be read" in out
+    assert "items: 1 blocks held" in out and "my-items: 9 blocks held" in out  # the readable ones are still printed
 
 
 def test_the_command_exits_by_the_ratio(tmp_path, capsys):
@@ -129,6 +173,11 @@ def test_it_reads_a_table_that_sqlite_vec_itself_made(tmp_path):
     assert (got.live, got.block, got.needed) == (40, 8, 5)
     assert got.held == con.execute("SELECT count(*) FROM items_vector_chunks00").fetchone()[0] >= got.needed
     assert vec_fill.tables(db) == ["items"]
+    con.execute('CREATE VIRTUAL TABLE "my-items" USING vec0(id TEXT PRIMARY KEY, embedding FLOAT[4], chunk_size=8)')
+    con.execute('INSERT INTO "my-items" (id, embedding) VALUES (?, ?)', ("r0", vec(0)))
+    con.commit()
+    assert vec_fill.tables(db) == ["items", "my-items"]
+    assert vec_fill.fill(db, "my-items") == vec_fill.Fill(held=1, needed=1, live=1, block=8)
     con.execute("CREATE TABLE keep AS SELECT id, embedding FROM items")
     con.execute("DROP TABLE items")
     con.execute(make)
