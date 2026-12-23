@@ -300,6 +300,43 @@ def expand(path: str, names: dict | None = None) -> str:
     return os.path.expandvars(os.path.expanduser(path))
 
 
+#: the output of a command inside a word, as `$(...)`. Backquotes are left out: a word is read without its shell
+#: quotes, and backquotes inside single quotes are how a text marks code
+SUBSTITUTION = re.compile(r"\$\(([^()]*(?:\([^()]*\)[^()]*)*)\)")
+
+
+def filled(text: str, names: dict, here: str, written: dict | None = None) -> tuple[str, list[str]]:
+    """(`text` with what the line itself says about it filled in, the parts nothing here can read).
+
+    A variable the line assigned, or the environment holds, becomes its value, and `$(cat FILE)` the file's text, which an earlier command
+    on the line may have written. The parts left are a variable set anywhere else and the output of
+    any other command. `$(date ...)` is not one of them, since it reads the clock as it runs."""
+    unread: list[str] = []
+
+    def value(m: re.Match) -> str:
+        name = m.group(1) or m.group(2)
+        found = names.get(name, os.environ.get(name))
+        if found is None:
+            unread.append(m.group(0))
+            return m.group(0)
+        return found
+
+    def output(m: re.Match) -> str:
+        words = m.group(1).split()
+        if words[:1] == ["cat"] and len(words) == 2:
+            body, _source = _read_from(os.path.join(here, expand(words[1], names)), written)
+            if body:
+                return body
+        if words[:1] != ["date"]:
+            unread.append(m.group(0))
+        return m.group(0)
+
+    # the variables first, since a value may itself hold a command (T="$(cat note.txt)"), and what a file
+    # holds is its own text, where a dollar sign means nothing
+    text = VARIABLE.sub(value, text)
+    return SUBSTITUTION.sub(output, text), unread
+
+
 def change_dir(here: str, args: list[str], names: dict | None = None) -> str:
     """Where a `cd` leaves the shell. `cd -` and a target that cannot be read leave it where it was."""
     targets = [a for a in args if not a.startswith("-") or a == "-"]

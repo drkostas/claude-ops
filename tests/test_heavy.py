@@ -685,6 +685,29 @@ def test_the_third_run_that_fails_the_same_way_is_said_and_listed(hq):
     assert not hq.failures, hq.failures
 
 
+def test_a_jobs_own_time_limit_is_in_its_record_and_stays_there_past_its_turn(hq):
+    """--max-hold is the time the job asked for. It stands in the slot's record and in status --json, moves with the
+    record when the job is past its turn, and is null for a job that gave none."""
+    who = hq.state / "slot" / "who.json"
+
+    def status():
+        rc, out = hq.heavy("status", "--json", HEAVY_TURN_MIN="0.02")
+        assert rc == 0, out
+        return json.loads(out)
+    long_job = hq.start("a-chat", "long build", "--max-hold", "120", "--", "sleep", "120")
+    assert hq.soon(who.exists, timeout=30)
+    assert hq.soon(lambda: status()["slot"]["past_turn"], timeout=30)
+    assert json.loads(who.read_text())["max_hold_min"] == 120 and status()["slot"]["max_hold_min"] == 120
+    beside = hq.start("b-chat", "no limit", "--", "sleep", "120", HEAVY_TURN_MIN="0.02")
+    assert hq.soon(lambda: (status()["slot"] or {}).get("chat") == "b-chat", timeout=30), status()
+    st = status()
+    assert [(j["what"], j["max_hold_min"]) for j in st["past_turn"]] == [("long build", 120)], st
+    assert st["slot"]["max_hold_min"] is None and "max_hold_min" in json.loads(who.read_text()), st
+    for p in (beside, long_job):
+        p.terminate()
+        p.wait(timeout=30)
+
+
 def test_the_session_that_started_a_job_is_kept_beside_its_name(hq):
     # A script may pass a project's name rather than a chat's; a reader then tells the conversation
     # from CLAUDE_CODE_SESSION_ID, which the job's records carry (an invented id here)
