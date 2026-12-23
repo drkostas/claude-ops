@@ -19,7 +19,12 @@ session is calling, or that asks the session something back, needs a copy of its
 
 `--token-file` names a file holding a token that each request must carry (`"headers": {"Authorization":
 "Bearer ..."}` in the entry). Use it when the tools can read private data: other users of the machine, and
-containers, may be able to reach its loopback address. The file must be readable by its owner alone.
+containers, may be able to reach its loopback address. The file must be readable by its owner alone, and is
+made with a new random token when it does not exist. In the entry, `headersHelper` can read the token from
+that file, so the entry itself holds no secret.
+
+`--plugin name@marketplace` is for a server a Claude Code plugin brings. `${CLAUDE_PLUGIN_ROOT}` in the
+command is then that plugin's folder, looked up at each start, since an update moves a plugin to a new one.
 """
 from __future__ import annotations
 
@@ -27,6 +32,7 @@ import argparse
 import itertools
 import json
 import os
+import secrets
 import signal
 import subprocess
 import sys
@@ -35,7 +41,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from claude_ops import __version__, mcp_http
+from claude_ops import __version__, config, mcp_http
 
 PROTOCOL = "2025-06-18"
 IDLE_S = 15 * 60
@@ -54,9 +60,10 @@ class Ended(Exception):
 class Shared:
     """One stdio MCP server, run while it is used. `answer(message)` may be called from many threads."""
 
-    def __init__(self, command: list[str], *, idle_s: float = IDLE_S, call_s: float = CALL_S,
+    def __init__(self, command: list[str] | Callable[[], list[str]], *, idle_s: float = IDLE_S, call_s: float = CALL_S,
                  env: dict | None = None, clock: Callable[[], float] = time.monotonic):
-        self.command, self.idle_s, self.call_s, self.env = list(command), idle_s, call_s, env
+        #: the server's command, or a function that says it at each start
+        self.command, self.idle_s, self.call_s, self.env = command, idle_s, call_s, env
         self._clock, self._ids = clock, itertools.count(1)
         self._lock = threading.Lock()            # the process, what waits on it, and what it said
         self._start = threading.Lock()           # held by the one request that starts it
@@ -82,8 +89,9 @@ class Shared:
                     self._used = self._clock()       # so it is not stopped between here and the question
                     return proc
             try:
-                proc = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=self.env)
-            except OSError as e:
+                command = self.command() if callable(self.command) else self.command
+                proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=self.env)
+            except (OSError, ValueError) as e:
                 raise Ended(f"the server could not be started: {e}") from e
             with self._lock:
                 self._proc, self._kept = proc, {}
@@ -245,14 +253,29 @@ class Shared:
 
 
 def read_token(path: str) -> str:
-    """The token in `path`, refused when anyone but its owner may read the file."""
+    """The token in `path`, refused when anyone but its owner may read the file. A file that does not exist
+    is made, with a new random token."""
     p = Path(path).expanduser()
+    try:
+        with os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+            f.write(secrets.token_hex(32) + "\n")
+    except FileExistsError:
+        pass
     if p.stat().st_mode & 0o077:
         raise ValueError(f"{p} can be read by others. Run chmod 600 on it")
     token = p.read_text().strip()
     if not token:
         raise ValueError(f"{p} is empty")
     return token
+
+
+def in_plugin(command: list[str], plugin: str, installed: Path = config.PLUGINS) -> list[str]:
+    """`command` with ${CLAUDE_PLUGIN_ROOT} replaced by the folder Claude Code installed `plugin` in."""
+    try:
+        root = json.loads(installed.read_text())["plugins"][plugin][0]["installPath"]
+    except (KeyError, IndexError, TypeError) as e:
+        raise ValueError(f"the plugin {plugin} is not in {installed}") from e
+    return [part.replace("${CLAUDE_PLUGIN_ROOT}", root) for part in command]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -262,7 +285,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--idle", type=float, default=IDLE_S, metavar="S",
                     help="stop the server after this many seconds without a request (%(default)s)")
     ap.add_argument("--call", type=float, default=CALL_S, metavar="S", help="longest one call may take (%(default)s)")
-    ap.add_argument("--token-file", metavar="FILE", help="a file with the token each request must carry")
+    ap.add_argument("--token-file", metavar="FILE", help="a file with the token each request must carry, made if it does not exist")
+    ap.add_argument("--plugin", metavar="NAME@MARKETPLACE",
+                    help="the plugin whose folder ${CLAUDE_PLUGIN_ROOT} in the command stands for")
     argv = list(sys.argv[1:] if argv is None else argv)
     cut = argv.index("--") if "--" in argv else len(argv)
     a, command = ap.parse_args(argv[:cut]), argv[cut + 1:]
@@ -274,7 +299,8 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError) as e:
         print(f"refused: {e}", file=sys.stderr)
         return 2
-    shared, stop = Shared(command, idle_s=a.idle, call_s=a.call), threading.Event()
+    run = (lambda: in_plugin(command, a.plugin)) if a.plugin else command
+    shared, stop = Shared(run, idle_s=a.idle, call_s=a.call), threading.Event()
     for s in (signal.SIGTERM, signal.SIGINT):
         signal.signal(s, lambda *_: stop.set())
 

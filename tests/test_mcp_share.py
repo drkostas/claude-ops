@@ -292,6 +292,40 @@ def test_a_token_others_can_read_is_refused(tmp_path, capsys):
         mcp_share.read_token(str(f))
 
 
+def test_a_token_file_is_made_once_for_its_owner_alone(tmp_path):
+    f = tmp_path / "token"
+    first = mcp_share.read_token(str(f))
+    assert len(first) == 64 and f.stat().st_mode & 0o777 == 0o600
+    assert mcp_share.read_token(str(f)) == first
+
+
+def test_a_plugins_server_is_found_again_after_an_update(tmp_path):
+    installed, log = tmp_path / "installed_plugins.json", tmp_path / "log"
+    log.write_text("")
+    for v in ("1", "2"):
+        (tmp_path / v).mkdir()
+        (tmp_path / v / "server.py").write_text(SERVER.replace('"fake"', f'"version {v}"'))
+
+    def version(v):
+        installed.write_text(json.dumps({"plugins": {"docs@market": [{"installPath": str(tmp_path / v)}]}}))
+
+    command = [sys.executable, "${CLAUDE_PLUGIN_ROOT}/server.py"]
+    shared = mcp_share.Shared(lambda: mcp_share.in_plugin(command, "docs@market", installed),
+                              env={**os.environ, "FAKE_LOG": str(log)})
+    try:
+        version("1")
+        assert ask(shared, "initialize")["result"]["serverInfo"] == {"name": "version 1"}
+        version("2")
+        shared.stop()
+        call(shared)
+        assert ask(shared, "initialize")["result"]["serverInfo"] == {"name": "version 2"}
+        installed.write_text('{"plugins": {}}')
+        shared.stop()
+        assert "docs@market is not in" in call(shared)["error"]["message"]
+    finally:
+        shared.stop()
+
+
 def test_where_to_listen():
     assert mcp_http.listen_at("127.0.0.1:8770") == ("127.0.0.1", 8770)
     assert mcp_http.listen_at("8770") == mcp_http.listen_at(":8770") == ("127.0.0.1", 8770)

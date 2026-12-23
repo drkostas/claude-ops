@@ -751,8 +751,12 @@ sampling), needs a copy of its own.
 
 It listens on the loopback address and refuses a request that comes from a web page of another site. Other users of
 the machine, and containers, may still reach that address, so when the tools can read private data give each request a
-token. `--token-file <file>` names a file with it, readable by its owner alone, and the entry sends it with
-`"headers": {"Authorization": "Bearer <token>"}`. No request is written to a log.
+token. `--token-file <file>` names a file with it, readable by its owner alone, and makes the file with a random token
+when there is none. The entry sends it with `"headers": {"Authorization": "Bearer <token>"}`, or reads it from the file
+with Claude Code's `headersHelper`, so the entry holds no secret. No request is written to a log.
+
+For a server that a plugin brings, `--plugin name@marketplace` makes `${CLAUDE_PLUGIN_ROOT}` in the command that
+plugin's folder, looked up at each start, so an update of the plugin is followed.
 
 Keep it running with a launch agent or any other service manager. From Python it is `claude_ops.mcp_share.Shared`, and
 `claude_ops.mcp_http.serve(answer, host, port)` is the HTTP side alone, for a server written in Python.
