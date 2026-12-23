@@ -83,6 +83,12 @@ def test_a_line_written_in_the_changelog_is_refused(repo):
     assert rc == 1 and "file of its own" in said
 
 
+def test_an_older_line_may_be_corrected(repo):
+    put(repo, "CHANGELOG.md", OLD.replace("An older line.", "An older line, spelled right."))
+    commit(repo)
+    assert asked(repo)[0] == 0
+
+
 @pytest.mark.parametrize("name", ["new.md", "12.change.md", "+new.fix.md", "deep/+new.change.md"])
 def test_a_name_the_release_would_not_read_is_refused(repo, name):
     put(repo, f"changelog.d/{name}", "A line.\n")
