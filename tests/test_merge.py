@@ -729,3 +729,33 @@ def test_merge_never_takes_the_checks_of_another_commit():
     gh = PerCommit([[check_run("tests")]])
     code, said_back = go(gh, timeout_s=60)
     assert code == 2 and "tests" in said_back and not gh.merged, said_back
+
+
+def test_pull_request_commits_and_security_alerts_read_every_page_or_say_why_not():
+    calls = []
+
+    def gh(args):
+        calls.append(args)
+        if "/pulls/7/commits" in args[1]:
+            # gh api --paginate prints one JSON list a page, back to back
+            return run(out=json.dumps([{"sha": "a" * 40}]) + json.dumps([{"sha": "b" * 40}]))
+        if "/dependabot/alerts" in args[1]:
+            return run(out=json.dumps([{"number": 3, "state": "open"}]))
+        if "/pulls/8/commits" in args[1]:
+            return run(1, err="gh: Not Found (HTTP 404)")
+        if "/pulls/9/commits" in args[1]:
+            return run(out=json.dumps({"message": "something else"}))
+        return run(out=json.dumps([{"sha": "c" * 40}] * merge.COMMITS_LISTED))
+
+    got = merge.pull_request_commits("7", "owner/repo", gh=gh)
+    assert [c["sha"][0] for c in got] == ["a", "b"], got
+    assert calls[0] == ["api", "repos/owner/repo/pulls/7/commits?per_page=100", "--paginate"], calls[0]
+    assert merge.security_alerts("owner/repo", gh=gh) == [{"number": 3, "state": "open"}]
+    assert calls[1][1] == "repos/owner/repo/dependabot/alerts?state=open&per_page=100", calls[1]
+    gone = merge.pull_request_commits("8", "owner/repo", gh=gh)
+    assert isinstance(gone, merge.Unreadable) and not gone.retry and "commits of pull request 8" in gone.reason, gone
+    odd = merge.pull_request_commits("9", "owner/repo", gh=gh)
+    assert isinstance(odd, merge.Unreadable) and "was not a list" in odd.reason, odd
+    # GitHub lists a pull request's first commits only, so a full list may be missing some
+    full = merge.pull_request_commits("10", "owner/repo", gh=gh)
+    assert isinstance(full, merge.Unreadable) and not full.retry and "only the first 250" in full.reason, full

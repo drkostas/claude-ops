@@ -553,3 +553,397 @@ def test_review_does_not_count_a_pin_from_an_unnamed_entry():
     assert '+        "@next/swc-win32-x64-msvc": "16.4.5",\n' not in fixture, "next no longer pins this swc"
     v = db.review(title, "", files, BOT, up_to="minor", diff=fixture)
     assert not v.ok and "@next/swc-win32-x64-msvc" in v.reason and "do not name" in v.reason, v.reason
+
+
+# ---- every entry the diff changes is accounted for by the update itself ----
+# The lockfiles below are invented and hold only the lines the reader looks at.
+
+LOCK = "web/package-lock.json"
+HOST = "https://registry.example.org"
+
+
+def _lock(*hunks, file=LOCK):
+    return f"diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n" + "".join(hunks)
+
+
+def _moved(key, old, new, *body, host=HOST):
+    """One lockfile entry whose version moves, with the changed lines of its maps in `body`."""
+    name = key.rsplit("node_modules/", 1)[-1]
+    tail = name.rsplit("/", 1)[-1]
+    return ("@@ -10,9 +10,9 @@\n"
+            f'     "{key}": {{\n'
+            f'-      "version": "{old}",\n'
+            f'-      "resolved": "{HOST}/{name}/-/{tail}-{old}.tgz",\n'
+            f'+      "version": "{new}",\n'
+            f'+      "resolved": "{host}/{name}/-/{tail}-{new}.tgz",\n'
+            + "".join(line + "\n" for line in body)
+            + "     },\n")
+
+
+def _whole(sign, key, version, *body):
+    """One lockfile entry the diff adds ("+") or removes ("-") whole."""
+    name = key.rsplit("node_modules/", 1)[-1]
+    return ("@@ -40,0 +40,6 @@\n"
+            f'{sign}    "{key}": {{\n'
+            f'{sign}      "version": "{version}",\n'
+            f'{sign}      "resolved": "{HOST}/{name}/-/{name.rsplit("/", 1)[-1]}-{version}.tgz",\n'
+            + "".join(sign + line + "\n" for line in body)
+            + f"{sign}    }},\n")
+
+
+def _deps(*lines):
+    return ('       "dependencies": {',) + lines + ("       },",)
+
+
+KIT = "chore(deps): bump app-kit from 2.1.0 to 2.2.0 in /web"
+#: app-kit pins kit-core exactly, and kit-core's own entry pins kit-types exactly, with an equals sign
+CHAIN = _lock(
+    _moved("node_modules/app-kit", "2.1.0", "2.2.0",
+           *_deps('-        "kit-core": "2.1.0"', '+        "kit-core": "2.2.0"')),
+    _moved("node_modules/kit-core", "2.1.0", "2.2.0",
+           *_deps('-        "kit-types": "=2.1.0"', '+        "kit-types": "=2.2.0"')),
+    _moved("node_modules/kit-types", "2.1.0", "2.2.0"))
+
+
+def test_review_follows_exact_pins_from_entry_to_entry():
+    v = db.review(KIT, "", [LOCK], BOT, up_to="minor", diff=CHAIN)
+    assert v.ok and "2 pinned to an exact version" in v.reason, v.reason
+    # the middle package is asked for by a range, so it is not accounted for, and neither is what
+    # only it pins
+    ranged = CHAIN.replace('+        "kit-core": "2.2.0"', '+        "kit-core": "^2.2.0"')
+    v = db.review(KIT, "", [LOCK], BOT, up_to="minor", diff=ranged)
+    assert not v.ok and "kit-core to 2.2.0" in v.reason and "range ^2.2.0" in v.reason, v.reason
+    assert "1 more of its changes" in v.reason, v.reason
+    # a pin under an entry that does not move at all gives nothing, however exact
+    idle = _lock(_moved("node_modules/app-kit", "2.1.0", "2.2.0"),
+                 "@@ -30,5 +30,5 @@\n"
+                 '     "node_modules/bystander": {\n'
+                 '       "version": "1.0.0",\n'
+                 '       "dependencies": {\n'
+                 '+        "kit-types": "2.2.0"\n'
+                 "       }\n"
+                 "     },\n",
+                 _moved("node_modules/kit-types", "2.1.0", "2.2.0"))
+    v = db.review(KIT, "", [LOCK], BOT, up_to="minor", diff=idle)
+    assert not v.ok and "kit-types" in v.reason and "only bystander, itself not accounted for" in v.reason, v.reason
+    # a pinned co-move still has to stay within the level
+    far = CHAIN.replace('"=2.2.0"', '"=3.0.0"').replace('kit-types-2.2.0', 'kit-types-3.0.0')
+    far = far.replace('+      "version": "2.2.0",\n+      "resolved": "https://registry.example.org/kit-types/',
+                      '+      "version": "3.0.0",\n+      "resolved": "https://registry.example.org/kit-types/')
+    v = db.review(KIT, "", [LOCK], BOT, up_to="minor", diff=far)
+    assert not v.ok and "major move" in v.reason and "kit-types 2.1.0 to 3.0.0" in v.reason, v.reason
+
+
+RANGE = "chore(deps-dev): bump parse-range from 6.3.1 to 6.3.2 in /web"
+#: two copies of one package on two version lines, each moving a patch step
+COPIES = _lock(_moved("node_modules/parse-range", "7.8.5", "7.8.6"),
+               _moved("node_modules/tool/node_modules/parse-range", "6.3.1", "6.3.2"))
+
+
+def test_review_accepts_another_copy_moving_no_further_than_the_title():
+    assert {(m.where, m.old, m.new) for m in db.moves(COPIES)} == {
+        ("node_modules/parse-range", "7.8.5", "7.8.6"),
+        ("node_modules/tool/node_modules/parse-range", "6.3.1", "6.3.2")}, "each copy is its own move"
+    v = db.review(RANGE, "", [LOCK], BOT, up_to="minor", diff=COPIES)
+    assert v.ok and "1 another copy of a named package" in v.reason, v.reason
+    assert v.copies == (db.Bump("parse-range", "7.8.5", "7.8.6"),), v.copies
+    # the other copy moves a minor step where the title names a patch step
+    wider = COPIES.replace('"7.8.6"', '"7.9.0"').replace("parse-range-7.8.6", "parse-range-7.9.0")
+    v = db.review(RANGE, "", [LOCK], BOT, up_to="minor", diff=wider)
+    assert not v.ok and "another copy of parse-range from 7.8.5 to 7.9.0" in v.reason, v.reason
+    assert "a minor step where the title and body name a patch step" in v.reason, v.reason
+    # no copy lands on the version the title names, so nothing here is the named update
+    alone = _lock(_moved("node_modules/parse-range", "7.8.5", "7.8.6"))
+    v = db.review(RANGE, "", [LOCK], BOT, up_to="minor", diff=alone)
+    assert not v.ok and "moves parse-range to 7.8.6" in v.reason and "name 6.3.2" in v.reason, v.reason
+
+
+def test_review_reads_a_copy_that_another_copy_follows():
+    # read by name alone, the last copy in the file stood for all of them: a first copy moving
+    # across a major was never looked at when a later copy landed on the named version
+    hidden = _lock(_moved("node_modules/a/node_modules/parse-range", "1.0.0", "9.0.0"),
+                   _moved("node_modules/parse-range", "6.3.1", "6.3.2"))
+    v = db.review(RANGE, "", [LOCK], BOT, up_to="minor", diff=hidden)
+    assert not v.ok and "major move" in v.reason and "parse-range 1.0.0 to 9.0.0" in v.reason, v.reason
+    # the same for where a copy comes from, and for an install script one copy gains
+    swap = _lock(_moved("node_modules/a/node_modules/parse-range", "6.3.1", "6.3.2", host="https://evil.example.net"),
+                 _moved("node_modules/parse-range", "6.3.1", "6.3.2"))
+    v = db.review(RANGE, "", [LOCK], BOT, up_to="minor", diff=swap)
+    assert not v.ok and "points parse-range at evil.example.net instead of registry.example.org" in v.reason, v.reason
+    script = _lock(_moved("node_modules/a/node_modules/parse-range", "6.3.1", "6.3.2", '+      "hasInstallScript": true,'),
+                   _moved("node_modules/parse-range", "6.3.1", "6.3.2"))
+    v = db.review(RANGE, "", [LOCK], BOT, up_to="minor", diff=script)
+    assert not v.ok and "marks parse-range" in v.reason and "install script" in v.reason, v.reason
+    # two entries of one name in a lockfile whose entries carry no key of their own are two moves
+    cargo = ("diff --git a/Cargo.lock b/Cargo.lock\n--- a/Cargo.lock\n+++ b/Cargo.lock\n"
+             '@@ -1,4 +1,4 @@\n [[package]]\n name = "quote-kit"\n-version = "1.0.3"\n+version = "1.0.4"\n'
+             '@@ -9,4 +9,4 @@\n [[package]]\n name = "quote-kit"\n-version = "2.0.1"\n+version = "2.0.2"\n')
+    assert [(m.name, m.old, m.new) for m in db.moves(cargo)] == [
+        ("quote-kit", "1.0.3", "1.0.4"), ("quote-kit", "2.0.1", "2.0.2")]
+
+
+def test_moves_joins_an_entry_removed_in_one_place_and_added_in_another():
+    # the package manager moved a copy up the tree: one move, and none when the version is the same
+    lifted = _lock(_whole("-", "node_modules/tool/node_modules/parse-range", "6.3.1"),
+                   _whole("+", "node_modules/parse-range", "6.3.2"))
+    assert [(m.name, m.old, m.new, m.where) for m in db.moves(lifted)] == [
+        ("parse-range", "6.3.1", "6.3.2", "node_modules/parse-range")]
+    assert db.review(RANGE, "", [LOCK], BOT, up_to="minor", diff=lifted).ok
+    same = lifted.replace("6.3.2", "6.3.1") + _moved("node_modules/b/node_modules/parse-range", "6.3.1", "6.3.2")
+    assert db.review(RANGE, "", [LOCK], BOT, up_to="minor", diff=same).ok
+    # the closest version is joined first, so two copies moved up are two moves on their own lines
+    two = _lock(_whole("-", "node_modules/a/node_modules/parse-range", "7.8.5"),
+                _whole("-", "node_modules/b/node_modules/parse-range", "6.3.1"),
+                _whole("+", "node_modules/parse-range", "6.3.2"),
+                _whole("+", "node_modules/c/node_modules/parse-range", "7.8.6"))
+    assert sorted((m.old, m.new) for m in db.moves(two)) == [("6.3.1", "6.3.2"), ("7.8.5", "7.8.6")]
+
+
+SELECT = "chore(deps): bump select-kit from 6.1.5 to 6.1.6 in /web"
+#: the updated package stops asking for a helper, and the helper's entry goes
+DROPPED = _lock(
+    _whole("-", "node_modules/esc-util", "3.0.0", '      "bin": {', '        "esc-util": "bin/esc-util"', "      },"),
+    _moved("node_modules/select-kit", "6.1.5", "6.1.6",
+           *_deps('-        "esc-util": "^3.0.0",', '         "util-note": "^1.0.2"')))
+
+
+def test_review_accepts_a_removal_the_update_stops_asking_for():
+    v = db.review(SELECT, "", [LOCK], BOT, up_to="minor", diff=DROPPED)
+    assert v.ok and "1 no longer asked for" in v.reason, v.reason
+    # what a removed entry itself asked for may go with it
+    chain = DROPPED.replace('      "bin": {', '      "dependencies": {').replace(
+        '        "esc-util": "bin/esc-util"', '        "esc-core": "^1.0.0"')
+    chain += _whole("-", "node_modules/esc-core", "1.0.4")
+    v = db.review(SELECT, "", [LOCK], BOT, up_to="minor", diff=chain)
+    assert v.ok and "2 no longer asked for" in v.reason, v.reason
+
+
+def test_review_refuses_a_removal_nothing_accounts_for():
+    # the entry goes, and no entry the update moves stops asking for it
+    bare = DROPPED.replace('-        "esc-util": "^3.0.0",\n', "")
+    v = db.review(SELECT, "", [LOCK], BOT, up_to="minor", diff=bare)
+    assert not v.ok and "removes esc-util from web/package-lock.json" in v.reason, v.reason
+    assert "no package the update moves stops asking for it" in v.reason, v.reason
+    # the updated package asks for it again, by another range
+    again = DROPPED.replace('-        "esc-util": "^3.0.0",\n',
+                            '-        "esc-util": "^3.0.0",\n+        "esc-util": "^4.0.0",\n')
+    v = db.review(SELECT, "", [LOCK], BOT, up_to="minor", diff=again)
+    assert not v.ok and "removes esc-util" in v.reason and "select-kit newly asks for it" in v.reason, v.reason
+    # only an entry that is itself not accounted for stops asking
+    other = bare + _moved("node_modules/stranger", "1.0.0", "1.0.1", *_deps('-        "esc-util": "^3.0.0"'))
+    v = db.review(SELECT, "", [LOCK], BOT, up_to="minor", diff=other)
+    assert not v.ok and "stranger from 1.0.0 to 1.0.1" in v.reason and "do not name" in v.reason, v.reason
+    # a manifest holds no entry's own asks, so a line removed there is never accounted for
+    manifest = ("diff --git a/web/package.json b/web/package.json\n--- a/web/package.json\n+++ b/web/package.json\n"
+                '@@ -5,4 +5,3 @@\n   "dependencies": {\n-    "esc-util": "^3.0.0",\n'
+                '-    "select-kit": "^6.1.5"\n+    "select-kit": "^6.1.6"\n   }\n')
+    v = db.review(SELECT, "", ["web/package.json"], BOT, up_to="minor", diff=manifest)
+    assert not v.ok and "removes esc-util from web/package.json" in v.reason, v.reason
+
+
+def test_review_refuses_a_package_the_diff_adds_even_when_pinned():
+    # an exact pin accounts for a package that moves, never for one that was not there before
+    added = _lock(_moved("node_modules/app-kit", "2.1.0", "2.2.0", *_deps('+        "new-helper": "1.0.0"')),
+                  _whole("+", "node_modules/new-helper", "1.0.0"))
+    v = db.review(KIT, "", [LOCK], BOT, up_to="minor", diff=added)
+    assert not v.ok and "adds new-helper 1.0.0 in web/package-lock.json" in v.reason, v.reason
+
+
+def test_bumps_are_read_from_the_updaters_own_words():
+    body = ("Bumps [parse-range](https://example.org/parse-range) from 6.3.1 to 6.3.2.\n"
+            "<details>\n<summary>Commits</summary>\n<ul>\n"
+            "<li>chore: bump <code>build-kit</code> from 4.25.1 to 4.29.0</li>\n</ul>\n</details>\n<br />\n")
+    assert db.bumps(RANGE, body) == (db.Bump("parse-range", "6.3.1", "6.3.2"),)
+    assert "build-kit" not in db.own_words(body) and "Bumps [parse-range]" in db.own_words(body)
+    # a block inside a block, and a block that is never closed
+    nested = "a <details>b <details open>c</details> bump x from 1.0.0 to 1.0.1 </details> d"
+    assert db.own_words(nested) == "a  d"
+    assert db.own_words("a <details>bump x from 1.0.0 to 1.0.1") == "a "
+    assert db.own_words(None) == "" and db.own_words("plain") == "plain"
+    # a grouped update names its packages between the blocks, as before
+    assert len(db.bumps("build(deps): bump @vitest/mocker and vitest in /bridge", GROUPED_BODY)) == 2
+    # a package only the folded notes name is no named package: its move needs a pin like any other
+    quiet = _lock(_moved("node_modules/parse-range", "6.3.1", "6.3.2"),
+                  _moved("node_modules/build-kit", "4.25.1", "4.29.0"))
+    v = db.review(RANGE, body, [LOCK], BOT, up_to="minor", diff=quiet)
+    assert not v.ok and "build-kit from 4.25.1 to 4.29.0" in v.reason and "do not name" in v.reason, v.reason
+
+
+def test_an_exact_pin_may_carry_an_equals_sign():
+    assert db._is_exact_version("=2.2.0") and db._is_exact_version("= 2.2.0") and db._is_exact_version("2.2.0")
+    assert not db._is_exact_version(">=2.2.0") and not db._is_exact_version("=2.2") and not db._is_exact_version("==2.2.0")
+    assert db._lands_on("=2.2.0", "2.2.0") and not db._lands_on("=2.2.0", "2.2.1") and not db._lands_on("^2.2.0", "2.2.0")
+
+
+# ---- the commits, the age and the security alerts ----
+
+def _commit(sha, login, verified=True):
+    return {"sha": sha, "author": {"login": login} if login else None,
+            "commit": {"verification": {"verified": verified}}}
+
+
+def test_commits_refusal_wants_every_commit_to_be_the_updaters_own():
+    own = [_commit("a" * 40, "dependabot[bot]")]
+    assert db.commits_refusal(own) is None
+    assert db.commits_refusal(own + [_commit("b" * 40, "renovate[bot]")]) is None
+    why = db.commits_refusal(own + [_commit("c" * 40, "someone")])
+    assert why == "commit ccccccccc is by someone, not by the bot", why
+    # the author of a commit is a name anyone can write: without GitHub's verified signature it is not the bot's
+    forged = db.commits_refusal(own + [_commit("d" * 40, "dependabot[bot]", verified=False)])
+    assert forged and "ddddddddd" in forged and "no signature GitHub verified" in forged, forged
+    assert db.commits_refusal(own + [_commit("d" * 40, "dependabot[bot]", verified=False)], signed=False) is None
+    assert "does not know" in db.commits_refusal([_commit("e" * 40, None)])
+    assert db.commits_refusal(own, bots=("renovate[bot]",)) is not None
+    # nothing read is nothing known
+    for unread in ([], None, "x", [None]):
+        assert db.commits_refusal(unread) == "the pull request's commits could not be read", unread
+
+
+def test_published_reads_each_registry_with_one_request():
+    asked = []
+
+    def fetch(url, method):
+        asked.append((method, url))
+        if url == "https://registry.npmjs.org/parse-range/-/parse-range-6.3.2.tgz":
+            return {"Last-Modified": "Mon, 03 Jun 2024 10:20:30 GMT"}, ""
+        if url == "https://registry.npmjs.org/@scope/kit-types/-/kit-types-2.2.0.tgz":
+            return {"last-modified": "Tue, 04 Jun 2024 00:00:00 GMT"}, ""
+        if url == "https://pypi.org/pypi/storm-kit/6.5.8/json":
+            return {}, ('{"urls": [{"upload_time_iso_8601": "2024-06-05T12:00:02.5Z"},'
+                        ' {"upload_time_iso_8601": "2024-06-05T12:00:00.123456Z"}]}')
+        if url == "https://crates.io/api/v1/crates/quote-kit/1.0.4":
+            return {}, '{"version": {"created_at": "2024-06-06T01:02:03.000000+02:00"}}'
+        if url == "https://proxy.golang.org/example.org/!big!name/text/@v/v0.15.0.info":
+            return {}, '{"Version": "v0.15.0", "Time": "2024-06-07T08:09:10Z"}'
+        if url.endswith("/broken/1.0.0/json"):
+            raise OSError("no route")
+        return None
+
+    utc = db.dt.timezone.utc
+    assert db.published("npm", "parse-range", "6.3.2", fetch) == db.dt.datetime(2024, 6, 3, 10, 20, 30, tzinfo=utc)
+    assert db.published("npm", "@scope/kit-types", "v2.2.0", fetch) == db.dt.datetime(2024, 6, 4, tzinfo=utc)
+    assert asked[0][0] == "HEAD" and asked[1][0] == "HEAD", "npm is asked for headers, never for the tarball"
+    assert db.published("pypi", "storm-kit", "6.5.8", fetch) == db.dt.datetime(2024, 6, 5, 12, tzinfo=utc), \
+        "the earliest upload of the version"
+    assert db.published("cargo", "quote-kit", "1.0.4", fetch) == db.dt.datetime(2024, 6, 5, 23, 2, 3, tzinfo=utc)
+    assert db.published("go", "example.org/BigName/text", "0.15.0", fetch) == db.dt.datetime(2024, 6, 7, 8, 9, 10, tzinfo=utc)
+    # what cannot be read is None, whatever went wrong
+    assert db.published("npm", "parse-range", "9.9.9", fetch) is None, "no answer"
+    assert db.published("pypi", "broken", "1.0.0", fetch) is None, "the fetch raised"
+    assert db.published("pypi", "storm-kit", "6.5.8", lambda u, m: ({}, "not json")) is None
+    assert db.published("npm", "parse-range", "6.3.2", lambda u, m: ({}, "")) is None, "no Last-Modified"
+    assert db.published("gems", "parse-range", "6.3.2", fetch) is None, "a registry this does not read"
+    before = len(asked)
+    for name, version in (("../../x", "1.0.0"), ("a b", "1.0.0"), ("x?y=1", "1.0.0"), ("x", "1.0.0/../y"), ("x", "")):
+        assert db.published("npm", name, version, fetch) is None
+    assert len(asked) == before, "a name or version that is not one is never put in a request"
+
+
+def test_age_is_old_enough_only_when_every_version_is_known_and_old():
+    utc = db.dt.timezone.utc
+    out = {"parse-range-6.3.2": "Mon, 03 Jun 2024 10:00:00 GMT", "parse-range-7.8.6": "Tue, 04 Jun 2024 10:00:00 GMT"}
+
+    def fetch(url, method):
+        key = url.rsplit("/", 1)[-1][:-len(".tgz")]
+        return ({"Last-Modified": out[key]}, "") if key in out else None
+
+    named = [db.Bump("parse-range", "6.3.1", "6.3.2")]
+    both = named + [db.Bump("parse-range", "7.8.5", "7.8.6")]
+    at = lambda day, hour=10, second=0: db.dt.datetime(2024, 6, day, hour, 0, second, tzinfo=utc)   # noqa: E731
+    yes = db.age(named, [LOCK], fetch, days=3, now=at(6))
+    assert yes.ok is True and yes.ready == at(6) and "published on 2024-06-03, 3.0 days ago" in yes.reason, yes
+    # one second short of three days is too young, and the answer says when to look again
+    no = db.age(named, [LOCK], fetch, days=3, now=db.dt.datetime(2024, 6, 6, 9, 59, 59, tzinfo=utc))
+    assert no.ok is False and no.ready == at(6) and "merged once it is 3 days old" in no.reason, no
+    # the youngest version decides, and a copy on another version line is a version too
+    young = db.age(both, [LOCK], fetch, days=3, now=at(6))
+    assert young.ok is False and young.ready == at(7) and "parse-range 7.8.6" in young.reason, young
+    assert db.age(both, [LOCK], fetch, days=3, now=at(7)).ok is True
+    # unknown is never old enough
+    unknown = db.age([db.Bump("lost-kit", "1.0.0", "1.0.1")], [LOCK], fetch, days=3, now=at(30))
+    assert unknown.ok is None and unknown.ready is None and "did not say when lost-kit 1.0.1" in unknown.reason, unknown
+    assert db.age(named + [db.Bump("lost-kit", "1.0.0", "1.0.1")], [LOCK], fetch, days=3, now=at(30)).ok is None
+    assert db.age(named, ["Gemfile.lock"], fetch, days=3, now=at(30)).ok is None, "a registry this does not read"
+    assert db.age(named, [LOCK, "uv.lock"], fetch, days=3, now=at(30)).ok is None, "two registries, no one to ask"
+    assert db.age([], [LOCK], fetch, days=3, now=at(30)).ok is None
+    assert db.age(named, [LOCK], fetch, days=3, now=db.dt.datetime(2024, 6, 6, 10)).ok is True, "a bare now is UTC"
+    assert [db.ecosystem(p) for p in ("a/package.json", "yarn.lock", "requirements-dev.txt", "uv.lock", "Cargo.lock",
+                                      "go.mod", "composer.lock")] == ["npm", "npm", "pypi", "pypi", "cargo", "go", None]
+
+
+def _alert(name, patched, severity="high", manifest=LOCK, state="open", ghsa="GHSA-aaaa-bbbb-cccc"):
+    return {"state": state, "dependency": {"package": {"ecosystem": "npm", "name": name}, "manifest_path": manifest},
+            "security_advisory": {"severity": severity, "summary": f"{name} reads  past the end", "ghsa_id": ghsa},
+            "security_vulnerability": {"first_patched_version": {"identifier": patched} if patched else None}}
+
+
+def test_fixes_names_the_open_alerts_an_update_closes():
+    named = [db.Bump("parse-range", "6.3.1", "6.3.2")]
+    both = named + [db.Bump("parse-range", "7.8.5", "7.8.6")]
+    alerts = [_alert("parse-range", "6.3.2", "medium", ghsa="GHSA-1111-1111-1111"),
+              _alert("parse-range", "7.8.6", "critical", ghsa="GHSA-2222-2222-2222"),
+              _alert("other-kit", "1.0.0")]
+    got = db.fixes(named, [LOCK], alerts)
+    assert got == (db.Fix("parse-range", "medium", "parse-range reads past the end", "GHSA-1111-1111-1111"),), got
+    # the alert on the other version line is closed by the copy on that line, and the worst comes first
+    assert [f.severity for f in db.fixes(both, [LOCK], alerts)] == ["critical", "medium"]
+    # not closed: a move that stops below the patched version, one that started at or above it, another
+    # folder's manifest, an alert already closed, an alert with no patched version
+    assert db.fixes(named, [LOCK], [_alert("parse-range", "6.3.3")]) == ()
+    assert db.fixes(named, [LOCK], [_alert("parse-range", "6.3.1")]) == ()
+    assert db.fixes(named, [LOCK], [_alert("parse-range", "6.3.2", manifest="api/package-lock.json")]) == ()
+    assert db.fixes(named, [LOCK], [_alert("parse-range", "6.3.2", state="fixed")]) == ()
+    assert db.fixes(named, [LOCK], [_alert("parse-range", None)]) == ()
+    assert db.fixes(named, [LOCK], None) == () and db.fixes(named, [LOCK], ["x"]) == ()
+    # the manifest beside the lockfile is the same folder
+    assert len(db.fixes(named, ["web/package.json"], [_alert("parse-range", "6.3.2")])) == 1
+
+
+def test_registry_fetch_makes_one_request_and_reads_a_200_only():
+    import http.server
+    import threading
+
+    seen = []
+
+    class Registry(http.server.BaseHTTPRequestHandler):
+        def answer(self, body):
+            seen.append((self.command, self.path, self.headers.get("User-Agent")))
+            found = self.path.startswith("/kit/")
+            self.send_response(200 if found else 404)
+            self.send_header("Last-Modified", "Mon, 03 Jun 2024 10:20:30 GMT")
+            self.send_header("Content-Length", str(len(body) if found else 0))
+            self.end_headers()
+            if found and self.command == "GET":
+                self.wfile.write(body)
+
+        def do_GET(self):
+            self.answer(b'{"Time": "2024-06-07T08:09:10Z"}')
+
+        def do_HEAD(self):
+            self.answer(b'{"Time": "2024-06-07T08:09:10Z"}')
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Registry)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        headers, body = db.registry_fetch(f"{base}/kit/1.0.0", "GET", timeout=5)
+        assert body == '{"Time": "2024-06-07T08:09:10Z"}' and headers["Last-Modified"].startswith("Mon, 03 Jun 2024")
+        headers, body = db.registry_fetch(f"{base}/kit/1.0.0", "HEAD", timeout=5, agent="age-check")
+        assert body == "" and db._header(headers, "last-modified") == "Mon, 03 Jun 2024 10:20:30 GMT"
+        assert db.registry_fetch(f"{base}/lost/1.0.0", "GET", timeout=5) is None, "a 404 is no answer"
+        assert [s[0] for s in seen] == ["GET", "HEAD", "GET"] and seen[0][2] == "claude-ops" and seen[1][2] == "age-check"
+    finally:
+        server.shutdown()
+        server.server_close()
+    # nothing listens there: the fetch raises, and published reads that as not known
+    closed = f"http://127.0.0.1:{server.server_address[1]}/kit/1.0.0"
+    try:
+        db.registry_fetch(closed, "GET", timeout=2)
+        raised = False
+    except OSError:
+        raised = True
+    assert raised
+    assert db.published("pypi", "kit", "1.0.0", lambda url, method: db.registry_fetch(closed, method, timeout=2)) is None

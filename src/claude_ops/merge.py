@@ -20,6 +20,8 @@ the command looked at. `--follow-head` merges whatever head is green at the end 
 `--method auto` uses the first of merge, squash and rebase the repository allows, so one command
 serves repositories with different settings. `--dependency-bump patch|minor` refuses anything but a
 bot's update of lockfiles and manifests within that level (dependency_bump.py), before any waiting.
+`pull_request_commits` and `security_alerts` read what two more of that module's readings need, for
+a caller that merges updates by itself: whose the commits are, and which open alerts an update closes.
 
 Several numbers merge in turn (`cascade`): each is merged only when it is clean, and a pull request
 that falls behind its base is brought up to date between merges, so a set of green pull requests
@@ -183,6 +185,43 @@ def _listed(gh, path: str, key: str, what: str) -> list[dict] | Unreadable:
     if pages is None or not all(isinstance(page, dict) for page in pages):
         return Unreadable(f"GitHub's answer for {what} was not a list of pages", True)
     return [entry for page in pages for entry in (page.get(key) or [])]
+
+
+def _rows(gh, path: str, what: str) -> list[dict] | Unreadable:
+    """Every entry of the REST list at `path`, whose pages are plain lists, or why it could not be read."""
+    r = gh(["api", path, "--paginate"])
+    if r.returncode != 0:
+        return _refused(r, what)
+    pages = _pages(r.stdout or "")
+    if pages is None or not all(isinstance(page, list) for page in pages):
+        return Unreadable(f"GitHub's answer for {what} was not a list", True)
+    return [entry for page in pages for entry in page]
+
+
+#: the most commits GitHub's REST API lists for one pull request
+COMMITS_LISTED = 250
+
+
+def pull_request_commits(number: str, repo: str | None = None, *, gh=None,
+                         env: dict | None = None) -> list[dict] | Unreadable:
+    """Every commit of the pull request as GitHub's REST API lists it, oldest first, or why they could
+    not be read. `dependency_bump.commits_refusal` reads the answer. GitHub lists COMMITS_LISTED
+    commits at most, so a pull request with that many is unreadable: the rest cannot be seen."""
+    gh = gh or (lambda a: _gh(a, env))
+    what = f"the commits of pull request {number}"
+    rows = _rows(gh, f"repos/{_rest_where(repo)}/pulls/{number}/commits?per_page=100", what)
+    if not isinstance(rows, Unreadable) and len(rows) >= COMMITS_LISTED:
+        return Unreadable(f"GitHub lists only the first {COMMITS_LISTED} of {what}", False)
+    return rows
+
+
+def security_alerts(repo: str | None = None, *, gh=None, env: dict | None = None) -> list[dict] | Unreadable:
+    """The repository's open Dependabot alerts as GitHub's REST API lists them, or why they could not
+    be read (alerts are off for the repository, or the login may not read them).
+    `dependency_bump.fixes` reads the answer."""
+    gh = gh or (lambda a: _gh(a, env))
+    return _rows(gh, f"repos/{_rest_where(repo)}/dependabot/alerts?state=open&per_page=100",
+                 "the repository's open security alerts")
 
 
 def _all_runs(repo: str | None, sha: str, gh) -> list[dict] | None:
