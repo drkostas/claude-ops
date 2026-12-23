@@ -253,15 +253,21 @@ def prepare(folder: Path, name: str, *, worktrees: Path = WORKTREES,
             _git(root, "worktree", "add", "-q", str(wt), branch, env=env)
         else:
             _git(root, "worktree", "add", "-q", "-b", branch, str(wt), default_ref(root, env=env), env=env)
+    # `folder` can be a worktree itself, whose `.git` is a file with no exclude list in it, and which
+    # holds none of the private files. Those and the memory folder are the main checkout's. A submodule's
+    # git folder lies inside the outer repository's, so there the checkout asked for stands for itself.
+    main = home_repo(root, env=env)
+    if not (main / ".git").is_dir():
+        main = root
     linked = []
-    for src in excluded_files(root):
-        dst = wt / src.relative_to(root)
+    for src in excluded_files(main):
+        dst = wt / src.relative_to(main)
         if not dst.exists() and not dst.is_symlink():
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.symlink_to(src)
-            linked.append(str(src.relative_to(root)))
-    main_memory = next((d / "memory" for d in project_dirs(root, projects)
-                        if (d / "memory").is_dir()), project_dirs(root, projects)[0] / "memory")
+            linked.append(str(src.relative_to(main)))
+    main_memory = next((d / "memory" for d in project_dirs(main, projects)
+                        if (d / "memory").is_dir()), project_dirs(main, projects)[0] / "memory")
     main_memory.mkdir(parents=True, exist_ok=True)
     # Claude Code names the folder after the RESOLVED path (/tmp is /private/tmp)
     wt_dir = project_dirs(wt.resolve(), projects)[0]

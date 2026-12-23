@@ -59,6 +59,28 @@ def test_prepare_makes_a_linked_worktree_and_reuses_it(world):
     assert again["worktree"] == out["worktree"] and again["linked"] == []
 
 
+def test_a_chat_started_from_a_worktree_gets_the_main_checkouts_files_and_memory(world):
+    """A worktree's `.git` is a file, so the exclude list is only found from the main checkout."""
+    by_hand = world["base"] / "by-hand"            # as `git worktree add` leaves it, with no link in it
+    git(world["repo"], "worktree", "add", "-q", "--detach", str(by_hand))
+    assert (by_hand / ".git").is_file() and not (by_hand / "CLAUDE.md").exists()
+    out = prep(world, by_hand, "two")
+    wt = Path(out["worktree"])
+    assert sorted(out["linked"]) == ["CLAUDE.md", "notes"]
+    assert (wt / "CLAUDE.md").resolve() == (world["repo"] / "CLAUDE.md").resolve()
+    mem = cw.project_dirs(wt.resolve(), world["projects"])[0] / "memory"
+    assert mem.resolve() == world["memory"].resolve()
+
+
+def test_a_submodule_is_its_own_checkout(world):
+    """Its git folder lies inside the outer repository's, whose private files are not its own."""
+    git(world["repo"], "-c", "protocol.file.allow=always", "submodule", "add", "-q",
+        str(world["base"] / "origin.git"), "sub")
+    out = prep(world, world["repo"] / "sub", "three")
+    assert out["linked"] == [] and not (Path(out["worktree"]) / "CLAUDE.md").exists()
+    assert Path(out["memory"]).parent == cw.project_dirs((world["repo"] / "sub").resolve(), world["projects"])[0]
+
+
 def test_a_folder_that_is_not_a_repo_is_used_as_it_is(world):
     plain = world["base"] / "not-a-repo"
     plain.mkdir()
