@@ -458,8 +458,12 @@ def test_a_commit_behind_rtk_bypass_is_read_in_the_folder_the_line_moved_to(cfg,
 
 def test_a_hidden_commit_is_read_in_the_folder_the_line_moved_to(cfg, public, private):
     assert pv.check(bash(f"cd {private} && bash -c 'git commit -m zorblax'", public), cfg) is None
-    assert pv.check(bash(f"cd {public} && bash -c 'git commit -m zorblax'", private), cfg).startswith(
-        "'zorblax' in the command, which publishes to a public repository")
+    assert pv.check(bash(f"cd {public} && bash -c 'git commit -m zorblax'", private), cfg) == \
+        "'zorblax' in the commit message"
+    (public / "m.txt").write_text("zorblax\n")
+    for line in ("bash -c 'git commit -F m.txt'", "git commit -F - < m.txt"):       # a file that the words do not show
+        assert pv.check(bash(f"cd {public} && {line}", private), cfg) == "'zorblax' in the commit message"
+    (public / "m.txt").unlink()
     (public / "a.txt").write_text("one\ntwo\nzorblax\n")
     (private / "a.txt").write_text("one\ntwo\nzorblax\n")
     assert pv.check(bash(f"cd {private} && sh -c 'git commit -qam ok'", public), cfg) is None

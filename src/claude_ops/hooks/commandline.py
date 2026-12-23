@@ -500,8 +500,10 @@ def steps(command: str, cwd: str):
     followed and not given out, and neither is a command that only sets variables. `$PWD` is the
     folder the shell is in at that point, as the shell keeps it, not the hook's own. A subshell, `( ... )`
     or `$( ... )`, keeps its `cd` and its variables to itself: once it closes, what follows runs where
-    the line was before it opened."""
+    the line was before it opened. `stdin` names the files whose text the command is given on its standard
+    input, by a `<` or by a `cat` piped into it, as the line writes them."""
     here, stack, names = cwd, [], {"PWD": cwd}
+    handed: list[str] = []                    # the files whose text the step before this one prints
     frames: tuple = ()
     saved: list = []                          # the folder, pushd stack and names as each open subshell began
     assigned: dict = {}                       # a subshell's number -> the variable `NAME=$(...)` gives its output
@@ -544,7 +546,20 @@ def steps(command: str, cwd: str):
         else:
             front = cmd["words"][:len(cmd["words"]) - len(words)]
             env = dict(w.split("=", 1) for w in front if ASSIGNMENT.match(w))
-            yield dict(cmd, words=words, env=env, names=dict(names), at=at, negated=front.count("!") % 2 == 1), here
+            stdin = cmd["reads"] or (handed if cmd["piped"] else [])
+            handed = _passed_on(words, stdin)
+            yield dict(cmd, words=words, env=env, names=dict(names), at=at, stdin=stdin,
+                       negated=front.count("!") % 2 == 1), here
+
+
+def _passed_on(words: list[str], stdin: list[str]) -> list[str]:
+    """The files whose text this command prints as it is: those `cat` names (`-` is what it is given), and for `tee`
+    and a `cat` with no name what it is given. Another program may change the text, so it hands on none."""
+    prog = os.path.basename(words[0])
+    named = [w for w in words[1:] if w == "-" or not w.startswith("-")]
+    if prog == "tee" or prog == "cat" and not named:
+        return stdin
+    return [f for w in named for f in (stdin if w == "-" else [w])] if prog == "cat" else []
 
 
 def walk(command: str, cwd: str):
@@ -1126,6 +1141,7 @@ def git_invocations(command: str, cwd: str) -> list[dict]:
             inv = parse_git(words[1:], here, cmd.get("names"))
             if inv:
                 inv["stdin"] = cmd["heredoc"]
+                inv["stdin_files"] = cmd["stdin"]
                 inv["names"] = cmd.get("names") or {}
                 found.append(inv)
     return found
@@ -1490,6 +1506,28 @@ def shell_string(words: list[str]) -> str | None:
     return None
 
 
+_POSITION = re.compile(r"\$(?:\{([0-9])\}|([0-9]))")
+
+
+def inner_line(cmd: dict) -> str | None:
+    """The line a shell this step starts runs (a string after `-c` or `eval`, or a here-document it reads as its
+    commands), or None. The values the outer line knows stand in front as assignments, so that a file the inner line
+    names by one of them is found, and the words after the string stand where it says `$1`."""
+    words = cmd["words"]
+    inner = shell_string(words)
+    if inner is not None and os.path.basename(words[0]) != "eval":
+        after = words[words.index(inner) + 1:]
+        inner = _POSITION.sub(lambda m: after[int(m.group(1) or m.group(2))]
+                              if int(m.group(1) or m.group(2)) < len(after) else m.group(0), inner)
+    elif inner is None and os.path.basename(words[0]) in SHELLS - {"eval", "xargs", "ssh"} and (
+            all(w.startswith("-") for w in words[1:])):
+        inner = cmd["heredoc"]
+    if not inner:
+        return None
+    used = {m.group(1) or m.group(2) for m in VARIABLE.finditer(inner)} - {"PWD"}
+    return "".join(f"{n}={shlex.quote(v)}; " for n, v in cmd["names"].items() if n in used) + inner
+
+
 def _hides_commit(words: list[str]) -> bool:
     """Does this simple command, its wrappers already taken off, run a `git commit` its words do not
     show (git behind a program that runs it, or a shell given a string)?"""
@@ -1540,6 +1578,16 @@ def _read_from(path: str, written: dict | None = None) -> tuple[str, str | None]
         return "", None
 
 
+def _given(heredoc: str | None, stdin: list[str], here: str, written: dict | None,
+           names: dict | None) -> tuple[str, str | None]:
+    """What a command that reads its standard input is given, as `_read_from` gives a file: its here-document, else the
+    text of the files a `<` or a `cat` hands it, with the first of them that was read."""
+    if heredoc is not None or not stdin:
+        return heredoc or "", None
+    read = [_read_from(os.path.join(here, expand(f, names)), written) for f in stdin]
+    return "\n".join(text for text, _source in read), next((source for _text, source in read if source), None)
+
+
 def _message_texts(args: list[str], here: str, stdin: str | None = None,
                    written: dict | None = None, names: dict | None = None) -> list[str]:
     """The message texts of a `git commit`, `tag`, `merge` or `notes`: -m (also bundled, -am, and
@@ -1550,13 +1598,13 @@ def _message_texts(args: list[str], here: str, stdin: str | None = None,
 
 def _message_sources(args: list[str], here: str, stdin: str | None = None,
                      written: dict | None = None, files: list | None = None,
-                     names: dict | None = None) -> list[tuple[str, str | None]]:
+                     names: dict | None = None, stdin_files: list[str] = ()) -> list[tuple[str, str | None]]:
     """`_message_texts` with each text's file: the path when the text is what a file holds now. `names` are the
     variables the line set before this command, for a file it names through one (`-F $D/msg.txt`).
     `files`, when given, collects the pattern of each message file's name as it stands in the command."""
     def file_text(name: str) -> tuple[str, str | None]:
         if name == "-":
-            return stdin or "", None
+            return _given(stdin, stdin_files, here, written, names)
         if files is not None:
             files.append(_word_pattern(name, r"--file(?:\s+|=)|-[A-Za-z]*F\s*"))
         return _read_from(os.path.join(here, expand(name, names)), written)
@@ -1612,7 +1660,8 @@ def _gh_api(words: list[str], here: str, written: dict, heredoc: str | None = No
 
 def _gh_api_sources(words: list[str], here: str, written: dict,
                     heredoc: str | None = None, files: list | None = None,
-                    names: dict | None = None) -> tuple[str | None, list[tuple[str, str | None]]]:
+                    names: dict | None = None,
+                    stdin: list[str] = ()) -> tuple[str | None, list[tuple[str, str | None]]]:
     """`_gh_api` with each text's file: the path when the text is what a file holds now."""
     method, slug, texts = None, None, []
     i = 2
@@ -1627,13 +1676,14 @@ def _gh_api_sources(words: list[str], here: str, written: dict,
             value = nxt.split("=", 1)[1] if "=" in nxt else ""
             if files is not None and a in ("-F", "--field") and value.startswith("@"):
                 files.append(_word_pattern(nxt.split("=", 1)[0] + "=@" + value[1:], re.escape(a) + r"\s+"))
-            texts.append(_read_from(os.path.join(here, expand(value[1:], names)), written)
+            texts.append(_given(heredoc, stdin, here, written, names) if a in ("-F", "--field") and value == "@-"
+                         else _read_from(os.path.join(here, expand(value[1:], names)), written)
                          if a in ("-F", "--field") and value.startswith("@") else (value, None))
             i += 1
         elif a == "--input" and nxt is not None:
             if files is not None and nxt != "-":
                 files.append(_word_pattern(nxt, r"--input(?:\s+|=)"))
-            texts.append((heredoc or "", None) if nxt == "-" else _read_from(os.path.join(here, expand(nxt, names)), written))
+            texts.append(_given(heredoc, stdin, here, written, names) if nxt == "-" else _read_from(os.path.join(here, expand(nxt, names)), written))
             i += 1
         elif not a.startswith("-") and slug is None:
             m = re.match(r"/?repos/([^/\s]+)/([^/?#\s]+)", a)
@@ -1685,11 +1735,12 @@ def _gh_target(words: list[str], here: str, env: dict | None = None, repo: str |
 
 def _gh_file(name: str, cmd: dict, here: str, written: dict, files: list | None = None,
              flag: str = "") -> tuple[str, str | None]:
-    """A gh text file's text and source, as `_read_from` gives them; `-` is the here-document."""
+    """A gh text file's text and source, as `_read_from` gives them; `-` is what the command is given."""
     if files is not None and name != "-":
         files.append(_word_pattern(name, re.escape(flag) + r"(?:\s+|=)"))
-    return (cmd["heredoc"] or "", None) if name == "-" else _read_from(
-        os.path.join(here, expand(name, cmd.get("names"))), written)
+    if name == "-":
+        return _given(cmd["heredoc"], cmd["stdin"], here, written, cmd["names"])
+    return _read_from(os.path.join(here, expand(name, cmd.get("names"))), written)
 
 
 def published(command: str, cwd: str) -> list[tuple[str, str, str]]:
@@ -1739,9 +1790,16 @@ def _outputs(command: str) -> dict[str, str]:
 def _sent_by_name(command: str, cwd: str) -> set[str]:
     """The variables that stand where the line names a file it sends (`-F $f`, `--input $f`, `-F body=@$f`). Only
     their values can name a file whose text goes out as `published_from` reads it."""
-    return {m.group(1) or m.group(2) for cmd, _here in steps(command, cwd) if _sends(cmd["words"])
-            for before, w in zip(cmd["words"], cmd["words"][1:])
-            if _NAMES_A_FILE.match(w) or _TAKES_A_FILE.match(w) or _TAKES_A_FILE.fullmatch(before) for m in VARIABLE.finditer(w)}
+    found: set[str] = set()
+    for cmd, here in steps(command, cwd):
+        if _sends(cmd["words"]):
+            files = [w for before, w in zip(cmd["words"], cmd["words"][1:])
+                     if _NAMES_A_FILE.match(w) or _TAKES_A_FILE.match(w) or _TAKES_A_FILE.fullmatch(before)]
+            found |= {m.group(1) or m.group(2) for w in [*files, *cmd["stdin"]] for m in VARIABLE.finditer(w)}
+        inner = inner_line(cmd)
+        if inner:
+            found |= _sent_by_name(inner, here)
+    return found
 
 
 def _with_each_value(command: str, cwd: str) -> list[str]:
@@ -1777,13 +1835,24 @@ def _with_each_value(command: str, cwd: str) -> list[str]:
     return out[:VALUES_MAX]
 
 
-def published_from(command: str, cwd: str, files: list | None = None) -> list[tuple[str, str, str, str | None]]:
-    """`_published_as_written`, and the texts of the files the line sends by a name that only a loop, a command's
-    output or `read` gives (see `_with_each_value`)."""
+def published_from(command: str, cwd: str, files: list | None = None,
+                   inside: bool = True) -> list[tuple[str, str, str, str | None]]:
+    """`_published_as_written`, the texts of the files the line sends by a name that only a loop, a command's
+    output or `read` gives (see `_with_each_value`), and, unless `inside` is false, what a shell the line starts with a
+    line of its own sends (see `inner_line`)."""
     found = _published_as_written(command, cwd, files)
+    if inside:
+        found += _published_inside(command, cwd)
     for line in _with_each_value(command, cwd):
-        found += [t for t in _published_as_written(line, cwd) if t[3] and t not in found]
+        more = _published_as_written(line, cwd) + (_published_inside(line, cwd) if inside else [])
+        found += [t for t in more if t[3] and t not in found]
     return found
+
+
+def _published_inside(command: str, cwd: str) -> list[tuple[str, str, str, str | None]]:
+    """What the shells this line starts with a line of their own send."""
+    return [t for cmd, here in steps(command, cwd) for inner in [inner_line(cmd)] if inner
+            for t in published_from(inner, here)]
 
 
 def _published_as_written(command: str, cwd: str, files: list | None = None) -> list[tuple[str, str, str, str | None]]:
@@ -1795,14 +1864,16 @@ def _published_as_written(command: str, cwd: str, files: list | None = None) -> 
     found = []
     for inv in git_invocations(command, cwd):
         if inv["sub"] in MESSAGE_SUBCOMMANDS:
-            for text, source in _message_sources(inv["args"], inv["dir"], inv.get("stdin"), written, files, inv["names"]):
+            for text, source in _message_sources(inv["args"], inv["dir"], inv.get("stdin"), written, files, inv["names"],
+                                                 inv["stdin_files"]):
                 found.append((f"the {inv['sub']} message", inv["dir"], _with_cat(text, inv["dir"], written, inv["names"]), source))
     for cmd, here in steps(command, cwd):
         words, repo = _gh_words(cmd["words"])
         if os.path.basename(words[0]) != "gh" or len(words) < 2:
             continue
         if words[1] == "api":
-            slug, sources = _gh_api_sources(words, here, written, cmd.get("heredoc"), files, cmd.get("names"))
+            slug, sources = _gh_api_sources(words, here, written, cmd.get("heredoc"), files, cmd.get("names"),
+                                            cmd["stdin"])
             found += [("the gh api call", "slug:" + slug, t, s) for t, s in sources] if slug else []
             continue
         if len(words) < 3 or words[2] not in GH_WRITES.get(words[1], ()):
