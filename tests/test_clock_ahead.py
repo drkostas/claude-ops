@@ -71,6 +71,13 @@ def bash(command, cwd="/"):
     ("- 13:22: shipped", ["13:22"]),
     ("it stopped at 13:22:\nthe rest", ["13:22"]),
     ("the last line, 13:22:", ["13:22"]),
+    # the clock's own weekday (9 March 2026 is a Monday) names today, and a weekday further off names nothing
+    ("on Monday at 13:30 it ran", ["13:30"]),
+    ("the queue reads Mon 13:30", ["13:30"]),
+    ("13:30 on Monday it ran", ["13:30"]),
+    ("Friday was quiet. At 13:30 it ran", ["13:30"]),
+    ("it ran at 13:30. Friday is next", ["13:30"]),
+    ("the cat sat 13:30 there", ["13:30"]),
     ("the line 13:21:30 was written", ["13:21:30"]),
     ("UPDATE 13:21:30: queued", ["13:21:30"]),
 ])
@@ -109,6 +116,12 @@ def test_a_time_a_few_minutes_ahead_is_found(text, found):
     "13:30 on Mar 10 it ran",
     # the nearer date decides, and here the one before the time is another day
     "on 10 Mar 13:30 ran, and 9 Mar was the one before",
+    # the name of another weekday is a date too
+    "the queue reads Tue 13:30",
+    "on Friday at 13:25 the batch runs",
+    "Friday, 13:25 is the slot",
+    "13:25 on Friday is the slot",
+    "it ran Sun 13:25",
     'the log says "13:40 waiting for the lock"',
     "the line `13:40 waiting` reads",
     "    13:25 an indented log line",

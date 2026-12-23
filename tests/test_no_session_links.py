@@ -542,3 +542,51 @@ def test_a_path_named_by_cd_is_still_allowed_and_the_same_name_as_text_is_not(se
     # the same path typed as a file and as a field: only the file's place is left out
     both = f"{API} -F body=@{named}/clean.md -f note={named}/clean.md"
     assert nsl.check(bash(both, tmp_path)) is not None
+
+
+# --- a step that only reads, beside one that publishes -----------------------------------------------
+
+@pytest.mark.parametrize("line", [
+    "cat {named}/clean.md; gh pr view 7 --json state",
+    "tail -5 {named}/clean.md; gh api repos/example-owner/thing/pulls/7 --jq .state",
+    "tail -5 {named}/clean.md; " + ISSUE + " --body done",
+    "claude-ops where {id}; git commit -m ok",
+    "echo {id}; " + ISSUE + " --body done",
+    "gh pr view 7 --json state > {named}/state.json",
+    "bash -c 'tail {named}/clean.md; gh pr view 7'",
+    "grep -n 'gh pr create' {named}/clean.md",
+    "cat {named}/clean.md | " + ISSUE + " --body-file -",
+    "cat {plain}/with-id.md | grep -c see; " + ISSUE + " --body done",
+    "cat {plain}/with-id.md > {named}/copy.md; git commit -m ok",
+])
+def test_an_id_in_a_step_that_publishes_nothing_is_not_refused(sent, repo, line):
+    named, plain = sent
+    assert nsl.check(bash(line.format(named=named, plain=plain, id=FAKE_ID), repo)) is None
+
+
+@pytest.mark.parametrize("line", [
+    "cat {plain}/with-id.md | " + ISSUE + " --body-file -",
+    "cat {plain}/with-id.md | grep see | " + API + " --input -",
+    "cat {plain}/with-id.md | " + API + " -F body=@-",
+    ISSUE + " --body-file - < {plain}/with-id.md",
+    "cat {plain}/with-id.md | git commit -F -",
+    "cat {plain}/with-id.md | xargs " + ISSUE + " --body",
+    ISSUE + " --body \"$(tail -1 {plain}/with-id.md)\"",
+    "echo {id} | " + ISSUE + " --body-file -",
+    "B='see {id}'; " + ISSUE + " --body \"$B\"",
+    "for i in {id}; do " + ISSUE + " --body \"$i\"; done",
+    "B=$(printf %s {id}); " + ISSUE + " --body \"$B\"",
+    "gh api graphql -f query='mutation {{ note(body: \"{id}\") }}'",
+    "gh api -X DELETE repos/example-owner/thing/issues/comments/{id}",
+    "cat > {plain}/x.sh <<'E'\n" + ISSUE + " --body {id}\nE\nbash {plain}/x.sh",
+    "python3 -c \"open('{plain}/clean.md', 'w').write('{id}')\"; " + ISSUE + " --body-file {plain}/clean.md",
+    "echo {id} > {plain}/clean.md; " + ISSUE + " --body-file {plain}/clean.md",
+    "echo {id} >> a.txt; git commit -am ok",
+    "cat > new.txt <<'E'\nsee {id}\nE\ngit add new.txt && git commit -m ok",
+    "python3 -c \"open('a.txt', 'w').write('{id}')\"; git commit -am ok",
+])
+def test_an_id_that_can_reach_what_is_published_is_refused(sent, repo, line):
+    named, plain = sent
+    (plain / "clean.md").write_text("A plain reply.\n")
+    why = nsl.check(bash(line.format(named=named, plain=plain, id=FAKE_ID), repo))
+    assert why is not None and FAKE_ID not in why

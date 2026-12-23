@@ -97,7 +97,9 @@ ADD_SWEEPING = {"-A", "--all", "-u", "--update", "--no-ignore-removal"}
 
 def parse(command: str) -> list[dict]:
     """The command line as simple commands (split on &&, ||, ;, |, & and newlines), each as
-    {"words": [...], "writes": [files its output is redirected into], "heredoc": body or None,
+    {"words": [...], "writes": [files its output is redirected into],
+    "appends": [those of them it only adds to], "reads": [files `<` gives it],
+    "heredoc": body or None,
     "piped": whether a pipe feeds it, "after": the operator that ends it (`&&`, `||`, `|`, `;`, `&`,
     a newline as "\\n", or "" for the last command), "frames": the subshells it runs in, each `(` or
     `$(` as its own number, outermost first}.
@@ -121,7 +123,8 @@ def parse(command: str) -> list[dict]:
         return []
 
     def fresh(piped: bool = False) -> dict:
-        return {"words": [], "writes": [], "heredoc": None, "piped": piped, "after": "", "frames": ()}
+        return {"words": [], "writes": [], "appends": [], "reads": [], "heredoc": None,
+                "piped": piped, "after": "", "frames": ()}
 
     out = [fresh()]
     opened: list[int] = []                    # the subshells open at this token, outermost first
@@ -134,6 +137,10 @@ def parse(command: str) -> list[dict]:
                 out[-1]["heredoc"] = bodies[int(mark.group(1))]
             elif pending in WRITE_REDIRECTS:
                 out[-1]["writes"].append(t)
+                if pending.endswith(">>"):
+                    out[-1]["appends"].append(t)
+            elif pending == "<":
+                out[-1]["reads"].append(t)
             pending = None
             continue
         if t and set(t) <= SEPARATORS:
@@ -660,6 +667,21 @@ def _other_write_targets(code: str) -> list[str]:
     return [m.group(m.lastindex) for pattern in OTHER_WRITES for m in pattern.finditer(code)]
 
 
+def code_write_targets(program: str, code: str) -> list[str]:
+    """The files a program's inline code writes, as the code names them literally (see script_write_targets)."""
+    targets = None
+    if program.startswith("python"):
+        try:
+            targets = _python_write_targets(ast.parse(code))
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            targets = None
+    if targets is None:
+        targets = _other_write_targets(code) + [
+            m.group(2) for m in re.finditer(
+                r"""\bopen\(\s*(['"])([^'"]+)\1\s*,\s*(?:mode\s*=\s*)?['"][^'"]*[wax+]""", code)]
+    return [os.path.expanduser(t) for t in targets if t.strip() and "\n" not in t]
+
+
 def script_write_targets(command: str, cwd: str) -> list[tuple[str, str]]:
     """(the folder the code runs in, the target as the code names it) for each file that inline code on
     the line writes, where the code names it as a literal (see inline_programs). Python is read by its
@@ -668,20 +690,8 @@ def script_write_targets(command: str, cwd: str) -> list[tuple[str, str]]:
     parentheses. Python that does not parse is read that way too, so a hook never stops on odd input. A
     target can still start with a shell variable (`$S/x`, the shell fills it in an unquoted
     here-document), so a caller judges it as it judges such a redirection (unknown_start)."""
-    out = []
-    for program, code, here in inline_programs(command, cwd):
-        targets = None
-        if program.startswith("python"):
-            try:
-                targets = _python_write_targets(ast.parse(code))
-            except (SyntaxError, ValueError, RecursionError, MemoryError):
-                targets = None
-        if targets is None:
-            targets = _other_write_targets(code) + [
-                m.group(2) for m in re.finditer(
-                    r"""\bopen\(\s*(['"])([^'"]+)\1\s*,\s*(?:mode\s*=\s*)?['"][^'"]*[wax+]""", code)]
-        out += [(here, os.path.expanduser(t)) for t in targets if t.strip() and "\n" not in t]
-    return out
+    return [(here, t) for program, code, here in inline_programs(command, cwd)
+            for t in code_write_targets(program, code)]
 
 
 def script_write_paths(command: str, cwd: str) -> list[str]:
@@ -1677,3 +1687,116 @@ def without_sent_files(command: str, cwd: str) -> str:
     for p in sent_file_words(command, cwd):
         command = p.sub(" ", command)
     return command
+
+
+# --- which part of a line can reach what is published ---------------------------------------------
+
+#: a gh command that may publish text, seen in a text that is not read as words
+GH_PUBLISHING = re.compile(r"\bgh\s+(pr|issue|release|api)\b")
+#: programs that only read or print text: a gh or git command in their words is text, never run by them
+TEXT_PROGRAMS = {"cat", "echo", "printf", "tee", "grep", "egrep", "fgrep", "rg", "sed", "gsed", "awk", "jq",
+                 "head", "tail", "wc", "sort", "uniq", "cut", "tr", "ls", "less", "diff", "test", "["}
+#: the words that make a gh or git command send what stands on its standard input
+_FROM_STDIN = re.compile(r"(?:--(?:body-file|notes-file|file|input)=|(?:body|[\w\[\]]+)=@|-[A-Za-z]*F)?-")
+
+
+def _sends(words: list[str]) -> str | None:
+    """"git" or "gh" when this simple command publishes text it is given, else None. A gh command that
+    only reads (`gh pr view`, `gh api` with no field, body or method) publishes nothing."""
+    prog = os.path.basename(words[0])
+    if prog == "git":
+        inv = parse_git(words[1:], os.sep)
+        return "git" if inv and inv["sub"] in ("commit", "tag", "notes") else None
+    words = _gh_words(words)[0]
+    if prog != "gh" or len(words) < 3:
+        return None
+    if words[1] != "api":
+        return "gh" if words[2] in GH_WRITES.get(words[1], ()) else None
+    gives = any(w in GH_API_FIELDS or w.startswith(("-f", "-F", "--field=", "--raw-field=", "--input")) for w in words)
+    method = next((w.split("=", 1)[1] for w in words if w.startswith("--method=")), None) or next(
+        (b for a, b in zip(words, words[1:]) if a in ("-X", "--method")), None) or next(
+        (w[2:] for w in words if w.startswith("-X") and len(w) > 2), None)
+    return "gh" if gives or (method or "GET").upper() != "GET" else None
+
+
+def _fed(feeders: list[tuple[dict, str]]) -> list[tuple[str, bool]]:
+    """What the commands in front of a pipe may hand on: their words, and the text of each file they name."""
+    out = []
+    for cmd, here in feeders:
+        out.append((" ".join([*cmd["words"], cmd["heredoc"] or ""]), False))
+        for w in [*cmd["words"][1:], *cmd["reads"]]:
+            path = os.path.join(here, expand(w, cmd["names"]))
+            if os.path.isfile(path):
+                out.append((_read(path), True))
+    return out
+
+
+def may_send(command: str, cwd: str) -> list[tuple[str, bool]] | None:
+    """The parts of a line that can reach what its git and gh commands publish, each as (text, whether a
+    path in it is text that is sent too), or None when the line cannot be read closely enough and has to
+    be judged whole.
+
+    A line often publishes in one step and only reads in another (`tail /path/x.log; gh pr view 7`), and
+    what the reading step names goes nowhere. These parts can: the words of a git or gh command that
+    writes, without the names of the files it sends (their text is `published_from`'s) and with the
+    line's own variables filled in; what a pipe, a `<` or a `$(...)` hands it, the text of the files named
+    there included; a git or gh command inside another program's words (a shell given a string, xargs, a
+    script written and run on the line); and, when the line commits, the words of each step that writes a
+    file into that repository. None is given for a line that is not words, for a sent text built from a
+    variable or an output nothing here can read, and for a sent file the line itself changes."""
+    if not simple_commands(command):
+        return None
+    out: list[tuple[str, bool]] = []
+    named = sent_file_words(command, cwd)
+    written = dict(writes(command, cwd, edits=False))
+    changed = written_paths(command, cwd)
+    coded = bool(inline_programs(command, cwd))
+    for _where, _target, _text, source in published_from(command, cwd):
+        if source and (coded or os.path.normpath(source) in changed):
+            return None                        # read as it is now, and the line may put anything in it
+    tops = {Git(inv["dir"], inv["globals"]).toplevel() or inv["dir"]
+            for inv in git_invocations(command, cwd) if inv["sub"] == "commit"}
+    tops |= {Git(d, []).toplevel() or d for d in hidden_commit_dirs(command, cwd)}
+    tops = {os.path.realpath(t) for t in tops}
+    feeders: list[tuple[dict, str]] = []
+    for cmd, here in steps(command, cwd):
+        words, prog = cmd["words"], os.path.basename(cmd["words"][0])
+        feeders = feeders if cmd["piped"] else []
+        own = " ".join([*words, cmd["heredoc"] or ""])
+        kind = _sends(words)
+        if kind:
+            text = " ".join(words)
+            for p in named:
+                text = p.sub(" ", text)
+            text, unread = filled(text, cmd["names"], here, written)
+            for part in unread:
+                if not part.startswith("$("):
+                    return None
+                out += _fed([(c, h) for c, h in steps(part[2:-1], here)])
+            # the path a git command names is where it works; its message is published_from's
+            out.append((text, kind == "gh" and "api" in words[1:4]))
+            if any(_FROM_STDIN.fullmatch(w) for w in words[1:]):
+                out += _fed(feeders + [(dict(cmd, words=words[:1], heredoc=None), here)])
+        elif prog in SHELLS and shell_string(words) is not None:
+            inner = shell_string(words)
+            # a shell's string is a line of its own, and one that is not words is judged as it stands
+            parts = may_send(inner, here)
+            out += [(inner, True)] if parts is None else parts
+        elif prog not in ("git", "gh", *TEXT_PROGRAMS) and (GH_PUBLISHING.search(own) or GIT_PUBLISHING.search(own)):
+            out.append((own, True))
+            out += _fed(feeders)
+        # a script the line wrote before and runs here
+        for w in words if prog in SHELLS or SCRIPT_PROGRAM.match(prog) else words[:1]:
+            text = written.get(os.path.normpath(os.path.join(here, expand(w, cmd["names"]))), "")
+            if GH_PUBLISHING.search(text) or GIT_PUBLISHING.search(text):
+                out.append((text, True))
+        if tops and prog not in ("git", "gh"):
+            targets = [*cmd["writes"], *(words[1:] if prog == "tee" else ()), *(in_place(words) or ((), ()))[1]]
+            targets = [os.path.realpath(os.path.join(here, expand(t, cmd["names"])))
+                       for t in targets if t not in NOT_FILES]
+            inside = tuple(top.rstrip(os.sep) + os.sep for top in tops)
+            if any("$" in t or (t + os.sep).startswith(inside) for t in targets) \
+                    or (SCRIPT_PROGRAM.match(prog) and (cmd["heredoc"] or set(words) & set(SCRIPT_FLAGS))):
+                out.append((own, False))
+        feeders = [*feeders, (cmd, here)]
+    return out

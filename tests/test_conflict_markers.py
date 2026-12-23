@@ -196,3 +196,65 @@ def test_the_cli_and_the_chain_offer_the_hook(repo, monkeypatch):
     assert rc == 2 and err.startswith("Blocked:") and out == ""
     rc, out, err = chain.run_module("claude_ops.hooks.conflict_markers", [], json.dumps(bash("git status", repo)))
     assert rc == 0 and err == ""
+
+
+# --- a line that settles the file before it stages it --------------------------------------------------
+
+OPEN, CLOSE = "<" * 7, ">" * 7
+STRIP = f"sed -i '' -e '/^{OPEN} /d' -e '/^{MID}$/d' -e '/^{CLOSE} /d' a.txt"
+SCRIPT = ("python3 - <<'EOF'\nimport re\np = 'a.txt'\ns = open(p).read()\n"
+          "s = re.sub(r'^([<=>])\\1{6}.*\\n', '', s, flags=re.M)\nassert '" + OPEN + "' not in s\nopen(p, 'w').write(s)\nEOF\n")
+
+
+@pytest.mark.parametrize("settle", [
+    STRIP + " && ",
+    SCRIPT,
+    SCRIPT.replace("p = 'a.txt'", "import sys\np = sys.argv[1]").replace("python3 -", "python3 - a.txt"),
+    "git checkout --ours a.txt && ",
+    "git checkout HEAD -- a.txt; ",
+    "git restore a.txt && ",
+    "claude-ops union a.txt && ",
+    "python3 -m claude_ops.cli union a.txt && ",
+    "cp /path/to/settled.txt a.txt && ",
+    "printf 'one\\ntwo\\n' > a.txt && ",
+])
+def test_a_file_an_earlier_step_settles_is_not_refused_when_it_is_staged(repo, settle):
+    conflicted(repo)
+    assert cm.check(bash(settle + "git add a.txt && git rebase --continue", repo)) is None
+    assert cm.check(bash(settle + "git add -A && git commit -m settled", repo)) is None
+    assert cm.check(bash(settle + "git commit -am settled", repo)) is None
+
+
+@pytest.mark.parametrize("line", [
+    "git add a.txt && " + STRIP,                             # the rewrite comes after the add
+    "git commit -am x; " + STRIP,
+    "sed -i '' 's/two/2/' a.txt && git add a.txt",           # an edit that leaves the markers
+    "echo more >> a.txt; git add a.txt",                     # so does adding a line at the end
+    f"grep -c '^{OPEN}' a.txt; git add a.txt",               # only looks for them
+    STRIP.replace(" a.txt", " b.txt") + "; git add a.txt",   # settles another file
+    SCRIPT.replace("open(p, 'w')", "open('b.txt', 'w')") + "git add a.txt",      # reads it, writes another
+    "git checkout --merge a.txt && git add a.txt",           # writes the conflict out again
+    "git restore --staged a.txt && git add a.txt",           # changes the index alone
+    f"printf '%s\\n' '{OURS}' > a.txt && git add a.txt",
+])
+def test_a_step_that_leaves_the_markers_in_the_staged_file_is_still_refused(repo, line):
+    conflicted(repo)
+    assert "a.txt:2" in (cm.check(bash(line, repo)) or "")
+
+
+def test_a_second_conflicted_file_the_line_does_not_settle_is_refused(repo):
+    conflicted(repo)
+    conflicted(repo, "new.md")
+    why = cm.check(bash(STRIP + " && git add -A", repo))
+    assert why and "new.md:2" in why and "a.txt" not in why
+
+
+def test_markers_left_in_the_index_are_refused_unless_the_line_stages_the_file_again(repo):
+    conflicted(repo)
+    git(repo, "add", "a.txt")
+    (repo / "a.txt").write_text("one\ntwo\ndos\nthree\n")
+    assert "a.txt:2" in cm.check(bash("git commit -m x", repo))
+    assert "a.txt:2" in cm.check(bash("git commit -m x && git add a.txt", repo))
+    assert cm.check(bash("git add a.txt && git commit -m x", repo)) is None
+    conflicted(repo)
+    assert "a.txt:2" in cm.check(bash(STRIP + " && git rebase --continue", repo)), "settled and not staged again"
