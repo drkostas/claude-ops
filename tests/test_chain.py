@@ -389,3 +389,35 @@ def test_main_prints_the_notes_and_reads_the_folder_from_its_argument(hooks, tmp
     assert chain.main(["--config", str(f), "--state", str(state)]) == 0
     assert chain.main(["--state", str(state), "--broken"]) == 0
     assert [b["step"] for b in json.loads(capsys.readouterr().out)] == ["h_broken"]
+
+
+def test_a_trial_with_copied_settings_leaves_the_notes_of_the_real_chain_alone(hooks, tmp_path, monkeypatch, capsys):
+    """Both run the same steps. The trial's settings are gone when it ends, and its next call says so in its own folder."""
+    monkeypatch.delenv(chain.STATE_ENV)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    real, trial = tmp_path / "real" / "hook-chain.json", tmp_path / "trial" / "hook-chain.json"
+    step = {"module": "h_allow", "args": ["--config", str(trial.parent / "words.json")]}
+
+    def run(config, *more):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(call("ls")))
+        assert chain.main(["--config", str(config), *more]) == 0
+        return capsys.readouterr().out
+
+    for config, args in ((real, []), (trial, step["args"])):
+        config.parent.mkdir()
+        config.write_text(json.dumps({"steps": [{"module": "h_allow", "args": args}]}))
+    (trial.parent / "words.json").write_text("{}")
+    run(real), run(trial)
+    before = {p: p.read_bytes() for p in (tmp_path / "state").rglob("*") if p.is_file()}
+    trial.unlink()
+    (trial.parent / "words.json").unlink()
+    run(trial)
+    assert {b["step"] for b in json.loads(run(trial, "--broken"))} == {"config", "h_allow"}
+    assert json.loads(run(real, "--broken")) == []
+    here, there = chain.state_dir(["--config", str(real)]), chain.state_dir(["--config", str(trial)])
+    assert here != there and os.path.dirname(here) == os.path.dirname(there) == str(tmp_path / "state" / "claude-ops" / "hook-chain")
+    assert {p: p.read_bytes() for p in before if str(p).startswith(here)} == {p: b for p, b in before.items() if str(p).startswith(here)}
+    # a folder that is named is taken as it is, and one file has one folder however its path is written
+    assert chain.state_dir(["--state", "/x/y", "--config", str(real)]) == "/x/y"
+    monkeypatch.setenv("CLAUDE_OPS_HOOK_CHAIN_CONFIG", str(tmp_path / "trial" / ".." / "real" / "hook-chain.json"))
+    assert chain.state_dir([]) == here
