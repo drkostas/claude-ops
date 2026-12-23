@@ -36,6 +36,7 @@ The protected folders are regular expressions matched against absolute paths, fr
 The file is `--config`, else `CLAUDE_OPS_PROTECTED_CHECKOUTS_CONFIG`, else
 `~/.config/claude-ops/protected-checkouts.json`. With no patterns nothing is refused. On anything
 unexpected the call goes through: a broken hook must never stop work.
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 
     python3 -P -m claude_ops.hooks.protected_checkouts [--pattern REGEX ...] [--config FILE]
 """
@@ -46,7 +47,7 @@ import os
 import re
 import sys
 
-from . import commandline
+from . import commandline, ending
 
 #: git subcommands that change the working tree, the index, HEAD, a ref or the stash
 CHANGES = {"checkout", "switch", "reset", "pull", "merge", "rebase", "restore", "clean", "stash",
@@ -77,9 +78,10 @@ def config(argv: list[str]) -> tuple[list[re.Pattern], str]:
         path = path or os.environ.get("CLAUDE_OPS_PROTECTED_CHECKOUTS_CONFIG") or DEFAULT_CONFIG
         try:
             with open(os.path.expanduser(path)) as f:
-                data = json.load(f)
+                data = ending.mapping(json.load(f))
             patterns, message = list(data.get("patterns") or []), str(data.get("message") or "")
-        except (OSError, ValueError):
+        except (OSError, ValueError) as e:
+            ending.unread(e, path, DEFAULT_CONFIG)
             return [], ""
     return [re.compile(p) for p in patterns], message
 
@@ -160,13 +162,11 @@ def check(payload: dict, patterns: list[re.Pattern]) -> str | None:
     return None
 
 
+@ending.ends
 def main(argv: list[str] | None = None) -> int:
-    try:
-        patterns, message = config(list(sys.argv[1:] if argv is None else argv))
-        payload = json.load(sys.stdin)
-        why = check(payload, patterns)
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    patterns, message = config(list(sys.argv[1:] if argv is None else argv))
+    payload = json.load(sys.stdin)
+    why = check(payload, patterns)
     if why:
         print(f"Blocked: {why}. This folder is a production checkout that only its deploy step moves, "
               "after the new commit's tests passed, and the deploy then restarts what changed. Read it "

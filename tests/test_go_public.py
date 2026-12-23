@@ -1,7 +1,10 @@
 """Make a repository public with the private-terms check in place first."""
 import base64
 import json
+import os
+import signal
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -269,13 +272,20 @@ def test_refresh_sets_the_secrets_again_only_where_the_check_runs():
 def test_sh_kills_the_whole_group_on_a_timeout(tmp_path):
     marker = tmp_path / "child.pid"
     with pytest.raises(subprocess.TimeoutExpired):
-        g.sh(["bash", "-c", f"sleep 30 & echo $! > {marker}; wait"], timeout=1)
+        # the child lets go of the output, or a child that was not ended holds the answer until it ends by itself
+        g.sh(["bash", "-c", f"sleep 90 >/dev/null 2>&1 & echo $! > {marker}; wait"], timeout=1)
     pid = int(marker.read_text())
-    import os
-    import time
-    time.sleep(0.2)
-    with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)
+    # a killed process keeps its number until its new parent, the system, has read how it ended, and a loaded
+    # machine needs longer for that than a fixed pause gives. The child ends by itself only long after this wait
+    end = time.monotonic() + 20
+    while time.monotonic() < end:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    os.kill(pid, signal.SIGKILL)
+    pytest.fail("the child was still there 20 s after the timeout, so only its parent was ended")
 
 
 PR = {"number": 3, "pull_request": {}, "html_url": "https://github.com/example/repo/pull/3",

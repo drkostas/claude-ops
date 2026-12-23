@@ -2,9 +2,11 @@
 import io
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -252,6 +254,107 @@ def test_only_the_calls_a_broken_step_guards_are_refused(hooks, tmp_path):
     both = [{"module": "h_broken", "when_broken": [{"input": "("}, {"tools": "Bash", "input": "git push"}, {"tools": "mcp__mail__.*"}]}]
     assert chain.chain(call("git push"), both)[0] == chain.chain(call("a word", tool="mcp__mail__send"), both)[0] == 2
     assert chain.chain(call("a word"), both)[0] == chain.chain(call("git push", tool="Write"), both)[0] == 0
+
+
+SLOW = {                                    # ways a step can take too long
+    "waits": "import time\ndef main(argv=None):\n    time.sleep(20)\n    return 0\n",
+    "works": "def main(argv=None):\n    while True:\n        sum(range(1000))\n",
+    "searches": "import re\ndef main(argv=None):\n    re.search(r'(a+)+b', 'a' * 60)\n    return 0\n",
+    "runs": "import subprocess\ndef main(argv=None):\n    subprocess.run(['sleep', '20'])\n    return 0\n",
+    "catches": "import time\ndef main(argv=None):\n    try:\n        time.sleep(20)\n    except Exception:\n        pass\n    return 0\n",
+    "catches_all": "import time\ndef main(argv=None):\n    try:\n        time.sleep(20)\n    except BaseException:\n        pass\n    return 0\n",
+}
+
+
+@pytest.mark.parametrize("how", SLOW)
+def test_a_step_without_an_answer_in_time_refuses_only_what_it_guards(hooks, tmp_path, how):
+    folder, marker = hooks
+    (folder / f"h_slow_{how}.py").write_text(SLOW[how])
+    state = str(tmp_path / "state")
+    steps = [{"module": "h_allow"}, {"module": f"h_slow_{how}", "when_broken": {"input": r"\bpush\b"}}, {"module": "h_after"}]
+    began = time.monotonic()
+    rc, out, err = chain.chain(call("git push"), steps, state, limit=0.4, age=0)
+    assert rc == 2 and out == "" and f"too busy for the check h_slow_{how}" in err and "run the same call again" in err
+    assert ran(marker) == []                    # the step this call needs went first
+    assert chain.chain(call("ls"), steps, state, limit=0.4, age=0) == (0, "", "")
+    assert ran(marker) == ["h_allow "]          # and in its own place on a call it does not guard
+    assert time.monotonic() - began < 10
+    [n] = chain.broken(state)
+    assert n["step"] == "chain" and n["broken"] and n["skipped"] == 2 and n["why"] == f"no time for h_slow_{how} and 1 more"
+    assert chain.chain(call("ls"), steps[:1], state) == (0, "", "") and not chain.broken(state)[0]["broken"]
+    assert signal.getitimer(signal.ITIMER_REAL)[0] == 0
+
+
+def test_a_check_that_answered_in_time_is_not_lost_to_a_slow_one_after_it(hooks, tmp_path):
+    folder, _ = hooks
+    (folder / "h_slow.py").write_text(SLOW["waits"])
+    steps = [{"module": "h_slow"}, {"module": "h_refuse", "when_broken": {"input": "push"}}]
+    assert chain.chain(call("git push bad"), steps, None, limit=2, age=0)[0] == 2
+    assert chain.chain(call("git push"), steps, None, limit=0.4, age=0) == (0, "", "")
+
+
+def test_no_time_is_left_when_the_process_needed_all_of_it_to_start(hooks):
+    _, marker = hooks
+    steps = [{"module": "h_allow", "when_broken": {"input": "push"}}]
+    assert chain.chain(call("git push"), steps, None, limit=24, age=25)[0] == 2
+    assert chain.chain(call("ls"), steps, None, limit=24, age=25)[0] == 0
+    assert ran(marker) == []
+
+
+def test_the_age_of_the_process_counts_what_came_before_this_module():
+    code = "import time; time.sleep(0.5)\nfrom claude_ops.hooks import chain; print(chain.process_age(), time.time() - chain.STARTED)"
+    p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60,
+                       env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+    age, seen = map(float, p.stdout.split())
+    assert age >= seen + 0.5 and age < 60
+
+
+def test_a_hook_process_counts_its_own_start_and_a_long_lived_caller_does_not(hooks, tmp_path):
+    folder, _ = hooks
+    (folder / "sitecustomize.py").write_text("import time\ntime.sleep(1.5)\n")      # a machine too busy to start Python fast
+    f = tmp_path / "chain.json"
+    f.write_text(json.dumps({"limit_s": 1.2, "steps": [{"module": "h_allow", "when_broken": {"input": "push"}}]}))
+    argv = ["-m", "claude_ops.hooks.chain", "--config", str(f), "--state", str(tmp_path / "state")]
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(folder), *sys.path])}
+    got = [subprocess.run([sys.executable, *argv], input=call(c), capture_output=True, text=True, env=env, timeout=60) for c in ("git push", "ls")]
+    assert [p.returncode for p in got] == [2, 0] and "too busy" in got[0].stderr
+    assert chain.process_age() > 1.2 and chain.chain(call("git push"), json.loads(f.read_text())["steps"], None, 1.2)[0] == 0
+
+
+def test_a_change_after_a_check_that_went_first_is_judged_again(hooks):
+    _, marker = hooks
+    steps = [{"module": "h_rewrite", "args": ["bad"]}, {"module": "h_refuse", "when_broken": {"input": "push"}}]
+    assert chain.chain(call("git push"), steps, None)[0] == 2
+    assert ran(marker) == ["h_refuse", "h_refuse"]
+    steps[0]["args"] = ["fine"]
+    rc, out, _ = chain.chain(call("git push"), steps, None)
+    assert rc == 0 and json.loads(out)["hookSpecificOutput"]["updatedInput"]["command"] == "git push fine"
+
+
+@pytest.mark.parametrize("text", ['{"rules": [1,]}', "", None], ids=["one comma too many", "empty", "missing"])
+@pytest.mark.parametrize("form", [["--config", "{}"], ["--config={}"]], ids=["two words", "one word"])
+def test_a_step_whose_settings_cannot_be_read_is_broken(hooks, tmp_path, text, form):
+    _, marker = hooks
+    f, state = tmp_path / "rules.json", str(tmp_path / "state")
+    if text is not None:
+        f.write_text(text)
+    steps = [{"module": "h_allow", "args": [a.format(f) for a in form], "when_broken": {"input": "push"}}]
+    rc, _, err = chain.chain(call("git push"), steps, state)
+    assert rc == 2 and "h_allow cannot run (its settings cannot be read" in err and str(f) not in err
+    assert chain.chain(call("ls"), steps, state) == (0, "", "")
+    assert len(ran(marker)) == 2                 # it ran, since what it knows without them may refuse the call
+    assert chain.broken(state)[0]["skipped"] == 2
+    f.write_text('{"rules": []}')
+    assert chain.chain(call("git push"), steps, state) == (0, "", "")
+    assert not chain.broken(state)[0]["broken"]
+
+
+def test_the_limit_comes_from_the_settings(tmp_path):
+    f = tmp_path / "c.json"
+    for text, want in (('{"steps": [], "limit_s": 7}', 7), ('{"steps": []}', chain.LIMIT_S), ('{"steps": [], "limit_s": 0}', chain.LIMIT_S),
+                       ('{"steps": [], "limit_s": "7"}', chain.LIMIT_S)):
+        f.write_text(text)
+        assert chain.settings(["--config", str(f)]) == ([], want)
 
 
 def test_a_config_that_cannot_be_read_is_answered_from_the_last_copy(hooks, tmp_path):

@@ -34,6 +34,7 @@ import subprocess
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import NamedTuple
 
 from . import chat as _chat
 from . import config as _config
@@ -463,14 +464,14 @@ def remote_control_of(path: Path | None) -> bool:
     return False
 
 
-def _lines_from_end(path: Path, block: int = 1 << 20, limit: int | None = None):
+def _lines_from_end(path: Path, block: int = 1 << 20, limit: int | None = None, floor_at: int = 0):
     """The file's lines, newest first, read backwards in blocks so a long transcript is not read
-    whole to find its last few records. With `limit`, only the last `limit` bytes are read, and a
-    line cut by that edge is not yielded."""
+    whole to find its last few records. With `limit`, only the last `limit` bytes are read, and with
+    `floor_at` nothing before that byte is. A line cut by either edge is not yielded."""
     with open(path, "rb") as f:
         f.seek(0, os.SEEK_END)
         end, rest = f.tell(), b""
-        floor = 0 if limit is None else max(0, end - limit)
+        floor = max(floor_at, 0 if limit is None else end - limit, 0)
         while end > floor:
             start = max(floor, end - block)
             f.seek(start)
@@ -488,9 +489,42 @@ REMOTE_CONTROL_STATES = ("active", "off", "disconnected", "unavailable")
 #: how far back a transcript is read for its newest Remote Control record; a session whose newest
 #: record is older than that reads as unknown rather than costing a read of the whole file
 REMOTE_CONTROL_SCAN = 64 << 20
+#: what `remote_control_state` answers when it was given `since_byte` and nothing after it says otherwise
+UNCHANGED = "unchanged"
 
 
-def remote_control_state(path: Path | None, limit: int = REMOTE_CONTROL_SCAN) -> str | None:
+def line_end(path: Path) -> int | None:
+    """The offset just after the file's last complete line, 0 when it has none, None when the file cannot be
+    read. It marks where a read of the file ended: everything written later starts at or after it."""
+    try:
+        with open(path, "rb") as f:
+            end = f.seek(0, os.SEEK_END)
+            while end > 0:
+                start = max(0, end - (1 << 16))
+                f.seek(start)
+                found = f.read(end - start).rfind(b"\n")
+                if found >= 0:
+                    return start + found + 1
+                end = start
+    except OSError:
+        return None
+    return 0
+
+
+def _starts_a_line(path: Path, offset: int) -> bool:
+    """Whether `offset` is still where a line starts in this file, which a mark from `line_end` is until the
+    file is written anew."""
+    if offset == 0:
+        return True
+    with open(path, "rb") as f:
+        if offset > f.seek(0, os.SEEK_END):
+            return False
+        f.seek(offset - 1)
+        return f.read(1) == b"\n"
+
+
+def remote_control_state(path: Path | None, limit: int = REMOTE_CONTROL_SCAN,
+                         since_byte: int | None = None) -> str | None:
     """What the conversation's newest system record says about Remote Control: "active" (the bridge
     started), "off" (switched off in the session), "disconnected" (lost, which happens when the
     login stops working), "unavailable" (/remote-control was refused because the session runs
@@ -501,11 +535,25 @@ def remote_control_state(path: Path | None, limit: int = REMOTE_CONTROL_SCAN) ->
     the bridge starts or is switched off, an `informational` record when it is lost, and the answer
     to /remote-control as a `local_command` record. The same words also appear in the text of a
     conversation that discusses them and in the output of a command that searched for them, and a
-    reader that counted those would read a session's own grep as its state."""
+    reader that counted those would read a session's own grep as its state.
+
+    A caller that reads the state again and again gives `since_byte`, the `line_end` of the file at a
+    read of this same running session whose answer it kept. Only what was written after it is then read,
+    and `UNCHANGED` ("unchanged") says that nothing there changes the answer. Without it, a long session
+    answers None once more than `limit` bytes follow its last such record, although nothing changed, and
+    every read costs all of them. A mark that no longer fits the file (it was written anew) is read as if
+    none were given. When more than `limit` bytes follow the mark and the last `limit` of them hold no
+    record, the answer is None. The mark is a byte and not a time because the records of a transcript do
+    not always stand in the order of their times."""
     if path is None:
         return None
     try:
-        for line in _lines_from_end(Path(path), limit=limit):
+        nothing, edges = None, {"limit": limit}
+        if since_byte is not None and _starts_a_line(Path(path), since_byte):
+            if os.path.getsize(path) - since_byte <= limit:
+                # from the newline before the mark, so the first line after it is read whole
+                nothing, edges = UNCHANGED, {"floor_at": max(0, since_byte - 1)}
+        for line in _lines_from_end(Path(path), **edges):
             if "emote" not in line or '"system"' not in line:
                 continue
             try:
@@ -525,7 +573,7 @@ def remote_control_state(path: Path | None, limit: int = REMOTE_CONTROL_SCAN) ->
                 return "off"
     except OSError:
         return None
-    return None
+    return nothing
 
 
 def model_of(path: Path | None) -> tuple[str | None, str | None]:
@@ -558,6 +606,71 @@ def model_of(path: Path | None) -> tuple[str | None, str | None]:
     except OSError:
         pass
     return None, None
+
+
+#: what /model prints when it put the session on another model, as the first words of a command's own output. The name
+#: that follows stands in backticks, in older versions in bold
+_MODEL_SAID = re.compile(r"^<local-command-stdout>\s*Set model to (.+?)(?: and saved| for this session| \(| with |</local-|$)", re.S)
+_STYLED = re.compile(r"\x1b\[[0-9;]*m|`")
+#: how many answers older than `since` in a row end `model_now`'s reading, as records do not always stand in time order
+_OLDER_IN_A_ROW = 200
+
+
+class ModelNow(NamedTuple):
+    """`model_now`'s answer. `model` is the model the session is on, from its newest answer or a `/model` after it.
+    `typed` is what the newest `/model` put it on, in Claude Code's words ("Sonnet 5.6"), and `typed_at` when. Each is
+    None when the transcript does not say. `accounts.same_model` compares either with a model's id."""
+    model: str | None = None
+    typed: str | None = None
+    typed_at: dt.datetime | None = None
+
+
+def model_now(path: Path | None, since: dt.datetime | None = None) -> ModelNow:
+    """The model a session is on now, and the newest `/model` that set one.
+
+    `model_of` reads the last answer alone, so right after a switch it still names the model before it, and a program
+    that switches sessions by it would switch the same one again at every look. `typed_at` tells a model that was
+    chosen in the session from one its start gave it. `since`, such as the start of the session's process, leaves out what
+    is older, since a restart can start the session on another model. A subagent's records (`isSidechain`) are skipped."""
+    if path is None:
+        return ModelNow()
+    model, older = None, 0
+    try:
+        for line in _lines_from_end(Path(path)):
+            if '"assistant"' not in line and "Set model to" not in line:
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(d, dict):
+                continue
+            try:
+                at = dt.datetime.fromisoformat(str(d.get("timestamp")).replace("Z", "+00:00"))
+            except ValueError:
+                at = None
+            if since is not None:
+                if at is None:
+                    continue
+                if at < since:
+                    older += 1
+                    if older >= _OLDER_IN_A_ROW:
+                        break
+                    continue
+                older = 0
+            if d.get("isSidechain"):
+                continue
+            message = d.get("message") or {}
+            if d.get("type") == "assistant" and model is None:
+                name = d.get("requestedModel") or message.get("model")
+                model = name if name and not name.startswith("<") else None
+            elif d.get("type") == "user" and isinstance(message.get("content"), str):
+                said = _MODEL_SAID.match(_STYLED.sub("", message["content"]))
+                if said:
+                    return ModelNow(model or said.group(1).strip(), said.group(1).strip(), at)
+    except OSError:
+        pass
+    return ModelNow(model)
 
 
 #: what the /effort command prints when it turns ultracode on or off
@@ -1081,13 +1194,7 @@ def live_session(pid: int | str | None, *, folder: Path | None = None) -> str | 
 
 
 def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
+    return proclist.alive(pid) is True
 
 
 def turns(*, folder: Path | None = None, alive=_alive) -> list[dict]:

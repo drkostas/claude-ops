@@ -850,6 +850,54 @@ def test_model_of_reads_backwards_across_blocks(tmp_path):
     assert cu.model_of(t) == ("claude-opus-5-5", "xhigh")
 
 
+def _stamped(at, record):
+    return json.dumps({**(json.loads(record) if isinstance(record, str) else record), "timestamp": f"2026-01-02T{at}:00.000Z"})
+
+
+def _said(text, **more):
+    return {"type": "user", "message": {"role": "user", "content": f"<local-command-stdout>{text}</local-command-stdout>"}, **more}
+
+
+def test_model_now_is_the_newest_of_an_answer_and_a_typed_model(tmp_path):
+    """After a /model the last answer still names the model before it, and after the next answer both agree."""
+    t = tmp_path / "c.jsonl"
+
+    def now(*records, **kw):
+        t.write_text("\n".join(_stamped(at, r) for at, r in records) + "\n")
+        return cu.model_now(t, **kw)
+
+    old, new = _assistant("claude-opus-5-6", "high"), _assistant("claude-sonnet-5-6", "high")
+    typed = _said("Set model to `Sonnet 5.6` and saved as your default for new sessions")
+    at = dt.datetime(2026, 1, 2, 10, 5, tzinfo=dt.timezone.utc)
+    assert now(("10:00", old)) == ("claude-opus-5-6", None, None)
+    assert now(("10:00", old), ("10:05", typed)) == ("Sonnet 5.6", "Sonnet 5.6", at)
+    assert cu.model_of(t)[0] == "claude-opus-5-6"
+    assert now(("10:00", old), ("10:05", typed), ("10:06", new)) == ("claude-sonnet-5-6", "Sonnet 5.6", at)
+    for words in ("Set model to \x1b[1mSonnet 5.6\x1b[22m", "Set model to `Sonnet 5.6` for this session only · it was not saved",
+                  "Set model to Sonnet 5.6 (default)", "Set model to `Sonnet 5.6` with high effort"):
+        assert now(("10:00", old), ("10:05", _said(words))).typed == "Sonnet 5.6", words
+    # what sets no model, and what only holds the words
+    for other in (_said("Kept model as Sonnet 5.6"), {"type": "user", "message": {"content": "Set model to `Sonnet 5.6` please"}},
+                  {"type": "user", "message": {"content": [{"type": "tool_result", "content": "Set model to `Sonnet 5.6`"}]}},
+                  _said("Set model to `Sonnet 5.6`", isSidechain=True), _assistant("claude-sonnet-5-6", "low", sidechain=True)):
+        assert now(("10:00", old), ("10:05", other)) == ("claude-opus-5-6", None, None), other
+    assert cu.model_now(None) == cu.model_now(tmp_path / "missing.jsonl") == (None, None, None)
+
+
+def test_model_now_leaves_out_what_is_older_than_the_session(tmp_path):
+    """A restart can start the session on another model, so what was said before it says nothing. One record out of its
+    order does not end the reading, and a long run of older ones does."""
+    t = tmp_path / "c.jsonl"
+    typed, old = _said("Set model to `Sonnet 5.6`"), _assistant("claude-opus-5-6", "high")
+    since = dt.datetime(2026, 1, 2, 11, 0, tzinfo=dt.timezone.utc)
+    t.write_text("\n".join([_stamped("10:00", old), _stamped("10:05", typed)]) + "\n")
+    assert cu.model_now(t, since) == (None, None, None)
+    t.write_text("\n".join([_stamped("11:01", typed), _stamped("10:05", old), _stamped("11:02", old)]) + "\n")
+    assert cu.model_now(t, since)[:2] == ("claude-opus-5-6", "Sonnet 5.6")
+    t.write_text("\n".join([_stamped("11:01", typed), *[_stamped("10:05", old)] * 200]) + "\n")
+    assert cu.model_now(t, since) == (None, None, None)
+
+
 def test_ultracode_of_reads_the_newest_record_of_it(tmp_path):
     t = tmp_path / "c.jsonl"
 
@@ -1489,6 +1537,60 @@ def test_remote_control_state_reads_the_newest_system_record(tmp_path):
     t.write_text(rows(active, {"type": "user", "message": {"content": "x" * 5000}}))
     assert cu.remote_control_state(t, limit=4000) is None
     assert cu.remote_control_state(t, limit=1 << 20) == "active"
+
+
+def test_line_end_is_after_the_last_complete_line(tmp_path):
+    t = tmp_path / "f.txt"
+    for text, at in (("a\nbb\nccc", 5), ("a\nbb\n", 5), ("", 0), ("no newline", 0), ("a\n" + "x" * 200_000, 2)):
+        t.write_text(text)
+        assert cu.line_end(t) == at, text[:20]
+    assert cu.line_end(tmp_path / "missing") is None
+
+
+def test_remote_control_state_since_a_known_byte(tmp_path):
+    t = tmp_path / "chat.jsonl"
+    active = {"type": "system", "subtype": "bridge_status", "content": "/remote-control is active",
+              "timestamp": "2026-01-05T12:00:00Z"}
+    lost = {"type": "system", "subtype": "informational", "content": "Remote Control disconnected",
+            "timestamp": "2026-01-05T13:00:00Z"}
+    said = {"type": "user", "message": {"content": "x" * 3000}, "timestamp": "2026-01-05T12:30:00Z"}
+    lines = lambda *ds: "".join(json.dumps(d) + "\n" for d in ds)  # noqa: E731
+
+    def append(text):
+        with t.open("a") as f:
+            f.write(text)
+
+    # the last record about it is further back than the limit, and the caller read the state in between
+    t.write_text(lines(active, said, said))
+    short, mark = t.stat().st_size - 20, cu.line_end(t)
+    assert cu.remote_control_state(t, limit=short) is None
+    assert cu.remote_control_state(t, limit=short, since_byte=mark) == cu.UNCHANGED
+    append(lines(said))
+    assert cu.remote_control_state(t, limit=short, since_byte=mark) == cu.UNCHANGED
+    append(lines(lost))
+    assert cu.remote_control_state(t, limit=short, since_byte=mark) == "disconnected"
+    # a record that carries an earlier time and was written later hides nothing
+    t.write_text(lines(active, said))
+    mark = cu.line_end(t)
+    append(lines(lost, {**said, "timestamp": "2026-01-05T08:00:00Z"}))
+    assert cu.remote_control_state(t, since_byte=mark) == "disconnected"
+    # a line half written when the mark was taken is read whole afterwards
+    whole = lines(lost)
+    t.write_text(lines(active) + whole[:30])
+    mark = cu.line_end(t)
+    append(whole[30:])
+    assert cu.remote_control_state(t, since_byte=mark) == "disconnected"
+    # more was written than the limit reads, and the part read says nothing: what stands before it is unknown
+    t.write_text(lines(active))
+    mark = cu.line_end(t)
+    append(lines(said, said))
+    assert cu.remote_control_state(t, limit=3200, since_byte=mark) is None
+    # a mark that no longer fits the file is read as if none were given
+    t.write_text(lines(active))
+    for stale in (10**6, 5):
+        assert cu.remote_control_state(t, since_byte=stale) == "active"
+    assert cu.remote_control_state(t, since_byte=0) == "active"
+    assert cu.remote_control_state(tmp_path / "missing", since_byte=3) is None
 
 
 def test_lines_from_end_stops_at_the_limit(tmp_path):

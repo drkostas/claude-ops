@@ -35,9 +35,11 @@ The file is `--config`, else `CLAUDE_OPS_HOOK_CHAIN_CONFIG`, else
       {"command": ["~/.claude/hooks/rewrite.sh"], "tools": "Bash", "timeout": 10}
     ]}
 
-A step is broken when its module cannot be imported or raises, when its command cannot start or runs past
-its `timeout`, and when either exits 2 without a "Blocked:" reason. A broken step is skipped, because a
-broken hook must never stop all work. A skipped check looks the same as one that found nothing, so two
+A step is broken when its module cannot be imported or raises, when its `main` says that it could not judge the
+call (`claude_ops.hooks.ending`, which every judging hook here uses), when its command cannot start or runs past
+its `timeout`, when either exits 2 without a "Blocked:" reason, and when the file its own `--config` names is
+missing or is no JSON and the step refused nothing without it. A broken step is skipped, because a broken hook
+must never stop all work. A skipped check looks the same as one that found nothing, so two
 things say that it was skipped:
 
 - the chain leaves a note, one line for each skipped call, in the file `<step>.log` of `--state`, else
@@ -55,6 +57,16 @@ things say that it was skipped:
   is optional, and without them the step's own `tools` decide. A list of such objects refuses what any of
   them names, for a step that guards one set of words in a shell command and another in an MCP call.
 
+Claude Code ends a hook that runs past the `timeout` in settings.json, and the call then goes on with nothing
+checked. So the chain keeps its own time. It stops by itself `limit_s` seconds after its process began (24 when
+the file does not say, for a hook timeout of 30; keep it some seconds below yours), which counts the time a busy
+machine needs to start Python. The steps whose `when_broken` names the call run first. When one of them has not
+answered by then, the call is refused with words that say so and ask to run it again. Every other call goes on,
+with a note under the name `chain` that says which steps had no time. A step that changes the call after such a
+step has judged it makes that step judge it again.
+
+    {"limit_s": 24, "steps": [...]}
+
 When the config file cannot be read, the chain runs the last copy it could read, which it keeps in the same
 folder, and leaves a note under the name `config`. Without such a copy nothing is checked. To switch the
 chain off, give it an empty list of `steps` or take it out of settings.json.
@@ -65,16 +77,18 @@ from __future__ import annotations
 
 import contextlib
 import importlib
-import inspect
 import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
 import zlib
 from typing import NamedTuple
+
+from . import ending
 
 DEFAULT_CONFIG = "~/.config/claude-ops/hook-chain.json"
 PASSED_ENV = "CLAUDE_OPS_CHAIN_PASSED"
@@ -83,6 +97,55 @@ WORKS = "works-again"
 NOTE_MAX = 64 * 1024                 # a note is cut here, so a step nobody repairs cannot fill the disk
 NOTE_LINES = 200                     # and keeps this many of its newest lines
 NOTE_KEEP_S = 7 * 86400              # how long a note stays once its step works again
+
+
+LIMIT_S = 24.0                       # how long the steps may take, some seconds below a hook timeout of 30
+STARTED = time.time()
+
+
+class OutOfTime(BaseException):
+    """The chain's own time is over. Not an Exception, so a step that catches every error does not catch this."""
+
+
+class Clock:
+    """Ends the step that runs when the chain's time is over, by an alarm of this process."""
+
+    def __init__(self, seconds: float):
+        self.over = False
+        self._before = None
+        if seconds <= 0:
+            self.over = True
+            return
+        with contextlib.suppress(ValueError):                  # only the main thread can set one
+            self._before = signal.signal(signal.SIGALRM, self._ring)
+            signal.setitimer(signal.ITIMER_REAL, seconds)
+
+    def _ring(self, *_: object) -> None:
+        self.over = True
+        raise OutOfTime
+
+    def stop(self) -> None:
+        if self._before is not None:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, self._before)
+            self._before = None
+
+
+def process_age() -> float:
+    """The seconds since this process began. On a busy machine the interpreter alone can take many seconds to start,
+    and the timeout of the hook counts them. When the system does not say, the seconds since this module was read."""
+    began = STARTED
+    with contextlib.suppress(Exception):
+        if sys.platform == "darwin":
+            import ctypes
+            info = ctypes.create_string_buffer(136)            # struct proc_bsdinfo, which ends in the start time
+            if ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidinfo(os.getpid(), 3, ctypes.c_uint64(0), info, 136) == 136:
+                began = int.from_bytes(info.raw[120:128], sys.byteorder) + int.from_bytes(info.raw[128:136], sys.byteorder) / 1e6
+        else:
+            with open("/proc/self/stat") as f, open("/proc/uptime") as up:
+                ticks = float(f.read().rsplit(")", 1)[1].split()[19])
+                began = time.time() - float(up.read().split()[0]) + ticks / os.sysconf("SC_CLK_TCK")
+    return max(0.0, time.time() - began)
 
 
 class Broken(NamedTuple):
@@ -112,8 +175,18 @@ def _steps(text: str) -> list[dict]:
     return [s for s in steps if isinstance(s, dict)]
 
 
+def _limit(text: str) -> float:
+    n = json.loads(text).get("limit_s")
+    return float(n) if isinstance(n, (int, float)) and not isinstance(n, bool) and n > 0 else LIMIT_S
+
+
 def config(argv: list[str], state: str | None = None) -> list[dict]:
-    """The steps, from `--config`, the environment or the default file; [] when none is readable. With `state`
+    """The steps, as `settings` reads them."""
+    return settings(argv, state)[0]
+
+
+def settings(argv: list[str], state: str | None = None) -> tuple[list[dict], float]:
+    """(the steps, how many seconds they may take), from `--config`, the environment or the default file; [] when none is readable. With `state`
     the last readable text is kept there, and a file that cannot be read is answered from it, with a note."""
     path = _option(argv, "--config") or os.environ.get("CLAUDE_OPS_HOOK_CHAIN_CONFIG") or DEFAULT_CONFIG
     path = os.path.abspath(os.path.expanduser(path))
@@ -124,21 +197,22 @@ def config(argv: list[str], state: str | None = None) -> list[dict]:
         steps = _steps(text)
     except (OSError, ValueError, TypeError, KeyError) as e:
         if not kept:
-            return []
+            return [], LIMIT_S
         if isinstance(e, FileNotFoundError) and not os.path.exists(kept):
-            return []                         # a chain nobody configured is not a broken one
+            return [], LIMIT_S                # a chain nobody configured is not a broken one
         note(state, "config", type(e).__name__)
         try:
             with open(kept) as f:
-                return _steps(f.read())
+                text = f.read()
+            return _steps(text), _limit(text)
         except (OSError, ValueError, TypeError, KeyError):
-            return []
+            return [], LIMIT_S
     if kept:
         works(state, "config")
         with contextlib.suppress(OSError):
             if not _same(kept, text):
                 _write(kept, text)
-    return steps
+    return steps, _limit(text)
 
 
 def _same(path: str, text: str) -> bool:
@@ -266,6 +340,32 @@ def _names(want: dict, tool: str, tool_input: object) -> bool:
         return False
 
 
+def unreadable_settings(step: dict) -> str | None:
+    """What is wrong with the file the step's own `--config` names, or None. A hook reads a file it cannot use as one
+    without rules, so the step would let every call go on and look as if it had judged it."""
+    args = [str(a) for a in step.get("args") or []]
+    named = _option(args, "--config") or next((a.split("=", 1)[1] for a in args if a.startswith("--config=")), None)
+    if not step.get("module") or not named:
+        return None
+    try:
+        with open(os.path.expanduser(named)) as f:
+            text = f.read()
+        if named.endswith(".json"):
+            json.loads(text)
+    except (OSError, ValueError) as e:
+        return f"its settings cannot be read - {type(e).__name__}"
+    return None
+
+
+def _takes_arguments(main: object) -> bool:
+    main = getattr(main, "__wrapped__", main)                  # `ending.ends` puts itself around it
+    code = getattr(main, "__code__", None)
+    if code is not None:
+        return bool(code.co_argcount or code.co_kwonlyargcount or code.co_flags & 0x0C)     # or *args, **kwargs
+    import inspect                                              # slow to load, and only a main that is no plain function needs it
+    return bool(inspect.signature(main).parameters)
+
+
 def run_module(name: str, args: list[str], raw: str) -> tuple[int, str, str] | Broken:
     """(exit code, standard output, standard error) of the module's main on this call, or how it broke."""
     saved = sys.stdin, sys.argv
@@ -273,12 +373,14 @@ def run_module(name: str, args: list[str], raw: str) -> tuple[int, str, str] | B
     try:
         mod = importlib.import_module(name)
         sys.stdin, sys.argv = io.StringIO(raw), [name, *args]
-        takes_argv = bool(inspect.signature(mod.main).parameters)
+        takes_argv = _takes_arguments(mod.main)
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
                 rc = mod.main(list(args)) if takes_argv else mod.main()
             except SystemExit as e:
                 rc = _code(e)
+        if isinstance(rc, ending.Unjudged):
+            return Broken(rc.why)
         return (rc if isinstance(rc, int) else 0), out.getvalue(), err.getvalue()
     except Exception as e:  # noqa: BLE001 - a broken hook must never stop work
         return Broken(type(e).__name__)
@@ -330,9 +432,12 @@ def merge(answers: list[dict]) -> dict:
     return merged
 
 
-def chain(raw: str, steps: list[dict], state: str | None = None) -> tuple[int, str, str]:
+def chain(raw: str, steps: list[dict], state: str | None = None, limit: float = LIMIT_S,
+          age: float | None = 0.0) -> tuple[int, str, str]:
     """(exit code, standard output, standard error) for the call `raw` through `steps`. `state` is the folder of
-    the notes about steps that could not run, and None leaves none."""
+    the notes about steps that could not run, and None leaves none. `limit` is how many seconds the
+    steps may take, and `age` how many of them have gone by. None counts from the start of this process, which is
+    right only for a process that Claude Code started for this one call."""
     try:
         payload = json.loads(raw)
     except ValueError:
@@ -340,60 +445,129 @@ def chain(raw: str, steps: list[dict], state: str | None = None) -> tuple[int, s
     if not isinstance(payload, dict):
         return 0, "", ""
     tool, event = str(payload.get("tool_name") or ""), str(payload.get("hook_event_name") or "")
-    passed: list[str] = []
-    answers: list[dict] = []
-    plain: list[str] = []
-    noted: set[str] = set()
-    if state:
-        with contextlib.suppress(OSError):
-            noted = set(os.listdir(state))
-    for step in steps:
-        if not applies(step, tool, event):
-            continue
+    todo = [i for i, step in enumerate(steps) if applies(step, tool, event)]
+    if not todo:
+        return 0, "", ""
+    guards = {i: must_not_go_on(steps[i], tool, payload.get("tool_input")) for i in todo}
+    if age is None:
+        age = process_age() if any(guards.values()) else time.time() - STARTED
+    run = _Run(raw, payload, steps, state, guards)
+    clock = Clock(limit - age)
+    try:
+        while todo:
+            # the steps this call must not go on without come first, so that a slow one after them costs no check they make
+            todo.sort(key=lambda i: (not guards[i], i))
+            if clock.over:
+                raise OutOfTime
+            got = run.step(todo[0], tool)
+            if got is not None:
+                clock.stop()
+                return got
+            if clock.over:                                      # a step that caught even this
+                raise OutOfTime
+            again = run.changed_by(todo.pop(0), tool)
+            todo += [i for i in again if i not in todo]
+        clock.stop()
+    except OutOfTime:
+        first = next((i for i in todo if guards[i]), None)
+        clock.stop()
+        waiting = step_name(steps[todo[0]]) if todo else "the last step"
+        note(state, "chain", f"no time for {waiting}" + (f" and {len(todo) - 1} more" if len(todo) > 1 else ""))
+        if first is not None:
+            return 2, "", (f"Blocked: the machine was too busy for the check {step_name(steps[first])} (no answer after "
+                           f"{limit:.0f} s), and this call must not go on without it. That says nothing against the call, "
+                           "so run the same call again. If it ends the same way, put a long text into a file and name the file.")
+    else:
+        works(state, "chain", run.noted)
+    finally:
+        clock.stop()
+    return run.answer()
+
+
+class _Run:
+    """One call on its way through the steps: what it says now, and what the steps have answered."""
+
+    def __init__(self, raw: str, payload: dict, steps: list[dict], state: str | None, guards: dict[int, bool]):
+        self.raw, self.payload, self.steps, self.state, self.guards = raw, payload, steps, state, guards
+        self.answers: dict[int, dict] = {}                      # by the step's place in the settings, as they are merged
+        self.plain: dict[int, str] = {}
+        self.passed: list[str] = []
+        self.judged: list[int] = []
+        self.changed = False
+        self.noted: set[str] = set()
+        if state:
+            with contextlib.suppress(OSError):
+                self.noted = set(os.listdir(state))
+
+    def step(self, i: int, tool: str) -> tuple[int, str, str] | None:
+        """The chain's answer when this step ends it, else None."""
+        step, name = self.steps[i], step_name(self.steps[i])
+        got: tuple[int, str, str] | Broken
         if step.get("module"):
-            got = run_module(str(step["module"]), [os.path.expanduser(str(a)) for a in step.get("args") or []], raw)
+            got = run_module(str(step["module"]), [os.path.expanduser(str(a)) for a in step.get("args") or []], self.raw)
         else:
-            got = run_command(step, raw, passed)
+            got = run_command(step, self.raw, self.passed)
         if not isinstance(got, Broken) and got[0] == 2 and not got[2].lstrip().startswith("Blocked:"):
             got = Broken("exit 2 without a reason")
+        why = None if isinstance(got, Broken) or got[0] == 2 else unreadable_settings(step)
+        if why:                                                 # what it knows without them refused nothing
+            got = Broken(why)
+        self.changed = False
         if isinstance(got, Broken):
-            note(state, step_name(step), got.why)
-            if must_not_go_on(step, tool, payload.get("tool_input")):
-                return 2, "", (f"Blocked: the check {step_name(step)} cannot run ({got.why}), and this call must not go on "
-                               f"without it. Other calls go on, so repair the check and run this again.")
-            continue
-        works(state, step_name(step), noted)
+            note(self.state, name, got.why)
+            if self.guards[i]:
+                return 2, "", (f"Blocked: the check {name} cannot run ({got.why}), and this call must not go on "
+                               f"without it. Run it once more, and repair the check when it ends the same way. Other calls go on.")
+            return None
+        works(self.state, name, self.noted)
         rc, out, err = got
         if rc == 2:
             return 2, "", err
+        self.judged.append(i)
+        self.answers.pop(i, None)
+        self.plain.pop(i, None)
         ans = _answer(out.strip()) if out.strip() else None
         if ans is not None and _denies(ans):
             return 0, json.dumps(ans), ""
         if ans is not None:
-            answers.append(ans)
+            self.answers[i] = ans
             spec = ans.get("hookSpecificOutput")
             updated = spec.get("updatedInput") if isinstance(spec, dict) else None
-            if isinstance(updated, dict):     # the steps after this one read the changed call
-                payload["tool_input"] = updated
-                raw = json.dumps(payload)
+            if isinstance(updated, dict) and updated != self.payload.get("tool_input"):
+                self.payload["tool_input"] = updated            # the steps after this one read the changed call
+                self.raw = json.dumps(self.payload)
+                self.changed = True
         elif out.strip():
-            plain.append(out.strip())
-        if step.get("module") and rc == 0:
-            passed.append(str(step["module"]))
-    if answers:
-        return 0, json.dumps(merge(answers)), ""
-    return 0, "\n".join(plain), ""
+            self.plain[i] = out.strip()
+        if step.get("module") and rc == 0 and str(step["module"]) not in self.passed:
+            self.passed.append(str(step["module"]))
+        return None
+
+    def changed_by(self, i: int, tool: str) -> list[int]:
+        """The steps that judged the call before step `i` changed it, although the settings put them after it. They
+        judge it again as it is now."""
+        if not self.changed:
+            return []
+        for k in self.guards:
+            self.guards[k] = must_not_go_on(self.steps[k], tool, self.payload.get("tool_input"))
+        return [k for k in self.judged if k > i]
+
+    def answer(self) -> tuple[int, str, str]:
+        if self.answers:
+            return 0, json.dumps(merge([self.answers[i] for i in sorted(self.answers)])), ""
+        return 0, "\n".join(self.plain[i] for i in sorted(self.plain)), ""
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, age: float | None = 0.0) -> int:
+    """`age` is `chain`'s."""
     args = list(sys.argv[1:] if argv is None else argv)
     state = state_dir(args)
     if "--broken" in args:
         print(json.dumps(broken(state)))
         return 0
     try:
-        rc, out, err = chain(sys.stdin.read(), config(args, state), state)
-        works(state, "chain")
+        steps, limit = settings(args, state)
+        rc, out, err = chain(sys.stdin.read(), steps, state, limit, age)
     except Exception as e:  # noqa: BLE001 - a broken hook must never stop work
         note(state, "chain", type(e).__name__)
         return 0
@@ -405,4 +579,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(age=None))

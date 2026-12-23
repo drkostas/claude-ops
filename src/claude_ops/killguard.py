@@ -33,7 +33,6 @@ import sys
 import time
 from collections.abc import Callable, Iterable, Mapping
 
-from claude_ops import proclist
 
 MAX_TARGETS = 3
 
@@ -96,6 +95,8 @@ def _kernel_table(commands: bool) -> Table | None:
     """Every process as pid -> (ppid, pgid, command) from the macOS kernel, with no process started, or
     None when it gives no list. A process that has ended and is not collected yet is in it, as `ps` lists
     one."""
+    from claude_ops import proclist       # it loads ctypes, which a call that names no process never needs
+
     if not commands:
         rows = proclist.listing()
         return None if rows is None else {pid: (row.ppid, row.pgid, "") for pid, row in rows.items()}
@@ -117,6 +118,8 @@ def command(pid: int, table: Table | None = None) -> str:
                                   timeout=PS_TIMEOUT_S, check=False).stdout.strip()
         except (OSError, subprocess.SubprocessError):
             return ""
+    from claude_ops import proclist
+
     return " ".join(proclist.arguments(pid) or [])
 
 

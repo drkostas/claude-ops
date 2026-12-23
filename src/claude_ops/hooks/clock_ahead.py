@@ -17,7 +17,8 @@ alone:
 - a time with a zone or an offset after it (`08:46Z`, `05:25 UTC`, `10:00 -03`, `10:00+02:00`, and the
   words in `zones`);
 - a time with a date beside it that is not today, before it or after it (`15 Nov 10:00`,
-  `2026-11-15T10:00`, `10:00 on 15 Nov`);
+  `2026-11-15T10:00`, `10:00 on 15 Nov`), or the name of another weekday (`Mon 02:48`, `on Friday at
+  09:00`, `09:00 on Friday`);
 - text in code (fenced, indented or inline) and in quotes, which is usually a log line or a name;
 - a time with one of `forward_words` before it in the same sentence (`after 17:49`, `until 15:00`,
   `between 14:00 and 15:30`), since a time still to come is written ahead on purpose;
@@ -62,6 +63,7 @@ defaults here are used.
 The file is `--config`, else `CLAUDE_OPS_CLOCK_AHEAD_CONFIG`, else `~/.config/claude-ops/clock-ahead.json`.
 With no file nothing is read and nothing is refused. On anything unexpected the call goes through: a
 broken hook must never stop work.
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 
     claude-ops hook clock-ahead          # reads the tool call on stdin
     python3 -P -m claude_ops.hooks.clock_ahead [--config FILE]
@@ -75,7 +77,7 @@ import os
 import re
 import sys
 
-from . import commandline
+from . import commandline, ending
 
 DEFAULT_CONFIG = "~/.config/claude-ops/clock-ahead.json"
 CONFIG_ENV = "CLAUDE_OPS_CLOCK_AHEAD_CONFIG"
@@ -120,10 +122,15 @@ _MONTH_DAY = re.compile(r"([A-Za-z]{3,9})\.?\s+(\d{1,2}),?(?:\s+(\d{4}))?,?\s+(?
 #: start of the text that follows the time, and the connector between them is only what a sentence actually
 #: writes there (a comma, "on", "of"). A full stop is not one of them, so a date in the next sentence cannot
 #: reach back and exempt this time.
-_JOIN = r"^(?:\s*,)?\s*(?:on|of)?\s*"
+_JOIN = r"^\s*(?:,\s*)?(?:(?:on|of)\s*)?"
 _ISO_DATE_AFTER = re.compile(_JOIN + r"(\d{4})-(\d{2})-(\d{2})\b")
 _DAY_MONTH_AFTER = re.compile(_JOIN + r"(\d{1,2})\s+([A-Za-z]{3,9})\.?(?:,?\s+(\d{4}))?\b")
 _MONTH_DAY_AFTER = re.compile(_JOIN + r"([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:,?\s+(\d{4}))?\b")
+#: a weekday's name beside a time. The short forms count only with a capital, since "sat" and "sun" are words too
+_DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+_DAY_NAME = (r"((?i:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|Mon|Tues?|Wed|Thu(?:rs?)?|Fri|Sat|Sun)")
+_WEEKDAY = re.compile(r"\b" + _DAY_NAME + r"\.?,?\s+(?:at\s+)?$")
+_WEEKDAY_AFTER = re.compile(_JOIN + _DAY_NAME + r"\b")
 _SENTENCE_END = re.compile(r"[.!?;]\s|\n")
 #: a dotted time of day (`13.22`, `13.22.05`). It is judged only where `dotted_expected` says a time is
 #: expected, since `1.04` and `3.14` are as often a decimal or a version
@@ -182,8 +189,9 @@ def load(path: str) -> Config:
     """The configuration in this file. A missing or unreadable file reads nothing."""
     try:
         with open(path) as f:
-            return Config(json.load(f))
-    except Exception:  # noqa: BLE001 - no configuration, nothing read
+            return Config(ending.mapping(json.load(f)))
+    except Exception as e:  # noqa: BLE001 - no configuration, nothing read
+        ending.unread(e, path, DEFAULT_CONFIG)
         return Config()
 
 
@@ -204,8 +212,8 @@ def _month(word: str) -> int | None:
     return _MONTHS.index(w) + 1 if w in _MONTHS else None
 
 
-def _dated(text: str, today: dt.date, iso, day_month, month_day) -> bool | None:
-    """Whether `text` holds a date beside a time, with the three patterns given: True when that date is
+def _dated(text: str, today: dt.date, iso, day_month, month_day, weekday) -> bool | None:
+    """Whether `text` holds a date beside a time, with the four patterns given: True when that date is
     today, False when it is another day, None when there is none. One body, so a date before a time and a
     date after it can never be read by two different rules."""
     m = iso.search(text)
@@ -222,18 +230,19 @@ def _dated(text: str, today: dt.date, iso, day_month, month_day) -> bool | None:
                 return dt.date(year, _month(m.group(month_i)), int(m.group(day_i))) == today
             except ValueError:
                 return False
-    return None
+    m = weekday.search(text)
+    return _DAYS.index(m.group(1)[:3].lower()) == today.weekday() if m else None
 
 
 def dated(before: str, today: dt.date) -> bool | None:
     """Whether the words just before a time give it a date: True when that date is today, False when it
     is another day, None when there is no date."""
-    return _dated(before, today, _ISO_DATE, _DAY_MONTH, _MONTH_DAY)
+    return _dated(before, today, _ISO_DATE, _DAY_MONTH, _MONTH_DAY, _WEEKDAY)
 
 
 def dated_after(after: str, today: dt.date) -> bool | None:
     """The same for the words just after a time ("00:05 on 17 Nov"), answering the same three values."""
-    return _dated(after, today, _ISO_DATE_AFTER, _DAY_MONTH_AFTER, _MONTH_DAY_AFTER)
+    return _dated(after, today, _ISO_DATE_AFTER, _DAY_MONTH_AFTER, _MONTH_DAY_AFTER, _WEEKDAY_AFTER)
 
 
 def dotted_expected(text: str, m: re.Match, today: dt.date) -> bool:
@@ -411,17 +420,15 @@ def check(payload: dict, cfg: Config, now: dt.datetime | None = None) -> str | N
     return None
 
 
+@ending.ends
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     path = None
     if argv[:1] == ["--config"] and len(argv) > 1:
         path = argv[1]
-    try:
-        payload, cfg = json.load(sys.stdin), load(config_path(path))
-        why = check(payload, cfg)
-        note = None if why else say_unread(payload, cfg, "a time ahead of the clock")
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    payload, cfg = json.load(sys.stdin), load(config_path(path))
+    why = check(payload, cfg)
+    note = None if why else say_unread(payload, cfg, "a time ahead of the clock")
     if why:
         print(f"Blocked: {why}", file=sys.stderr)
         return 2

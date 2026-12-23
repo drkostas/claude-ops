@@ -41,6 +41,7 @@ The folder and an extra message come from `--holders` and `--message`, else from
 The file is `--config`, else `CLAUDE_OPS_HELD_WORKTREES_CONFIG`, else
 `~/.config/claude-ops/held-worktrees.json`. With no holders folder nothing is refused. On anything
 unexpected the call goes through: a broken hook must never stop work.
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 
     python3 -P -m claude_ops.hooks.held_worktrees [--holders DIR] [--message TEXT] [--commits allow|refuse]
                                                   [--config FILE]
@@ -52,7 +53,7 @@ import os
 import subprocess
 import sys
 
-from . import commandline
+from . import commandline, ending
 
 DEFAULT_CONFIG = "~/.config/claude-ops/held-worktrees.json"
 #: git subcommands that rewrite or move a branch, or send it
@@ -85,10 +86,11 @@ def options(argv: list[str]) -> tuple[str | None, str, str]:
         path = path or os.environ.get("CLAUDE_OPS_HELD_WORKTREES_CONFIG") or DEFAULT_CONFIG
         try:
             with open(os.path.expanduser(path)) as f:
-                data = json.load(f)
+                data = ending.mapping(json.load(f))
             holders, message = data.get("holders"), message or str(data.get("message") or "")
             commits = commits or str(data.get("commits") or "")
-        except (OSError, ValueError, AttributeError):
+        except (OSError, ValueError, AttributeError) as e:
+            ending.unread(e, path, DEFAULT_CONFIG)
             return None, "", "allow"
     commits = "refuse" if commits.strip().lower() == "refuse" else "allow"
     return (os.path.expanduser(holders) if holders else None), message, commits
@@ -101,13 +103,8 @@ def config(argv: list[str]) -> tuple[str | None, str]:
 
 
 def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+    from claude_ops import proclist             # noqa: PLC0415 - only a commit in a folder that somebody holds asks
+    return proclist.alive(pid) is not False     # one that cannot be told keeps what it holds
 
 
 def _started(pid: int) -> str | None:
@@ -209,13 +206,11 @@ def check(payload: dict, folders: dict[str, int], holders: str | None = None,
     return None
 
 
+@ending.ends
 def main(argv: list[str] | None = None) -> int:
-    try:
-        holders, message, commits = options(list(sys.argv[1:] if argv is None else argv))
-        payload = json.load(sys.stdin)
-        why = check(payload, held(holders), holders, commits=commits)
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    holders, message, commits = options(list(sys.argv[1:] if argv is None else argv))
+    payload = json.load(sys.stdin)
+    why = check(payload, held(holders), holders, commits=commits)
     if why:
         print(f"Blocked: {why}. A tool works on this branch in the background and puts it back as it "
               "recorded it, so this change would be undone or mixed into its work."

@@ -85,20 +85,23 @@ def test_a_plain_record_that_shadows_a_command_is_that_command(tmp_path):
     # not something the person typed.
     root, p = _chat(tmp_path, [
         _u("2026-01-01T10:00:00Z", "start", origin={"kind": "human"}),
-        _u("2026-01-01T10:01:00.775Z", "/compact"),
+        _u("2026-01-01T10:01:00.775Z", "/compact", promptId="p1"),
         {"type": "file-history-snapshot", "timestamp": "2026-01-01T10:01:00.780Z"},
         _u("2026-01-01T10:01:00.789Z",
-           "<command-name>/compact</command-name>\n<command-message>compact</command-message>"),
-        # near misses: a path typed with no command after it, and the same words typed later
-        _u("2026-01-01T10:05:00Z", "/tmp is full", origin={"kind": "human"}),
-        _u("2026-01-01T11:00:00Z", "/compact", origin={"kind": "human"}),
+           "<command-name>/compact</command-name>\n<command-message>compact</command-message>", promptId="p1"),
+        # near misses: a path typed with no command after it, the same words typed later, and those words
+        # sent as a prompt of their own one second before somebody runs the command
+        _u("2026-01-01T10:05:00Z", "/tmp is full", origin={"kind": "human"}, promptId="p2"),
+        _u("2026-01-01T11:00:00Z", "/compact", origin={"kind": "human"}, promptId="p3"),
+        _u("2026-01-01T11:00:01Z", "<command-name>/compact</command-name>", promptId="p4"),
     ])
     got = messages.person_messages([p])
     assert [e["text"] for e in got] == ["start", "/tmp is full", "/compact"]
     assert got[-1]["at"] == messages._at("2026-01-01T11:00:00Z")
     with_commands = messages.person_messages([p], commands=True)
     assert [(e["text"], e["how"]) for e in with_commands] == [
-        ("start", "typed"), ("/compact", "command"), ("/tmp is full", "typed"), ("/compact", "typed")]
+        ("start", "typed"), ("/compact", "command"), ("/tmp is full", "typed"), ("/compact", "typed"),
+        ("/compact", "command")]
     assert with_commands[1]["copies"] == [3]
     # the folded line still opens its conversation, at the command it belongs to
     here = [e for e in messages.around(p, 3) if e.get("here")]

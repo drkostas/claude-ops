@@ -112,6 +112,12 @@ def test_offending_removes_allowed_text_ignores_case_and_skips_bad_patterns(cfg)
 
 
 def test_the_lists_are_printed_for_a_ci_secret(cfg, capsys):
+    # one of its term files is missing, so what is printed is not the whole list and a script must not take it for that
+    assert pv.main(["--config", cfg.path, "--terms"]) == 1
+    said = capsys.readouterr()
+    assert said.out.splitlines() == cfg.terms_for(False) and "Not complete" in said.err
+    data = json.loads(open(cfg.path).read())
+    open(cfg.path, "w").write(json.dumps({**data, "term_files": data["term_files"][:2]}))
     assert pv.main(["--config", cfg.path, "--terms"]) == 0
     assert capsys.readouterr().out.splitlines() == cfg.terms_for(False)
     assert pv.main(["--config", cfg.path, "--terms-for", "janedoe/janedoe.github.io"]) == 0
@@ -305,9 +311,9 @@ def test_each_commit_is_checked_against_its_own_repository(cfg, public, private)
 def test_parse_keeps_here_documents_and_write_targets():
     cmds = commandline.parse("cat > a.md <<'EOF'\nline one\nEOF\necho hi 2>&1 1>b.txt 2> err | tee -a c.md")
     assert cmds == [
-        {"words": ["cat"], "writes": ["a.md"], "heredoc": "line one\n", "piped": False, "after": "\n", "frames": ()},
-        {"words": ["echo", "hi"], "writes": ["b.txt"], "heredoc": None, "piped": False, "after": "|", "frames": ()},
-        {"words": ["tee", "-a", "c.md"], "writes": [], "heredoc": None, "piped": True, "after": "", "frames": ()},
+        {"words": ["cat"], "writes": ["a.md"], "appends": [], "errors": [], "reads": [], "heredoc": "line one\n", "piped": False, "after": "\n", "frames": ()},
+        {"words": ["echo", "hi"], "writes": ["b.txt"], "appends": [], "errors": ["1", "err"], "reads": [], "heredoc": None, "piped": False, "after": "|", "frames": ()},
+        {"words": ["tee", "-a", "c.md"], "writes": [], "appends": [], "errors": [], "reads": [], "heredoc": None, "piped": True, "after": "", "frames": ()},
     ]
     assert commandline.simple_commands("cat > a.md <<'EOF'\nit's data\nEOF\ngit add a.md") == \
         [["cat"], ["git", "add", "a.md"]]
@@ -600,6 +606,19 @@ def test_a_single_term_written_without_its_list(tmp_path):
     (tmp_path / "c.json").write_text(json.dumps({"terms": "zorblax", "allow": "zorblax-public"}))
     c = pv.load(str(tmp_path / "c.json"))
     assert c.terms == ["zorblax"] and c.allow == ["zorblax-public"]
+
+
+@pytest.mark.parametrize("line", [
+    "D={d}; gh pr create --title t --body-file $D/body.md",
+    'D={d}; git commit -F "$D/body.md"',
+    'D={d}; git commit -m "$(cat $D/body.md)"',
+    "D={d}; gh api repos/example-owner/thing/issues/1/comments -F body=@$D/body.md",
+])
+def test_a_term_in_a_file_named_through_a_variable_of_the_line_is_refused(tmp_path, cfg, public, line):
+    (tmp_path / "body.md").write_text("made for zorblax\n")
+    assert pv.check(bash(line.format(d=tmp_path), public), cfg) is not None
+    (tmp_path / "body.md").write_text("made for everybody\n")
+    assert pv.check(bash(line.format(d=tmp_path), public), cfg) is None
 
 
 def test_a_term_in_a_file_the_command_names_says_the_file_is_read_before_the_command_runs(cfg, public, monkeypatch,

@@ -1,0 +1,1 @@
+`python3 -m claude_ops.net_use --seconds 20` says what the Mac downloaded in that time, which programs took it from the internet (traffic inside the home network is left out) and how many processes are connected to one and the same address, which tells one large download from many copies of it. macOS only.

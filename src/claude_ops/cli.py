@@ -12,7 +12,7 @@ from datetime import datetime
 from importlib import resources
 from pathlib import Path
 
-from . import __version__, chat, inject, restore, sessions, slots
+from . import __version__, chat, inject, restore, sessions, slots, unsaved
 
 SKILLS = ("claude-ops", "chat-watcher", "mentor", "rover")
 
@@ -138,6 +138,24 @@ def cmd_slots(a) -> int:
     return 0
 
 
+def cmd_unsaved(a) -> int:
+    try:
+        if a.what == "copy":
+            out = unsaved.copy(a.folder)
+        elif a.what == "restore":
+            out = unsaved.restore(a.folder, a.ref, into=a.into, dry_run=a.dry_run)
+        elif a.what == "prune":
+            out = unsaved.prune(a.folder, days=a.days, dry_run=a.dry_run)
+        else:
+            out = [dict(c, files=[n for _, _, n in unsaved.files(a.folder, c["ref"])])
+                   for c in unsaved.copies(a.folder)]
+    except RuntimeError as e:  # no checkout, or git refused
+        print(e, file=sys.stderr)
+        return 2
+    print(json.dumps(out, indent=2))
+    return 0
+
+
 def cmd_restore(a) -> int:
     r = restore.restore(max_missing=a.max, dry_run=a.dry_run)
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -204,7 +222,7 @@ def cmd_hook(a) -> int:
         return rtk_rewrite.main([])
     if a.name == "chain":
         from .hooks import chain
-        return chain.main([])
+        return chain.main([], age=None)
     if a.name == "raise-gate":
         from .hooks import raise_gate
         return raise_gate.main([])
@@ -373,6 +391,13 @@ def cmd_sqlite_check(a) -> int:
     argv = [a.container, a.path, "--engine", a.engine] + (["--since", a.since] if a.since else []) \
         + (["--json"] if a.json else [])
     return sqlite_health.main(argv)
+
+
+def cmd_vec_fill(a) -> int:
+    from . import vec_fill
+    argv = [a.database] + [x for name in (a.table or []) for x in ("--table", name)] \
+        + ["--max-ratio", str(a.max_ratio)] + (["--json"] if a.json else [])
+    return vec_fill.main(argv)
 
 
 def cmd_mcp_containers(a) -> int:
@@ -558,6 +583,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--max", type=int, default=200)
     s.set_defaults(func=cmd_restore)
 
+    s = sub.add_parser("unsaved", help="keep a hidden copy of a checkout's uncommitted files, and bring them back")
+    s.add_argument("what", choices=["copy", "list", "restore", "prune"])
+    s.add_argument("--folder", default=".", help="the git checkout (default: this folder)")
+    s.add_argument("--copy", dest="ref", help="restore: this copy, as list prints it (default: the newest)")
+    s.add_argument("--into", help="restore: write the files into this folder instead")
+    s.add_argument("--days", type=float, default=unsaved.KEEP_DAYS, help="prune: delete copies older than this")
+    s.add_argument("--dry-run", action="store_true", help="restore, prune: say what would happen")
+    s.set_defaults(func=cmd_unsaved)
+
     s = sub.add_parser("sqlite-check", help="whether an SQLite database inside a container is intact")
     s.add_argument("container")
     s.add_argument("path", help="the database file's path inside the container")
@@ -565,6 +599,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--engine", default="docker")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_sqlite_check)
+
+    s = sub.add_parser("vec-fill", help="how much of a sqlite-vec table is empty blocks")
+    s.add_argument("database")
+    s.add_argument("--table", action="append", help="a vec0 table (default: every vec0 table in the database)")
+    s.add_argument("--max-ratio", type=float, default=2.0,
+                   help="exit 1 when a table holds more than this many times the blocks it needs")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_vec_fill)
 
     s = sub.add_parser("meter", help="what each chat spends: keep the status line, read the transcripts, "
                                      "collect telemetry, report")
@@ -641,11 +683,13 @@ TOOLS = {"union": ("union", "settle a rebase conflict where both sides only adde
          "tracebacks": ("tracebacks", "Python tracebacks in log files, new since an offset, grouped"),
          "changelog": ("changelog", "the pull requests merged between two commits, oldest first"),
          "changelog-files": ("changelog_files", "a change says what it does in a file of its own, and a release gathers them"),
+         "mcp-share": ("mcp_share", "run one copy of a stdio MCP server for every session, started when it is used"),
          "mcp-park": ("mcp_park", "move MCP servers between the configuration and a parked file, or keep only some"),
          "instructions": ("instruction_history", "what changed in the instruction files a chat loaded, from kept copies"),
          "go-facts": ("go_facts", "the checkable facts of a branch tested at one commit and merged at another"),
          "pr-changes": ("pr_changes", "what the open pull requests change, by file and function, against a text"),
          "pr-list": ("pr_list", "every pull request gh lists, never only the newest page, or a reason"),
+         "removed-work": ("removed_work", "recent commits whose lines a change would mostly remove, for a reviewer"),
          "fork-guard": ("fork_guard", "scheduled workflows that act on the repository without a fork guard"),
          "package-coverage": ("package_coverage", "whether a project uses what its packages export, and runs "
                                                   "their newest versions"),

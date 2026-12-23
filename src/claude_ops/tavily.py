@@ -43,7 +43,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable, Optional, Tuple
 
-from claude_ops import __version__
+from claude_ops import __version__, mcp_http
 
 API = "https://api.tavily.com"
 #: statuses that mean this key cannot be used now: invalid, or at its limit
@@ -276,76 +276,8 @@ def handle(msg: dict, keys: Keys, send: Http = http) -> dict | None:
 #: where a shared server listens unless --http names another. It is the loopback address on purpose:
 #: the keys live in this process, so nothing outside this machine may reach it.
 HOST, PORT = "127.0.0.1", 8767
-#: an Origin header from a page is refused unless it is one of these. A browser sends Origin and a
-#: command-line client does not, so a missing one is allowed and a foreign one is not. Without this a
-#: page open in any browser could use this server, and its keys, through the user's own machine.
-OK_ORIGINS = ("http://localhost", "http://127.0.0.1", "https://localhost", "https://127.0.0.1")
-
-
-def origin_ok(origin: str | None) -> bool:
-    """True when a request's Origin may use this server. No Origin at all is a command-line client."""
-    if not origin:
-        return True
-    return any(origin == o or origin.startswith(o + ":") for o in OK_ORIGINS)
-
-
-def _handler(keys: "Keys", send: Http):
-    """An http.server handler class bound to one set of keys.
-
-    It speaks the Streamable HTTP transport in its simplest conformant shape: a POST carrying a
-    JSON-RPC request answers 200 with one JSON object, and a POST carrying a notification or a
-    response answers 202 with no body. It offers no event stream, so a GET answers 405, which the
-    transport allows in as many words. It keeps no session, so it assigns no session id, which the
-    transport also allows, and that is what lets one server answer every chat without telling them
-    apart. Nothing here is per-connection state, so several chats may call at once.
-    """
-    import http.server  # noqa: PLC0415 - only a shared server needs it
-
-    class Handler(http.server.BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-
-        def log_message(self, fmt, *args):      # noqa: A002 - the base class names it
-            pass                                 # ⛔ never log a request: its text is the user's
-
-        def _send(self, code: int, body: bytes = b"", kind: str = "application/json") -> None:
-            self.send_response(code)
-            if body:
-                self.send_header("Content-Type", kind)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            if body:
-                self.wfile.write(body)
-
-        def do_GET(self):                        # noqa: N802 - the base class names it
-            self._send(405)
-
-        def do_DELETE(self):                     # noqa: N802
-            self._send(405)
-
-        def do_POST(self):                       # noqa: N802
-            if not origin_ok(self.headers.get("Origin")):
-                self._send(403)
-                return
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                self._send(400)
-                return
-            try:
-                msg = json.loads(self.rfile.read(length) or b"null")
-            except ValueError:
-                self._send(400)
-                return
-            if not isinstance(msg, dict):
-                self._send(400)
-                return
-            out = handle(msg, keys, send)
-            if out is None:
-                self._send(202)                  # a notification or a response: accepted, no body
-                return
-            self._send(200, json.dumps(out).encode())
-
-    return Handler
+#: kept under their old names: who may use a shared server is one rule, in mcp_http
+OK_ORIGINS, origin_ok = mcp_http.OK_ORIGINS, mcp_http.origin_ok
 
 
 def serve_http(host: str = HOST, port: int = PORT, keys: "Keys | None" = None, send: Http = http,
@@ -355,26 +287,11 @@ def serve_http(host: str = HOST, port: int = PORT, keys: "Keys | None" = None, s
     A chat reaches it with a configuration entry naming a URL rather than a command, so the chat
     starts no process of its own for this server at all. `ready` is called with the port actually
     bound, which matters when port is 0 and the operating system chooses one."""
-    import socketserver  # noqa: PLC0415
-    import http.server   # noqa: PLC0415
-
     keys = keys or Keys(keys_from_env())
     if not keys.keys:
         print("set TAVILY_API_KEYS (keys separated by commas) or TAVILY_API_KEY", file=sys.stderr)
         return 2
-
-    class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
-        daemon_threads = True
-        allow_reuse_address = True
-
-    with Server((host, port), _handler(keys, send)) as httpd:
-        if ready is not None:
-            ready(httpd.server_address[1])
-        try:
-            httpd.serve_forever()
-        except KeyboardInterrupt:
-            pass
-    return 0
+    return mcp_http.serve(lambda msg: handle(msg, keys, send), host, port, ready=ready)
 
 
 def serve(stdin=sys.stdin, stdout=sys.stdout, keys: Keys | None = None, send: Http = http) -> int:

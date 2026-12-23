@@ -14,7 +14,8 @@ shapes and has no approval path, because a person who is away cannot give one:
   `xargs`) whose pattern matches a protected process, or matches more than a few processes. The
   matching processes are read with `pgrep`, and a pattern that is read as a regular expression is also
   tried against the protected names, labels and paths, so a pattern that would reach one is refused
-  even when it is not running;
+  even when it is not running. Every pattern of the line counts, since a process that matches one of them
+  is signalled, and so do options written together (`-fv`, `-fu root`);
 - any `kill` with more than a few targets.
 
 It lets through what is narrow: `kill <pid>`, `kill -TERM $!`, a few literal pids, and
@@ -48,6 +49,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 
+from . import ending
 from .. import killguard
 from . import commandline
 
@@ -61,9 +63,11 @@ ALWAYS_WIDE = {"killall", "killall5", "skill", "slay"}
 XARGS_VALUE = {"-n", "-L", "-l", "-I", "-i", "-P", "-s", "-d", "-E", "-e", "-a", "-J", "-R", "-S",
                "--max-args", "--max-procs", "--delimiter", "--max-lines", "--max-chars", "--arg-file"}
 #: `pgrep`/`pkill` options that take a value, and the ones that select by user
-PGREP_VALUE = {"-u", "-U", "-P", "-g", "-G", "-s", "-t", "-F", "-c", "--uid", "--euid", "--parent",
-               "--pgroup", "--group", "--session", "--terminal", "--pidfile", "--ns", "--nslist"}
+PGREP_VALUE = {"-u", "-U", "-P", "-g", "-G", "-s", "-t", "-F", "-d", "--uid", "--euid", "--parent",
+               "--pgroup", "--group", "--session", "--terminal", "--pidfile", "--ns", "--nslist", "--delimiter"}
 PGREP_USER = {"-u", "-U", "--uid", "--euid"}
+#: the letters of those options, which can also end a group (`-fu root`) or carry the value themselves (`-uroot`)
+PGREP_VALUE_LETTERS = "uUPgGstFd"
 #: a signal given to `pkill` (`-9`, `-TERM`, `-HUP`)
 PKILL_SIGNAL = re.compile(r"-(?:\d+|[A-Z]{3,}\d*)")
 MAX_DEPTH = 3
@@ -74,8 +78,9 @@ def load(path: str | None) -> dict:
     path = path or os.environ.get("CLAUDE_OPS_WIDE_KILL_CONFIG") or DEFAULT_CONFIG
     try:
         with open(os.path.expanduser(path), encoding="utf-8") as fh:
-            cfg = json.load(fh)
-    except (OSError, ValueError):
+            cfg = ending.mapping(json.load(fh))
+    except (OSError, ValueError) as e:
+        ending.unread(e, path, DEFAULT_CONFIG)
         return {}
     return cfg if isinstance(cfg, dict) else {}
 
@@ -103,6 +108,7 @@ def read_processes(args: list[str]) -> tuple[list[str] | None, str]:
         out = subprocess.run(["pgrep", flag, *args], capture_output=True, text=True,
                              timeout=RESOLVE_TIMEOUT_S, check=False)
     except subprocess.TimeoutExpired:
+        ending.fault("the list of processes did not come in time")
         return None, f"pgrep ran past its {RESOLVE_TIMEOUT_S} s limit"
     except (OSError, subprocess.SubprocessError) as e:
         return None, f"pgrep could not be started ({type(e).__name__}: {e})"
@@ -159,18 +165,23 @@ def pattern_reaches(pattern: str, full: bool, exact: bool, fold: bool, prot: dic
     return None
 
 
-def pgrep_args(args: list[str], signal_too: bool) -> tuple[list[str], str | None, bool, bool, bool, str | None]:
-    """(the selection options, the pattern, -f, -x, -i, a reason this is wide) of a pgrep/pkill line."""
+def pgrep_args(args: list[str], signal_too: bool) -> tuple[list[str], list[str], bool, bool, bool, str | None]:
+    """(the selection options, the patterns, -f, -x, -i, a reason this is wide) of a pgrep/pkill line. Every word
+    that is no option and no option's value is a pattern, and a process that matches one of them is selected."""
     keep: list[str] = []
-    pattern = None
+    patterns: list[str] = []
     full = exact = fold = False
     why = None
     i = 0
     while i < len(args):
         a = args[i]
+        if a == "--":
+            keep += args[i:]
+            patterns += args[i + 1:]
+            break
         if a in PGREP_USER or a.startswith(("--uid=", "--euid=")):
             why = "a whole user's processes"
-        if a == "-v" or a == "--inverse":
+        if a == "--inverse":
             why = "every process except the ones matching"
         if signal_too and PKILL_SIGNAL.fullmatch(a):
             i += 1
@@ -187,28 +198,35 @@ def pgrep_args(args: list[str], signal_too: bool) -> tuple[list[str], str | None
             continue
         if a.startswith("-") and len(a) > 1:
             letters = a[1:]
+            at = next((k for k, c in enumerate(letters) if c in PGREP_VALUE_LETTERS), None)
+            takes_next = at == len(letters) - 1 if at is not None else a in PGREP_VALUE
+            if at is not None:
+                why = "a whole user's processes" if letters[at] in "uU" else why
+                letters = letters[:at]                      # what follows is the value and no letters
+            if "v" in letters:
+                why = "every process except the ones matching"
             full = full or "f" in letters
             exact = exact or "x" in letters
             fold = fold or "i" in letters
             keep.append(a)
-            if a in PGREP_VALUE and i + 1 < len(args):
+            if takes_next and i + 1 < len(args):
                 keep.append(args[i + 1])
                 i += 1
             i += 1
             continue
-        pattern = a
+        patterns.append(a)
         keep.append(a)
         i += 1
-    return keep, pattern, full, exact, fold, why
+    return keep, patterns, full, exact, fold, why
 
 
 def pattern_kill(args: list[str], what: str, cfg: dict, resolve: Resolver, signal_too: bool,
                  first_only: bool = False) -> str | None:
-    keep, pattern, full, exact, fold, why = pgrep_args(args, signal_too)
+    keep, patterns, full, exact, fold, why = pgrep_args(args, signal_too)
     if why:
         return f"`{what}` here selects {why}"
     prot = protected(cfg)
-    if pattern is not None:
+    for pattern in patterns:
         hit = pattern_reaches(pattern, full, exact, fold, prot)
         if hit:
             return f"the pattern {pattern!r} matches the protected process {hit!r}"
@@ -218,7 +236,8 @@ def pattern_kill(args: list[str], what: str, cfg: dict, resolve: Resolver, signa
     for line in lines:
         hit = names_a_protected(line, prot)
         if hit:
-            return f"the pattern {pattern!r} would reach the protected process {hit!r}" if pattern else \
+            named = " or ".join(map(repr, patterns))
+            return f"the pattern {named} would reach the protected process {hit!r}" if patterns else \
                 f"`{what}` would reach the protected process {hit!r}"
     if len(lines) > max_targets(cfg) and not first_only:
         return f"`{what}` would signal {len(lines)} processes, more than the {max_targets(cfg)} one command may"
@@ -479,17 +498,15 @@ def check(payload: dict, cfg: dict, resolve: Resolver = processes,
     return check_command(str((payload.get("tool_input") or {}).get("command", "")), cfg, resolve, owns=owns)
 
 
+@ending.ends
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     path = None
     for i, a in enumerate(argv):
         if a == "--config" and i + 1 < len(argv):
             path = argv[i + 1]
-    try:
-        cfg = load(path)
-        why = check(json.load(sys.stdin), cfg)
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    cfg = load(path)
+    why = check(json.load(sys.stdin), cfg)
     if why:
         extra = f" {cfg['message']}" if isinstance(cfg.get("message"), str) and cfg["message"] else ""
         print(f"Blocked: {why}. This command could end processes that keep the machine reachable, "

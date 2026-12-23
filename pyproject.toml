@@ -21,7 +21,7 @@ Homepage = "https://github.com/drkostas/claude-ops"
 claude-ops = "claude_ops.cli:main"
 
 [project.optional-dependencies]
-test = ["pytest>=8", "pytest-xdist>=3.6", "pyyaml>=5", "ortools>=9.12", "gurobipy>=11", "towncrier>=24.8"]
+test = ["pytest>=8", "pytest-xdist>=3.6", "pyyaml>=5", "ortools>=9.12", "gurobipy>=11", "towncrier>=24.8", "sqlite-vec>=0.1.6"]
 iterm = ["iterm2>=2.7"]
 yaml = ["pyyaml>=5"]
 look = ["playwright>=1.48"]
