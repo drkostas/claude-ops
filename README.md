@@ -34,7 +34,7 @@ A transcript holds much more than the person's messages, and a message typed whi
 claude-ops messages --since 7d                         # everything typed in the last week, oldest first
 claude-ops messages --since 2026-01-05 --until 2026-01-07 --chat "docs-*" --folder ~/code/app
 claude-ops messages --since 3d --grep backup --json    # one entry per message, with its id
-claude-ops messages --around <session>:<line> --before 6 --after 10 --tools
+claude-ops messages --around <session>:@<byte> --before 6 --after 10 --tools   # an id from the list above
 ```
 
 Text written by Claude Code, hooks, skills, task notifications, schedules and other sessions is left out, and so is text a program typed into the terminal (a message that opens with a bracketed tag such as `[watcher]`). Slash commands come with `--commands`. Each message has an id, `<session>:<line>`, and `--around` takes it. In Python, `messages.person_messages(transcripts, since=..., until=..., grep=...)` and `messages.around(path, line, before=..., after=...)` do the same. A server should not run such a search in one of its threads, because Python runs one thread at a time and every other request would wait for it. `apart.call("claude_ops.messages:search", {"transcripts": [...], "grep": "backup"}, limit_s=60)` runs it in a process of its own. `messages.last_said(path, before=...)` is the last thing the assistant wrote, read from the end of the transcript, which is what a short reply such as "work on it" answers.

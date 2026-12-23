@@ -71,7 +71,10 @@ def test_person_messages_keep_only_what_was_typed(tmp_path):
     ])
     got = messages.person_messages([p])
     assert [e["text"] for e in got] == ["fix the login page", "this one [1 image(s)]"]
-    assert got[0]["id"] == f"s1:{2}" and got[0]["how"] == "typed"
+    # a message is named by the byte its line starts at: here the second line, right after the first
+    second = len(p.read_bytes().split(b"\n")[0]) + 1
+    assert got[0]["id"] == f"s1:@{second}" == messages.message_id(got[0]) and got[0]["how"] == "typed"
+    assert got[0]["offset"] == second and got[0]["line"] == 2
     with_commands = messages.person_messages([p], commands=True)
     assert with_commands[-1]["text"] == "/clear" and with_commands[-1]["how"] == "command"
 
@@ -100,6 +103,10 @@ def test_a_plain_record_that_shadows_a_command_is_that_command(tmp_path):
     # the folded line still opens its conversation, at the command it belongs to
     here = [e for e in messages.around(p, 3) if e.get("here")]
     assert here and here[0]["line"] == 5
+    # and so does the byte it starts at, which is how a message is named now
+    assert with_commands[1]["copies_at"] == [_starts(p)[3]]
+    here = [e for e in messages.around(p, messages.Byte(_starts(p)[3])) if e.get("here")]
+    assert here and here[0]["line"] == 5 and here[0]["offset"] == _starts(p)[5]
 
 
 def test_a_queued_message_is_found_once_whichever_shape_holds_it(tmp_path):
@@ -123,7 +130,7 @@ def test_a_queued_message_is_found_once_whichever_shape_holds_it(tmp_path):
     assert [(e["text"], e["how"]) for e in got] == [
         ("start", "typed"), ("also keep backups", "queued"), ("and use the new name", "queued"),
         ("then deploy", "queued"), ("then deploy", "typed")]
-    assert got[2]["copies"] == [5]
+    assert got[2]["copies"] == [5] and got[2]["copies_at"] == [_starts(p)[5]]
 
 
 def test_range_and_grep(tmp_path):
@@ -170,6 +177,16 @@ def test_around_shows_the_conversation_and_marks_the_message(tmp_path):
     assert with_tools[0]["text"] == "Bash: run the tests"
     path, line = messages.locate("s1:5", root)
     assert path == p and line == 5
+    # the same message by the id a search gives now: its session and the byte its line starts at
+    asked = next(e for e in messages.person_messages([p]) if e["text"] == "and the signup page")
+    assert asked["id"] == f"s1:@{_starts(p)[5]}"
+    path, place = messages.locate(asked["id"], root)
+    assert path == p and place == messages.Byte(_starts(p)[5])
+    assert messages.around(p, place, before=1, after=1) == rows
+    # the byte of a folded copy finds the message too, and a byte where no shown entry starts is marked
+    assert [e["here"] for e in messages.around(p, messages.Byte(_starts(p)[6]), before=0, after=0)] == [True]
+    lost = messages.around(p, messages.Byte(_starts(p)[5] + 1), before=1, after=1)
+    assert [(e["role"], e["here"]) for e in lost] == [("person", False), ("here", True), ("assistant", False)]
 
 
 def test_cli_lists_and_shows_context(tmp_path, monkeypatch, capsys):
@@ -261,17 +278,64 @@ def _iso(h: float) -> str:
     return t.isoformat().replace("+00:00", "Z")
 
 
+#: what must be the same in a read of a range and a read from the first line: the words, the time, how
+#: they came, where they stand and where their folded copies stand, and so the id
+_SAME = ("id", "text", "at", "offset", "how", "copies_at", "role", "session")
+
+
 def _full(p, since):
     """What a read from the first line finds at or after `since`: the answer a range read must equal."""
-    keep = ("id", "text", "at", "line", "how", "copies")
     rows = [e for e in messages.timeline(p, only_person=True)
             if not e.get("command") and e["at"] is not None and e["at"] >= since]
-    return [{k: e.get(k) for k in keep if k != "id"} | {"id": f"{e['session']}:{e['line']}"} for e in rows]
+    return [{k: e.get(k) for k in _SAME if k != "id"} | {"id": messages.message_id(e)} for e in rows]
 
 
 def _ranged(p, since):
-    keep = ("id", "text", "at", "line", "how", "copies")
-    return [{k: e.get(k) for k in keep} for e in messages.person_messages([p], since=since)]
+    return [{k: e.get(k) for k in _SAME} for e in messages.person_messages([p], since=since)]
+
+
+def _starts(p):
+    """The byte each line of a transcript starts at, by its line number (counted from 1)."""
+    out, at = {}, 0
+    for n, raw in enumerate(p.read_bytes().splitlines(keepends=True), 1):
+        out[n], at = at, at + len(raw)
+    return out
+
+
+class _Counted:
+    """Every read of the files under one folder, as (where it began, how many bytes it gave)."""
+
+    def __init__(self, monkeypatch):
+        import io
+        self.reads = reads = []
+
+        class Raw(io.FileIO):
+            def readinto(self, b):
+                at = self.tell()
+                n = super().readinto(b)
+                reads.append((at, n or 0))
+                return n
+
+            def readall(self):
+                at = self.tell()
+                data = super().readall()
+                reads.append((at, len(data)))
+                return data
+
+        def opened(path, mode="r", *a, **kw):
+            if mode != "rb":
+                return real(path, mode, *a, **kw)
+            return io.BufferedReader(Raw(str(path), "rb"), buffer_size=4096)
+
+        real = Path.open
+        monkeypatch.setattr(Path, "open", opened)
+
+    def total(self):
+        return sum(n for _, n in self.reads)
+
+    def below(self, byte):
+        """The bytes read from before `byte`."""
+        return sum(max(0, min(at + n, byte) - at) for at, n in self.reads)
 
 
 def test_a_range_is_read_from_where_it_starts_with_the_same_ids(tmp_path, monkeypatch):
@@ -289,10 +353,44 @@ def test_a_range_is_read_from_where_it_starts_with_the_same_ids(tmp_path, monkey
         start = messages.start_of(p, since)
         assert start > 0, "a range that starts late in the transcript is not read from its first line"
         assert _ranged(p, since) == _full(p, since), hours
-        assert messages.timeline(p, only_person=True, since=since)[0]["line"] > 2, \
-            "the lines before the start are counted, not read"
+        first = messages.timeline(p, only_person=True, since=since)[0]
+        assert first["offset"] >= start and first["line"] is None, \
+            "a read of a range starts at its start, and gives no line number it would have to count"
     # a range that starts before the transcript does reads all of it
     assert messages.start_of(p, messages.parse_when(_iso(-10))) == 0
+
+
+def test_a_range_costs_a_read_of_the_range_and_nothing_before_it(tmp_path, monkeypatch):
+    """A transcript of a chat that ran for weeks holds gigabytes, and a search for the last hours used to
+    read all of it, most of it only to count the lines before the range so a message could be named by
+    its line. A message is named by its byte, so the part before the range is never read. Here the range
+    is the last hour of 50, and the read may take a tenth of the file where it took more than all of it."""
+    monkeypatch.setattr(messages, "SEEK_GAP", 4096)
+    monkeypatch.setattr(messages, "QUEUE_WINDOW", 600)       # the look back for queued copies: ten minutes
+    pad = "x" * 2000
+    records = []
+    for m in range(0, 50 * 60, 2):                            # one question every two minutes for 50 hours
+        records += [_u(_iso(m / 60), f"ask {m}", origin={"kind": "human"}), _a(_iso((m + 1) / 60), f"done {pad}")]
+    root, p = _chat(tmp_path, records)
+    size = p.stat().st_size
+    since = messages.parse_when(_iso(49))
+    want = _full(p, since)
+    assert len(want) == 30 and size > 3_000_000
+    start = messages.start_of(p, since)
+    assert 0.9 * size < start < size, "the range is the end of the transcript"
+    counted = _Counted(monkeypatch)
+    got = _ranged(p, since)
+    monkeypatch.undo()
+    assert got == want, "the same messages, with the same ids, as a read from the first line"
+    assert counted.total() < size / 10, \
+        f"a read of the last hour reads {counted.total()} of {size} bytes"
+    # what it does read before the start is the search for the start, which halves the file
+    assert counted.below(start) < size / 20, f"{counted.below(start)} bytes read from before the start"
+    # near miss: a read from the first line of the same file does read it all, so the count is a real one
+    counted = _Counted(monkeypatch)
+    messages.timeline(p, only_person=True)
+    monkeypatch.undo()
+    assert counted.total() >= size
 
 
 def test_a_text_queued_again_and_again_across_the_start_folds_as_in_a_full_read(tmp_path, monkeypatch):
@@ -312,7 +410,7 @@ def test_a_text_queued_again_and_again_across_the_start_folds_as_in_a_full_read(
         "the start moves back past the window while the same text keeps waiting for a copy"
     got = _ranged(p, since)
     assert got == _full(p, since)
-    assert [e["how"] for e in got] == ["queued"] * 4 and all(e["copies"] for e in got)
+    assert [e["how"] for e in got] == ["queued"] * 4 and all(e["copies_at"] for e in got)
 
 
 def test_a_deadline_reads_the_newest_transcripts_and_names_the_rest(tmp_path):
@@ -360,7 +458,7 @@ def test_a_deadline_stops_the_read_inside_one_transcript(tmp_path, monkeypatch):
     assert asks and asks == [f"ask {i}" for i in range(len(asks))] and len(asks) < 6, \
         "the questions before the cut are kept, in order, and the rest are not read"
     (cut,) = unread
-    assert cut["unread"].startswith("read to line ") and cut["unread"].endswith(
+    assert cut["unread"].startswith("read to byte ") and cut["unread"].endswith(
         "the 25 s allowed for the whole read ran out")
     assert messages.complete_after(unread) == messages.parse_when(_iso(7)), \
         "a transcript cut part-way is whole only after its last write"
@@ -380,7 +478,8 @@ def test_timeline_stops_at_its_deadline_and_says_where(tmp_path, monkeypatch):
     p = _long_chat(tmp_path / "projects", asks=3)
     cut = []
     got = messages.timeline(p, stop_at=0.0, clock=lambda: 1.0, cut=cut)
-    assert cut == [5] and [e["line"] for e in got] == [1, 2, 3, 4]
+    assert cut == [_starts(p)[5]] and [e["line"] for e in got] == [1, 2, 3, 4], \
+        "the read says the byte it stopped at, the start of the first line it did not read"
     cut = []
     assert len(messages.timeline(p, stop_at=2.0, clock=lambda: 1.0, cut=cut)) == 30 and cut == []
 
@@ -437,7 +536,8 @@ def test_a_tools_output_is_never_parsed_for_the_persons_words(tmp_path, monkeypa
     monkeypatch.undo()
     assert [e["text"] for e in got] == ["fix the login page", quote, "and the footer",
                                         "with a picture [1 image(s)]"]
-    assert [e["line"] for e in got] == [1, 5, 6, 11]
+    assert [e["line"] for e in got] == [1, 5, 6, 11] and [e["offset"] for e in got] == [
+        _starts(p)[n] for n in (1, 5, 6, 11)]
     # the three outputs with none of a queue's words are not parsed. The three that hold them are read and left out
     assert len(parsed) == len(records) - 3
     # the whole conversation still holds every one of them
