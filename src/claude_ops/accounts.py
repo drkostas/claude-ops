@@ -721,6 +721,128 @@ def level(current: str, usages: dict[str, dict | None], now: dt.datetime, *,
     return Level(reached, f"{words}, level {reached}", left=left, counted=tuple(room))
 
 
+#: the share of a model's own limit at which sessions leave that model. The points above it stay for
+#: what the person asks of that model themselves, as FLOOR keeps an account's last points
+MODEL_STOP = 90.0
+#: sessions that left a model go back to it only once its limit is this far under the stop, so a
+#: reading that falls by a point does not move every session twice
+MODEL_BACK = 5.0
+#: words of a model's name that do not say which model it is
+_NO_MODEL_WORDS = frozenset({"claude", "anthropic", "1m"})
+
+
+def _model_words(name: str) -> list[str]:
+    return [w for w in re.split(r"[^a-z0-9]+", str(name).lower()) if w and w not in _NO_MODEL_WORDS]
+
+
+def same_model(a: str | None, b: str | None) -> bool:
+    """Whether two model names mean one model: the same words, or one is the other cut short, as an
+    alias is ("sonnet" for "claude-sonnet-5-6", and "claude-fable-5-2[1m]" for "claude-fable-5-2").
+    Two versions of one family are two models."""
+    x, y = _model_words(a or ""), _model_words(b or "")
+    short, long = sorted((x, y), key=len)
+    return bool(short) and long[:len(short)] == short
+
+
+def model_row(u: dict | None, model: str) -> tuple[str, float, dt.datetime | None] | None:
+    """The limit of `u` that binds the model `model` alone, as (name, percent, resets_at), or None
+    when the account reports none for it. A scoped row binds a model when every word of its scope
+    is a word of the model's name, so "weekly/fable" and "weekly/fable-5.2" both bind
+    "claude-fable-5-2", and a row scoped to another model or to a surface binds nothing. A scope of
+    numbers alone names no model. When several rows bind the model, the fullest one is returned."""
+    want = _model_words(model)
+    rows = []
+    for name, (pct, resets) in scoped_rows(u).items():
+        scope = _model_words(name.split("/", 1)[1])
+        if any(not w.isdigit() for w in scope) and all(w in want for w in scope):
+            rows.append((name, float(pct), resets))
+    return max(rows, key=lambda r: r[1], default=None)
+
+
+@dataclass(frozen=True)
+class ModelLevel:
+    """`model_level`'s answer. `level` is 0 up to len(points) as the model's own limit comes within
+    each of the points before its stop, and None when the account's usage is unknown. `full` says the
+    limit is at or over the stop. `used` is its share now, `left` the points before the stop, `row`
+    the limit's name and `resets` when it empties. Those four are None when the account reports no
+    limit of its own for the model, which is level 0. `reason` says it in a line."""
+    level: int | None
+    reason: str
+    full: bool = False
+    used: float | None = None
+    left: float | None = None
+    row: str | None = None
+    resets: dt.datetime | None = None
+
+
+def model_level(u: dict | None, model: str, now: dt.datetime, *, stop: float = MODEL_STOP,
+                points: Iterable[float] = LEVELS) -> ModelLevel:
+    """How close the model `model` is to the stop of its own limit on the account whose usage is `u`,
+    in the steps `level` uses for the week: with the defaults, 1 at 65%, 2 at 80% and 3 at 87% of a
+    stop at 90%. A limit whose reset has passed is empty, whatever its last reading said."""
+    if not u:
+        return ModelLevel(None, "the account's usage is unknown")
+    row = model_row(u, model)
+    if row is None:
+        return ModelLevel(0, f"the account reports no limit of its own for {model}")
+    name, pct, resets = row
+    used = _share(pct, resets, now)
+    left = max(0.0, stop - used)
+    reached = sum(1 for m in points if left <= float(m))
+    full = used >= stop
+    words = f"{name} is at {used:g}%, {left:g} points before its stop at {stop:g}%"
+    return ModelLevel(reached, words + (", so it is full" if full else f", level {reached}"), full=full,
+                      used=used, left=left, row=name, resets=resets)
+
+
+@dataclass(frozen=True)
+class ModelChoice:
+    """`model_for`'s answer. `model` is the model the sessions should run on. It is None with `known`
+    True when every model of the ladder is at its stop, where only the person can choose between
+    waiting and paying, and None with `known` False when the account's usage is unknown, where
+    nothing should move. `passed` names the models passed over, the most wanted first, and `reason`
+    says why in a line."""
+    model: str | None
+    reason: str
+    known: bool = True
+    passed: tuple[str, ...] = ()
+
+
+def model_for(ladder: Iterable[str], u: dict | None, now: dt.datetime, *, current: str | None = None,
+              stop: float = MODEL_STOP, back: float = MODEL_BACK,
+              stops: Mapping[str, float] | None = None) -> ModelChoice:
+    """The model a session should run on, from `ladder`, its models with the most wanted first: the
+    first whose own limit on the account is under its stop (its own in `stops`, else `stop`). A
+    model the account reports no limit for always has room.
+
+    `current` is the model the session runs on now. A model more wanted than `current` is chosen
+    only while its limit is at least `back` points under its stop. So a session that left a model
+    at its stop does not go back for a reading that fell by a point, and it goes back once the limit
+    has reset. Without `current`, or with one that is not on the ladder, the first model with room is
+    chosen."""
+    ladder = list(ladder)
+    if not u:
+        return ModelChoice(None, "the account's usage is unknown, so no model is chosen", known=False)
+    at = next((i for i, m in enumerate(ladder) if same_model(m, current)), None)
+    passed: list[str] = []
+    why: list[str] = []
+    for i, m in enumerate(ladder):
+        lv = model_level(u, m, now, stop=float((stops or {}).get(m, stop)))
+        going_back = at is not None and i < at
+        if lv.full:
+            passed.append(m)
+            why.append(f"{lv.row} is at {lv.used:g}%")
+            continue
+        if going_back and lv.left is not None and lv.left < back:
+            passed.append(m)
+            why.append(f"{lv.row} is at {lv.used:g}%, less than {back:g} points under its stop")
+            continue
+        words = f"{m} has room" + (f" ({lv.row} at {lv.used:g}%)" if lv.row else " (no limit of its own)")
+        return ModelChoice(m, words + (f", after {', '.join(why)}" if why else ""), passed=tuple(passed))
+    return ModelChoice(None, "every model of the ladder is at its stop: " + ", ".join(why) if why else
+                       "the ladder names no model", passed=tuple(passed))
+
+
 def choose(current: str, usages: dict[str, dict | None], now: dt.datetime, *, hit: bool = False,
            threshold: float = THRESHOLD) -> str | None:
     """The account to switch to now, or None, by the rule before `decide`: the one in use is spent

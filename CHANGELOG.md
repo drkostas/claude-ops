@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- `accounts.model_level` and `accounts.model_for` read the limit an account has for one model alone. A session on a model whose own limit is full stops there and does not change model by itself, and `level` reads only the limit of the whole week. `model_level(usage, model, now)` gives the model's limit the week's steps before a stop at `MODEL_STOP` (90%), and `model_for(ladder, usage, now, current=...)` names the first model of a ladder under its stop, goes back to a model only with `MODEL_BACK` (5) points to spare or after its reset, and tells no model left apart from usage that is unknown. `model_row` and `same_model` match a model to its limit and to its alias by the words of its name.
 - `meter.assignments` works out once what a turn that only background jobs woke was for. It followed those jobs back again for every response and along every path, so a session where many jobs woke each other's turns took minutes. 158 sessions over 30 days are now read in 3.5 seconds.
 - `heavy` keeps a job's `--max-hold` in its record, and `heavy status --json` shows it as `max_hold_min` for the holder and for each job past its turn, null when the job gave none. A reader that warns about a job past its turn could not tell one that runs too long from one that said it needs two hours.
 - `sessions.calls_near` reads each transcript only around the moment asked about, found by halving the file. It read backwards from the end, so a call made days ago, such as the one that last changed a file, cost everything written since.
