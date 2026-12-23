@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import sys
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -267,3 +268,79 @@ def test_a_relative_path_is_refused_since_its_folder_is_unknown(cfg, tmp_path, m
     decision, why = mg.decide(cfg, send_with("a.txt"), NOW)
     assert decision == "refused" and "a.txt is not an absolute path" in why
     assert mg.decide(cfg, send_with(paths["a.txt"]), NOW) == ("approval", "a1.json")
+
+
+def _verifier(tmp_path, body: str) -> list[str]:
+    """A verify command: a Python script whose behaviour is `body`, given the request as `req`."""
+    script = tmp_path / "verify.py"
+    script.write_text("import json, sys\nreq = json.load(sys.stdin)\n"
+                      f"open({str(tmp_path / 'asked.json')!r}, 'w').write(json.dumps(req))\n" + body)
+    return [sys.executable, str(script)]
+
+
+def test_with_verify_a_hand_written_approval_file_lets_nothing_through(cfg, tmp_path):
+    approve(cfg, "written-by-the-session")
+    cfg["verify"] = _verifier(tmp_path, "print('no'); sys.exit(1)\n")
+    decision, why = mg.decide(cfg, call(to="someone@example.org", thread_id=None), NOW)
+    assert decision == "refused" and "approval check did not allow this exact message" in why
+    assert not json.loads(open(f"{cfg['approvals']}/written-by-the-session.json").read()).get("used")
+
+
+def test_with_verify_a_yes_lets_the_exact_message_through_and_says_what_it_asked(cfg, tmp_path):
+    cfg["verify"] = _verifier(tmp_path, "print('allow')\n")
+    decision, _why = mg.decide(cfg, call(to="someone@example.org", thread_id=None, body="Hi there"), NOW)
+    assert decision == "approval"
+    asked = json.loads((tmp_path / "asked.json").read_text())
+    assert asked["recipients"] == ["someone@example.org"] and asked["account"] == "work" and asked["thread"] == ""
+    assert asked["body_sha256"] == hashlib.sha256(b"Hi there").hexdigest() and asked["spend"] is True
+
+
+@pytest.mark.parametrize("body", [
+    "print('allow but late'); sys.exit(0)\n",       # a first line that is not exactly allow
+    "print('allow'); sys.exit(3)\n",                 # allow with a failing exit
+    "raise SystemExit('crashed')\n",                 # a crash
+    "import time; time.sleep(30)\n",                 # no answer in time
+])
+def test_with_verify_anything_but_a_clean_allow_refuses(cfg, tmp_path, monkeypatch, body):
+    from claude_ops.hooks import permission_request
+    monkeypatch.setattr(permission_request, "VERIFY_S", 1.0)
+    cfg["verify"] = _verifier(tmp_path, body)
+    assert mg.decide(cfg, call(to="someone@example.org", thread_id=None), NOW)[0] == "refused"
+
+
+def test_with_verify_observe_mode_asks_without_spending_and_refuses_nothing(cfg, tmp_path):
+    cfg["mode"], cfg["verify"] = "observe", _verifier(tmp_path, "print('no'); sys.exit(1)\n")
+    assert mg.decide(cfg, call(to="someone@example.org", thread_id=None), NOW)[0] == "would-refuse"
+    assert json.loads((tmp_path / "asked.json").read_text())["spend"] is False
+
+
+def test_with_verify_a_rule_still_passes_without_asking(cfg, tmp_path):
+    cfg["verify"] = _verifier(tmp_path, "print('no'); sys.exit(1)\n")
+    assert mg.decide(cfg, call(), NOW) == ("rule", "weekly report")
+    assert not (tmp_path / "asked.json").exists()
+
+
+@pytest.mark.parametrize("command", [None, [], "", ["/path/to/nothing"], [1]])
+def test_a_verify_that_names_no_command_refuses_and_never_opens_the_folder(cfg, command):
+    approve(cfg, "written-by-the-session")
+    cfg["verify"] = command
+    assert mg.decide(cfg, call(to="someone@example.org", thread_id=None), NOW)[0] == "refused"
+
+
+def test_verify_is_told_every_attached_file_and_is_not_asked_when_one_cannot_be_read(cfg, tmp_path):
+    cfg["verify"] = _verifier(tmp_path, "print('allow')\n")
+    asked, bill = tmp_path / "asked.json", tmp_path / "bill.pdf"
+    bill.write_bytes(b"a bill")
+
+    def send(attachments):
+        asked.unlink(missing_ok=True)
+        return mg.decide(cfg, call(to="someone@example.org", thread_id=None, attachments=attachments), NOW)
+
+    assert send([str(bill)])[0] == "approval"
+    assert json.loads(asked.read_text())["attachments"] == [
+        {"path": str(bill), "sha256": hashlib.sha256(b"a bill").hexdigest()}]
+    assert send(None)[0] == "approval" and json.loads(asked.read_text())["attachments"] == []
+    for attachments, words in ((["bill.pdf"], "not an absolute path"), ([str(tmp_path / "gone")], "cannot be read"),
+                               ("[not json", "cannot be read as a list")):
+        decision, why = send(attachments)
+        assert decision == "refused" and words in why and not asked.exists()
