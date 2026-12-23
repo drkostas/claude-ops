@@ -108,6 +108,7 @@ class Shared:
         self._waiting: dict[int, dict] = {}
         self._kept: dict[str, dict] = {}
         self._used = clock()
+        self._closed = False
 
     def warm(self) -> str | None:
         """Start the server now, so the first session to connect does not wait for it. What went wrong, or None:
@@ -128,6 +129,8 @@ class Shared:
     def _running(self) -> subprocess.Popen:
         """The server, started and introduced when it is not running."""
         with self._start:
+            if self._closed:
+                raise Ended("the shared server is being stopped")
             with self._lock:
                 proc = self._proc
                 if proc and not _ended(proc):
@@ -267,6 +270,11 @@ class Shared:
                 proc, self._proc = self._proc, None
             if proc:
                 self._end(proc)
+
+    def close(self) -> None:
+        """End the server for good. A start under way is ended, and one that comes after this starts nothing."""
+        self._closed = True                      # before stop, which waits for a start that did not see it
+        self.stop()
 
     def stop_if_idle(self) -> bool:
         """End the server when nothing waits on it and nothing was asked for `idle_s`. True when it was ended."""
@@ -423,7 +431,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"refused: {host}:{port} cannot be used: {e}", file=sys.stderr)
         return 1
     finally:
-        shared.stop()
+        shared.close()
 
 
 if __name__ == "__main__":

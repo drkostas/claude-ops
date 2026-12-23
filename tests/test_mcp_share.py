@@ -379,6 +379,36 @@ def test_a_warm_start_that_fails_is_said_and_asked_for_again(fake):
     assert text(call(fake, say="hi")) == "hi" and fake.starts() == 1
 
 
+def test_nothing_is_started_after_the_end(fake):
+    """The program ends while a warm start, or a request, is about to start the server."""
+    call(fake)
+    fake.close()
+    assert fake.starts() == 1 and fake.pid is None
+    assert "being stopped" in fake.warm() and "being stopped" in call(fake)["error"]["message"]
+    assert fake.starts() == 1 and fake.pid is None
+
+
+def test_a_start_that_came_first_is_ended_by_the_end(fake, monkeypatch):
+    """The start passed the look at the end just before it: the end waits for it, and then ends what it started."""
+    began, go, real = threading.Event(), threading.Event(), subprocess.Popen
+
+    def held(*a, **k):
+        began.set()
+        go.wait(20)
+        return real(*a, **k)
+    monkeypatch.setattr(mcp_share.subprocess, "Popen", held)
+    start = threading.Thread(target=fake.warm)
+    start.start()
+    assert began.wait(20)
+    end = threading.Thread(target=fake.close)
+    end.start()
+    until(lambda: fake._closed)
+    go.set()
+    start.join(20)
+    end.join(20)
+    assert not start.is_alive() and not end.is_alive() and fake.starts() == 1 and fake.pid is None
+
+
 def test_an_address_in_use_starts_no_server(tmp_path, capfd, monkeypatch):
     began = []
     monkeypatch.setattr(mcp_share.Shared, "warm", lambda self: began.append(1))
