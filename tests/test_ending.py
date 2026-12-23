@@ -17,7 +17,7 @@ HALF = "\ud83d"                              # half of a character of two parts,
 #: the hooks that judge no call before it runs, so `ending` is not for them
 OTHERS = {"ask_what_you_need": "a Stop hook", "raise_gate": "a Stop hook", "context_monitor": "warns after a tool ran",
           "zulu_time": "adds the time after a tool ran", "open_question": "keeps a question's text",
-          "permission_request": "answers a permission prompt", "chain": "runs the others"}
+          "permission_request": "answers a permission prompt", "gone_folders": "adds what it knows, refuses nothing", "chain": "runs the others"}
 
 
 def bash(text):

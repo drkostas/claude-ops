@@ -1,0 +1,1 @@
+A new hook, `claude_ops.hooks.gone_folders`, tells a session that a folder it names was removed and which command brings it back. The program that removes folders keeps the list, one JSON object with `path` and `words` on each line, and the hook reads it only when a path of the call is missing from the disk. It refuses nothing.

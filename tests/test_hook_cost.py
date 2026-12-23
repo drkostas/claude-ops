@@ -8,7 +8,7 @@ from claude_ops.hooks import chain
 
 HOOKS = ["no_session_links", "public_voice", "protected_checkouts", "merge_gate", "guarded_labels", "plain_voice",
          "held_worktrees", "conflict_markers", "stray_refs", "kept_out", "no_restore", "wide_kill", "clock_ahead",
-         "relative_time", "stale_status", "quoted_globs", "unwritten_reads", "rtk_rewrite"]
+         "relative_time", "stale_status", "quoted_globs", "unwritten_reads", "gone_folders", "rtk_rewrite"]
 SIZE = 20_000
 TEXTS = {"one long word": "a" * SIZE, "a word of digits": "0" * SIZE, "a long path": "ab/cd." * (SIZE // 6),
          "words": "plain words " * (SIZE // 12), "spaces": "12:30" + " " * SIZE + "x", "newlines": "12:30" + "\n" * SIZE + "x",
