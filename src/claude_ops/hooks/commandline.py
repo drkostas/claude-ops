@@ -17,6 +17,7 @@ or takes longer than GIT_TIMEOUT_S, gives nothing.
 from __future__ import annotations
 
 import ast
+import glob
 import os
 import re
 import shlex
@@ -301,13 +302,16 @@ def unwrap(words: list[str]) -> list[str]:
 
 #: a variable in a word: $NAME or ${NAME}
 VARIABLE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+_DEFAULTED = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*):[-=]([^{}]*)\}")
 #: words that may stand before the assignments of a line that only sets variables
 DECLARE = {"export", "local", "declare", "readonly", "typeset"}
 
 
 def expand(path: str, names: dict | None = None) -> str:
     """`path` with ~ and its variables expanded: those the line assigned itself first (`names`),
-    then the environment's."""
+    then the environment's. `${F:-word}` is the variable when it has a value, else the word."""
+    if ":-" in path or ":=" in path:
+        path = _DEFAULTED.sub(lambda m: (names or {}).get(m.group(1)) or os.environ.get(m.group(1)) or m.group(2), path)
     if names:
         path = VARIABLE.sub(lambda m: names.get(m.group(1) or m.group(2), m.group(0)), path)
     return os.path.expandvars(os.path.expanduser(path))
@@ -1626,7 +1630,76 @@ def _word_pattern(name: str, before: str) -> str:
     return r"(?<![^\s'\"])(?:" + before + r")" + q + re.escape(name) + q + r"(?![^\s'\";&|)])"
 
 
+#: how many values of one variable are followed to the file each of them names
+VALUES_MAX = 50
+
+
+def _file_values(words: list[str], here: str, names: dict) -> list[str]:
+    """What a loop over these words, or a command given them, may hand on as a file's name: each word, the files
+    a pattern stands for, and the names inside a folder."""
+    out: list[str] = []
+    for w in words:
+        w = expand(w, names)
+        full = os.path.join(here, w)
+        if any(c in w for c in "*?["):
+            out += sorted(glob.iglob(full))[:VALUES_MAX]
+        elif os.path.isdir(full):
+            out += sorted(os.listdir(full))[:VALUES_MAX]
+        elif os.path.isfile(full):
+            out += [w, os.path.basename(w)]
+    return list(dict.fromkeys(out))[:VALUES_MAX]
+
+
+def _outputs(command: str) -> dict[str, str]:
+    """{variable: the command inside `$(...)` the line gives it the output of}."""
+    out = {}
+    for m in re.finditer(r"(?:^|[\s;&|(])(\w+)=\"?(?=\$\()", command):
+        inner = SUBSTITUTION.match(command, m.end())
+        if inner:
+            out[m.group(1)] = inner.group(1)
+    return out
+
+
+def _with_each_value(command: str, cwd: str) -> list[str]:
+    """The line once for each value a variable of it may take that a loop, a command's output or `read` gives it,
+    with that value written in its place. A value the line does not show (`mktemp`, a download) gives none."""
+    if not re.search(r"\bfor\s|=\"?\$\(|\bread\s", command):
+        return []
+    values: dict[str, list[str]] = {}
+    outputs = _outputs(command)
+    before: list[str] = []                     # the words of the steps piped into this one
+    for cmd, here in steps(command, cwd):
+        words = cmd["words"]
+        prog = os.path.basename(words[0])
+        before = before if cmd["piped"] else []
+        if prog == "for" and words[2:3] == ["in"]:
+            values.setdefault(words[1], []).extend([*words[3:], *_file_values(words[3:], here, cmd["names"])])
+        elif prog == "read" and len(words) > 1:
+            given = [*before, *(cmd["heredoc"] or "").split()]
+            values.setdefault(words[-1], []).extend(_file_values(given, here, cmd["names"]))
+        before = [*before, *words[1:]]
+        for name, inner in outputs.items():
+            if name not in values:
+                values[name] = [v for c, h in steps(inner, here)
+                                for v in _file_values(c["words"][1:], h, {**cmd["names"], **c["names"]})]
+    out = []
+    for name, given in values.items():
+        used = re.compile(r"\$(?:\{%s\}|%s\b)" % (name, name))
+        if used.search(command):
+            out += [used.sub(lambda _m, v=v: v, command) for v in dict.fromkeys(given)]
+    return out[:VALUES_MAX]
+
+
 def published_from(command: str, cwd: str, files: list | None = None) -> list[tuple[str, str, str, str | None]]:
+    """`_published_as_written`, and the texts of the files the line sends by a name that only a loop, a command's
+    output or `read` gives (see `_with_each_value`)."""
+    found = _published_as_written(command, cwd, files)
+    for line in _with_each_value(command, cwd):
+        found += [t for t in _published_as_written(line, cwd) if t[3] and t not in found]
+    return found
+
+
+def _published_as_written(command: str, cwd: str, files: list | None = None) -> list[tuple[str, str, str, str | None]]:
     """`published` with each text's file: the path when the text is what a file the command names
     holds now (a body, notes, message or input file), else None (the text is in the command, or is
     what an earlier command on the line writes into the file). `files`, when given, collects a
@@ -1998,18 +2071,14 @@ def names_sent(command: str, cwd: str) -> list[str]:
     It adds to `published_from`, which gives what is typed and what files hold. A step it does not know counts as
     one that prints every word it is given, so a doubt adds a text and never leaves one out."""
     said: list[str] = []
-    given: dict[str, tuple[str, str]] = {}     # a variable -> the command whose output it holds, and its folder
-    for m in re.finditer(r"(?:^|[\s;&|(])(\w+)=\"?\$\(", without_heredoc_bodies(command)):
-        inner = SUBSTITUTION.match(command, m.end() - 2)
-        if inner:
-            given[m.group(1)] = (inner.group(1), cwd)
+    given = _outputs(command)
 
     def printed(line: str, here: str, names: dict) -> str:
         return "\n".join(_says(c, h, {**names, **c["names"]}, "1" in c["errors"]) for c, h in steps(line, here))
 
     def text(t: str, names: dict, here: str) -> str:
         """A sent text with what its variables and its `$(...)` print filled in."""
-        t = VARIABLE.sub(lambda m: printed(*given[m.group(1) or m.group(2)], names)
+        t = VARIABLE.sub(lambda m: printed(given[m.group(1) or m.group(2)], here, names)
                          if (m.group(1) or m.group(2)) in given else names.get(m.group(1) or m.group(2), m.group(0)), t)
         return SUBSTITUTION.sub(lambda m: printed(m.group(1), here, names), t)
 
