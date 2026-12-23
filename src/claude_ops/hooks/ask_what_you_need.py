@@ -14,6 +14,11 @@ tools that count as asking with CLAUDE_OPS_ASK_TOOLS, a comma-separated list of 
 "AskUserQuestion"). A setup that asks people through another tool (a task on their phone, for
 example, an MCP tool) names it first, and the hook's words then tell the session to call that one.
 
+A report without headings is read by how its paragraphs open. CLAUDE_OPS_ASK_DECIDE is the opening that asks for
+a decision (for example "You need to decide"), and a line that starts with it is held like the section. CLAUDE_OPS_ASK_NO_DECISION
+is the opening that says nothing is asked (for example "You do not need to do anything"), and it is read like a
+section that starts with "Nothing". Neither has a default, and the section is read as well when they are set.
+
 A section that starts with "Nothing" is let through, with one exception. When it says a question is
 waiting for the person (by default a phrase such as "on your phone", "on your list" or "awaiting your
 answer", set with CLAUDE_OPS_ASK_WAITING, a regular expression, or "off" to turn the check off), the
@@ -40,6 +45,8 @@ import subprocess
 import sys
 
 HEADING_TEXT = os.environ.get("CLAUDE_OPS_ASK_HEADING", "What I need from you")
+DECIDE_TEXT = os.environ.get("CLAUDE_OPS_ASK_DECIDE", "")
+NO_DECISION_TEXT = os.environ.get("CLAUDE_OPS_ASK_NO_DECISION", "")
 NEXT_HEADING = re.compile(r"^\s{0,3}(?:#{1,6}\s|\*{2}[^*]+\*{2}\s*$|---\s*$)")
 ASK_TOOLS = tuple(t.strip() for t in os.environ.get("CLAUDE_OPS_ASK_TOOLS", "AskUserQuestion").split(",")
                   if t.strip()) or ("AskUserQuestion",)
@@ -77,10 +84,12 @@ def open_ids(command: str | None = None) -> set[str] | None:
     return ids or None
 
 
-def waiting_claim(body: str, ids: set[str] | None = None, pattern: re.Pattern | None = None) -> str | None:
+def waiting_claim(body: str, ids: set[str] | None = None, pattern: re.Pattern | None = None,
+                  where: str = f"'{HEADING_TEXT}' section") -> str | None:
     """Why a "Nothing" section that says a question waits may not end the turn yet, or None.
 
-    `ids` is the set of open question ids when it is known (a command said), else None."""
+    `ids` is the set of open question ids when it is known (a command said), else None. `where` names the part
+    of the report that is meant."""
     pattern = waiting_re() if pattern is None else pattern
     if pattern is None or not pattern.search(body):
         return None
@@ -88,7 +97,7 @@ def waiting_claim(body: str, ids: set[str] | None = None, pattern: re.Pattern | 
     first = " ".join(body.split())[:160]
     if not named:
         return (
-            "From the ask-what-you-need hook. Your '" + HEADING_TEXT + "' section says a question is "
+            f"From the ask-what-you-need hook. Your {where} says a question is "
             f"waiting for the person, but names no question id:\n\n    {first}\n\n"
             "Add the id (8 characters, as it shows on their list of open questions) of each question "
             "that waits, so the line can be matched against that list. If nothing is waiting, "
@@ -99,7 +108,7 @@ def waiting_claim(body: str, ids: set[str] | None = None, pattern: re.Pattern | 
     gone = [n for n in named if not any(i.startswith(n) or n.startswith(i) for i in ids)]
     if gone and len(gone) == len(named):
         return (
-            "From the ask-what-you-need hook. Your '" + HEADING_TEXT + "' section says a question is "
+            f"From the ask-what-you-need hook. Your {where} says a question is "
             f"waiting for the person and names {', '.join(gone)}, but that id is not among the open "
             f"questions:\n\n    {first}\n\n"
             "Read the open questions again. If the question was answered or closed, do not say it "
@@ -128,14 +137,56 @@ def section_text(message: str, heading: str = HEADING_TEXT) -> str | None:
     return None
 
 
+def opened(message: str, opening: str) -> list[str]:
+    """What follows `opening` in each paragraph that has a line starting with it, outside code blocks. A bold
+    mark or a list mark before it does not count."""
+    words = r"\s+".join(re.escape(w) for w in opening.split())
+    if not words:
+        return []
+    start, found, code = re.compile(rf"^[\s*_-]*{words}\b(.*)$", re.I), [], False
+    lines = message.splitlines()
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith(("```", "~~~")):
+            code = not code
+        elif not code and (m := start.match(line)):
+            body = [m.group(1)]
+            for nxt in lines[i + 1:]:
+                if not nxt.strip() or NEXT_HEADING.match(nxt):
+                    break
+                body.append(nxt)
+            found.append(" ".join(body).strip(" *_"))
+    return found
+
+
+def _nothing(body: str, where: str) -> str | None:
+    """Why a part of the report that says nothing is asked may not end the turn yet, or None."""
+    pattern = waiting_re()
+    if pattern is None or not pattern.search(body):
+        return None
+    return waiting_claim(body, open_ids() if ID_TOKEN.search(body) else None, pattern, where)
+
+
+def _unasked(body: str, what: str, tools: tuple[str, ...], instead: str = "") -> str:
+    """The words for a request that was written and not asked."""
+    return (
+        f"From the ask-what-you-need hook. Your message has {what}, and you did not call {tools[0]} this turn:\n\n"
+        f"    {' '.join(body.split())[:160]}\n\n"
+        f"Call {tools[0]} now, one question per real decision (up to four), each with real "
+        "options and your recommendation first. If an item is yours to settle (by reading a file, "
+        f"running a command or checking git), settle it instead and remove it from the text.{instead}"
+    )
+
+
 def _is_tool_result(rec: dict) -> bool:
     """A tool result is stored as a user record, but it is not the user speaking."""
     content = (rec.get("message") or {}).get("content")
     return isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
 
 
-def check(records: list[dict], heading: str = HEADING_TEXT, tools: tuple[str, ...] = ASK_TOOLS) -> str | None:
-    """Why this turn may not end yet, or None when it may. A call of any of `tools` counts as the ask."""
+def check(records: list[dict], heading: str = HEADING_TEXT, tools: tuple[str, ...] = ASK_TOOLS,
+          decide: str = DECIDE_TEXT, no_decision: str = NO_DECISION_TEXT) -> str | None:
+    """Why this turn may not end yet, or None when it may. A call of any of `tools` counts as the ask. `decide` and
+    `no_decision` are the openings of a report without headings, and an empty one is not looked for."""
     start = 0
     for i in range(len(records) - 1, -1, -1):
         if records[i].get("type") == "user" and not _is_tool_result(records[i]):
@@ -157,23 +208,18 @@ def check(records: list[dict], heading: str = HEADING_TEXT, tools: tuple[str, ..
                 final_text = block.get("text") or final_text
     if asked:
         return None
-    body = section_text(final_text, heading)
-    if body is None:
-        return None
-    if NOTHING.match(body):
-        pattern = waiting_re()
-        if pattern is None or not pattern.search(body):
-            return None
-        return waiting_claim(body, open_ids() if ID_TOKEN.search(body) else None, pattern)
-    first = " ".join(body.split())[:160]
-    return (
-        f"From the ask-what-you-need hook. Your message has a '{heading}' section that is not "
-        f"'Nothing', and you did not call {tools[0]} this turn:\n\n"
-        f"    {first}\n\n"
-        f"Call {tools[0]} now, one question per real decision (up to four), each with real "
-        "options and your recommendation first. If an item is yours to settle (by reading a file, "
-        "running a command or checking git), settle it instead and remove it from the section."
-    )
+    why, body = None, section_text(final_text, heading)
+    if body is not None:
+        why = (_nothing(body, f"'{heading}' section") if NOTHING.match(body)
+               else _unasked(body, f"a '{heading}' section that is not 'Nothing'", tools))
+    instead = (f" If it was asked in an earlier turn and still waits, start the paragraph with '{no_decision}' and name "
+               "the question's id.") if no_decision else ""
+    for body in opened(final_text, decide):
+        where = f"paragraph that starts with '{decide}'"
+        why = why or (_nothing(body, where) if NOTHING.match(body) else _unasked(body, f"a {where}", tools, instead))
+    for body in opened(final_text, no_decision):
+        why = why or _nothing(body, f"paragraph that starts with '{no_decision}'")
+    return why
 
 
 def main() -> int:
