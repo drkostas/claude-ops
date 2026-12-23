@@ -248,6 +248,35 @@ def test_telemetry_rows_keep_names_and_numbers_and_no_person():
     assert meter.metric_rows(metrics(80.0, temporality=2), seen) == [], "and no change is no row"
 
 
+def test_the_account_a_session_ran_under_is_read_from_its_telemetry_and_a_silent_session_is_unknown(tmp_path):
+    db = tmp_path / "m.sqlite3"
+
+    def row(minute, session, account, kind="input"):
+        return {**dict.fromkeys(meter.COLUMNS, ""), "minute": minute, "session_id": session, "account": account,
+                "metric": "claude_code.token.usage", "kind": kind, "value": 1.0}
+
+    conn = meter.connect(db)
+    meter.save_metrics(conn, [
+        row(100, "s-1", "acc-a"), row(101, "s-1", "acc-a", kind="output"),
+        row(105, "s-1", "acc-b"), row(105, "s-1", "acc-a"),  # the minute of a change names both
+        row(107, "s-1", "acc-b"), row(109, "s-1", "acc-a"), row(109, "s-1", "acc-b"),  # and so does the change back
+        row(103, "s-2", "acc-b"),
+        row(104, "", "acc-a"), row(104, "s-3", "")])  # no session, and no account: neither says anything
+    conn.commit()
+    conn.close()
+    got = meter.accounts(since=100 * 60, until=110 * 60, db=db)
+    assert got == {"s-1": [(6000.0, "acc-a"), (6300.0, "acc-b"), (6540.0, "acc-a")], "s-2": [(6180.0, "acc-b")]}, got
+    one = got["s-1"]
+    assert meter.account_at(one, 6299.9) == "acc-a" and meter.account_at(one, 6300.0) == "acc-b"
+    assert meter.account_at(one, 6539.0) == "acc-b" and meter.account_at(one, 9999.0) == "acc-a"
+    assert meter.account_at(one, 10.0) == "acc-a", "before its first report a session ran under the account it names first"
+    assert meter.account_at(got.get("s-9"), 6100.0) is None, "a session that sent no telemetry is unknown"
+    assert meter.account_at([], 6100.0) is None
+    # only the window is read: the entry starts where the session's telemetry begins in it
+    assert meter.accounts(since=106 * 60, until=108 * 60, db=db) == {"s-1": [(6420.0, "acc-b")]}
+    assert meter.accounts(since=200 * 60, until=210 * 60, db=db) == {}
+
+
 def test_the_collector_binds_this_machine_sums_by_the_minute_and_refuses_another_format(tmp_path):
     db = tmp_path / "m.sqlite3"
     made = {}
