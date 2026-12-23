@@ -381,6 +381,44 @@ def test_main_reads_the_config_and_says_blocked(config, monkeypatch, capsys):
     assert ca.main([]) == 2
 
 
+def test_a_text_built_in_a_variable_is_read_like_one_typed_after_the_flag(tmp_path):
+    c = cfg()
+    typed = ca.check(bash('notes.sh add --text "read at 13:22"'), c, NOW)
+    assert typed
+    for line in ('T="read at 13:22"; notes.sh add --text "$T"', 'T="read at 13:22" && notes.sh add --text="${T}"',
+                 'A="13:22"\nT="read at $A"\nnotes.sh add --text "Now $T."'):
+        assert ca.check(bash(line), c, NOW) == typed, line
+    (tmp_path / "n.txt").write_text("read at 13:22")
+    assert ca.check(bash('notes.sh add --text "$(cat n.txt)"', tmp_path), c, NOW) == typed
+    assert ca.check(bash('T="$(cat n.txt)"; notes.sh add --text "$T"', tmp_path), c, NOW) == typed
+    assert ca.check(bash("printf 'read at 13:22' > w.txt; notes.sh add --text \"$(cat w.txt)\"", tmp_path), c, NOW) == typed
+    # the near misses: another variable holds the time, or the time is one a reader may write
+    assert ca.check(bash('X="read at 13:22"; T="read at 13:01"; notes.sh add --text "$T"'), c, NOW) is None
+    assert ca.check(bash('T="after 13:22"; notes.sh add --text "$T"'), c, NOW) is None
+
+
+@pytest.mark.parametrize("line, parts", [
+    ('notes.sh add --text "$(tail -1 log)"', ["$(tail -1 log)"]),
+    ('notes.sh add --text "$NOT_SET_ANYWHERE_1 done"', ["$NOT_SET_ANYWHERE_1"]),
+    ('T=$(tail -1 log); notes.sh add --text "$T and $T"', ["$T"]),
+    ('T="x $(wc -l < log)"; notes.sh add --text "$T"', ["$(wc -l < log)"]),
+    # nothing is left unread in these
+    ('notes.sh add --text "read at $(date +%H:%M)"', []),
+    ("notes.sh add --text 'the `tail` of $5'", []),
+    ('notes.sh add --text "$HOME"', []),
+    ('echo "$(tail -1 log)"; notes.sh add --text plain', []),
+])
+def test_a_part_that_cannot_be_read_is_named_and_goes_through(line, parts, config, monkeypatch, capsys):
+    assert ca.unread(bash(line), cfg()) == parts
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(bash(line))))
+    assert ca.main(["--config", str(config)]) == 0
+    out = capsys.readouterr().out
+    assert bool(out) == bool(parts)
+    if parts:
+        note = json.loads(out)["hookSpecificOutput"]
+        assert parts[0] in note["additionalContext"] and "permissionDecision" not in note
+
+
 def test_the_cli_and_the_chain_offer_the_hook(config, monkeypatch):
     assert any(h.get("matcher") == "Bash|Write|Edit|MultiEdit|mcp__.*" and h["hooks"][0]["command"] == "claude-ops hook clock-ahead"
                for h in cli.HOOKS["PreToolUse"])

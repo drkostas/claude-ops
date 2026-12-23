@@ -46,7 +46,9 @@ What it reads, from a JSON file:
 `tools` maps a tool's name to the arguments of it that hold text a person reads (never one that holds
 when to do something). An argument that is a list or an object is read by every string inside it.
 `commands` names programs run in Bash and the flags whose next word is such text (`--text value` or
-`--text=value`). With `messages`, a git commit message and the text of a gh command that writes (a
+`--text=value`). A variable the same line assigned (`T="..."; notes.sh --text "$T"`) is read, and so is
+`$(cat FILE)`. A text that comes from another command's output, or from a variable set elsewhere, cannot be
+read before the command runs. The call goes through, and the hook says which part it did not check. With `messages`, a git commit message and the text of a gh command that writes (a
 pull request's or an issue's title and body, a comment, a `gh api` body) are read too, the way the
 public-voice hook reads them. `files` holds glob patterns (`~` is expanded, and `*` also matches `/`)
 of files whose written text is read: what a Write, an Edit or a MultiEdit puts in such a file, and
@@ -290,10 +292,13 @@ def ahead(text: str, now: dt.datetime, cfg: Config) -> list[tuple[str, float]]:
     return out
 
 
-def _command_texts(command: str, cwd: str, cfg: Config) -> list[str]:
-    """The text each configured program's flags carry in a Bash command."""
+def _command_texts(command: str, cwd: str, cfg: Config) -> list[tuple[str, list[str]]]:
+    """(the text, the parts of it that could not be read) of each configured program's flags in a Bash
+    command. A variable the line assigned is read (commandline.filled), so a text built in one is judged like
+    a text typed after the flag."""
     texts = []
-    for cmd, _here in commandline.steps(command, cwd):
+    written = {os.path.normpath(p): t for p, t in commandline.writes(command, cwd)}
+    for cmd, here in commandline.steps(command, cwd):
         words = cmd.get("words") or []
         for i, w in enumerate(words):
             for program, flags in cfg.commands:
@@ -302,10 +307,32 @@ def _command_texts(command: str, cwd: str, cfg: Config) -> list[str]:
                 rest = words[i + 1:]
                 for j, a in enumerate(rest):
                     if a in flags and j + 1 < len(rest):
-                        texts.append(rest[j + 1])
+                        texts.append(commandline.filled(rest[j + 1], cmd["names"], here, written))
                     elif "=" in a and a.split("=", 1)[0] in flags:
-                        texts.append(a.split("=", 1)[1])
+                        texts.append(commandline.filled(a.split("=", 1)[1], cmd["names"], here, written))
     return texts
+
+
+def unread(payload: dict, cfg: Config) -> list[str]:
+    """The parts of this Bash call's texts that no check can read before it runs, each once: the output of a
+    command, or a variable set somewhere else."""
+    if str(payload.get("tool_name", "")) != "Bash" or not cfg.commands:
+        return []
+    command = str((payload.get("tool_input") or {}).get("command", ""))
+    parts = [p for _text, missing in _command_texts(command, payload.get("cwd") or os.getcwd(), cfg) for p in missing]
+    return list(dict.fromkeys(parts))
+
+
+def say_unread(payload: dict, cfg: Config, what: str) -> str | None:
+    """The hook's answer when a text holds parts it could not read, so passing never looks like checked. The
+    call goes through."""
+    parts = unread(payload, cfg)
+    if not parts:
+        return None
+    shown = ", ".join(p if len(p) <= 60 else p[:60] + "…" for p in parts[:3])
+    note = (f"Not checked for {what}: part of the text comes from {shown}, which is only known when the command "
+            f"runs. Read that text yourself, or write it on the command line.")
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": note}})
 
 
 def watched(path: str, cfg: Config) -> bool:
@@ -336,7 +363,7 @@ def sourced_texts(payload: dict, cfg: Config) -> list[tuple[str, str | None]]:
     ti = payload.get("tool_input") or {}
     if tool == "Bash":
         command, cwd = str(ti.get("command", "")), payload.get("cwd") or os.getcwd()
-        found = [(t, None) for t in _command_texts(command, cwd, cfg)] if cfg.commands else []
+        found = [(t, None) for t, _missing in _command_texts(command, cwd, cfg)] if cfg.commands else []
         if cfg.messages:
             from .public_voice import published_from
             found += [(t, source) for _where, _target, t, source in published_from(command, cwd)]
@@ -390,13 +417,16 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["--config"] and len(argv) > 1:
         path = argv[1]
     try:
-        payload = json.load(sys.stdin)
-        why = check(payload, load(config_path(path)))
+        payload, cfg = json.load(sys.stdin), load(config_path(path))
+        why = check(payload, cfg)
+        note = None if why else say_unread(payload, cfg, "a time ahead of the clock")
     except Exception:  # noqa: BLE001 - a broken hook must never stop work
         return 0
     if why:
         print(f"Blocked: {why}", file=sys.stderr)
         return 2
+    if note:
+        print(note)
     return 0
 
 
