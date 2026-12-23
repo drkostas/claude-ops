@@ -294,32 +294,31 @@ def deep_search(text: str, root: Path = ROOT, *, env: Mapping[str, str] | None =
     return hits
 
 
-#: how far a transcript's records may be out of time order when it is read backwards: subagents and
-#: parallel tool calls append slightly out of order, so reading stops only this far before the window
+#: how far a transcript's records may be out of time order: subagents and parallel tool calls append
+#: slightly out of order, so the read starts this far before the window and ends this far after it
 CALLS_SLACK_S = 300.0
 
 
-def _records_back(path: Path, chunk: int = 1 << 16):
-    """Each JSON record of a transcript, newest first, read backwards in chunks of `chunk` bytes, so a
-    long transcript is never read whole. A line that is not JSON is skipped."""
+def _records_from(path: Path, since: float, until: float, gap: int):
+    """Each JSON record of a transcript from the time `since` on, oldest first, up to the first one later
+    than `until`. The start is found by halving the file (messages.offset_of, which may start up to `gap`
+    bytes early), so a moment weeks back costs no more than a recent one and a long transcript is never read
+    whole. A line that is not JSON, and one with no time, is skipped."""
+    from .messages import offset_of   # noqa: PLC0415 - messages imports this module
     try:
         fh = open(path, "rb")
     except OSError:
         return
     with fh:
-        fh.seek(0, os.SEEK_END)
-        pos, tail = fh.tell(), b""
-        while pos > 0:
-            step = min(chunk, pos)
-            pos -= step
-            fh.seek(pos)
-            block = fh.read(step) + tail
-            lines = block.split(b"\n")
-            tail = lines[0] if pos > 0 else b""
-            for raw in reversed(lines if pos == 0 else lines[1:]):
-                rec = _record(raw)
-                if rec is not None:
-                    yield rec
+        fh.seek(offset_of(fh, since, gap=gap))
+        for raw in fh:
+            rec = _record(raw)
+            at = _when(rec) if rec is not None else None
+            if at is None:
+                continue
+            if at > until:
+                return
+            yield at, rec
 
 
 def _when(rec: dict) -> float | None:
@@ -342,8 +341,9 @@ def calls_near(at: float, words=(), root: Path = ROOT, *, before: float = 10.0, 
     A macOS consent prompt names only the process responsible for asking, often the terminal or the
     multiplexer every session runs in, and the program that asked has usually exited. Its request time
     is exact, though, so the session that raised it is the one whose tool call ran just before. Only
-    transcripts changed since the window began are read, and each one backwards from its end until its
-    records are older than the window (with CALLS_SLACK_S for records out of order)."""
+    transcripts changed since the window began are read, and each one only around the window (with
+    CALLS_SLACK_S on both sides for records out of order), so `at` may be a moment long past, such as the
+    time a file was last changed. `chunk` is how many bytes early that read may start."""
     lo, hi = at - before, at + after
     want = [w.lower() for w in words if w]
     found = []
@@ -355,12 +355,7 @@ def calls_near(at: float, words=(), root: Path = ROOT, *, before: float = 10.0, 
         except OSError:
             continue
         session = path.parent.parent.name if path.parent.name == "subagents" else path.stem
-        for rec in _records_back(path, chunk):
-            t = _when(rec)
-            if t is None:
-                continue
-            if t < lo - CALLS_SLACK_S:
-                break
+        for t, rec in _records_from(path, lo - CALLS_SLACK_S, hi + CALLS_SLACK_S, chunk):
             if not lo <= t <= hi or rec.get("type") != "assistant":
                 continue
             content = (rec.get("message") or {}).get("content")
