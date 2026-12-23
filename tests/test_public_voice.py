@@ -311,9 +311,9 @@ def test_each_commit_is_checked_against_its_own_repository(cfg, public, private)
 def test_parse_keeps_here_documents_and_write_targets():
     cmds = commandline.parse("cat > a.md <<'EOF'\nline one\nEOF\necho hi 2>&1 1>b.txt 2> err | tee -a c.md")
     assert cmds == [
-        {"words": ["cat"], "writes": ["a.md"], "appends": [], "reads": [], "heredoc": "line one\n", "piped": False, "after": "\n", "frames": ()},
-        {"words": ["echo", "hi"], "writes": ["b.txt"], "appends": [], "reads": [], "heredoc": None, "piped": False, "after": "|", "frames": ()},
-        {"words": ["tee", "-a", "c.md"], "writes": [], "appends": [], "reads": [], "heredoc": None, "piped": True, "after": "", "frames": ()},
+        {"words": ["cat"], "writes": ["a.md"], "appends": [], "errors": [], "reads": [], "heredoc": "line one\n", "piped": False, "after": "\n", "frames": ()},
+        {"words": ["echo", "hi"], "writes": ["b.txt"], "appends": [], "errors": ["1", "err"], "reads": [], "heredoc": None, "piped": False, "after": "|", "frames": ()},
+        {"words": ["tee", "-a", "c.md"], "writes": [], "appends": [], "errors": [], "reads": [], "heredoc": None, "piped": True, "after": "", "frames": ()},
     ]
     assert commandline.simple_commands("cat > a.md <<'EOF'\nit's data\nEOF\ngit add a.md") == \
         [["cat"], ["git", "add", "a.md"]]

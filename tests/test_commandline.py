@@ -60,3 +60,12 @@ def test_each_command_carries_the_operator_after_it():
     assert [s["piped"] for s in steps] == [False, False, True, False, False, False]
     # shlex hands `;` and the newline after it over as one token, and a line break after && keeps the &&
     assert [s["after"] for s in commandline.parse("a;\nb &&\n  c\nd")] == [";", "&&", "\n", ""]
+
+
+def test_output_and_errors_that_go_together_are_read_together():
+    from claude_ops.hooks.commandline import parse
+    said = [(c["words"], c["writes"], c["appends"], c["errors"], c["piped"], c["after"])
+            for c in parse("a |& b &> f; c >& g; d >&2; e 2>&1 | h; i &>> j; k >&-")]
+    assert said == [(["a"], [], [], ["1"], False, "|"), (["b"], ["f"], [], ["1"], True, ";"), (["c"], ["g"], [], ["1"], False, ";"),
+                    (["d"], [], [], [], False, ";"), (["e"], [], [], ["1"], False, "|"), (["h"], [], [], [], True, ";"),
+                    (["i"], ["j"], ["j"], ["1"], False, ";"), (["k"], [], [], [], False, "")]
