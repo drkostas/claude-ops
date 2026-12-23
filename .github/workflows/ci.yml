@@ -25,6 +25,16 @@ jobs:
       - run: claude-ops fork-guard .github/workflows --hosted-only
       - run: bash -n src/claude_ops/rover/harness.sh && bash -n src/claude_ops/rover/netwatchdog.sh
 
+  changelog:
+    # a change says what it does in a file of its own, so two open pull requests never write the same line
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - run: bash .github/scripts/changelog_files.sh "origin/$GITHUB_BASE_REF"
+
   look:
     # the look tests open pages in Chromium, which the test job above does not install
     runs-on: ubuntu-24.04

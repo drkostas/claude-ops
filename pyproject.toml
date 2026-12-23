@@ -21,7 +21,7 @@ Homepage = "https://github.com/drkostas/claude-ops"
 claude-ops = "claude_ops.cli:main"
 
 [project.optional-dependencies]
-test = ["pytest>=8", "pytest-xdist>=3.6", "pyyaml>=5", "ortools>=9.12", "gurobipy>=11"]
+test = ["pytest>=8", "pytest-xdist>=3.6", "pyyaml>=5", "ortools>=9.12", "gurobipy>=11", "towncrier>=24.8"]
 iterm = ["iterm2>=2.7"]
 yaml = ["pyyaml>=5"]
 look = ["playwright>=1.48"]
@@ -32,6 +32,21 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 claude_ops = ["skills/*/SKILL.md", "rover/*.sh", "rover/*.plist", "rover/*.example"]
+
+[tool.towncrier]
+# one file for each change, gathered into CHANGELOG.md when a version is released (changelog.d/README.md)
+directory = "changelog.d"
+filename = "CHANGELOG.md"
+template = "changelog.d/_template.md"
+start_string = "<!-- towncrier release notes start -->\n"
+title_format = "## {version}"
+underlines = ["", "", ""]
+wrap = false
+
+[[tool.towncrier.type]]
+directory = "change"
+name = "Changes"
+showcontent = true
 
 [tool.pytest.ini_options]
 # the checkout under test, ahead of any installed copy of the package
