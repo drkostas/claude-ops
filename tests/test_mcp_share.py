@@ -330,6 +330,18 @@ def looks(shared, seconds, step=15):
     return None
 
 
+def looks_while_written_to(shared, seconds):
+    """`looks`, while somebody is in the middle of writing to the server. It is let go after 20 s, so that an end
+    that waits for the writer fails the test and does not hang it."""
+    ended = []
+    look = threading.Thread(target=lambda: ended.append(looks(shared, seconds)))
+    with shared._write:
+        look.start()
+        look.join(20)
+    look.join(20)
+    return ended[0]
+
+
 def pings(shared):
     return shared.log().count("got ping")
 
@@ -380,11 +392,44 @@ def test_a_server_that_waits_for_something_else_is_left_alone(fake, tmp_path):
         fake.clock.now += 15
         before = pings(fake)
         assert not fake.stop_if_stuck()
-        if pings(fake) > before or fake._pinged:
-            until(lambda: not fake._pinged)              # its answer was read
+        if pings(fake) > before or fake._asked is not None:
+            until(lambda: fake._asked is None)           # its answer was read
     assert pings(fake) > 10
     (tmp_path / "go").touch()
     assert text(said()[0]) == "late" and fake.starts() == 1
+
+
+@pytest.mark.parametrize("busy", [1, 7, 30])
+def test_a_server_that_was_not_asked_yet_is_left_alone(fake, tmp_path, busy):
+    """Somebody was writing to it at each of the first looks, so its silence says nothing."""
+    fake._work = lambda group: {group: 1.0}
+    said = waiting(fake, wait=str(tmp_path / "go"), say="late")
+    assert looks_while_written_to(fake, 15 * busy) is None and pings(fake) == 0
+    for _ in range(20):
+        fake.clock.now += 15
+        assert not fake.stop_if_stuck()
+        until(lambda: fake._asked is None)
+    (tmp_path / "go").touch()
+    assert text(said()[0]) == "late" and pings(fake) > 5
+
+
+def test_a_question_that_went_out_late_gets_the_whole_time(fake):
+    fake._work = lambda group: {group: 1.0}
+    said = waiting(fake, hang=True)
+    assert looks_while_written_to(fake, 300) is None
+    assert looks(fake, 600) in range(120, 151)
+    said()
+
+
+def test_zero_ends_no_server_and_less_is_refused(fake, capsys, monkeypatch):
+    fake._work, fake.stuck_s = lambda group: {group: 1.0}, 0
+    said = waiting(fake, hang=True)
+    assert looks(fake, 600) is None
+    fake.stop()
+    said()
+    monkeypatch.setattr(mcp_http, "serve", lambda *a, **k: 0)
+    assert mcp_share.main(["--stuck", "-1", "--", "true"]) == 2 and "--stuck -1" in capsys.readouterr().err
+    assert mcp_share.main(["--stuck", "0", "--", "true"]) == 0
 
 
 def test_work_that_cannot_be_read_is_not_taken_for_none(fake):
@@ -398,7 +443,7 @@ def test_work_that_cannot_be_read_is_not_taken_for_none(fake):
 def test_a_server_that_reads_and_does_nothing_is_asked_once(fake, monkeypatch):
     """Reading a question is work, so a question at each look would keep a stuck server for ever."""
     asked = []
-    monkeypatch.setattr(fake, "_ping", lambda proc: asked.append(proc))
+    monkeypatch.setattr(fake, "_ping", lambda proc: asked.append(proc) or True)
     fake._work = lambda group: {group: len(asked)}
     said = waiting(fake, hang=True)
     assert looks(fake, 600) is not None and len(asked) == 1

@@ -141,7 +141,7 @@ class Shared:
         self._closed = False
         self._alive = clock()                    # its last sign of life while a call waits
         self._did: object | None = None          # the work its processes had done when that was last read
-        self._pinged = False                     # it was asked whether it is there, and wrote nothing since
+        self._asked: float | None = None         # when it was asked whether it is there, if it wrote nothing since
 
     def warm(self) -> str | None:
         """Start the server now, so the first session to connect does not wait for it. What went wrong, or None:
@@ -219,7 +219,7 @@ class Shared:
         mine, slot = next(self._ids), {"done": threading.Event(), "proc": proc}
         with self._lock:
             if not any(other["proc"] is proc for other in self._waiting.values()):
-                self._alive, self._did, self._pinged = self._clock(), None, False    # its silence counts from now
+                self._alive, self._did, self._asked = self._clock(), None, None    # its silence counts from now
             self._waiting[mine] = slot
         try:
             msg = {"jsonrpc": "2.0", "id": mine, "method": method}
@@ -242,7 +242,7 @@ class Shared:
     def _read(self, proc: subprocess.Popen) -> None:
         for line in proc.stdout:
             with self._lock:
-                self._alive, self._pinged = self._clock(), False
+                self._alive, self._asked = self._clock(), None
             try:
                 msg = json.loads(line)
             except ValueError:
@@ -338,21 +338,32 @@ class Shared:
         nothing then tells it from one that computes.
 
         ⛔ It is asked once and not at each look. A server may read a question in one thread and be stuck in another,
-        and reading it is work, so a second question would look like life."""
+        and reading it is work, so a second question would look like life.
+
+        ⛔ And its silence counts from the question. One that was not asked, because somebody was writing to it at
+        that moment, is asked at the next look. Only one whose input is full, so that it does not read, is ended
+        without it. `stuck_s` of 0 ends none."""
+        if self.stuck_s <= 0:
+            return False
         with self._lock:
             proc, now = self._proc, self._clock()
             if (not proc or _ended(proc) or _stuck(proc) or now - self._alive < self.stuck_s / LOOKS
                     or not any(slot["proc"] is proc for slot in self._waiting.values())):
                 return False
-            ask, self._pinged = not self._pinged, True
-        if ask:
-            self._ping(proc)
+            ask = self._asked is None
+            if ask:
+                self._asked = now                # before it is sent, since the answer takes it back
+        asked = self._ping(proc) if ask else True
         did = self._work(proc.pid)
         with self._lock:
+            if not asked:
+                self._asked = None
             if did is None or did != self._did:
                 self._alive, self._did = max(self._alive, now), did
                 return False
-            quiet = now - self._alive            # it may have written something since the look above
+            if self._asked is None and asked is not False:
+                return False                     # it wrote something since the look above, or was not asked yet
+            quiet = now - max(self._alive, self._asked or self._alive)
             if quiet < self.stuck_s:
                 return False
             proc.stuck = (f"the server showed no sign of life for {quiet:.0f} s, so it was ended. What this call asked "
@@ -364,21 +375,27 @@ class Shared:
                     slot["done"].set()
         return True
 
-    def _ping(self, proc: subprocess.Popen) -> None:
-        """Ask the server whether it is there, unless its input is full or somebody is writing to it: a server that
-        does not read would hold this up as well. The answer has an id nobody waits for, so it is only heard."""
-        if not self._write.acquire(blocking=False):
-            return
+    def _ping(self, proc: subprocess.Popen) -> bool | None:
+        """Ask the server whether it is there. True when it was asked, False when its input is full, and None when
+        somebody was writing to it. Neither is waited for: a server that does not read would hold this up as well.
+        The answer has an id nobody waits for, so it is only heard."""
         try:
             room = select.poll()
             room.register(proc.stdin, select.POLLOUT)
-            if room.poll(0):
+            if not room.poll(0):
+                return False
+            if not self._write.acquire(blocking=False):
+                return None
+            try:
+                if not room.poll(0):
+                    return False
                 proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": next(self._ids), "method": "ping"}).encode() + b"\n")
                 proc.stdin.flush()
+                return True
+            finally:
+                self._write.release()
         except (OSError, ValueError):
-            pass                                 # it ended, which its reader sees
-        finally:
-            self._write.release()
+            return None                          # it ended, which its reader sees
 
     # -- the messages -----------------------------------------------------------------------------
 
@@ -470,7 +487,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="stop the server after this many seconds without a request (%(default)s)")
     ap.add_argument("--call", type=float, default=CALL_S, metavar="S", help="longest one call may take (%(default)s)")
     ap.add_argument("--stuck", type=float, default=STUCK_S, metavar="S",
-                    help="end the server when a call waits and it shows no sign of life for this long (%(default)s)")
+                    help="end the server when a call waits and it shows no sign of life for this long, 0 for never (%(default)s)")
     ap.add_argument("--token-file", metavar="FILE", help="a file with the token each request must carry, made if it does not exist")
     ap.add_argument("--plugin", metavar="NAME@MARKETPLACE",
                     help="the plugin whose folder ${CLAUDE_PLUGIN_ROOT} in the command stands for")
@@ -487,6 +504,8 @@ def main(argv: list[str] | None = None) -> int:
         host, port = mcp_http.listen_at(a.listen)
         if not a.token_file and not mcp_http.loopback(host):
             raise ValueError(f"{host} can be reached from other machines, so name a --token-file")
+        if a.stuck < 0:
+            raise ValueError(f"--stuck {a.stuck:g}: write a number of seconds, or 0 to never end a server that hangs")
         path_in = {}
         for given in a.path_in:
             name, _, folder = given.partition("=")
@@ -523,7 +542,7 @@ def main(argv: list[str] | None = None) -> int:
         if a.warm:                               # only now, since an address in use needs no server
             threading.Thread(target=warm, daemon=True).start()
 
-    for each in (watch, look):
+    for each in (watch, look) if a.stuck else (watch,):
         threading.Thread(target=each, daemon=True).start()
     try:
         return mcp_http.serve(shared.answer, host, port, token=token, stop=stop, ready=ready)
