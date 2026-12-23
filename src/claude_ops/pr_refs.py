@@ -11,6 +11,10 @@ not twenty. A reference GitHub did not answer for reads `(state unknown)`, never
     print(annotate("After #12 merges, rebase #14", repo="owner/project"))
     # After #12 (merged on 3 Nov 2026) merges, rebase #14 (open)
 
+`mentions` finds more spellings and where each one stands: a pull request's web address, `name #N` for a
+short name the caller knows, and `pull request N`. `claimed_live` says whether the sentence around a
+mention states that the change is live, so a caller can compare that claim with what it can see.
+
 A bare `#N` needs the repository it belongs to (`repo=`), because the same number names a different
 pull request in every repository. Without one, bare references are left as written and only the
 `owner/name#N` ones are read. Running it twice changes nothing the second time.
@@ -22,6 +26,7 @@ import json
 import re
 import subprocess
 from collections.abc import Callable, Iterable
+from typing import NamedTuple
 
 #: a reference standing alone: `#N` or `owner/name#N`, not inside a word, a path or an anchor, and not
 #: the start of a longer word such as a hexadecimal id (`#3d6a` is not issue 3)
@@ -166,3 +171,70 @@ def clip(text: str, limit: int) -> str:
             cut = m.start()
             break
     return text[:cut].rstrip()
+
+
+#: a pull request's web address
+_URL = re.compile(r"https?://github\.com/(?P<repo>[\w.-]+/[\w.-]+)/pull/(?P<n>\d{1,7})(?!\w)")
+#: the words that spell a pull request out: `pull request 12`, `PR 12`, `PR #12`
+_SPELLED = r"(?:pull[ \t]+request|PR)[ \t]*#?[ \t]*"
+#: a sentence ends at one of these followed by a space or the end
+_SENTENCE_END = re.compile(r"[.!?;](?=\s|$)|\n")
+#: right after a mention: it is live, deployed or shipped
+_AFTER = re.compile(r"^(?:\s*\([^)]{0,40}\))?(?:'s \w+)?\s*(?:(?:is|are|went|has gone|now)\s+(?:now\s+)?"
+                    r"(?:live|deployed|in production)|(?:has\s+|was\s+)?shipped)\b", re.I)
+#: right before a mention: live in, as, with or through it
+_BEFORE = re.compile(r"\b(?:live|deployed)(?:\s+since\s+[^,.;]{1,30}?)?\s+(?:in|as|with|through)\s+$", re.I)
+#: a word before the claim that turns it into a plan or a denial
+_NOT_YET = re.compile(r"\b(?:not|when|once|until|after|before|will|would|if|unless|waits?|waiting)\b", re.I)
+
+
+class Mention(NamedTuple):
+    repo: str
+    number: int
+    start: int
+    end: int
+
+
+def mentions(text: str, repo: str | None = None, names: dict[str, str] | None = None) -> list[Mention]:
+    """Every mention of a pull request in `text`, in order: its repository (owner/name), its number and where it
+    stands. Read are web addresses, `owner/name#N`, `name #N` or `name pull request N` for a short name in `names`
+    ({"name": "owner/name"}), and `pull request N`, `PR N` or a bare `#N`, which belong to `repo` and are skipped
+    when `repo` is None. The same pull request mentioned twice is listed twice."""
+    text = text or ""
+    found: list[Mention] = []
+    taken: list[tuple[int, int]] = []
+
+    def add(r: str, n: str, start: int, end: int) -> None:
+        if not any(start < b and a < end for a, b in taken):
+            taken.append((start, end))
+            found.append(Mention(r, int(n), start, end))
+
+    for m in _URL.finditer(text):
+        add(m.group("repo"), m.group("n"), m.start(), m.end())
+    for short, full in sorted((names or {}).items(), key=lambda kv: -len(kv[0])):
+        pat = rf"(?<![\w/.-]){re.escape(short)}(?:[ \t]*#|[ \t]+{_SPELLED})(\d{{1,7}})(?!\w)"
+        for m in re.finditer(pat, text, re.I):
+            add(full, m.group(1), m.start(), m.end())
+    for m in REF.finditer(text):
+        if m.group("repo"):
+            add(m.group("repo"), m.group("n"), m.start(), m.end())
+    if repo:
+        for m in re.finditer(rf"(?<![\w/.-]){_SPELLED}(\d{{1,7}})(?!\w)", text, re.I):
+            add(repo, m.group(1), m.start(), m.end())
+        for m in REF.finditer(text):
+            if not m.group("repo"):
+                add(repo, m.group("n"), m.start(), m.end())
+    return sorted(found, key=lambda x: x.start)
+
+
+def claimed_live(text: str, mention: Mention) -> bool:
+    """Whether the sentence around `mention` states that it is live: `#12 is live`, `#12 shipped`, or `live in
+    #12`. A plan or a denial (`when #12 is live`, `#12 is not live`) is not a claim."""
+    starts = [m.end() for m in _SENTENCE_END.finditer(text, 0, mention.start)]
+    start = starts[-1] if starts else 0
+    stop = _SENTENCE_END.search(text, mention.end)
+    end = stop.start() if stop else len(text)
+    before, after = text[start:mention.start], text[mention.end:end]
+    if _NOT_YET.search(before):
+        return False
+    return bool(_AFTER.match(after) or _BEFORE.search(before))
