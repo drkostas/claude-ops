@@ -109,7 +109,7 @@ def _tokens(command: str) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
         bodies.append(m.group(5) or "")
         return f"<< __heredoc_{len(bodies) - 1}__{m.group(4)}"
 
-    command = strip_comments(HEREDOC_PARTS.sub(set_aside, command))
+    command = _walked(HEREDOC_PARTS.sub(set_aside, command), flat=True)
     lex = shlex.shlex(command, posix=True, punctuation_chars=PUNCTUATION)
     lex.whitespace = " \t\r"
     lex.whitespace_split = True
@@ -130,8 +130,8 @@ def parse(command: str) -> list[dict]:
     `$(` as its own number, outermost first}.
     Line continuations are joined, here-document bodies are kept apart from the words, and
     redirections and subshell parentheses are not words. A quote whose end is not found gives [], and the hook that
-    asked has then not judged the call (`ending.fault`): the shell can read such a line all the same, since a
-    quote inside `"$(...)"` starts anew there and does not here."""
+    asked has then not judged the call (`ending.fault`): the shell reads some such lines all the same, since the `)` of a
+    `case` inside `"$(...)"` ends nothing there."""
     read = _tokens(command)
     if read is None:
         ending.fault("a quote of the command line has no end here, so put a long text into a file and name the file")
@@ -223,29 +223,81 @@ def without_heredoc_bodies(command: str) -> str:
 def strip_comments(command: str) -> str:
     """The command line without its comments: a `#` that starts a word, outside quotes, to the end
     of its line (the newline stays, so the next line is still a command of its own)."""
+    return _walked(command)
+
+
+#: text that opens and ends nothing, so a walk over a line takes it in one step
+_PLAIN_TEXT = re.compile(r"[^\\$`\"'#()]+")
+
+
+def _walked(command: str, flat: bool = False) -> str:
+    """The command line without its comments, read as a shell reads it: a quote inside `"$(...)"` starts anew
+    there. With `flat` each quote and backslash of such an inner command gets a backslash, so shlex, which knows one
+    level of quotes alone, reads the outer word whole and gives the inner command back as it was written."""
     out: list[str] = []
-    quote = None
+    opened: list[str] = []                         # what is open here, outermost first: `"`, `(` or a backquote
     i, n = 0, len(command)
+
+    def put(text: str) -> None:
+        inner = flat and '"' in opened[:-1]        # a quote is open around the one that is open now
+        out.append(text.replace("\\", "\\\\").replace('"', '\\"') if inner else text)
+
     while i < n:
-        c = command[i]
-        if c == "\\" and quote != "'" and i + 1 < n:
-            out.append(command[i:i + 2])
+        c, top = command[i], opened[-1] if opened else ""
+        plain = _PLAIN_TEXT.match(command, i)
+        if plain:
+            put(plain.group())
+            i = plain.end()
+        elif c == "\\":
+            put(command[i:i + 2])
             i += 2
-            continue
-        if quote is None:
-            if c in "'\"":
-                quote = c
-            elif c == "#" and (i == 0 or command[i - 1] in " \t\n;&|()"):
-                end = command.find("\n", i)
-                if end < 0:
-                    break
-                i = end
-                continue
-        elif c == quote:
-            quote = None
-        out.append(c)
-        i += 1
+        elif command.startswith("$(", i):
+            put("$(")
+            opened.append("(")
+            i += 2
+        elif c == "`":
+            if top == "`":
+                opened.pop()
+                put(c)
+            else:
+                put(c)
+                opened.append(c)
+            i += 1
+        elif c == '"':
+            if top == '"':
+                opened.pop()                       # and then its end is written as the level outside it reads it
+                put(c)
+            else:
+                put(c)
+                opened.append(c)
+            i += 1
+        elif top == '"':
+            put(c)
+            i += 1
+        elif c == "'":
+            ansi = command.startswith("$", i - 1) if i else False         # $'...', where a backslash keeps a quote
+            end = _ANSI_END.match(command, i + 1).end() if ansi else command.find("'", i + 1)
+            text = command[i:] if end < 0 else command[i:end + 1]
+            if ansi and flat and '"' not in opened:
+                text = _ANSI_QUOTE.sub(lambda m: "'\\''" if m.group(1) == "'" else m.group(), text)
+            put(text)
+            i = n if end < 0 else end + 1
+        elif c == "#" and (i == 0 or command[i - 1] in " \t\n;&|()"):
+            end = command.find("\n", i)
+            i = n if end < 0 else end
+        else:
+            if c == "(":
+                opened.append(c)
+            elif c == ")" and top == "(":
+                opened.pop()
+            put(c)
+            i += 1
     return "".join(out)
+
+
+#: the text of a `$'...'` up to its end, and one escape in it
+_ANSI_END = re.compile(r"(?:[^'\\]|\\.)*", re.S)
+_ANSI_QUOTE = re.compile(r"\\(.)", re.S)
 
 
 def unescape(text: str) -> str:

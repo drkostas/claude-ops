@@ -1,5 +1,9 @@
 """Reading a command line: here-document bodies are data, not shell words."""
 import os
+import shutil
+import subprocess
+
+import pytest
 
 from claude_ops.hooks import commandline
 
@@ -60,3 +64,40 @@ def test_each_command_carries_the_operator_after_it():
     assert [s["piped"] for s in steps] == [False, False, True, False, False, False]
     # shlex hands `;` and the newline after it over as one token, and a line break after && keeps the &&
     assert [s["after"] for s in commandline.parse("a;\nb &&\n  c\nd")] == [";", "&&", "\n", ""]
+
+
+READ_AS = {
+    # a quote inside "$(...)" starts anew there, so the outer word goes on past it
+    'git commit -m "$(printf "%s" "a; b")" && git push':
+        ["git", "commit", "-m", '$(printf "%s" "a; b")', "&&", "git", "push"],
+    'n="$(grep -c "it\'s" notes.txt)"; echo "$n"': ['n=$(grep -c "it\'s" notes.txt)', ";", "echo", "$n"],
+    'f "`echo "it\'s here"`" x': ["f", '`echo "it\'s here"`', "x"],
+    'a "$(b "$(c "it\'s")")" d': ["a", '$(b "$(c "it\'s")")', "d"],
+    # and a comment in one ends with its line, whatever quote it holds
+    'echo "$(ls # it\'s all\n)" two': ["echo", "$(ls \n)", "two"],
+    # a backslash keeps a quote in $'...', and in no other single quotes
+    "echo $'it\\'s' two": ["echo", "$it's", "two"],
+    "echo 'a\\' two": ["echo", "a\\", "two"],
+    # near misses, which read as they always did
+    'echo "a \\"b\\" c" d': ["echo", 'a "b" c', "d"],
+    'echo "$(date) # no comment" # one': ["echo", "$(date) # no comment"],
+    'echo "$((1+2)) (x" y': ["echo", "$((1+2)) (x", "y"],
+    'X=$(cd "$(dirname "$0")" && pwd)': ["X=$", "(", "cd", '$(dirname "$0")', "&&", "pwd", ")"],
+}
+
+
+@pytest.mark.parametrize("line", READ_AS)
+def test_quotes_are_read_as_the_shell_reads_them(line):
+    tokens, _ = commandline._tokens(line)
+    assert list(tokens) == READ_AS[line]
+    if shutil.which("bash"):
+        assert subprocess.run(["bash", "-n"], input=line, text=True).returncode == 0      # the shell reads it too
+
+
+@pytest.mark.parametrize("line", ['echo "a b', "echo 'a", 'echo "$(printf "a)"', 'echo "$(ls \'a)"'])
+def test_a_quote_with_no_end_is_still_not_read(line):
+    assert commandline._tokens(line) is None
+
+
+def test_a_line_keeps_its_text_when_only_its_comments_go():
+    assert commandline.strip_comments('a "$(b "it\'s # in")" # out\nc # d') == 'a "$(b "it\'s # in")" \nc '
