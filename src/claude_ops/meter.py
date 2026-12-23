@@ -1516,6 +1516,48 @@ def jobs(session_id: str, *, since: "float | None" = None, until: "float | None"
     return sorted(out, key=lambda j: j["started"])
 
 
+def accounts(*, since: "float | None" = None, until: "float | None" = None,
+             db: "Path | str | None" = None, now: "float | None" = None) -> dict[str, list[tuple[float, str]]]:
+    """Which account each session ran under in a window, the last day by default, as the session's own telemetry
+    reported it (`user.account_uuid`): {session id: [(time, account), ...]}, oldest first, with one entry where the
+    session's telemetry begins in the window and one each time the account it reports changes. Telemetry is kept by
+    the minute, so each time is the start of a minute. A session that sent no telemetry in the window has no entry,
+    which is unknown and not "no account". The window is read in one pass over the store, so ask once for every
+    session and read the answer with `account_at`. When a session reports two accounts in one minute, the one it
+    already ran under comes first and the change is placed in that minute."""
+    since, until = _window(since, until, now)
+    conn = connect(db)
+    try:
+        rows = conn.execute("SELECT session_id, minute, account FROM telemetry WHERE minute >= ? AND minute < ? "
+                            "AND session_id != '' AND account != '' GROUP BY session_id, minute, account "
+                            "ORDER BY session_id, minute, account", (int(since // 60), int(-(-until // 60)))).fetchall()
+    finally:
+        conn.close()
+    out: dict[str, list[tuple[float, str]]] = {}
+    seen: dict[tuple[str, int], list[str]] = {}
+    for sid, minute, account in rows:
+        seen.setdefault((sid, minute), []).append(account)
+    for (sid, minute), named in seen.items():
+        changes = out.setdefault(sid, [])
+        current = changes[-1][1] if changes else None
+        # the account in force is left where it is, and each other one named in this minute is a change in it
+        for account in sorted(named, key=lambda a: a != current):
+            if account != current:
+                changes.append((minute * 60.0, account))
+                current = account
+    return out
+
+
+def account_at(changes: "list[tuple[float, str]] | None", at: float) -> "str | None":
+    """The account a session ran under at a moment, from its entry in `accounts`: the last one it reported at or
+    before the moment, and the first one for a moment before any report, since a session reports only once it has
+    spent something. None for a session with no entry, which is unknown."""
+    if not changes:
+        return None
+    i = bisect.bisect_right(changes, (at, chr(0x10FFFF))) - 1
+    return changes[max(i, 0)][1]
+
+
 def _shares(n: int, parts: int) -> list[int]:
     q, r = divmod(n, parts)
     return [q + (1 if i < r else 0) for i in range(parts)]
