@@ -70,12 +70,35 @@ def test_a_few_processes_are_read_without_the_others(children, monkeypatch):
 
 
 @mac
+def test_a_caller_that_goes_through_them_gets_the_whole_table_once(monkeypatch):
+    read, me = [], os.getpid()
+    monkeypatch.setattr(cc, "processes", lambda *, env=None: read.append(env) or {7: {"ppid": 1}, me: {"ppid": 7}})
+    few = cc.processes_asked(env={"A": "b"})
+    assert few[me]["ppid"] == os.getppid() and few and read == []
+    assert sorted(few) == [7, me] and len(few) == 2 and few[me] == {"ppid": 7} and 1 not in few and read == [{"A": "b"}]
+
+
+@mac
+def test_a_process_the_kernel_says_nothing_about_is_looked_for_in_the_whole_table(monkeypatch):
+    few = cc.processes_asked()
+
+    def refuses(pid):
+        raise OSError(12, "no memory")
+
+    monkeypatch.setattr(proclist, "one", refuses)
+    monkeypatch.setattr(cc, "processes", lambda *, env=None: {7: {"ppid": 1}})
+    assert few[7] == {"ppid": 1} and 8 not in few
+    assert cc.processes_asked() == {7: {"ppid": 1}}
+    assert proclist.alive(os.getpid()) is True, "a state that cannot be read counts as running"
+
+
+@mac
 def test_a_kernel_that_does_not_know_this_process_is_not_asked_one_by_one(monkeypatch):
-    monkeypatch.setattr(cc, "processes_read", lambda *, env=None: {1: env})
-    real = proclist.one
+    whole, real = {1: {"ppid": 0}}, proclist.one
+    monkeypatch.setattr(cc, "processes", lambda *, env=None: whole)
     for wrong in (lambda pid: None, lambda pid: real(pid)._replace(ppid=0), lambda pid: real(pid)._replace(uid=1)):
         monkeypatch.setattr(proclist, "one", wrong)
-        assert cc.processes_asked(env={"A": "b"}) == {1: {"A": "b"}}
+        assert cc.processes_asked() is whole
 
 
 @mac
@@ -132,9 +155,12 @@ def test_where_there_is_no_such_kernel_every_answer_is_none_and_ps_is_asked(monk
     assert (proclist.listing(), proclist.snapshot(), proclist.arguments(os.getpid()),
             proclist.processor_seconds(os.getpid()), proclist.command_lines([os.getpid()]),
             proclist.one(os.getpid())) == (None,) * 6
-    assert cc.processes_asked()[os.getpid()]["ppid"] == os.getppid(), "and it is the whole table"
-    procs = cc.processes_read()
-    assert procs is not None and procs[os.getpid()]["ppid"] == os.getppid()
+    # a stand-in, because a real `ps` of every process can take longer than its limit on an overloaded machine
+    asked, row = [], f"{os.getpid()} {os.getppid()} Thu Oct  9 12:00:00 2026 0:01.00 python\n"
+    monkeypatch.setattr(cc, "_run", lambda argv, env: asked.append(argv[:2]) or row)
+    for table in (cc.processes_read(), cc.processes_asked()):
+        assert table is not None and table[os.getpid()]["ppid"] == os.getppid()
+    assert asked == [["/bin/ps", "-A"]] * 2
     assert os.getpid() in update.command_lines([os.getpid()])
 
 

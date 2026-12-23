@@ -94,15 +94,16 @@ def listing() -> dict[int, Process] | None:
 
 
 def one(pid: int) -> Process | None:
-    """The row of `pid` as `listing` gives it, or None when there is no such process or it could not be read."""
+    """The row of `pid` as `listing` gives it, or None when there is no such process. Raises OSError when the kernel
+    does not answer, because None would say that it does not run."""
     libs = _libraries()
     if libs is None:
         return None
     row = ctypes.create_string_buffer(ROW)
     size = ctypes.c_size_t(ROW)                 # CTL_KERN, KERN_PROC, KERN_PROC_PID
-    if libs[0].sysctl((ctypes.c_int * 4)(1, 14, 1, pid), 4, row, ctypes.byref(size), None, 0) or size.value != ROW:
-        return None
-    return _parse(row.raw).get(pid)
+    if libs[0].sysctl((ctypes.c_int * 4)(1, 14, 1, pid), 4, row, ctypes.byref(size), None, 0):
+        raise OSError(ctypes.get_errno(), f"the kernel did not say whether process {pid} runs")
+    return _parse(row.raw).get(pid) if size.value == ROW else None
 
 
 def alive(pid) -> bool | None:
@@ -128,7 +129,10 @@ def alive(pid) -> bool | None:
 def _ended(pid: int) -> bool:
     """Whether `pid` has ended and waits for its parent to collect it. False when that cannot be read."""
     if _libraries() is not None:
-        got = one(pid)
+        try:
+            got = one(pid)
+        except OSError:
+            return False
         return got is not None and got.ended
     try:
         with open(f"/proc/{pid}/stat", "rb") as f:                     # Linux: "1234 (a name) Z 1 ..."
