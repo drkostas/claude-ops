@@ -64,6 +64,30 @@ def test_pattern_matching_a_protected_name_is_refused_without_reading_processes(
     assert not resolve.seen
 
 
+@pytest.mark.parametrize("command", [
+    "pkill -f sshd zzzqqq", "pkill -f zzzqqq sshd", "pkill sshd -f zzzqqq", "pkill zzzqqq sshd zzzqqq", "pkill -x zzzqqq sshd",
+    "pkill -f -- zzzqqq sshd", "pkill -f -- sshd zzzqqq", "pkill -d , sshd", "pkill -c sshd", "pkill -g 5 sshd zzzqqq",
+    "pgrep -f sshd zzzqqq | xargs kill", "kill $(pgrep -f sshd zzzqqq)", "pkill -TERM -f sshd zzzqqq", "pkill -f zzzqqq com.example.tunnel",
+    "pkill -fv zzzqqq", "pkill -vf zzzqqq", "pkill -fu me zzzqqq", "pkill -ume zzzqqq", "pkill -fU 501 zzzqqq",
+])
+def test_every_pattern_and_every_option_written_together_counts(command):
+    assert run(command), command
+
+
+@pytest.mark.parametrize("command", [
+    "pkill -f zzzqqq", "pkill -P 4242 zzzqqq", "pkill -t sshd zzzqqq", "pkill -F /x/sshd.pid", "pkill -F /x/sshd.pid zzzqqq",
+    "pkill -fP 4242 zzzqqq", "pkill -g 5 zzzqqq", "pkill -tsshd zzzqqq", "pkill -ft sshd zzzqqq", "pkill -f zzzqqq yyyqqq", "pkill -f -- zzzqqq",
+    "pgrep -d sshd zzzqqq | xargs kill", "pkill --pidfile /x/sshd.pid zzzqqq", "pkill --signal TERM zzzqqq", "pkill -9 zzzqqq",
+])
+def test_one_pattern_and_the_value_of_an_option_is_one_pattern(command):
+    assert run(command) is None, command
+
+
+def test_the_refusal_names_the_pattern_that_reaches():
+    assert "the pattern 'sshd' matches" in run("pkill -f sshd zzzqqq")
+    assert "'zzz' or 'yyy' would reach" in run("pkill -f zzz yyy", ["/usr/sbin/sshd -D"])
+
+
 def test_exact_pattern_must_equal_the_name():
     assert run("pkill -x ssh") is None
     assert run("pkill -x sshd")
