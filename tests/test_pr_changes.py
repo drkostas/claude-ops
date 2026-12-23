@@ -626,7 +626,7 @@ def test_the_batched_read_answers_what_the_read_of_each_pull_request_answers(rep
         "one rev-list for each of the two bases, one merge-base for the branch that merged main back in, and cat-file for ids then texts"
 
 
-def test_same_work_puts_the_rarest_shared_file_first_and_leaves_out_a_file_most_of_them_change():
+def test_same_work_puts_the_rarest_shared_file_first_and_a_file_everyone_changes_last():
     """A pull request that shares a file few others change, or a function, is more alike than one that shares only the
     changelog every pull request changes, and one that changes everything matches only a little."""
     mine = {"src/pkg/dispatch.py": ["spawn_helpers"], "CHANGELOG.md": []}
@@ -641,26 +641,12 @@ def test_same_work_puts_the_rarest_shared_file_first_and_leaves_out_a_file_most_
     found = pc.same_work(listing, mine, exclude=[1])
     nums = [r["number"] for r in found["prs"]]
     assert nums[:3] == [31, 30, 32], f"the shared function first, then the rare file, then the one that changes everything: {nums}"
-    assert nums == [31, 30, 32], "a pull request that shares only the changelog most of them change is no match"
+    assert set(nums[3:]) <= set(range(10, 20)) and len(nums) == 5, "the changelog-only ones fill the rest, never above them"
     assert found["prs"][0]["functions"] == ["spawn_helpers in src/pkg/dispatch.py"] and found["prs"][1]["functions"] == []
     assert 33 not in [r["number"] for r in pc.same_work(listing, mine, exclude=[1], limit=50)["prs"]], \
         "a function of the same name in another file is not the same function"
-    assert found["sharing"] == 3 and found["open"] == 14 and found["complete"] and found["unread"] == []
+    assert found["sharing"] == 13 and found["open"] == 14 and found["complete"] and found["unread"] == []
     assert pc.same_work_lines(found)[0] == "open pull request #31 (Same function) also changes src/pkg/dispatch.py (spawn_helpers in src/pkg/dispatch.py)"
-
-
-def test_same_work_leaves_a_file_out_only_when_more_than_half_of_the_others_change_it():
-    def listing(sharing, others, fns=()):
-        return ([{"number": n, "files": {"NOTES.md": list(fns)}} for n in range(sharing)]
-                + [{"number": 100 + n, "files": {f"x{n}.py": []}} for n in range(others)])
-
-    mine = {"NOTES.md": ["heading"]}
-    assert pc.same_work(listing(3, 2), mine)["prs"] == [], "3 of 5 change it"
-    assert [r["number"] for r in pc.same_work(listing(2, 2), mine)["prs"]] == [0, 1], "exactly half is not most"
-    assert pc.same_work(listing(3, 2, ["heading"]), mine)["sharing"] == 3, "the same function in it is still the same work"
-    assert pc.same_work(listing(1, 0), mine)["sharing"] == 1, "with one other pull request nothing says the file is common"
-    both = listing(3, 3) + [{"number": 7, "files": {"NOTES.md": [], "src/a.py": []}}]
-    assert [r["number"] for r in pc.same_work(both, {**mine, "src/a.py": []})["prs"]] == [7], "one rare file beside it is a match"
 
 
 def test_same_work_says_its_list_is_incomplete_when_a_pull_request_could_not_be_read():
