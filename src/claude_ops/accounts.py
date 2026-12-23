@@ -52,6 +52,8 @@ THRESHOLD = 98.0
 #: {"north": {"weekly": 90.0}}; a limit without one stops at the threshold
 Limits = dict[str, dict[str, float]]
 _LIMIT = re.compile(r"hit your (?:(session|weekly) )?limit", re.I)
+#: what Claude Code's own record of a stop calls the two limits (`quotaLimits.rateLimitType`, seen since 2.1.278)
+_LIMIT_TYPES = {"five_hour": "session", "seven_day": "weekly"}
 
 
 #: `security find-generic-password`'s exit code when no such item exists (errSecItemNotFound)
@@ -865,9 +867,21 @@ def choose(current: str, usages: dict[str, dict | None], now: dt.datetime, *, hi
     return best[0] if best else None
 
 
+def _stop_kind(d: dict, text: str) -> "str | None":
+    """Which limit of the account an API error record says was hit ("session", "weekly", "limit"), or None. Claude
+    Code writes the limit beside the sentence in `quotaLimits`, and that is read first, because the sentence is
+    reworded between versions ("monthly spend limit" for the weekly one). Older records have only the sentence. A
+    limit this module has no name for is left to the sentence too, since it may be one model's and not the account's."""
+    q = d.get("quotaLimits")
+    if isinstance(q, dict) and q.get("status") == "rejected" and q.get("rateLimitType") in _LIMIT_TYPES:
+        return _LIMIT_TYPES[q["rateLimitType"]]
+    m = _LIMIT.search(text)
+    return (m.group(1) or "limit").lower() if m else None
+
+
 def limit_hit(transcript: Path, scan: int = 400) -> dict | None:
     """{"kind", "text", "at"} when the conversation's newest message is a usage-limit stop: Claude
-    Code's API error record saying the session, the weekly or the plain limit was hit."""
+    Code's API error record saying the session, the weekly or the plain limit was hit (_stop_kind)."""
     from claude_ops.update import ACTIVITY, _lines_from_end, _text_of
     try:
         for n, line in enumerate(_lines_from_end(Path(transcript))):
@@ -882,8 +896,8 @@ def limit_hit(transcript: Path, scan: int = 400) -> dict | None:
             if d.get("type") != "assistant" or not d.get("isApiErrorMessage"):
                 return None
             text = _text_of(d)
-            m = _LIMIT.search(text)
-            return {"kind": m.group(1) or "limit", "text": text.strip(), "at": d.get("timestamp")} if m else None
+            kind = _stop_kind(d, text)
+            return {"kind": kind, "text": text.strip(), "at": d.get("timestamp")} if kind else None
     except OSError:
         return None
     return None
