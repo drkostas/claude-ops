@@ -488,9 +488,24 @@ REMOTE_CONTROL_STATES = ("active", "off", "disconnected", "unavailable")
 #: how far back a transcript is read for its newest Remote Control record; a session whose newest
 #: record is older than that reads as unknown rather than costing a read of the whole file
 REMOTE_CONTROL_SCAN = 64 << 20
+#: what `remote_control_state` answers when it was given `since` and nothing written after it says otherwise
+UNCHANGED = "unchanged"
+#: how much older than `since` a record must be to end the read, because a record can reach the file some
+#: seconds after the time written in it
+SINCE_MARGIN = dt.timedelta(minutes=2)
 
 
-def remote_control_state(path: Path | None, limit: int = REMOTE_CONTROL_SCAN) -> str | None:
+def _written_at(record: dict) -> dt.datetime | None:
+    """When a transcript record says it was written, or None when it does not say."""
+    try:
+        at = dt.datetime.fromisoformat(str(record.get("timestamp") or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return at if at.tzinfo else at.replace(tzinfo=dt.timezone.utc)
+
+
+def remote_control_state(path: Path | None, limit: int = REMOTE_CONTROL_SCAN,
+                         since: dt.datetime | None = None) -> str | None:
     """What the conversation's newest system record says about Remote Control: "active" (the bridge
     started), "off" (switched off in the session), "disconnected" (lost, which happens when the
     login stops working), "unavailable" (/remote-control was refused because the session runs
@@ -501,18 +516,32 @@ def remote_control_state(path: Path | None, limit: int = REMOTE_CONTROL_SCAN) ->
     the bridge starts or is switched off, an `informational` record when it is lost, and the answer
     to /remote-control as a `local_command` record. The same words also appear in the text of a
     conversation that discusses them and in the output of a command that searched for them, and a
-    reader that counted those would read a session's own grep as its state."""
+    reader that counted those would read a session's own grep as its state.
+
+    A caller that reads the state again and again gives `since`, an aware datetime at which it knew the
+    state of this same running session. The read then ends at the first record written before it, and
+    answers `UNCHANGED` ("unchanged"), so the state the caller knew still stands. Without it, a long
+    session answers None once more than `limit` bytes follow its last such record, although nothing
+    changed, and every read costs all of them. None still means that the state cannot be told, which
+    includes a transcript where `limit` bytes do not reach back to `since`."""
     if path is None:
         return None
+    edge = since - SINCE_MARGIN if since else None
     try:
         for line in _lines_from_end(Path(path), limit=limit):
-            if "emote" not in line or '"system"' not in line:
+            if edge is None and ("emote" not in line or '"system"' not in line):
                 continue
             try:
                 d = json.loads(line)
             except ValueError:
                 continue
-            if not isinstance(d, dict) or d.get("type") != "system":
+            if not isinstance(d, dict):
+                continue
+            if edge is not None:
+                at = _written_at(d)
+                if at is not None and at < edge:
+                    return UNCHANGED
+            if d.get("type") != "system":
                 continue
             content = str(d.get("content") or "")
             if "/remote-control is active" in content:

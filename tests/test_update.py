@@ -1491,6 +1491,39 @@ def test_remote_control_state_reads_the_newest_system_record(tmp_path):
     assert cu.remote_control_state(t, limit=1 << 20) == "active"
 
 
+def test_remote_control_state_since_a_known_moment(tmp_path):
+    t = tmp_path / "chat.jsonl"
+    noon = dt.datetime(2026, 1, 5, 12, 0, tzinfo=dt.timezone.utc)
+
+    def at(minutes, **record):
+        return {**record, "timestamp": (noon + dt.timedelta(minutes=minutes)).isoformat().replace("+00:00", "Z")}
+
+    active = {"type": "system", "subtype": "bridge_status", "content": "/remote-control is active"}
+    lost = {"type": "system", "subtype": "informational", "content": "Remote Control disconnected"}
+    said = {"type": "user", "message": {"content": "x" * 3000}}
+    write = lambda *ds: t.write_text("".join(json.dumps(d) + "\n" for d in ds))  # noqa: E731
+    # the last record about it is further back than the limit, and the caller read the state in between
+    write(at(0, **active), at(30, **said), at(60, **said))
+    short = t.stat().st_size - 20
+    assert cu.remote_control_state(t, limit=short) is None
+    assert cu.remote_control_state(t, limit=short, since=noon + dt.timedelta(minutes=50)) == cu.UNCHANGED
+    # a change after that moment is still read, and one just before it too, since it can reach the file late
+    write(at(0, **active), at(30, **said), at(55, **lost), at(60, **said))
+    assert cu.remote_control_state(t, since=noon + dt.timedelta(minutes=50)) == "disconnected"
+    assert cu.remote_control_state(t, since=noon + dt.timedelta(minutes=56)) == "disconnected"
+    # and one well before it is not read again
+    assert cu.remote_control_state(t, since=noon + dt.timedelta(minutes=58)) == cu.UNCHANGED
+    # the limit does not reach back to the moment, so what stands in between is not known
+    assert cu.remote_control_state(t, limit=3200, since=noon + dt.timedelta(minutes=50)) is None
+    # a record's own time counts, never a time inside what it holds, and a record without one ends nothing
+    old = {"type": "user", "toolUseResult": {"timestamp": "2020-01-01T00:00:00Z"}}
+    write(at(55, **lost), at(60, **old), {"type": "summary", "summary": "x"})
+    assert cu.remote_control_state(t, since=noon + dt.timedelta(minutes=50)) == "disconnected"
+    # everything in the file is newer than the moment and says nothing
+    write(at(60, **said))
+    assert cu.remote_control_state(t, since=noon + dt.timedelta(minutes=50)) is None
+
+
 def test_lines_from_end_stops_at_the_limit(tmp_path):
     t = tmp_path / "f.txt"
     t.write_text("first\nsecond\nthird\n")
