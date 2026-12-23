@@ -206,7 +206,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import config, killguard
+from . import config, killguard, proclist
 from .footprint import total_gb, total_resident_gb
 
 DIR = Path(os.environ.get("HEAVY_DIR", "/tmp/claude-ops-heavy"))
@@ -815,14 +815,8 @@ def held_note(why: str, kinds: set[str], minutes: float, most_free: float, ask_g
 
 def alive(pid: int) -> bool:
     """Whether `pid` is a live process; another user's process counts as alive, and a pid that
-    cannot be told is taken as gone."""
-    try:
-        os.kill(int(pid), 0)
-    except PermissionError:
-        return True
-    except (OSError, ValueError, TypeError):
-        return False
-    return True
+    cannot be told is taken as gone. So is a job that has ended and that its parent never collected."""
+    return proclist.alive(pid) is True
 
 
 #: ps prints a start to the second, so a job's process reads as started at most this long after its record

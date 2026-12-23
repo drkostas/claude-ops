@@ -101,3 +101,12 @@ def test_a_quote_with_no_end_is_still_not_read(line):
 
 def test_a_line_keeps_its_text_when_only_its_comments_go():
     assert commandline.strip_comments('a "$(b "it\'s # in")" # out\nc # d') == 'a "$(b "it\'s # in")" \nc '
+
+
+def test_output_and_errors_that_go_together_are_read_together():
+    from claude_ops.hooks.commandline import parse
+    said = [(c["words"], c["writes"], c["appends"], c["errors"], c["piped"], c["after"])
+            for c in parse("a |& b &> f; c >& g; d >&2; e 2>&1 | h; i &>> j; k >&-")]
+    assert said == [(["a"], [], [], ["1"], False, "|"), (["b"], ["f"], [], ["1"], True, ";"), (["c"], ["g"], [], ["1"], False, ";"),
+                    (["d"], [], [], [], False, ";"), (["e"], [], [], ["1"], False, "|"), (["h"], [], [], [], True, ";"),
+                    (["i"], ["j"], ["j"], ["1"], False, ";"), (["k"], [], [], [], False, "")]

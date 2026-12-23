@@ -619,12 +619,8 @@ class Processes:
         os.kill(pid, signal.SIGKILL)
 
     def alive(self, pid: int) -> bool:
-        import os   # noqa: PLC0415
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        return True
+        from . import proclist   # noqa: PLC0415
+        return proclist.alive(pid) is not False
 
     def table(self) -> list[tuple[int, str, float | None, str]]:
         """Every process as (pid, ps state, seconds since it started, command line); [] when ps does

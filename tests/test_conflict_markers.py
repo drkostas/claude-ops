@@ -3,7 +3,9 @@ record, and what goes through. The marker lines are built at run time, so that n
 file is itself one."""
 import io
 import json
+import shutil
 import subprocess
+import warnings
 
 import pytest
 
@@ -308,3 +310,128 @@ def test_markers_left_in_the_index_are_refused_unless_the_line_stages_the_file_a
     assert cm.check(bash("git add a.txt && git commit -m x", repo)) is None
     conflicted(repo)
     assert "a.txt:2" in cm.check(bash(STRIP + " && git rebase --continue", repo)), "settled and not staged again"
+
+
+# --- a check on the line itself ------------------------------------------------------------------------
+
+EACH = f"^({OPEN}|{MID}|{CLOSE})"
+STOPS = [                                   # its failure keeps the add and the commit from running
+    f"! grep -qE '{EACH}' a.txt && ",
+    f"! grep -nE '{EACH}' -- ./a.txt && ",
+    f"! grep -q -e '^{OPEN}' -e '^{MID}' -e '^{CLOSE}' a.txt && ",
+    f"! egrep -q '{EACH}' b.txt a.txt && ",
+    f"F=a.txt && ! grep -qE '{EACH}' $F && ",
+    "! grep -qE '^[<=>]{7}' a.txt && ",
+    "! grep -qE '^(<{7}|={7}|>{7})' a.txt && ",
+    f"! grep -qE '^{OPEN}|^{MID}|^{CLOSE}' a.txt && ",
+    f"! grep -qE '(^{OPEN}|^{MID}|^{CLOSE})' a.txt && ",
+    f'! grep -qE "{EACH}" a.txt && ',
+    "! grep -q '^[<=>][<=>][<=>][<=>][<=>][<=>][<=>]' a.txt && ",
+    "git diff --check && ",
+    "git diff --check -- a.txt && ",
+    "git diff HEAD --check && ",
+]
+GOES_ON = [                                 # the commit runs whatever it finds, or it does not look at all of the file
+    f"grep -c '{OPEN}' a.txt; ",                                           # prints a count
+    f"grep -cE '{EACH}' a.txt && ",                                        # goes on only when it FOUND one
+    f"! grep -qE '{EACH}' a.txt; ",                                        # one ; in between
+    f"! grep -qE '{EACH}' a.txt\n",                                         # one newline in between
+    f"! grep -qE '{EACH}' a.txt || ",
+    f"! grep -qE '{EACH}' b.txt && ",                                      # another file
+    f"! grep -q '^{OPEN}' a.txt && ",                                      # one kind of three
+    f"! grep -q '^{OPEN}\\|^{MID}\\|^{CLOSE}' a.txt && ",                    # without -E a \\| is not the same everywhere
+    f"! grep -qvE '{EACH}' a.txt && ",
+    f"! grep -qE '{EACH}' a.txt | head -1 && ",
+    f"(! grep -qE '{EACH}' a.txt) && ",
+    f"! grep -nE '{EACH}' a.txt none.txt && ",                             # grep ends with an error, which ! turns around
+    # patterns a grep reads in another way than Python does, or not at all
+    *(f"! grep -qE '{p}' a.txt && " for p in (
+        r"^(\<{7}|={7}|\>{7})", "^(?=[<=>]{7})", "^[<=>]{,7}", f"\\A({OPEN}|{MID}|{CLOSE})", f"\\B({OPEN}|{MID}|{CLOSE})",
+        f"^(?:{OPEN}|{MID}|{CLOSE})", f"(?i)^({OPEN}|{MID}|{CLOSE})", "^[<=>]{7}?", "^[<=>]{1,7}", r"^(\x3c{7}|={7}|\x3e{7})",
+        "^[[:punct:]]{7}", "^[^a-z]{7}", f"^({OPEN}|{MID}|{CLOSE}|)", f"^(|{OPEN}|{MID}|{CLOSE})", f"{EACH}|", "^[<=>]{7}{1}", "^[<->]{7}",
+        "^^[<=>]{7}", "^([<=>]{7}", "^()[<=>]{7}", "^{7}[<=>]", "^[<=>]+", "^.{7}")),
+    f"! grep -q '{EACH}' a.txt && ",                                       # signs that stand for themselves without -E
+    "! grep -q '^[<=>]{7}' a.txt && ",
+    "git diff --check --output=c.txt && ",
+    "git diff --check; ",
+    "! git diff --check && ",
+    "git diff --check -- b.txt && ",
+    "git diff --cached --check && ",
+    "",                                                                    # none at all
+]
+
+
+@pytest.mark.parametrize("edit", ["", SCRIPT])
+@pytest.mark.parametrize("checks", STOPS)
+def test_a_check_that_stops_the_commit_is_believed(repo, checks, edit):
+    conflicted(repo)
+    (repo / "b.txt").write_text("plain\n")
+    for record in ("git add a.txt && git commit -m x", "git add a.txt && git rebase --continue", "git commit -am x"):
+        assert cm.check(bash(edit + checks + record, repo)) is None
+    why, todo = cm.review(bash(edit + checks + "git add a.txt; git commit -m x", repo))
+    assert why and "a.txt:2" in why
+    if edit:                                # what to write instead is one of the forms above
+        assert f"! grep -qE '{EACH}' FILE && git add FILE && git commit" in todo
+
+
+@pytest.mark.parametrize("checks", GOES_ON)
+def test_a_check_that_lets_the_commit_run_is_not_believed(repo, checks):
+    conflicted(repo)
+    (repo / "b.txt").write_text("plain\n")
+    assert "a.txt:2" in cm.check(bash(SCRIPT + checks + "git add a.txt && git commit -m x", repo))
+
+
+def test_a_check_inside_the_program_does_not_stop_the_shell(repo):
+    conflicted(repo)
+    inside = SCRIPT.replace("open(p, 'w')", f"assert '{MID}' not in s\nopen(p, 'w')")
+    assert "a.txt:2" in cm.check(bash(inside + "git add a.txt && git commit -m x", repo))
+
+
+def test_git_s_own_check_is_not_believed_for_a_marker_it_does_not_name(repo):
+    conflicted(repo)
+    git(repo, "add", "a.txt")               # staged already, so the working tree does not differ from the index
+    assert "a.txt:2" in cm.check(bash("git diff --check && git add a.txt && git commit -m x", repo))
+    assert cm.check(bash("git diff HEAD --check && git add a.txt && git commit -m x", repo)) is None
+    git(repo, "reset", "-q", "--hard")
+    conflicted(repo, "new.txt")             # git knows nothing of it
+    assert "new.txt:2" in cm.check(bash("git diff HEAD --check && git add new.txt && git commit -m x", repo))
+    (repo / ".gitattributes").write_text("a.txt -diff\n")
+    conflicted(repo)
+    assert "a.txt:2" in cm.check(bash("git diff --check && git add a.txt && git commit -m x", repo))
+
+
+@pytest.mark.parametrize("shell", ["bash", "sh", "zsh"])
+@pytest.mark.parametrize("checks", STOPS)
+def test_every_believed_check_stops_a_real_commit(repo, checks, shell):
+    if not shutil.which(shell):
+        pytest.skip(f"no {shell} here")
+    (repo / "b.txt").write_text("plain\n")
+    git(repo, "add", "b.txt")
+    git(repo, "commit", "-qm", "b")
+    line = checks + "git add a.txt && git -c user.name=t -c user.email=t@example.org commit -qm x"
+    conflicted(repo)
+    before = git(repo, "rev-parse", "HEAD").stdout
+    assert cm.check(bash(line, repo)) is None
+    assert subprocess.run([shell, "-c", line], cwd=repo, capture_output=True).returncode != 0
+    assert git(repo, "rev-parse", "HEAD").stdout == before and not git(repo, "diff", "--cached", "--name-only").stdout
+    (repo / "a.txt").write_text("settled\n")
+    assert subprocess.run([shell, "-c", line], cwd=repo, capture_output=True).returncode == 0
+    assert git(repo, "rev-parse", "HEAD").stdout != before
+
+
+def test_a_pattern_is_judged_without_a_warning(repo):
+    conflicted(repo)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert "a.txt:2" in cm.check(bash("! grep -qE '^[[:punct:]]{7}' a.txt && git add a.txt && git commit -m x", repo))
+
+
+def test_a_commit_the_check_does_not_stop_is_not_freed_by_it(repo):
+    conflicted(repo)
+    checks = f"! grep -qE '{EACH}' a.txt && git add a.txt"
+    assert "a.txt:2" in cm.check(bash(SCRIPT + checks + "; bash -c 'git commit -m x'", repo))
+    assert cm.check(bash(SCRIPT + checks + " && git commit -qm x && git push -q; git log --oneline -1", repo)) is None
+    # what was staged before the check is what the commit records, and the check did not read it
+    early = SCRIPT + f"git add a.txt && {STRIP} && ! grep -qE '{EACH}' a.txt && git commit -m x"
+    assert "a.txt:2" in cm.check(bash(early, repo))
+    assert not (repo / "c.txt").exists()
