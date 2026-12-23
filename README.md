@@ -172,14 +172,27 @@ serves repositories with different settings. `--dependency-bump patch` or `minor
 dependency update a program may take on its own: opened by Dependabot or Renovate (another updater
 by `--bot LOGIN`, never any bot: a GitHub App with pull-request write is a bot too), changing only
 lockfiles and dependency manifests, every bump named in its title or body ("bump X from A to B")
-within that level, with a 0.x version's second number counted as major, and the diff read: every
-package a manifest or lockfile moves is one the text names and moves within the level, so a lockfile
-that also moves an unnamed transitive dependency across a major, or adds a package, is refused. The
-formats read are npm's, yarn.lock, Python's (pyproject.toml, requirements, uv.lock, poetry.lock,
-pdm.lock), Cargo's, go.mod and composer's; for another lockfile the text is the only check. Anything
-else, a source or workflow file in the change, a bump that cannot be read, a larger move, exits 6
-with the reason, before any waiting. In Python, `dependency_bump.review(title, body, files, author, up_to=)` is the
-same reading, and `merge.pull_request(number, repo)` reads a pull request with the fields it needs.
+within that level, with a 0.x version's second number counted as major, and the diff read. Every
+package entry a manifest or lockfile changes has to be accounted for by the update itself. It is a
+package the text names, moving to the named version, or a package that a named one pins to exactly
+the version it lands on. `--dependency-follow` accepts two more, a pin followed from entry to entry
+and another copy of a named package that moves by no larger a step than the text names. A lockfile
+that also moves a dependency asked for by a range, adds or removes a package, points one at another
+registry or marks one to run an install script is refused, and the reason names what was not expected. The formats read are npm's, yarn.lock, Python's (pyproject.toml,
+requirements, uv.lock, poetry.lock, pdm.lock), Cargo's, go.mod and composer's; for another lockfile
+the text is the only check. Anything else, a source or workflow file in the change, a bump that
+cannot be read, a larger move, exits 6 with the reason, before any waiting. In Python,
+`dependency_bump.review(title, body, files, author, up_to=)` is the same reading, and
+`merge.pull_request(number, repo)` reads a pull request with the fields it needs.
+
+A program that merges updates by itself can make three more readings first, and should make the first
+two when it uses `follow`. `dependency_bump.commits_refusal` says whether every commit of the pull
+request is the updater's own, made by GitHub for the updater, from the list
+`merge.pull_request_commits` reads. `dependency_bump.age` says whether the versions the update lands
+on have been published for a number of days, by each registry's own record (npm, PyPI, crates.io and
+the Go module proxy), and answers unknown when a registry cannot be read. `dependency_bump.fixes`
+names the open security alerts the update closes, with their severity, from the list
+`merge.security_alerts` reads.
 
 ## Wait for a pull request's checks
 
