@@ -23,6 +23,10 @@
       "status": "undecided",
       "reason": "No recorded intent. Its only commit is a bulk import of many files at once, so no message states what it is for or whether it was ever meant to be wired."
     },
+    "gone_folders": {
+      "status": "conditional",
+      "reason": "it speaks only where a program that removes folders keeps the list it reads"
+    },
     "guarded_labels": {
       "status": "in_use"
     },
