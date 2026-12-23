@@ -41,6 +41,7 @@ so a command that rewrites the file and sends it in the same call is refused aga
 The config folder is `~/.claude`, or `CLAUDE_CONFIG_DIR` when set. On anything unexpected (a file
 that cannot be read, a folder git cannot read, a slow git) the call goes through: a broken hook must
 never stop work.
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 
     claude-ops hook no-session-links     # reads the tool call on stdin
 """
@@ -51,6 +52,7 @@ import os
 import re
 import sys
 
+from . import ending
 from .commandline import (  # noqa: F401 - the parser's names stay importable from here
     ADD_SWEEPING, ADD_WITH_VALUE, ASSIGNMENT, COMMIT_SHORT_ATTACHED, COMMIT_SHORT_REQUIRED,
     COMMIT_WITH_VALUE, CONTINUATION, DIFF_LIMIT, GIT_GLOBAL_DROPPED, GIT_GLOBAL_WITH_VALUE,
@@ -272,12 +274,10 @@ def _why(payload: dict) -> str | tuple[str, str] | None:
     return None
 
 
+@ending.ends
 def main() -> int:
-    try:
-        payload = json.load(sys.stdin)
-        why, note = review(payload)
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    payload = json.load(sys.stdin)
+    why, note = review(payload)
     if why:
         todo = f"Remove it. {note}." if note else "Remove it and run the command again."
         print(UUID.sub(REDACTED, f"Blocked: {why}. A Claude session id, a link to a Claude Code session or a "

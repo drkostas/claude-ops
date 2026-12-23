@@ -63,6 +63,7 @@ defaults here are used.
 The file is `--config`, else `CLAUDE_OPS_CLOCK_AHEAD_CONFIG`, else `~/.config/claude-ops/clock-ahead.json`.
 With no file nothing is read and nothing is refused. On anything unexpected the call goes through: a
 broken hook must never stop work.
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 
     claude-ops hook clock-ahead          # reads the tool call on stdin
     python3 -P -m claude_ops.hooks.clock_ahead [--config FILE]
@@ -76,7 +77,7 @@ import os
 import re
 import sys
 
-from . import commandline
+from . import commandline, ending
 
 DEFAULT_CONFIG = "~/.config/claude-ops/clock-ahead.json"
 CONFIG_ENV = "CLAUDE_OPS_CLOCK_AHEAD_CONFIG"
@@ -188,8 +189,9 @@ def load(path: str) -> Config:
     """The configuration in this file. A missing or unreadable file reads nothing."""
     try:
         with open(path) as f:
-            return Config(json.load(f))
-    except Exception:  # noqa: BLE001 - no configuration, nothing read
+            return Config(ending.mapping(json.load(f)))
+    except Exception as e:  # noqa: BLE001 - no configuration, nothing read
+        ending.unread(e, path, DEFAULT_CONFIG)
         return Config()
 
 
@@ -418,17 +420,15 @@ def check(payload: dict, cfg: Config, now: dt.datetime | None = None) -> str | N
     return None
 
 
+@ending.ends
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     path = None
     if argv[:1] == ["--config"] and len(argv) > 1:
         path = argv[1]
-    try:
-        payload, cfg = json.load(sys.stdin), load(config_path(path))
-        why = check(payload, cfg)
-        note = None if why else say_unread(payload, cfg, "a time ahead of the clock")
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    payload, cfg = json.load(sys.stdin), load(config_path(path))
+    why = check(payload, cfg)
+    note = None if why else say_unread(payload, cfg, "a time ahead of the clock")
     if why:
         print(f"Blocked: {why}", file=sys.stderr)
         return 2

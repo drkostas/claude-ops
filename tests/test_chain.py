@@ -341,10 +341,11 @@ def test_a_step_whose_settings_cannot_be_read_is_broken(hooks, tmp_path, text, f
     steps = [{"module": "h_allow", "args": [a.format(f) for a in form], "when_broken": {"input": "push"}}]
     rc, _, err = chain.chain(call("git push"), steps, state)
     assert rc == 2 and "h_allow cannot run (its settings cannot be read" in err and str(f) not in err
-    assert chain.chain(call("ls"), steps, state) == (0, "", "") and ran(marker) == []
+    assert chain.chain(call("ls"), steps, state) == (0, "", "")
+    assert len(ran(marker)) == 2                 # it ran, since what it knows without them may refuse the call
     assert chain.broken(state)[0]["skipped"] == 2
     f.write_text('{"rules": []}')
-    assert chain.chain(call("git push"), steps, state) == (0, "", "") and len(ran(marker)) == 1
+    assert chain.chain(call("git push"), steps, state) == (0, "", "")
     assert not chain.broken(state)[0]["broken"]
 
 

@@ -44,6 +44,7 @@ Commit messages are not checked: git shows them as they were written. The config
 runs only the line-break check, and `--file` refuses (exit 2), since a check that cannot read its list
 would call any text clean. On anything unexpected the call goes through: a broken hook must never stop
 work.
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 
 A refusal for text read from a file the command names says the file was read as it is before the
 command runs, so a command that rewrites the file and sends it in the same call is refused again for
@@ -62,6 +63,7 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 
+from . import ending
 from claude_ops import markdown
 from claude_ops.hooks.commandline import read_note
 from claude_ops.hooks.public_voice import GH_FILE_FLAGS, GITHUB_READS, published_from
@@ -107,9 +109,10 @@ def load(argv: list[str]) -> Config:
     path = os.path.expanduser(path or os.environ.get("CLAUDE_OPS_PLAIN_VOICE_CONFIG") or DEFAULT_CONFIG)
     try:
         with open(path) as f:
-            data = json.load(f)
+            data = ending.mapping(json.load(f))
         cfg = Config(data.get("patterns") or [], data.get("allow") or [], data.get("quoted_log"))
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError) as e:
+        ending.unread(e, path, DEFAULT_CONFIG)
         cfg = Config()
         cfg.tried = path
         return cfg
@@ -457,6 +460,7 @@ def check(payload: dict, cfg: Config) -> str | None:
     return review(payload, cfg)[0]
 
 
+@ending.ends(by_hand=("--file",))
 def main(argv: list[str] | None = None) -> int:
     """As a hook, the tool call on stdin. With `--file PATH`, the text in that file: a script that
     posts to GitHub itself (no tool call a hook could see) checks its body before it sends it. A file
@@ -482,12 +486,9 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         log_quoted(cfg)
         return 0
-    try:
-        cfg = load(argv)
-        payload = json.load(sys.stdin)
-        why, updated, note = review(payload, cfg)
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    cfg = load(argv)
+    payload = json.load(sys.stdin)
+    why, updated, note = review(payload, cfg)
     if why:
         print(f"Blocked: {why}.", file=sys.stderr)
         return 2

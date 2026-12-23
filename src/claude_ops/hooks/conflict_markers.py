@@ -41,6 +41,7 @@ would take in the current folder anyway. A refusal names the file and line. A ma
 (`a <<<<<<< b`) is text, not a marker, and a line of eight or more `=` signs is a rule, not a marker.
 On anything unexpected (a folder git cannot read, a slow git) the call goes through: a broken hook
 must never stop work.
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 
     claude-ops hook conflict-markers      # reads the tool call on stdin
     python3 -P -m claude_ops.hooks.conflict_markers
@@ -52,6 +53,7 @@ import os
 import re
 import sys
 
+from . import ending
 from .commandline import (
     NOT_FILES, READ_LIMIT, SCRIPT_FLAGS, SCRIPT_PROGRAM, Git, Row, add_plan, code_write_targets,
     commit_plan, diff_rows, expand,
@@ -286,12 +288,10 @@ def check(payload: dict) -> str | None:
     return review(payload)[0]
 
 
+@ending.ends
 def main(argv: list[str] | None = None) -> int:
-    try:
-        payload = json.load(sys.stdin)
-        why, todo = review(payload)
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    payload = json.load(sys.stdin)
+    why, todo = review(payload)
     if why:
         print(f"Blocked: {why}. {todo}", file=sys.stderr)
         return 2

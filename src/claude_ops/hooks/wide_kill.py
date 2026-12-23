@@ -49,6 +49,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 
+from . import ending
 from .. import killguard
 from . import commandline
 
@@ -77,8 +78,9 @@ def load(path: str | None) -> dict:
     path = path or os.environ.get("CLAUDE_OPS_WIDE_KILL_CONFIG") or DEFAULT_CONFIG
     try:
         with open(os.path.expanduser(path), encoding="utf-8") as fh:
-            cfg = json.load(fh)
-    except (OSError, ValueError):
+            cfg = ending.mapping(json.load(fh))
+    except (OSError, ValueError) as e:
+        ending.unread(e, path, DEFAULT_CONFIG)
         return {}
     return cfg if isinstance(cfg, dict) else {}
 
@@ -106,6 +108,7 @@ def read_processes(args: list[str]) -> tuple[list[str] | None, str]:
         out = subprocess.run(["pgrep", flag, *args], capture_output=True, text=True,
                              timeout=RESOLVE_TIMEOUT_S, check=False)
     except subprocess.TimeoutExpired:
+        ending.fault("the list of processes did not come in time")
         return None, f"pgrep ran past its {RESOLVE_TIMEOUT_S} s limit"
     except (OSError, subprocess.SubprocessError) as e:
         return None, f"pgrep could not be started ({type(e).__name__}: {e})"
@@ -495,17 +498,15 @@ def check(payload: dict, cfg: dict, resolve: Resolver = processes,
     return check_command(str((payload.get("tool_input") or {}).get("command", "")), cfg, resolve, owns=owns)
 
 
+@ending.ends
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     path = None
     for i, a in enumerate(argv):
         if a == "--config" and i + 1 < len(argv):
             path = argv[i + 1]
-    try:
-        cfg = load(path)
-        why = check(json.load(sys.stdin), cfg)
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    cfg = load(path)
+    why = check(json.load(sys.stdin), cfg)
     if why:
         extra = f" {cfg['message']}" if isinstance(cfg.get("message"), str) and cfg["message"] else ""
         print(f"Blocked: {why}. This command could end processes that keep the machine reachable, "

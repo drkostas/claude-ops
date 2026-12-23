@@ -24,6 +24,8 @@ import shlex
 import shutil
 import subprocess
 
+from . import ending
+
 #: a shell assignment that may stand before a command (`VAR=value git ...`)
 ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 #: a redirection operator, as the shell splitter hands it over (its target word is dropped too)
@@ -127,9 +129,12 @@ def parse(command: str) -> list[dict]:
     a newline as "\\n", or "" for the last command), "frames": the subshells it runs in, each `(` or
     `$(` as its own number, outermost first}.
     Line continuations are joined, here-document bodies are kept apart from the words, and
-    redirections and subshell parentheses are not words. An unfinished quote gives []."""
+    redirections and subshell parentheses are not words. A quote whose end is not found gives [], and the hook that
+    asked has then not judged the call (`ending.fault`): the shell can read such a line all the same, since a
+    quote inside `"$(...)"` starts anew there and does not here."""
     read = _tokens(command)
     if read is None:
+        ending.fault("a quote of the command line has no end here, so put a long text into a file and name the file")
         return []
     tokens, bodies = read
 
@@ -1159,6 +1164,9 @@ class Git:
         try:
             p = subprocess.run([exe, "--no-pager", *self.globals, "-c", "core.quotePath=false", *args],
                                cwd=self.cwd, capture_output=True, timeout=GIT_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            ending.fault("git did not answer in time")
+            return None
         except (OSError, subprocess.SubprocessError, ValueError):
             return None
         return p.stdout[:DIFF_LIMIT] if p.returncode == 0 else None

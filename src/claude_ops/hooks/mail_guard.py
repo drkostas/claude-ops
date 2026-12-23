@@ -73,7 +73,8 @@ A rule without `account` or `thread` matches any. The tool's input is read as `a
 `bcc`, `thread_id`, `subject`, `body` and `attachments` (a list of paths or of `{"path": ...}` objects,
 that list as a JSON string, or one path). The file is `--config`, else `CLAUDE_OPS_MAIL_GUARD_CONFIG`,
 else `~/.config/claude-ops/mail-guard.json`. With no readable configuration nothing is checked: a
-broken hook must never stop work. A call of a send tool that this hook cannot read is refused, since
+broken hook must never stop work.
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`). A call of a send tool that this hook cannot read is refused, since
 nothing else looks at it.
 
     python3 -P -m claude_ops.hooks.mail_guard [--config FILE]
@@ -89,6 +90,7 @@ from datetime import datetime, timezone
 from email.utils import getaddresses
 from pathlib import Path
 
+from . import ending
 from .permission_request import verified
 
 DEFAULT_CONFIG = "~/.config/claude-ops/mail-guard.json"
@@ -104,8 +106,9 @@ def load(argv: list[str]) -> dict | None:
     path = path or os.environ.get("CLAUDE_OPS_MAIL_GUARD_CONFIG") or DEFAULT_CONFIG
     try:
         with open(os.path.expanduser(path)) as f:
-            cfg = json.load(f)
-    except (OSError, ValueError):
+            cfg = ending.mapping(json.load(f))
+    except (OSError, ValueError) as e:
+        ending.unread(e, path, DEFAULT_CONFIG)
         return None
     return cfg if isinstance(cfg, dict) else None
 
@@ -394,15 +397,13 @@ def _is_enforced_send(cfg: dict, payload) -> bool:
         return False
 
 
+@ending.ends
 def main(argv: list[str] | None = None) -> int:
-    try:
-        cfg = load(list(sys.argv[1:] if argv is None else argv))
-        if cfg is None:
-            return 0
-        payload = json.load(sys.stdin)
-        now = datetime.now(timezone.utc)
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
+    cfg = load(list(sys.argv[1:] if argv is None else argv))
+    if cfg is None:
         return 0
+    payload = json.load(sys.stdin)
+    now = datetime.now(timezone.utc)
     try:
         decision, detail = decide(cfg, payload, now)
     except Exception as e:  # noqa: BLE001 - except a send: nothing else looks at it, and it cannot be taken back
@@ -410,7 +411,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Blocked: the mail guard could not read this send ({type(e).__name__}), so nothing checked it. "
                   "Give each argument the kind of value the tool describes and send it again.", file=sys.stderr)
             return 2
-        return 0
+        raise
     if decision != "pass":
         try:
             write_log(cfg, payload, decision, detail, now)

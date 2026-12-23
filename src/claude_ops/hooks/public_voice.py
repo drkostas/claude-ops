@@ -61,6 +61,7 @@ no change here. Matching ignores case. `message` is added to every refusal.
 allow list, one per line, for a CI check that reads the same lists from a secret. The configuration
 is `--config`, else `CLAUDE_OPS_PUBLIC_VOICE_CONFIG`, else `~/.config/claude-ops/public-voice.json`.
 On anything unexpected the call goes through: a broken hook must never stop work.
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 
 A refusal for text read from a file the command names says the file was read as it is before the
 command runs, so a command that rewrites the file and sends it in the same call is refused again for
@@ -76,6 +77,7 @@ import sys
 import tempfile
 import time
 
+from . import ending
 from .. import github_remote
 from .commandline import (
     GIT_TIMEOUT_S, PATH_WORD, READ_LIMIT, commit_plan, commit_repos, expand, git_invocations, hidden_commit,
@@ -132,8 +134,9 @@ class Config:
                 continue
             try:
                 with open(os.path.expanduser(f["path"])) as fh:
-                    got = json.load(fh).get(f.get("key") or "terms", [])
-            except Exception:  # noqa: BLE001 - a list that cannot be read adds no terms
+                    got = ending.mapping(json.load(fh))[f.get("key") or "terms"]
+            except Exception as e:  # noqa: BLE001 - a list that cannot be read adds no terms
+                ending.unread(e, f["path"])
                 continue
             out += [t for t in got if isinstance(t, str) and t] if isinstance(got, list) else []
         return out
@@ -157,8 +160,9 @@ def load(path: str) -> Config:
     """The configuration in this file; a missing or unreadable file is an empty one."""
     try:
         with open(path) as f:
-            return Config(json.load(f))
-    except Exception:  # noqa: BLE001 - no configuration, no terms
+            return Config(ending.mapping(json.load(f)))
+    except Exception as e:  # noqa: BLE001 - no configuration, no terms
+        ending.unread(e, path, DEFAULT_CONFIG)
         return Config()
 
 
@@ -171,6 +175,8 @@ def _pattern(p: str) -> re.Pattern | None:
             _compiled[p] = re.compile(p, re.I)
         except re.error:
             _compiled[p] = None           # a pattern that does not compile matches nothing
+    if _compiled[p] is None:
+        ending.fault("a pattern of its settings does not compile")
     return _compiled[p]
 
 
@@ -211,6 +217,9 @@ def repo_visibility(slug: str) -> str | None:
     try:
         r = subprocess.run(["gh", "repo", "view", slug, "--json", "visibility", "-q", ".visibility"],
                            capture_output=True, text=True, timeout=6)
+    except subprocess.TimeoutExpired:
+        ending.fault("GitHub did not say in time whether the repository is public")
+        return None
     except (OSError, subprocess.SubprocessError):
         return None
     vis = r.stdout.strip()
@@ -469,6 +478,7 @@ def _why(payload: dict, cfg: Config) -> str | tuple[str, str] | None:
     return None
 
 
+@ending.ends(by_hand=("--terms", "--terms-for", "--allow"))
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     path = None
@@ -484,11 +494,8 @@ def main(argv: list[str] | None = None) -> int:
     if argv == ["--allow"]:
         print("\n".join(cfg.allow))
         return 0
-    try:
-        payload = json.load(sys.stdin)
-        why, note = review(payload, cfg)
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    payload = json.load(sys.stdin)
+    why, note = review(payload, cfg)
     if why:
         tail = f" {cfg.message}" if cfg.message else ""
         todo = f"Rewrite it for a reader outside the private projects. {note}." if note else \
