@@ -1016,6 +1016,63 @@ def test_carrying_with_nothing_read_is_unknown_and_not_zero(tmp_path):
     assert got["responses_read"] == 0
 
 
+def _long_ago(db, calls, late=()):
+    """A store with one conversation of `calls` responses that began long before the window, and one that began in it.
+    `late` are more rows, as (id, session, at, read, subagent)."""
+    conn = meter.connect(db)
+    old = [(f"o{i}", "s-old", 1000.0 + i / 1000, 100, 0) for i in range(calls)]
+    new = [("n0", "s-new", 9_000_000.0, 700, 0), ("n1", "s-new", 9_000_001.0, 900, 0)]
+    conn.executemany("INSERT INTO responses(message_id, session_id, at, model, input, output, cache_read, cache_write, subagent, cwd) "
+                     "VALUES (?, ?, ?, 'claude-opus-9', 0, 1, ?, 0, ?, '/work')", [*old, *new, *late])
+    conn.commit()
+    conn.close()
+
+
+def _steps(monkeypatch, ask):
+    """What `ask` made the database do, in hundreds of its own steps, which no load on the machine changes."""
+    count, real = [0], meter.connect
+
+    def counted(*a, **k):
+        conn = real(*a, **k)
+        conn.set_progress_handler(lambda: count.__setitem__(0, count[0] + 1), 100)
+        return conn
+
+    with monkeypatch.context() as m:
+        m.setattr(meter, "connect", counted)
+        got = ask()
+    return count[0], got
+
+
+def test_a_long_history_costs_the_first_calls_nothing(tmp_path, monkeypatch):
+    until = 9_000_100.0
+    cost = {}
+    for calls in (10, 20_000):
+        db = tmp_path / f"{calls}.sqlite3"
+        # the old conversation goes on in the window, so both figures have to ask when it began
+        _long_ago(db, calls, late=[("late", "s-old", 9_000_002.0, 5000, 0)])
+        carried, got = _steps(monkeypatch, lambda db=db: meter.carrying(db=db, since=until - 1000, until=until, now=until))
+        assert (got["first_calls"], got["first_call"]) == (1, 700), "s-old began before the window, however late it still calls"
+        # the report's own part alone, since its growth figure counts a conversation's compactions from the start
+        told, prefixes = _steps(monkeypatch, lambda db=db: meter._prefixes(meter.connect(db), ["s-new", "s-old"]))
+        assert dict(prefixes) == {"s-new": 700, "s-old": 100}
+        rep = meter.report(db=db, since=until - 1000, until=until, now=until)
+        assert {c["session_id"]: c["prefix_tokens"] for c in rep["chats"]} == {"s-new": 700, "s-old": 100}
+        cost[calls] = (carried, told)
+    assert cost[20_000][0] <= cost[10][0] + 5, f"carrying read the old conversation's history: {cost}"
+    assert cost[20_000][1] <= cost[10][1] + 5, f"the prefixes read the old conversation's history: {cost}"
+
+
+def test_a_first_call_is_the_chats_own_and_has_a_time(tmp_path):
+    db = tmp_path / "m.sqlite3"
+    # a subagent answered before the chat did, a response has no time, and one conversation is a subagent's alone
+    _long_ago(db, 1, late=[("h", "s-new", 8_999_999.0, 9, 1), ("t", "s-new", None, 9, 0), ("x", "s-sub", 9_000_000.0, 9, 1)])
+    conn = meter.connect(db)
+    assert meter._active_since(conn, 8_000_000.0) == ["s-new", "s-sub"]
+    assert meter._active_since(conn, 9_000_001.0) == ["s-new"], "a response at the very start of the window counts"
+    assert meter._first_calls(conn, ["s-new", "s-sub", "s-none"]) == [("s-new", 9_000_000.0, "/work", 700)]
+    conn.close()
+
+
 # ------------------------------------------------------------------------------ what each response was for
 import datetime as _dt  # noqa: E402
 

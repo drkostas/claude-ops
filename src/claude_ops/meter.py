@@ -1011,15 +1011,26 @@ def _cache_block(payload: "str | None") -> dict:
             "miss_recache_tokens": pc.get("miss_recache_tokens"), "recache_tokens_if_cold": pc.get("recache_tokens_if_cold")}
 
 
+def _active_since(conn: sqlite3.Connection, since: float) -> list[str]:
+    """The conversations with a response at or after `since`. It hops through the (session_id, at) index from one
+    conversation to the next, so it reads a few index pages for each and none of the responses."""
+    return [r[0] for r in conn.execute(
+        "WITH RECURSIVE s(id) AS (SELECT min(session_id) FROM responses UNION ALL "
+        "SELECT (SELECT min(session_id) FROM responses WHERE session_id > s.id) FROM s WHERE s.id IS NOT NULL) "
+        "SELECT id FROM s WHERE id IS NOT NULL AND (SELECT max(at) FROM responses WHERE session_id = s.id) >= ?", (since,))]
+
+
+def _first_calls(conn: sqlite3.Connection, sessions: list[str]) -> list[tuple[str, float, "str | None", int]]:
+    """(session, when, folder, prompt) of each conversation's own first response, a subagent's left out. It reads the
+    first response alone and not the conversation's history, which is most of the store."""
+    found = ((sid, conn.execute("SELECT at, cwd, input + cache_read + cache_write FROM responses WHERE session_id = ? "
+                                "AND subagent = 0 AND at IS NOT NULL ORDER BY at LIMIT 1", (sid,)).fetchone()) for sid in sessions)
+    return [(sid, *row) for sid, row in found if row]
+
+
 def _prefixes(conn: sqlite3.Connection, sessions: list[str]) -> list[tuple[str, int]]:
     """The context each session's first response paid for, which is its standing prefix. A subagent's is left out."""
-    if not sessions:
-        return []
-    marks = ",".join("?" * len(sessions))
-    return conn.execute(
-        f"SELECT r.session_id, r.input + r.cache_read + r.cache_write FROM responses r JOIN "  # noqa: S608 - only marks
-        f"(SELECT session_id, min(at) AS at FROM responses WHERE subagent = 0 AND session_id IN ({marks}) GROUP BY session_id) f "
-        "ON r.session_id = f.session_id AND r.at = f.at WHERE r.subagent = 0", sessions).fetchall()
+    return [(sid, prompt) for sid, _at, _cwd, prompt in _first_calls(conn, sessions)]
 
 
 CHARS_PER_TOKEN = 3.0  # only to split a response's output into what it showed and what it thought
@@ -1281,11 +1292,8 @@ def carrying(*, db: "Path | str | None" = None, since: "float | None" = None, un
                 p["responses"] += 1
                 p["weighted"] += weighted(model, 0, 0, 0, 1) if wrote else weighted(model, 0, 0, 1, 0)
                 p["equivalents"] += 1.25 if wrote else 0.1
-        firsts = conn.execute(
-            "SELECT r.cwd, r.input + r.cache_read + r.cache_write FROM responses r JOIN "
-            "(SELECT session_id, min(at) first FROM responses WHERE subagent = 0 GROUP BY session_id) f "
-            "ON r.session_id = f.session_id AND r.at = f.first WHERE r.subagent = 0 AND f.first >= ? AND f.first < ?",
-            (until - FIRST_CALLS_DAYS * 86400, until)).fetchall()
+        begun = until - FIRST_CALLS_DAYS * 86400
+        firsts = [(cwd, prompt) for _sid, at, cwd, prompt in _first_calls(conn, _active_since(conn, begun)) if begun <= at < until]
     finally:
         conn.close()
     paid = [row[1] for row in firsts]
