@@ -1466,6 +1466,12 @@ def assignments(session_id: str, *, since: "float | None" = None, until: "float 
     key = key or (lambda tag: tag)
     conn = connect(db)
     try:
+        # ⭐ the window is read first, because everything after it is the session's whole history, and most sessions a
+        # caller asks about have nothing in the window
+        rows = conn.execute("SELECT message_id, at, model, input, output, cache_read, cache_write, subagent, agent, effort FROM responses "
+                            "WHERE session_id = ? AND at >= ? AND at < ? ORDER BY at", (session_id, since, until)).fetchall()
+        if not rows:
+            return []
         turns = _Turns(conn, session_id, key)
         agents = dict(conn.execute("SELECT agent_id, tool_use_id FROM agents WHERE session_id = ?", (session_id,)))
         firsts = dict(conn.execute("SELECT agent, min(at) FROM responses WHERE session_id = ? AND agent IS NOT NULL "
@@ -1474,8 +1480,6 @@ def assignments(session_id: str, *, since: "float | None" = None, until: "float 
         for mid, name, label in conn.execute("SELECT message_id, name, label FROM tools WHERE session_id = ? "
                                              "ORDER BY rowid", (session_id,)):
             called.setdefault(mid, []).append([name, label])
-        rows = conn.execute("SELECT message_id, at, model, input, output, cache_read, cache_write, subagent, agent, effort FROM responses "
-                            "WHERE session_id = ? AND at >= ? AND at < ? ORDER BY at", (session_id, since, until)).fetchall()
     finally:
         conn.close()
     out = []
