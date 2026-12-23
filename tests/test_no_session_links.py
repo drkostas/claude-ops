@@ -697,3 +697,82 @@ def test_a_here_string_is_what_the_command_reads():
     from claude_ops.hooks import commandline as cl
     (cmd,) = cl.parse("cat <<< 'one line' | true")[:1]
     assert cmd["words"] == ["cat"] and cmd["heredoc"] == "one line\n"
+
+
+# --- a path that becomes text ----------------------------------------------------------------------------
+
+BECOMES_TEXT = [                            # what a reader sees holds the path, and the path holds the id
+    "ls -d $D | gh pr comment 5 -R o/r -F -",
+    "find $D -name '*.txt' | gh pr comment 5 -R o/r --body-file -",
+    "wc -l $D/a.txt | git commit --allow-empty -F -",
+    "grep -c x $D/a.txt $D/b.txt | gh issue comment 5 -R o/r -F -",
+    "grep -rl x $D | gh issue comment 5 -R o/r -F -",
+    "head -3 $D/a.txt $D/b.txt | gh pr comment 5 -R o/r -F -",
+    "ls $D | sort | tail -3 | gh pr comment 5 -R o/r -F -",
+    'gh pr comment 5 -R o/r --body "the log is at $D/a.txt"',
+    'gh pr comment 5 -R o/r --body "$D/a.txt"',
+    'gh api repos/o/r/issues/5/comments -f body="$D/a.txt"',
+    'B=$(ls $D); gh pr comment 5 -R o/r --body "$B"',
+    'gh pr comment 5 -R o/r --body "$(ls $D)"',
+    'git commit --allow-empty -m "$(realpath $D/a.txt)"',
+    'for f in $D/a.txt $D/b.txt; do gh pr comment 5 -R o/r --body "read $f"; done',
+    "ls $D > body.md && gh pr comment 5 -R o/r -F body.md",
+    "ls $D > /tmp/one.md; cat /tmp/one.md > /tmp/two.md; gh pr comment 5 -R o/r -F /tmp/two.md",
+    "{ echo log; ls $D; } | gh pr comment 5 -R o/r -F -",
+    "(echo log; ls $D) > body.md; gh pr comment 5 -R o/r -F body.md",
+    "for f in a b; do ls $D/$f; done | gh pr comment 5 -R o/r -F -",
+    'ls $D | while read f; do gh pr comment 5 -R o/r --body "$f"; done',
+    "ls $D | tee body.md; gh pr comment 5 -R o/r -F body.md",
+    "ls $D | xargs -I{} gh pr comment 5 -R o/r --body {}",
+    "echo $D/a.txt >> notes.md && git add notes.md && git commit -m log",
+    "cat $D/none.txt 2> body.md; gh pr comment 5 -R o/r -F body.md",
+    "cat $D/none.txt 2>&1 | gh pr comment 5 -R o/r -F -",
+    "bash -c 'ls " + "/tmp/{id} | gh pr comment 5 -R o/r -F -'",
+    "./report $D/a.txt | gh pr comment 5 -R o/r -F -",       # a program nobody knows may print what it is given
+]
+STAYS_A_PATH = [                            # the path only says where a file is
+    "gh pr comment 5 -R o/r -F $D/a.txt",
+    "gh pr comment 5 -R o/r --body-file=$D/a.txt",
+    "gh api repos/o/r/issues/5/comments -F body=@$D/a.txt",
+    "gh api repos/o/r/issues/5/comments --input $D/a.txt",
+    "git commit --allow-empty -F $D/a.txt",
+    "git commit --allow-empty -qF $D/a.txt",
+    "cat $D/a.txt | gh pr comment 5 -R o/r -F -",
+    "tail -3 $D/a.txt | gh pr comment 5 -R o/r -F -",
+    "sed 's/x/y/' $D/a.txt > body.md && gh pr comment 5 -R o/r -F body.md",
+    "gh pr comment 5 -R o/r -F - < $D/a.txt",
+    "cp $D/a.txt notes.md && git add notes.md && git commit -m log",
+    "ls $D; git commit --allow-empty -m plain",
+    "git commit --allow-empty -m plain > $D/out.log 2>&1",
+    "ls $D > $D/list.txt; git commit --allow-empty -m plain",
+    "git commit --allow-empty -m plain; grep -c x $D/a.txt $D/b.txt | tail -1",
+]
+
+
+@pytest.fixture
+def named_by_the_id(tmp_path):
+    d = tmp_path / FAKE_ID
+    d.mkdir()
+    for n in "ab":
+        (d / f"{n}.txt").write_text("plain words\n")
+    return d
+
+
+@pytest.mark.parametrize("line", BECOMES_TEXT)
+def test_a_path_that_becomes_text_is_judged(repo, named_by_the_id, line):
+    typed = line.replace("/tmp/{id}", str(named_by_the_id))
+    for command in {typed.replace("$D", str(named_by_the_id)), typed if "$D" not in typed else f"D={named_by_the_id}; {typed}"}:
+        why = nsl.check(bash(command, repo))
+        assert why and FAKE_ID not in why, command.replace(FAKE_ID, "<id>")
+
+
+@pytest.mark.parametrize("line", STAYS_A_PATH)
+def test_a_path_that_only_names_a_file_goes_through(repo, named_by_the_id, line):
+    for command in (line.replace("$D", str(named_by_the_id)), f"D={named_by_the_id}; {line}"):
+        assert nsl.check(bash(command, repo)) is None, command.replace(FAKE_ID, "<id>")
+
+
+def test_one_variable_is_free_as_a_file_and_judged_as_text(repo, named_by_the_id):
+    line = f"D={named_by_the_id}; gh pr comment 5 -R o/r "
+    assert nsl.check(bash(line + "-F $D/a.txt", repo)) is None
+    assert nsl.check(bash(line + '--body "see $D/a.txt"', repo))
