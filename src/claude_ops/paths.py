@@ -13,6 +13,7 @@ repository.
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
 from pathlib import Path
 
 #: the folder holding one subfolder of transcripts per project
@@ -216,3 +217,22 @@ def usage(folder: os.PathLike | str) -> tuple[int, int] | None:
             elif entry.is_file(follow_symlinks=False):
                 files += 1
     return total, files
+
+
+def chat_of(path: Path) -> "tuple[str, bool]":
+    """The id of the chat a transcript belongs to, and whether one of that chat's subagents wrote it. A chat writes
+    `<chat id>.jsonl`. Its subagents write `agent-<id>.jsonl` under `<chat id>/subagents/`, and those that a workflow
+    started write theirs deeper, in `subagents/workflows/<run>/`."""
+    path = Path(path)
+    if path.name.startswith("agent-") and "subagents" in path.parts:
+        at = len(path.parts) - 1 - path.parts[::-1].index("subagents")
+        return path.parts[at - 1], True
+    return path.stem, False
+
+
+def transcripts(root: "Path | None" = None) -> "Iterator[Path]":
+    """Every transcript under `root` (PROJECTS when None), the chats' own first and then their subagents', at any
+    depth (`chat_of` says whose each one is). A workflow's `journal.jsonl` holds no answer and is left out."""
+    base = Path(root) if root is not None else PROJECTS
+    yield from base.glob("*/*.jsonl")
+    yield from base.glob("*/*/subagents/**/agent-*.jsonl")

@@ -216,6 +216,13 @@ def test_every_chat_and_its_subagents_are_read_and_a_moved_copy_counts_once(tmp_
     assert got["files"] == 3
     assert rows(db, "SELECT message_id, subagent FROM responses ORDER BY 1") == [("m1", 0), ("m2", 1)]
     assert meter.read_all(root=root, db=db)["responses"] == 0
+    run = root / "p1" / "s-1" / "subagents" / "workflows" / "wf_1-ab"
+    run.mkdir(parents=True)
+    (run / "agent-b.jsonl").write_bytes(line("m3", 5, side=True))
+    (run / "journal.jsonl").write_bytes(line("m4", 5))
+    assert meter.read_all(root=root, db=db)["responses"] == 1, "an agent of a workflow is read, and the run's journal is not"
+    assert rows(db, "SELECT message_id, session_id, subagent, agent FROM responses ORDER BY 1") == [
+        ("m1", "s-1", 0, None), ("m2", "s-1", 1, "a"), ("m3", "s-1", 1, "b")]
     (root / "p1" / "s-9.jsonl").write_bytes(line("m9", 1))
     assert meter.read_all(root=root, db=db, since=time.time() + 60)["files"] == 0, "an older file is passed over"
 

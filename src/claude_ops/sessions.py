@@ -26,7 +26,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 
-from .paths import PROJECTS as ROOT  # noqa: E402
+from .paths import PROJECTS as ROOT, chat_of, transcripts  # noqa: E402
 
 
 def default_cache(projects: Path = ROOT) -> Path:
@@ -347,14 +347,13 @@ def calls_near(at: float, words=(), root: Path = ROOT, *, before: float = 10.0, 
     lo, hi = at - before, at + after
     want = [w.lower() for w in words if w]
     found = []
-    paths = list(root.glob("*/*.jsonl")) + list(root.glob("*/*/subagents/*.jsonl"))
-    for path in paths:
+    for path in list(transcripts(root)):
         try:
             if path.stat().st_mtime < lo:
                 continue
         except OSError:
             continue
-        session = path.parent.parent.name if path.parent.name == "subagents" else path.stem
+        session = chat_of(path)[0]
         for t, rec in _records_from(path, lo - CALLS_SLACK_S, hi + CALLS_SLACK_S, chunk):
             if not lo <= t <= hi or rec.get("type") != "assistant":
                 continue
