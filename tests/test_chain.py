@@ -249,6 +249,9 @@ def test_only_the_calls_a_broken_step_guards_are_refused(hooks, tmp_path):
     assert chain.chain(call("anything"), [{"module": "h_broken", "when_broken": {}}])[0] == 2
     assert chain.chain(call("git push"), [{"module": "h_allow", "when_broken": guard}])[0] == 0        # it works
     assert chain.chain(call("git push"), [{"module": "h_broken", "when_broken": {"input": "("}}])[0] == 0
+    both = [{"module": "h_broken", "when_broken": [{"input": "("}, {"tools": "Bash", "input": "git push"}, {"tools": "mcp__mail__.*"}]}]
+    assert chain.chain(call("git push"), both)[0] == chain.chain(call("a word", tool="mcp__mail__send"), both)[0] == 2
+    assert chain.chain(call("a word"), both)[0] == chain.chain(call("git push", tool="Write"), both)[0] == 0
 
 
 def test_a_config_that_cannot_be_read_is_answered_from_the_last_copy(hooks, tmp_path):

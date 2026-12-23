@@ -52,7 +52,8 @@ things say that it was skipped:
 
   While that step is broken, a call whose tool matches `tools` and whose input has a text that `input`
   finds is refused, and every other call goes on, so a session can still repair the step. Each of the two
-  is optional, and without them the step's own `tools` decide.
+  is optional, and without them the step's own `tools` decide. A list of such objects refuses what any of
+  them names, for a step that guards one set of words in a shell command and another in an MCP call.
 
 When the config file cannot be read, the chain runs the last copy it could read, which it keeps in the same
 folder, and leaves a note under the name `config`. Without such a copy nothing is checked. To switch the
@@ -253,8 +254,10 @@ def _texts(value: object) -> list[str]:
 def must_not_go_on(step: dict, tool: str, tool_input: object) -> bool:
     """Whether `when_broken` names this call, which is then refused while the step cannot judge it."""
     want = step.get("when_broken")
-    if not isinstance(want, dict):
-        return False
+    return any(_names(w, tool, tool_input) for w in (want if isinstance(want, list) else [want]) if isinstance(w, dict))
+
+
+def _names(want: dict, tool: str, tool_input: object) -> bool:
     try:
         if want.get("tools") and not re.fullmatch(str(want["tools"]), tool):
             return False
