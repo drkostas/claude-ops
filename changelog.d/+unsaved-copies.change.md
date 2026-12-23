@@ -1,0 +1,1 @@
+`claude-ops unsaved` keeps a hidden copy of a git checkout's uncommitted files under `refs/unsaved/` and brings them back, so a reset or a cleared folder no longer ends work that was never committed. Files that hold keys or passwords are left out and named.

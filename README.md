@@ -637,6 +637,19 @@ claude-ops pr-list --json number,headRefName --lines                    # every 
   `read(folder)` asks git for the folder's `origin` and gives the name or the reason there is
   none, and `of_folder(folder)` gives the name alone. Both take `env` for the git process.
 
+## Keep a copy of uncommitted work
+
+Work that was never committed exists once, in the folder, and a `git reset --hard` or a cleared temporary folder ends it.
+
+```bash
+claude-ops unsaved copy                # store the changed and new files under refs/unsaved/
+claude-ops unsaved list                # the copies of this checkout, newest first
+claude-ops unsaved restore             # write the newest copy's files back
+claude-ops unsaved prune               # delete copies older than 30 days or already committed
+```
+
+The folder, its index and its branches are not touched, and an ordinary push does not send the copies (`git push --mirror` would). Ignored files, files named like a key or password file, files whose text looks like a key, and very large files are left out and named. A secret that looks like ordinary text can still be copied. `restore` replaces a file only when it is missing or as the current commit has it, and `--into FOLDER` writes the copy somewhere else. Run `copy` from a schedule or before ending a session.
+
 ## A job that outlives the chat
 
 ```bash

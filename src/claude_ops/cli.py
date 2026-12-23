@@ -12,7 +12,7 @@ from datetime import datetime
 from importlib import resources
 from pathlib import Path
 
-from . import __version__, chat, inject, restore, sessions, slots
+from . import __version__, chat, inject, restore, sessions, slots, unsaved
 
 SKILLS = ("claude-ops", "chat-watcher", "mentor", "rover")
 
@@ -135,6 +135,24 @@ def cmd_slots(a) -> int:
         return 0 if free else 1
     for s in slots.status(root):
         print(f"{s['slot']:16} {s['state']}" + (f" (pid {s['pid']})" if s["pid"] else ""))
+    return 0
+
+
+def cmd_unsaved(a) -> int:
+    try:
+        if a.what == "copy":
+            out = unsaved.copy(a.folder)
+        elif a.what == "restore":
+            out = unsaved.restore(a.folder, a.ref, into=a.into, dry_run=a.dry_run)
+        elif a.what == "prune":
+            out = unsaved.prune(a.folder, days=a.days, dry_run=a.dry_run)
+        else:
+            out = [dict(c, files=[n for _, _, n in unsaved.files(a.folder, c["ref"])])
+                   for c in unsaved.copies(a.folder)]
+    except unsaved.NotARepository as e:
+        print(e, file=sys.stderr)
+        return 2
+    print(json.dumps(out, indent=2))
     return 0
 
 
@@ -557,6 +575,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--max", type=int, default=200)
     s.set_defaults(func=cmd_restore)
+
+    s = sub.add_parser("unsaved", help="keep a hidden copy of a checkout's uncommitted files, and bring them back")
+    s.add_argument("what", choices=["copy", "list", "restore", "prune"])
+    s.add_argument("--folder", default=".", help="the git checkout (default: this folder)")
+    s.add_argument("--copy", dest="ref", help="restore: this copy, as list prints it (default: the newest)")
+    s.add_argument("--into", help="restore: write the files into this folder instead")
+    s.add_argument("--days", type=float, default=unsaved.KEEP_DAYS, help="prune: delete copies older than this")
+    s.add_argument("--dry-run", action="store_true", help="restore, prune: say what would happen")
+    s.set_defaults(func=cmd_unsaved)
 
     s = sub.add_parser("sqlite-check", help="whether an SQLite database inside a container is intact")
     s.add_argument("container")
