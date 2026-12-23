@@ -619,6 +619,10 @@ Before saying a change to a web app's pages works, look at the pages it touched:
 
 When something you run moves a checkout to a new commit (a deploy, an update of a tool), tell the person which pull requests arrived, not the two hashes: `claude-ops changelog <old> <new> --repo <checkout>`. It walks the first-parent history, so each pull request is one line ("#12 Retry on a timeout"), and a commit pushed straight to the branch is listed by its subject. Take `old` from before the move, never from the remote, or the list is empty.
 
+## Say what a change does in a file of its own
+
+In a repository with a `changelog.d` folder, never write in CHANGELOG.md. Add `changelog.d/+a-few-words.change.md` with the line a user reads, and run `claude-ops changelog-files origin/main` before the push. When open pull requests keep conflicting on a changelog, propose this to the person: `claude-ops changelog-files --setup` writes the folder's own files and prints the settings.
+
 ## Read the tracebacks a service logged
 
 When something on the machine "works but misbehaves", or before saying a service is healthy, read its log's tracebacks rather than the last few lines: `claude-ops tracebacks <log> --prefer "*/<your package>/*" --ignore BrokenPipeError`. The groups say which code fails and how often. A watcher that runs on a schedule keeps `read_new`'s next offset between passes and starts a new log at its end (the history is not news). Client disconnects (`BrokenPipeError`, `ConnectionResetError`) are a peer going away, not a bug in the service.

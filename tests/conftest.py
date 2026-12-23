@@ -30,6 +30,18 @@ def _a_time_limit_ends_its_program():
 
 
 @pytest.fixture(autouse=True, scope="session")
+def _no_real_hook_notes(tmp_path_factory):
+    """No test writes in the hook chain's folder of the person running the suite. The chain keeps a copy of its settings
+    and a note of each step that could not run there, so a test's stand-in step would read as a broken check of theirs."""
+    saved = os.environ.get("CLAUDE_OPS_HOOK_CHAIN_STATE")
+    os.environ["CLAUDE_OPS_HOOK_CHAIN_STATE"] = str(tmp_path_factory.mktemp("hook-chain"))
+    yield
+    os.environ.pop("CLAUDE_OPS_HOOK_CHAIN_STATE")
+    if saved is not None:
+        os.environ["CLAUDE_OPS_HOOK_CHAIN_STATE"] = saved
+
+
+@pytest.fixture(autouse=True, scope="session")
 def _no_real_tmux():
     """No test reaches the tmux server of the person running the suite. Inside a tmux pane, tmux
     follows $TMUX before TMUX_TMPDIR, so a test's `tmux kill-server` once ended every session on

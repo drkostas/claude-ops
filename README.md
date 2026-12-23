@@ -88,6 +88,18 @@ claude-ops changelog v1.2.0 HEAD --repo ~/src/app --json
 
 A merge commit is named by its pull request's title (the first line of the merge commit's body), a squash merge by its subject without the `(#12)`, and a commit pushed straight to the branch by its subject, with no number. In Python, `changelog.merged(old, new, repo)` returns the changes and raises ValueError when git cannot read the range.
 
+## One changelog file for each change
+
+When every pull request writes its line at the top of CHANGELOG.md, of two open ones the second to merge always conflicts. `claude-ops changelog-files` keeps a repository to one small file for each change in `changelog.d`, which [towncrier](https://towncrier.readthedocs.io) gathers into CHANGELOG.md when a version is released.
+
+```bash
+claude-ops changelog-files --setup          # writes changelog.d's own files and prints the settings to paste
+claude-ops changelog-files origin/main      # in a pull request's checks: exits 1 and says what is missing
+claude-ops changelog-files --tag            # before a version is published: exits 1 while a file still waits
+```
+
+A pull request that changes `src/` (or each `--code PATH`) adds a file such as `changelog.d/+retry-on-timeout.change.md`. A new line written in CHANGELOG.md itself is refused, and an older one may be corrected. A pull request that changes the version is the release, so it is refused while a file is still in `changelog.d`. The check needs git and the history (`fetch-depth: 0` in GitHub Actions).
+
 ## Send a message into a running chat
 
 ```bash
