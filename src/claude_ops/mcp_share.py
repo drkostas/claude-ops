@@ -53,6 +53,17 @@ STOP_S = 5
 KEPT = ("initialize", "tools/list")
 
 
+def _signal_group(group: int, sig: int) -> bool:
+    """Send `sig` to a process group. False when nothing is left in it."""
+    try:
+        os.killpg(group, sig)
+    except ProcessLookupError:
+        return False
+    except PermissionError:                      # what macOS answers for a group whose processes have all ended
+        return False
+    return True
+
+
 class Ended(Exception):
     """The server ended, or could not be started, while a request waited for it."""
 
@@ -88,9 +99,12 @@ class Shared:
                 if proc and proc.poll() is None:
                     self._used = self._clock()       # so it is not stopped between here and the question
                     return proc
+            if proc:
+                self._end(proc)                  # it ended by itself, and a wrapper may have left its server
             try:
                 command = self.command() if callable(self.command) else self.command
-                proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=self.env)
+                proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=self.env,
+                                        start_new_session=True)     # a group of its own, so _end ends all of it
             except (OSError, ValueError) as e:
                 raise Ended(f"the server could not be started: {e}") from e
             with self._lock:
@@ -180,13 +194,16 @@ class Shared:
                     slot["done"].set()
 
     def _end(self, proc: subprocess.Popen) -> None:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(STOP_S)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+        """End the server and everything it started: a command may be a wrapper (sh, npx) around the server."""
+        until = time.monotonic() + STOP_S
+        alive = _signal_group(proc.pid, signal.SIGTERM)
+        while alive and time.monotonic() < until:
+            proc.poll()                          # a process that ended is in its group until it is reaped
+            time.sleep(0.02)
+            alive = _signal_group(proc.pid, 0)
+        if alive:
+            _signal_group(proc.pid, signal.SIGKILL)
+        proc.wait()
         with self._write:
             try:
                 proc.stdin.close()
@@ -295,6 +312,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("name the server's command after --")
     try:
         host, port = mcp_http.listen_at(a.listen)
+        if not a.token_file and not mcp_http.loopback(host):
+            raise ValueError(f"{host} can be reached from other machines, so name a --token-file")
         token = read_token(a.token_file) if a.token_file else None
     except (OSError, ValueError) as e:
         print(f"refused: {e}", file=sys.stderr)

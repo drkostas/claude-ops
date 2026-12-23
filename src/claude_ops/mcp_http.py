@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hmac
 import http.server
+import ipaddress
 import json
 import socketserver
 import threading
@@ -47,6 +48,14 @@ def token_ok(header: str | None, token: str | None) -> bool:
     if not token:
         return True
     return hmac.compare_digest((header or "").encode(), f"Bearer {token}".encode())
+
+
+def loopback(host: str) -> bool:
+    """True when only this machine can reach `host`. A name other than localhost is not looked up, so it is not."""
+    try:
+        return host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def handler(answer: Answer, token: str | None = None) -> type:

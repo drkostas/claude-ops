@@ -279,6 +279,54 @@ def test_ending_the_program_ends_the_server(program, tmp_path):
             pass
 
 
+def test_a_server_behind_a_wrapper_ends_with_it(tmp_path):
+    """The wrapper stays the parent of the server, and this server does not end when its input does."""
+    (tmp_path / "server.py").write_text(SERVER)
+    log = tmp_path / "log"
+    log.write_text("")
+    shared = mcp_share.Shared(["/bin/sh", "-c", '"$0" "$1"; exit $?', sys.executable, str(tmp_path / "server.py")],
+                              env={**os.environ, "FAKE_LOG": str(log), "FAKE_STAYS": "1"})
+    pids = []
+
+    def server():
+        call(shared)
+        pids.append(int([line for line in log.read_text().splitlines() if line.startswith("start")][-1].split()[1]))
+        return pids[-1]
+
+    def gone(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    try:
+        first = server()
+        assert first != shared.pid                       # it really runs behind the wrapper
+        shared.stop()
+        until(lambda: gone(first), 5)
+        second, wrapper = server(), shared.pid
+        os.kill(wrapper, signal.SIGKILL)                 # the wrapper alone dies, and the server is left
+        until(lambda: shared.pid is None)
+        assert not gone(second)
+        third = server()
+        until(lambda: gone(second), 5)
+        assert not gone(third)
+    finally:
+        shared.stop()
+        for pid in pids:
+            if not gone(pid):
+                os.kill(pid, signal.SIGKILL)
+
+
+def test_an_address_others_can_reach_needs_a_token(capsys, monkeypatch):
+    monkeypatch.setattr(mcp_http, "serve", lambda *a, **k: 0)    # so a missing refusal opens nothing
+    for where in ("0.0.0.0:0", "192.0.2.1:0", "[::]:0", "example.org:0"):
+        assert mcp_share.main(["--listen", where, "--", "true"]) == 2
+        assert "name a --token-file" in capsys.readouterr().err
+    assert all(mcp_http.loopback(h) for h in ("127.0.0.1", "127.0.0.2", "::1", "localhost"))
+
+
 def test_a_token_others_can_read_is_refused(tmp_path, capsys):
     f = tmp_path / "token"
     f.write_text("a-made-up-word")
