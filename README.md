@@ -1259,6 +1259,14 @@ claude-ops rover launch mission.sh   # runs the mission detached, then brings th
 
 Some jobs cut the network the chat reaches the Mac over (joining a device's setup network, changing router settings). The harness runs the mission script with a time limit, then power-cycles the wifi and joins your home network again, and a timer forces that return even if the mission hangs. A separate root watchdog (`netwatchdog.sh`, run by launchd every minute) brings the wifi back if the harness itself dies. The `rover` skill has the install steps and the rules we learned.
 
+## See what is using the internet connection
+
+```bash
+python3 -m claude_ops.net_use --seconds 20
+```
+
+One sample of what the Mac downloads, on macOS. It prints the bytes the network interface counted, which programs took them from the internet (traffic inside the home network is left out, and bytes of connections that have already ended are shown as unknown), and the address the most processes are connected to at once.
+
 ## Limits
 
 - iTerm2 sending, the "maybe running" check and the rover scripts are macOS only.
