@@ -43,8 +43,8 @@ def work(root):
 
 def test_copy_and_restore_after_the_work_is_wiped(repo):
     work(repo)
+    status = git(repo, "status", "--porcelain")  # first: it may rewrite the index itself
     index = (repo / ".git" / "index").read_bytes()
-    status = git(repo, "status", "--porcelain")
     done = unsaved.copy(repo)
     assert done["ref"].startswith("refs/unsaved/project-")
     assert sorted(done["files"]) == ["app.py", "new dir/näw.py", "old.py", "run.sh"]
