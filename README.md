@@ -778,6 +778,11 @@ Some servers have a tool that opens any file it is given. `--path-in path=/folde
 `path` is outside that folder, links followed, before it reaches the server. The value has to be a whole path, so
 `notes.txt` and `~/notes.txt` are refused too.
 
+One copy for every session also means that one copy can hold all of them up. On macOS, a server that runs and does
+nothing while a call waits is ended after two minutes (`--stuck <seconds>`). Every call that waited is answered with an
+error that says so, and the next call starts the server again. A slow server is left alone. One that waits for something
+else still answers when it is asked whether it is there, and one that computes uses processor time.
+
 Keep it running with a launch agent or any other service manager. From Python it is `claude_ops.mcp_share.Shared`, and
 `claude_ops.mcp_http.serve(answer, host, port)` is the HTTP side alone, for a server written in Python.
 
