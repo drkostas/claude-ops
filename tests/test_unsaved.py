@@ -74,6 +74,17 @@ def test_restore_never_writes_over_later_work(repo, tmp_path):
     assert (aside / "app.py").read_text() == "two\n"
 
 
+def test_restore_leaves_a_version_committed_since(repo):
+    (repo / "app.py").write_text("two\n")
+    unsaved.copy(repo)
+    (repo / "app.py").write_text("three\n")
+    git(repo, "commit", "-qam", "later")
+    assert unsaved.restore(repo)["kept"] == [("app.py", "committed since the copy")]
+    assert (repo / "app.py").read_text() == "three\n"
+    git(repo, "reset", "-q", "--hard", "HEAD~1")
+    assert unsaved.restore(repo)["written"] == ["app.py"]
+
+
 def test_nothing_new_makes_no_second_copy(repo):
     assert unsaved.copy(repo)["ref"] is None
     (repo / "app.py").write_text("two\n")

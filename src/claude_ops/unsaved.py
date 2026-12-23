@@ -219,12 +219,20 @@ def _blobs(folder: Path, rev: str, names: list[str]) -> dict[str, str]:
     return found
 
 
+def _ancestor(root: Path, rev: str) -> bool:
+    """Whether the folder's current commit comes after `rev` (or is it)."""
+    r = subprocess.run([GIT, "-C", str(root), "merge-base", "--is-ancestor", rev, "HEAD"],
+                       capture_output=True, timeout=TIMEOUT)
+    return r.returncode == 0
+
+
 def restore(folder: str | os.PathLike, ref: str | None = None, *, into: str | os.PathLike | None = None,
             dry_run: bool = False) -> dict:
     """Write a copy's files back into `folder` (or into the folder `into`), the newest copy by default.
 
-    A file in the folder is replaced only when it is missing or is as the current commit has it, so work
-    done since is never written over. Deleted files are not deleted again. Answers {"ref", "written",
+    A file in the folder is replaced only when it is missing or is as the current commit has it, and a
+    file committed anew since the copy was taken is left as it is, so work done since is never written
+    over. Deleted files are not deleted again. Answers {"ref", "written",
     "kept"}, where "kept" names each file left as it is and why.
     """
     root = _root(folder)
@@ -238,6 +246,10 @@ def restore(folder: str | os.PathLike, ref: str | None = None, *, into: str | os
     theirs = _blobs(root, ref, names) if names else {}
     base = Path(into) if into else root
     head = {} if into or not names else _blobs(root, "HEAD", names)
+    newer: set[str] = set()
+    if not into and names and _ancestor(root, f"{ref}^"):
+        base_tree = _blobs(root, f"{ref}^", names)
+        newer = {n for n in names if head.get(n) != base_tree.get(n) and head.get(n) != theirs.get(n)}
     written: list[str] = []
     kept: list[tuple[str, str]] = []
     for mode, name in wanted:
@@ -246,6 +258,9 @@ def restore(folder: str | os.PathLike, ref: str | None = None, *, into: str | os
             continue
         if os.path.realpath(target.parent) != os.path.join(os.path.realpath(base), *Path(name).parent.parts):
             kept.append((name, "a folder on its way is a link"))
+            continue
+        if name in newer:
+            kept.append((name, "committed since the copy"))
             continue
         content = _git(root, "cat-file", "blob", theirs[name])
         if os.path.lexists(target):
