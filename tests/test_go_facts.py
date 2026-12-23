@@ -361,10 +361,27 @@ def test_deleting_a_file_the_base_just_added_is_named_and_deleting_an_old_one_is
     assert gf.taken_back(repo, head, "main") == [("new.txt", "deleted", added)]
 
 
-def test_a_version_from_before_the_window_is_named_only_when_the_window_reaches_it(tmp_path):
+def _aged(tmp_path):
     r = tmp_path / "aged"
     r.mkdir()
     git(r, "init", "-q", "-b", "main")
+    return r
+
+
+def test_a_copy_older_than_the_window_is_named_when_the_base_changed_the_file_inside_it(tmp_path):
+    r = _aged(tmp_path)
+    _dated(r, "f.txt", "one\n", "2020-01-01T12:00:00+00:00")
+    undone = _dated(r, "f.txt", "two\n", "2020-01-02T12:00:00+00:00")
+    newest = write(r, "f.txt", "three\n")                      # the base's work inside the window
+    topic(r)
+    head = write(r, "f.txt", "one\n")                         # and a copy from long before the window
+    assert gf.taken_back(r, head, "main") == [("f.txt", "older version", undone)]
+    topic(r, "nearer", newest)
+    assert gf.taken_back(r, write(r, "f.txt", "two\n"), "main") == [("f.txt", "older version", newest)]
+
+
+def test_a_file_the_base_left_alone_inside_the_window_may_be_put_back(tmp_path):
+    r = _aged(tmp_path)
     _dated(r, "f.txt", "one\n", "2020-01-01T12:00:00+00:00")
     undone = _dated(r, "f.txt", "two\n", "2020-01-02T12:00:00+00:00")
     write(r, "g.txt", "the base's work inside the window\n")
@@ -372,6 +389,39 @@ def test_a_version_from_before_the_window_is_named_only_when_the_window_reaches_
     head = write(r, "f.txt", "one\n")
     assert gf.taken_back(r, head, "main") == []
     assert gf.taken_back(r, head, "main", since="2019-12-31") == [("f.txt", "older version", undone)]
+
+
+def test_bringing_back_a_file_the_base_just_deleted_is_named_and_a_new_file_of_that_name_is_not(tmp_path):
+    r = _aged(tmp_path)
+    _dated(r, "dead.txt", "old code\n", "2020-01-01T12:00:00+00:00")
+    git(r, "rm", "-q", "dead.txt")
+    git(r, "commit", "-qm", "remove dead.txt")
+    removed = git(r, "rev-parse", "HEAD")
+    topic(r)
+    assert gf.taken_back(r, write(r, "dead.txt", "old code\n"), "main") == [("dead.txt", "older version", removed)]
+    topic(r, "other", removed)
+    assert gf.taken_back(r, write(r, "dead.txt", "something else\n"), "main") == []
+
+
+def test_a_change_of_mode_alone_takes_nothing_back(repo):
+    for text in ("one\n", "two\n", "one\n"):                  # the base held this content before, and holds it now
+        write(repo, "tool.sh", text)
+    topic(repo)
+    git(repo, "update-index", "--chmod=+x", "tool.sh")
+    git(repo, "commit", "-qm", "make it runnable")
+    assert gf.taken_back(repo, git(repo, "rev-parse", "HEAD"), "main") == []
+
+
+def test_a_mode_the_base_changed_inside_the_window_is_no_recent_work(tmp_path):
+    r = _aged(tmp_path)
+    _dated(r, "tool.sh", "one\n", "2020-01-01T12:00:00+00:00")
+    undone = _dated(r, "tool.sh", "two\n", "2020-01-02T12:00:00+00:00")
+    git(r, "update-index", "--chmod=+x", "tool.sh")
+    git(r, "commit", "-qm", "make it runnable")
+    topic(r)
+    head = write(r, "tool.sh", "one\n")
+    assert gf.taken_back(r, head, "main") == []
+    assert gf.taken_back(r, head, "main", since="2019-12-31") == [("tool.sh", "older version", undone)]
 
 
 def test_a_commit_git_cannot_read_is_unknown_and_never_an_empty_list(repo):

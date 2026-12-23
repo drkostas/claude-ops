@@ -169,6 +169,22 @@ def _raw_rows(out: bytes) -> list[tuple[Optional[str], str, str, str, str]]:
     return rows
 
 
+def _base_rows(root: Path, start: str, paths: list[str], *, since: Optional[str] = None,
+               env=None) -> Optional[list[tuple[Optional[str], str, str, str, str]]]:
+    """`_raw_rows` of the first-parent history of `start` over `paths`, newest first within each path, the whole of
+    it or what is newer than `since`. None when git cannot read it."""
+    rows: list[tuple[Optional[str], str, str, str, str]] = []
+    window = [f"--since={since}"] if since else []
+    for at in range(0, len(paths), _PATHS_A_CALL):
+        out = _out(root, "--literal-pathspecs", "log", *window, "--first-parent", "-m", "--raw", "-z", "--no-abbrev",
+                   "--no-renames", "--no-ext-diff", "--format=commit %H", start, "--", *paths[at:at + _PATHS_A_CALL],
+                   env=env)
+        if out is None:
+            return None
+        rows += _raw_rows(out)
+    return rows
+
+
 def taken_back(root: Path, commit: str, base: str, *, since: str = "7 days ago",
                env=None) -> Optional[list[tuple[str, str, str]]]:
     """The files `commit` sets back to what `base` held before: (path, how, the base commit whose work goes),
@@ -176,19 +192,23 @@ def taken_back(root: Path, commit: str, base: str, *, since: str = "7 days ago",
 
     A branch made from an old copy of the base, or a file copied whole from one, carries the base's own older
     version of a file. Its tests pass, because they are the older tests as well, and it merges without a conflict
-    and removes what the base gained since. So for each file the branch changes from its merge base with `base`:
+    and removes what the base gained since. So for each file whose content the branch changes from its merge base
+    with `base`, and whose content the base itself changed since `since`:
 
-    - `older version`: its content at `commit` is exactly what the base's file held before a commit the base made
-      since `since`. The commit named is the newest such one, so its work and everything the base did to the file
-      after it are what the merge would remove.
+    - `older version`: its content at `commit` is exactly what the base's file held before one of the base's
+      commits, however long ago. The commit named is the newest such one, so its work and everything the base did
+      to the file after it are what the merge would remove. A file the base deleted and the branch brings back as
+      it was is one of these, and the commit named is the one that deleted it.
     - `deleted`: the branch deletes a file that the base added since `since`, and the commit named is the one
       that added it.
 
-    `since` is a date as git reads one, compared with each base commit's commit date. Only the base's own line
-    of history is read (first parents, with a merge read as what it brought in), so a file is compared with what
-    the base branch itself held and never with a side branch. A branch that is only behind the base names
-    nothing, because it does not change those files. A revert made on purpose reads the same as one made by
-    accident, so this is a fact for a reviewer to rule on and not a verdict."""
+    `since` is a date as git reads one, compared with each base commit's commit date. It says which of the
+    base's work is recent enough to matter and not how old the copy may be: a file that the base left alone since
+    then may be put back freely. Only the base's own line of history is read (first parents, with a merge read as
+    what it brought in), so a file is compared with what the base branch itself held and never with a side branch.
+    A branch that is only behind the base names nothing, because it does not change those files, and neither does
+    one that changes only a file's mode. A revert made on purpose reads the same as one made by accident, so this
+    is a fact for a reviewer to rule on and not a verdict."""
     out = _out(root, "merge-base", commit, base, env=env)
     start = out.decode().strip() if out else ""
     if not start:
@@ -197,26 +217,32 @@ def taken_back(root: Path, commit: str, base: str, *, since: str = "7 days ago",
     if out is None:
         return None
     now, gone = {}, set()
-    for _commit, _old, new, status, path in _raw_rows(out):
+    for _commit, old, new, status, path in _raw_rows(out):
         if status == "D":
             gone.add(path)
-        elif status != "A":
+        elif new != old:                                               # the same content is a change of mode alone
             now[path] = new
-    paths = sorted({*now, *gone})
+    recent = _base_rows(root, start, sorted({*now, *gone}), since=since, env=env)
+    if recent is None:
+        return None
     found: dict[str, tuple[str, str]] = {}
-    for at in range(0, len(paths), _PATHS_A_CALL):
-        out = _out(root, "--literal-pathspecs", "log", f"--since={since}", "--first-parent", "-m", "--raw", "-z",
-                   "--no-abbrev", "--no-renames", "--no-ext-diff", "--format=commit %H", start, "--",
-                   *paths[at:at + _PATHS_A_CALL], env=env)
-        if out is None:
-            return None
-        for base_commit, old, _new, status, path in _raw_rows(out):     # newest first, so the first match is kept
-            if path in found or base_commit is None:
-                continue
-            if path in gone and status == "A":
-                found[path] = ("deleted", base_commit)
-            elif now.get(path) == old:
-                found[path] = ("older version", base_commit)
+    moved = set()
+    for base_commit, old, new, status, path in recent:                 # newest first, so the first match is kept
+        if not base_commit:
+            continue
+        if path in gone and status == "A":
+            found.setdefault(path, ("deleted", base_commit))
+        elif path in now and new != old:
+            moved.add(path)
+            if now[path] == old:
+                found.setdefault(path, ("older version", base_commit))
+    # a copy from before the window: the whole history is read only for the files the recent part did not settle
+    whole = _base_rows(root, start, sorted(moved - found.keys()), env=env)
+    if whole is None:
+        return None
+    for base_commit, old, _new, _status, path in whole:
+        if base_commit and now[path] == old:
+            found.setdefault(path, ("older version", base_commit))
     return [(path, how, base_commit) for path, (how, base_commit) in sorted(found.items())]
 
 
