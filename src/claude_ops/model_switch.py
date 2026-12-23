@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import tempfile
 import time
 from contextlib import contextmanager
@@ -47,6 +48,9 @@ DEFAULTS_WAIT_S = 300.0
 ANSWER_S = 50.0
 #: seconds between two looks at the screen
 LOOK_S = 1.0
+#: how often putting the default back is tried, and the seconds between two tries: another program that is in the
+#: middle of its own write of the settings file is done long before the last one
+PUT_TRIES, PUT_EVERY_S = 10, 0.3
 #: how long a box may stay after its Enter before the key is pressed again
 AGAIN_S = 10.0
 
@@ -80,9 +84,11 @@ class Switch(NamedTuple):
     - "unanswered": it was typed and no answer was seen in time, so what model the session is on is not known,
     - "own_session": the session is the one this process runs in, whose turn cannot end while it waits here.
 
-    `words` is the reason or the answer in Claude Code's own words."""
+    `words` is the reason or the answer in Claude Code's own words. `default_lost` says why the default model of new
+    sessions could not be put back after the switch, and is empty when it was. It changes nothing about `outcome`."""
     outcome: str
     words: str
+    default_lost: str = ""
 
     @property
     def done(self) -> bool:
@@ -161,9 +167,38 @@ def _read_settings(settings: Path) -> dict:
     return found
 
 
+class DefaultLost(Exception):
+    """The settings could not be put back after a switch. `before` holds the settings file's values from before it, for
+    `put_defaults` to try again with."""
+
+    def __init__(self, words: str, before: dict):
+        super().__init__(words)
+        self.before = before
+
+
+def put_defaults(before: dict, settings: Path = SETTINGS, *, only: str | None = None) -> bool:
+    """Write the settings a typed /model changes (DEFAULTS) back as they are in `before`, and say whether anything had to
+    be written. `only` is as in `kept_defaults`, which calls this. Raises ValueError or OSError when the file cannot
+    be read or written."""
+    settings = Path(settings)
+    now = _read_settings(settings)
+    changed = [k for k in DEFAULTS if now.get(k) != before.get(k) or (k in now) != (k in before)]
+    theirs = (only and now.get("model") != before.get("model")
+              and not _accounts.same_model(str(now.get("model") or ""), only))
+    if not changed or theirs:
+        return False
+    for k in changed:
+        if k in before:
+            now[k] = before[k]
+        else:
+            now.pop(k, None)
+    _write_settings(settings, now)
+    return True
+
+
 @contextmanager
 def kept_defaults(settings: Path = SETTINGS, *, only: str | None = None,
-                  wait: float = DEFAULTS_WAIT_S) -> Iterator[bool]:
+                  wait: float = DEFAULTS_WAIT_S, sleep: Callable[[float], None] = time.sleep) -> Iterator[bool]:
     """Keep the default model of new sessions as it is while sessions are switched: on the way out the settings a typed
     /model changes (DEFAULTS) are written back as they were on the way in. Yields True, or False when another
     process still held them after `wait` seconds, and then nothing is kept.
@@ -173,7 +208,8 @@ def kept_defaults(settings: Path = SETTINGS, *, only: str | None = None,
     this ran is never undone. The file is replaced in one step and keeps its mode, and a link to it stays a link.
 
     Raises ValueError or OSError on the way in when the file cannot be read, because what cannot be read
-    cannot be put back. To switch several sessions at once, hold this around all of them and give each
+    cannot be put back, and then nothing was switched. Raises DefaultLost on the way out, when the file could not
+    be read or written in PUT_TRIES tries, and then what was switched stays switched. To switch several sessions at once, hold this around all of them and give each
     `switch_model` settings=None."""
     with _inject.input_lock(DEFAULTS_LOCK, wait=wait) as held:
         if not held:
@@ -184,17 +220,14 @@ def kept_defaults(settings: Path = SETTINGS, *, only: str | None = None,
         try:
             yield True
         finally:
-            now = _read_settings(settings)
-            changed = [k for k in DEFAULTS if now.get(k) != before.get(k) or (k in now) != (k in before)]
-            theirs = (only and now.get("model") != before.get("model")
-                      and not _accounts.same_model(str(now.get("model") or ""), only))
-            if changed and not theirs:
-                for k in changed:
-                    if k in before:
-                        now[k] = before[k]
-                    else:
-                        now.pop(k, None)
-                _write_settings(settings, now)
+            for left in reversed(range(PUT_TRIES)):
+                try:
+                    put_defaults(before, settings, only=only)
+                    break
+                except (ValueError, OSError) as e:
+                    if not left:
+                        raise DefaultLost(f"the default model of new sessions could not be put back ({e})", before) from e
+                    sleep(PUT_EVERY_S)
 
 
 def _write_settings(settings: Path, values: dict) -> None:
@@ -231,6 +264,9 @@ def switch_model(session: str, model: str, *, settings: Path | None = SETTINGS,
     names `model`. A box for another model that stood there before is somebody's open question. It is left, unless
     `close_other` says to close it.
 
+    A settings file that cannot be read before the switch stops it, as "busy". What fails afterwards leaves the outcome
+    as it is and is said in `default_lost`, and `put_defaults` can try that part again.
+
     `ready` is asked just before the command is typed, under the same hold, for what the screen cannot say, such as
     whether the turn has ended (`update.ready` with `background_ok=True`). `settings` is the file whose
     default model is kept (`kept_defaults`), or None when the caller keeps it. The other arguments stand in for tmux
@@ -241,18 +277,45 @@ def switch_model(session: str, model: str, *, settings: Path | None = SETTINGS,
     own = own or (lambda: _chat.pane_owner(os.getpid(), env=env))
     if own() == session:
         return Switch(OWN, "this process runs inside that session, whose turn cannot end while it waits here")
+    go = lambda: _switch(session, model, ready, close_other, answer_s, screen, press, send, sleep, clock)
     if settings is None:
-        return _switch(session, model, ready, close_other, answer_s, screen, press, send, sleep, clock)
+        return go()
+    read, got = False, None
     try:
-        with kept_defaults(settings, only=model) as kept:
-            if not kept:
-                return Switch(BUSY, "another switch still holds the default model in the settings file")
-            return _switch(session, model, ready, close_other, answer_s, screen, press, send, sleep, clock)
+        with kept_defaults(settings, only=model, sleep=sleep) as kept:
+            read = True
+            got = go() if kept else Switch(BUSY, "another switch still holds the default model in the settings file")
+    except DefaultLost as e:
+        if got is None:
+            raise
+        return got._replace(default_lost=str(e))
     except (ValueError, OSError) as e:
+        if read:
+            raise
         return Switch(BUSY, f"the settings file could not be read, so its default model could not be kept ({e})")
+    return got
 
 
 def _switch(session, model, ready, close_other, answer_s, screen, press, send, sleep, clock) -> Switch:
+    """`_type_and_read`, with an error of tmux said as what it leaves unknown: nothing was typed when no key and no
+    command had gone out, and from the first one on the session's model is not known."""
+    gone: list[str] = []
+
+    def out(act):
+        def run(what):
+            gone.append(what)
+            return act(what)
+        return run
+
+    try:
+        return _type_and_read(session, model, ready, close_other, answer_s, screen, out(press), out(send), sleep, clock)
+    except (OSError, subprocess.SubprocessError) as e:
+        if not gone:
+            return Switch(UNSENT, f"it failed before anything was typed ({e})")
+        return Switch(UNANSWERED, f"it failed after {gone[0]} was sent, so the answer was not read ({e})")
+
+
+def _type_and_read(session, model, ready, close_other, answer_s, screen, press, send, sleep, clock) -> Switch:
     command = f"/model {model}"
     with _inject.input_lock(session, wait=5) as held:
         if not held:

@@ -444,7 +444,7 @@ chooses, and it changes the default model of every new chat. Never type it by ha
 
 ```python
 from claude_ops import model_switch
-model_switch.switch_model("claude-build", "claude-sonnet-5-6", ready=...)   # Switch(outcome, words)
+model_switch.switch_model("claude-build", "claude-sonnet-5-6", ready=...)   # Switch(outcome, words, default_lost)
 ```
 
 It confirms only a box that names that model, refuses paid credits, puts the default back, and says

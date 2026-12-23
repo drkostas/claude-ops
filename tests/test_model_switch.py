@@ -122,14 +122,14 @@ def test_the_answers_are_read_in_order():
 ])
 def test_what_an_answer_means(words, outcome):
     got = ms.read_answer(words, WANT)
-    assert got == (outcome, words) and got.done == (outcome in ("switched", "already"))
+    assert got == (outcome, words, "") and got.done == (outcome in ("switched", "already"))
 
 
 # ------------------------------------------------------------------ switching
 
 def test_a_switch_through_the_box():
     s = Session(prompt(), typed=[prompt(f"❯ {CMD}"), prompt(f"❯ {CMD}"), box()], Enter=[box(), prompt(*said(SET))])
-    assert s.switch() == ("switched", SET)
+    assert s.switch() == ("switched", SET, "")
     assert s.typed == [CMD] and s.pressed == ["Enter"]
 
 
@@ -143,7 +143,7 @@ def test_an_older_answer_is_not_this_one():
     old = said(SET)
     s = Session(prompt(*old), typed=[prompt(*old, f"❯ {CMD}")] * 3 + [box()],
                 Enter=[prompt(*old, *said("Kept model as Haiku 5.5"))])
-    assert s.switch() == ("kept", "Kept model as Haiku 5.5")
+    assert s.switch() == ("kept", "Kept model as Haiku 5.5", "")
 
 
 def test_a_box_for_another_model_is_closed_and_never_confirmed():
@@ -200,7 +200,7 @@ def test_a_box_that_missed_its_enter_gets_one_more_and_no_third():
     s = Session(prompt(), typed=[box()], Enter=[[box()], [prompt(*said(SET))]])
     assert s.switch().done and s.pressed == ["Enter", "Enter"]
     s = Session(prompt(), typed=[box()])
-    assert s.switch() == ("unanswered", "the box did not close after its Enter") and s.pressed == ["Enter", "Enter"]
+    assert s.switch() == ("unanswered", "the box did not close after its Enter", "") and s.pressed == ["Enter", "Enter"]
 
 
 def test_what_an_earlier_run_left_is_finished():
@@ -221,7 +221,7 @@ def test_nothing_is_typed_into_a_session_that_is_not_free():
         s = Session(screen)
         assert s.switch().outcome == "busy" and s.typed == [] and s.pressed == []
     s = Session(prompt())
-    assert s.switch(ready=lambda: (False, "it is working")) == ("busy", "it is working") and s.typed == []
+    assert s.switch(ready=lambda: (False, "it is working")) == ("busy", "it is working", "") and s.typed == []
 
 
 def test_a_session_never_switches_itself():
@@ -244,7 +244,7 @@ def test_a_line_another_sender_holds_gets_nothing(monkeypatch):
     held.wait(5)
     try:
         s = Session(prompt())
-        assert s.switch() == ("busy", ms._inject.HELD) and s.typed == []
+        assert s.switch() == ("busy", ms._inject.HELD, "") and s.typed == []
     finally:
         free.set()
         t.join()
@@ -314,6 +314,89 @@ def test_a_file_that_cannot_be_read_stops_the_switch(tmp_path):
     assert s.switch(settings=f).outcome == "busy" and s.typed == [] and f.read_text() == "{ not json"
 
 
+class Torn(Session):
+    """A session whose settings file another program is writing when it answers: `f` holds half a file after the Enter,
+    and the whole one again once `after_s` seconds have passed."""
+
+    def __init__(self, f, whole: str, after_s: float, **kw):
+        super().__init__(prompt(), typed=[box()], Enter=[prompt(*said(SET))], **kw)
+        self.f, self.whole, self.until, self.after_s = f, whole, None, after_s
+
+    def press(self, key):
+        self.f.write_text(self.whole[:12])
+        self.until = self.t + self.after_s
+        return super().press(key)
+
+    def sleep(self, s):
+        super().sleep(s)
+        if self.until is not None and self.t >= self.until:
+            self.f.write_text(self.whole)
+            self.until = None
+
+
+def test_a_file_unreadable_at_the_end_leaves_the_switch_as_it_is(tmp_path):
+    """The session moved. Only the default of new sessions could not be put back, and that is said beside it, with what
+    to put back."""
+    f = _file(tmp_path, {"model": "opus"})
+    got = Torn(f, json.dumps({"model": WANT}), 1e9).switch(settings=f)
+    assert got[:2] == ("switched", SET) and got.done
+    assert "could not be put back" in got.default_lost
+    f.write_text(json.dumps({"model": WANT}))
+    with pytest.raises(ms.DefaultLost) as lost:
+        with ms.kept_defaults(f, sleep=lambda s: None):
+            f.write_text("{")
+    assert lost.value.before == {"model": WANT}
+    f.write_text(json.dumps({"model": "haiku", "theme": "dark"}))
+    assert ms.put_defaults({"model": "opus", "theme": "light"}, f) is True
+    assert json.loads(f.read_text()) == {"model": "opus", "theme": "dark"}
+    assert ms.put_defaults({"model": "opus"}, f) is False
+
+
+def test_a_file_another_program_is_writing_is_waited_for(tmp_path):
+    """The write ends two and a half seconds after the Enter, which is after the answer was read (one second) and before the
+    last try at the file."""
+    f = _file(tmp_path, {"model": "opus", "theme": "dark"})
+    got = Torn(f, json.dumps({"model": WANT, "theme": "light"}), 2.5).switch(settings=f)
+    assert got == ("switched", SET, "")
+    assert json.loads(f.read_text()) == {"model": "opus", "theme": "light"}
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError("tmux"), subprocess.TimeoutExpired("tmux", 5)])
+def test_an_error_of_tmux_says_what_it_leaves_unknown(tmp_path, error):
+    """Before anything went out the session is as it was. From the command on, the model it runs on is not known. The
+    settings file was read and is put back all the same, and it is never blamed."""
+    f = _file(tmp_path, {"model": "opus"})
+
+    class NoTmux(Session):
+        def send(self, text):
+            super().send(text)
+            f.write_text(json.dumps({"model": WANT}))
+            raise error
+
+        def screen(self):
+            if self.now[0] is None:
+                raise error
+            return super().screen()
+
+    got = NoTmux(prompt()).switch(settings=f)
+    assert got.outcome == "unanswered" and CMD in got.words and "settings" not in got.words and not got.default_lost
+    assert json.loads(f.read_text()) == {"model": "opus"}
+    s = NoTmux(None)
+    got = s.switch(settings=f)
+    assert got.outcome == "unsent" and s.typed == [] and "settings" not in got.words
+    s = NoTmux(prompt(), typed=[box()], Enter=[None])
+    s.send = lambda text: Session.send(s, text)
+    assert s.switch(settings=f).outcome == "unanswered" and s.pressed == ["Enter"]
+
+
+def test_a_fault_inside_the_switch_is_not_the_file_s(tmp_path):
+    """An error that is neither tmux's nor the file's is the caller's to see."""
+    def broken():
+        raise ValueError("the caller's own check")
+    with pytest.raises(ValueError, match="own check"):
+        Session(prompt()).switch(settings=_file(tmp_path, {"model": "opus"}), ready=broken)
+
+
 # ------------------------------------------------------------------ a real tmux
 
 FAKE = textwrap.dedent('''
@@ -361,7 +444,7 @@ def test_a_session_in_tmux_is_switched(tmp_path):
         while not cu.empty_prompt(cu.screen_of("tmux", "work"))[0] and time.monotonic() < end:
             time.sleep(0.1)
         got = ms.switch_model("work", WANT, settings=f, sleep=lambda s: time.sleep(0.1))
-        assert got == ("switched", SET)
+        assert got == ("switched", SET, "")
         assert json.loads(f.read_text()) == {"model": "sonnet"}
         assert cu.empty_prompt(cu.screen_of("tmux", "work"))[0]
     finally:
