@@ -1706,7 +1706,8 @@ READERS = {"cat", "echo", "printf", "grep", "egrep", "fgrep", "rg", "sed", "awk"
 _NOT_ONLY_READING = {
     "rg": re.compile(r"(?:^| )--(?:pre|hostname-bin)"),
     "sort": re.compile(r"(?:^| )(?:-\w*o|--o|--co)"),
-    "uniq": re.compile(r"(?: [^-\s]\S*)(?: .*)? [^-\s]\S*"),
+    # its second file is written. A lone - is a file word too, and after -- every word is one
+    "uniq": re.compile(r" (?:-(?= )|[^-\s]\S*)(?: .*)? (?:-(?= |$)|[^-\s]\S*)| --(?: |$)"),
     "file": re.compile(r"(?:^| )(?:-\w*C|--c)"),
     "date": re.compile(r"(?:^| )(?:-\w*s|--s)"),
     "find": re.compile(r"(?:^| )-(?:exec|ok|delete|fprint|fls)"),

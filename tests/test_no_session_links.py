@@ -630,6 +630,9 @@ def test_an_id_that_can_reach_what_is_published_is_refused(sent, repo, line):
     "git fetch --upload-p \"sh -c '" + ISSUE + " --body {id}'\" origin; git commit -m x",
     "git log --outp={id}.txt; git add -A; git commit -m x",
     "uniq b.txt -c {id}.txt; git add -A; git commit -m x",
+    "echo {id} | uniq - a.txt; git commit -am x",
+    "echo {id} | uniq -c - a.txt; git commit -am x",
+    "echo {id} | uniq -- -b.txt a.txt; git commit -am x",
     # a variable, a group and a loop carry it on
     "M={id}; echo $M | " + ISSUE + " --body-file -",
     "export M={id}; " + ISSUE + " --body \"$(printenv M)\"",
