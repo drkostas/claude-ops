@@ -1,0 +1,186 @@
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import time
+
+import pytest
+
+from claude_ops import unsaved
+
+ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.org", GIT_COMMITTER_NAME="t",
+           GIT_COMMITTER_EMAIL="t@example.org", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
+
+
+def git(where, *args):
+    return subprocess.run(["git", "-C", str(where), *args], check=True, capture_output=True, text=True,
+                          env=ENV).stdout.strip()
+
+
+@pytest.fixture
+def repo(tmp_path):
+    root = tmp_path / "project"
+    root.mkdir()
+    git(root, "init", "-q", "-b", "main")
+    (root / "app.py").write_text("one\n")
+    (root / "old.py").write_text("old\n")
+    (root / ".gitignore").write_text("ignored.log\n")
+    git(root, "add", "app.py", "old.py", ".gitignore")
+    git(root, "commit", "-qm", "first")
+    return root
+
+
+def work(root):
+    (root / "app.py").write_text("two\n")
+    (root / "old.py").unlink()
+    (root / "new dir").mkdir()
+    (root / "new dir" / "näw.py").write_text("new\n")
+    (root / "run.sh").write_text("#!/bin/sh\n")
+    (root / "run.sh").chmod(0o755)
+    (root / "ignored.log").write_text("noise\n")
+
+
+def test_copy_and_restore_after_the_work_is_wiped(repo):
+    work(repo)
+    status = git(repo, "status", "--porcelain")  # first: it may rewrite the index itself
+    index = (repo / ".git" / "index").read_bytes()
+    done = unsaved.copy(repo)
+    assert done["ref"].startswith("refs/unsaved/project-")
+    assert sorted(done["files"]) == ["app.py", "new dir/näw.py", "old.py", "run.sh"]
+    assert (repo / ".git" / "index").read_bytes() == index
+    assert git(repo, "status", "--porcelain") == status
+    assert git(repo, "branch", "--list") == "* main"
+
+    git(repo, "reset", "-q", "--hard")
+    git(repo, "clean", "-qfd")
+    back = unsaved.restore(repo)
+    assert sorted(back["written"]) == ["app.py", "new dir/näw.py", "run.sh"]
+    assert back["kept"] == []
+    assert (repo / "app.py").read_text() == "two\n"
+    assert (repo / "new dir" / "näw.py").read_text() == "new\n"
+    assert os.access(repo / "run.sh", os.X_OK)
+
+
+def test_restore_never_writes_over_later_work(repo, tmp_path):
+    work(repo)
+    unsaved.copy(repo)
+    (repo / "app.py").write_text("three\n")
+    back = unsaved.restore(repo)
+    assert back["kept"] == [("app.py", "it holds other work now")]
+    assert (repo / "app.py").read_text() == "three\n"
+    aside = tmp_path / "aside"
+    assert "app.py" in unsaved.restore(repo, into=aside)["written"]
+    assert (aside / "app.py").read_text() == "two\n"
+
+
+def test_restore_leaves_a_version_committed_since(repo):
+    (repo / "app.py").write_text("two\n")
+    unsaved.copy(repo)
+    (repo / "app.py").write_text("three\n")
+    git(repo, "commit", "-qam", "later")
+    assert unsaved.restore(repo)["kept"] == [("app.py", "committed since the copy")]
+    assert (repo / "app.py").read_text() == "three\n"
+    git(repo, "reset", "-q", "--hard", "HEAD~1")
+    assert unsaved.restore(repo)["written"] == ["app.py"]
+
+
+def test_nothing_new_makes_no_second_copy(repo):
+    assert unsaved.copy(repo)["ref"] is None
+    (repo / "app.py").write_text("two\n")
+    assert unsaved.copy(repo)["ref"]
+    assert unsaved.copy(repo)["ref"] is None
+    (repo / "app.py").write_text("three\n")
+    assert unsaved.copy(repo)["ref"]
+    assert len(unsaved.copies(repo)) == 2
+
+
+KEY = "ghp_" + "a1B2" * 9
+SECRETS = {
+    ".env": "A=1\n",
+    "server.pem": "x\n",
+    "credentials.json": "{}\n",
+    "note.txt": f"token {KEY}\n",
+    "conf.py": 'password = "' + "hunter2-hunter2" + '"\n',
+    "url.txt": "postgres://app:" + "s3cretvalue" + "@db.example.org/app\n",
+}
+#: close to a secret and not one, so each must be copied
+NEAR_MISSES = {
+    ".env.example": "A=\n",
+    "secret_shapes.py": "shapes = []\n",
+    "tokens.py": "count = 3\n",
+    "settings.py": 'password = os.environ["PASSWORD"]\n',
+    "docs.txt": "postgres://app:<password>@db.example.org/app\nghp_short\n",
+}
+
+
+def test_secrets_are_never_stored_and_near_misses_are(repo):
+    for name, text in {**SECRETS, **NEAR_MISSES}.items():
+        (repo / name).write_text(text)
+    done = unsaved.copy(repo)
+    assert sorted(n for n, _ in done["left_out"]) == sorted(SECRETS)
+    assert sorted(done["files"]) == sorted(NEAR_MISSES)
+    assert sorted(n for _, _, n in unsaved.files(repo, done["ref"])) == sorted(NEAR_MISSES)
+    for name in SECRETS:
+        blob = git(repo, "hash-object", name)
+        found = subprocess.run(["git", "-C", str(repo), "cat-file", "-e", blob], capture_output=True)
+        assert found.returncode != 0, f"{name} was written into the repository"
+    message = git(repo, "log", "-1", "--format=%B", done["ref"])
+    assert "left out: .env (named like a secret)" in message
+    assert KEY not in message
+
+
+def test_a_push_does_not_send_the_copies(repo, tmp_path):
+    remote = tmp_path / "remote.git"
+    git(tmp_path, "init", "-q", "--bare", str(remote))
+    git(repo, "remote", "add", "origin", str(remote))
+    (repo / "app.py").write_text("two\n")
+    unsaved.copy(repo)
+    git(repo, "push", "-q", "--all", "origin")
+    assert "refs/unsaved" not in git(remote, "for-each-ref")
+
+
+def test_prune_names_what_it_deletes(repo):
+    (repo / "app.py").write_text("two\n")
+    first = unsaved.copy(repo)["ref"]
+    assert unsaved.prune(repo) == []
+    git(repo, "checkout", "-q", "--", "app.py")
+    assert unsaved.prune(repo) == [], "a wiped folder keeps its copy"
+    old = unsaved.prune(repo, now=time.time() + 31 * 86400, dry_run=True)
+    assert [(d["ref"], d["why"]) for d in old] == [(first, "older than 30 days")]
+    (repo / "app.py").write_text("two\n")
+    git(repo, "commit", "-qam", "saved")
+    assert [(d["ref"], d["why"]) for d in unsaved.prune(repo)] == [(first, "every file in it is committed")]
+    assert unsaved.copies(repo) == []
+
+
+def test_each_worktree_has_its_own_copies(repo, tmp_path):
+    other = tmp_path / "other"
+    git(repo, "worktree", "add", "-q", "-b", "side", str(other))
+    (other / "app.py").write_text("side\n")
+    ref = unsaved.copy(other)["ref"]
+    assert unsaved.copies(repo) == []
+    assert [c["ref"] for c in unsaved.copies(repo, every=True)] == [ref]
+    shutil.rmtree(other)
+    assert unsaved.restore(repo, ref, into=tmp_path / "aside")["written"] == ["app.py"]
+    assert unsaved.prune(repo) == []
+
+
+def test_a_new_repository_and_no_repository(tmp_path):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(unsaved.NotARepository):
+        unsaved.copy(empty)
+    git(empty, "init", "-q")
+    (empty / "a.txt").write_text("a\n")
+    done = unsaved.copy(empty)
+    (empty / "a.txt").unlink()
+    assert unsaved.restore(empty, done["ref"], into=tmp_path / "back")["written"] == ["a.txt"]
+
+
+def test_a_file_added_then_removed(repo):
+    (repo / "gone.py").write_text("x\n")
+    git(repo, "add", "gone.py")
+    (repo / "gone.py").unlink()
+    (repo / "app.py").write_text("two\n")
+    assert unsaved.copy(repo)["ref"]

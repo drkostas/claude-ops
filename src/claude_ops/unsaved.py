@@ -1,0 +1,319 @@
+"""Keep a hidden copy of the files in a git checkout that are saved nowhere yet, and bring them back.
+
+Work that was never committed exists once, in the folder. A reset, a checkout of a file or a cleared
+temporary folder ends it. `copy` stores the changed and new files as a commit under `refs/unsaved/`
+in the same repository. The folder, its index and its branches are not touched, and an ordinary push
+does not send these refs (`git push --mirror` would, so do not use it on such a repository).
+
+What is left out, and named in the copy and in the answer:
+- files git ignores (they are not listed at all),
+- files named like a key, a password file or an environment file,
+- files whose text looks like a key or a password,
+- files over `MAX_FILE` bytes, and whatever passes `MAX_FILES` or `MAX_TOTAL`.
+A secret that looks like ordinary text can still be copied, which is one reason the copy stays in the
+local repository.
+
+`prune` deletes a copy older than `KEEP_DAYS`, and one whose every file is already committed (on the
+folder's current commit or on the remote's default branch). It names each copy it deletes and why.
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+GIT = shutil.which("git") or "git"
+PREFIX = "refs/unsaved"
+KEEP_DAYS = 30
+MAX_FILE = 5 * 1024 * 1024
+MAX_TOTAL = 50 * 1024 * 1024
+MAX_FILES = 2000
+TIMEOUT = 300
+
+#: names that hold a secret by convention
+_SECRET_NAME = re.compile(
+    r"""^(
+        \.env(\..*)?(?<!\.example)(?<!\.sample)(?<!\.template)
+      | .+\.env
+      | .+\.(pem|key|p12|pfx|keystore|jks|keychain|keychain-db|ppk|kdbx)
+      | id_(rsa|dsa|ecdsa|ed25519)
+      | \.netrc | \.npmrc | \.pypirc | \.pgpass | \.htpasswd
+      | (.*[-_.])?(passwords?|passwd|secrets?|credentials?|tokens?)(\.(json|ya?ml|toml|ini|cfg|conf|txt|csv))?
+    )$""",
+    re.IGNORECASE | re.VERBOSE,
+)
+
+_SECRET_TEXT = re.compile(
+    rb"""(
+        -----BEGIN[ A-Z]*PRIVATE\ KEY
+      | \bAKIA[0-9A-Z]{16}\b
+      | \bgh[pousr]_[A-Za-z0-9]{30,}
+      | \bgithub_pat_[A-Za-z0-9_]{30,}
+      | \bsk-[A-Za-z0-9_-]{24,}
+      | \bxox[abprs]-[A-Za-z0-9-]{10,}
+      | \bAIza[0-9A-Za-z_-]{35}
+      | \btvly-[A-Za-z0-9_-]{16,}
+      | \beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}
+      | \b[a-z][a-z0-9+.-]*://[^/\s:@'"]+:[^/\s:@'"$<{*]{6,}@
+      | (?i:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)
+        ["']?\s*[:=]\s*(["'])[^"'\s$<{*]{8,}\2
+    )""",
+    re.VERBOSE,
+)
+
+
+class NotARepository(RuntimeError):
+    pass
+
+
+def _git(folder: Path, *args: str, env: dict | None = None, data: bytes | None = None,
+         check: bool = True) -> bytes:
+    r = subprocess.run([GIT, "-C", str(folder), "--no-optional-locks", *args], input=data,
+                       capture_output=True, timeout=TIMEOUT, env=env)
+    if r.returncode != 0:
+        if check:
+            raise RuntimeError(f"git {args[0]}: {r.stderr.decode(errors='replace').strip()[:300]}")
+        return b""
+    return r.stdout
+
+
+def _text(folder: Path, *args: str, **kw) -> str:
+    return _git(folder, *args, **kw).decode(errors="surrogateescape").strip()
+
+
+def _root(folder: str | os.PathLike) -> Path:
+    top = _text(Path(folder), "rev-parse", "--show-toplevel", check=False)
+    if not top:
+        raise NotARepository(f"{folder} is in no git checkout")
+    return Path(top)
+
+
+def key(folder: str | os.PathLike) -> str:
+    """The name a checkout's copies are filed under, one per folder."""
+    real = os.path.realpath(folder)
+    name = re.sub(r"[^A-Za-z0-9_-]+", "-", os.path.basename(real)).strip("-") or "folder"
+    return f"{name}-{hashlib.sha1(os.fsencode(real)).hexdigest()[:8]}"
+
+
+def _changed(root: Path) -> list[str]:
+    """Every path that differs from the current commit, new files included, ignored ones not."""
+    out = _git(root, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all")
+    return [os.fsdecode(e[3:]) for e in out.split(b"\0") if len(e) > 3]
+
+
+def _left_out(path: Path) -> str | None:
+    """Why a file must not be copied, or None."""
+    if _SECRET_NAME.match(path.name):
+        return "named like a secret"
+    if path.is_symlink():
+        return None
+    try:
+        if path.stat().st_size > MAX_FILE:
+            return "too large"
+        if _SECRET_TEXT.search(path.read_bytes()):
+            return "holds what looks like a key or a password"
+    except OSError:
+        return "could not be read"
+    return None
+
+
+def _choose(root: Path) -> tuple[list[str], list[str], list[tuple[str, str]]]:
+    """(paths to copy, deleted paths, [(path, why left out)])."""
+    keep: list[str] = []
+    gone: list[str] = []
+    out: list[tuple[str, str]] = []
+    total = 0
+    for name in _changed(root):
+        path = root / name
+        if not os.path.lexists(path):
+            gone.append(name)
+            continue
+        if path.is_dir() and not path.is_symlink():
+            out.append((name, "a repository of its own"))
+            continue
+        why = _left_out(path)
+        if why is None:
+            total += path.lstat().st_size
+            if len(keep) >= MAX_FILES or total > MAX_TOTAL:
+                why = "past the size of one copy"
+        if why:
+            out.append((name, why))
+        else:
+            keep.append(name)
+    return keep, gone, out
+
+
+def copies(folder: str | os.PathLike, *, every: bool = False) -> list[dict]:
+    """The copies of `folder`, newest first. With `every`, those of every checkout of its repository."""
+    where = Path(folder)
+    pattern = PREFIX if every else f"{PREFIX}/{key(_root(where))}"
+    out = _git(where, "for-each-ref", "--sort=-refname",
+               "--format=%(refname)%00%(committerdate:unix)%00%(tree)%00%(contents:body)%00%00", pattern)
+    found = []
+    for record in out.split(b"\0\0\n"):
+        if not record.strip():
+            continue
+        ref, when, tree, body = os.fsdecode(record).split("\0", 3)
+        fields = dict(line.split(": ", 1) for line in body.splitlines() if line.startswith("folder: "))
+        found.append({"ref": ref, "when": int(when), "tree": tree, "folder": fields.get("folder", "")})
+    return found
+
+
+def files(folder: str | os.PathLike, ref: str) -> list[tuple[str, str, str]]:
+    """What a copy holds against the commit it was taken on, as (state, mode, path)."""
+    out = _git(Path(folder), "diff-tree", "-r", "-z", "--no-renames", "--root", "--no-commit-id", ref)
+    parts = out.split(b"\0")
+    found = []
+    for meta, name in zip(parts[::2], parts[1::2]):
+        _, mode, _, _, state = meta.decode().lstrip(":").split()
+        found.append((state, mode, os.fsdecode(name)))
+    return found
+
+
+def copy(folder: str | os.PathLike) -> dict:
+    """Store what `folder` has that is saved nowhere. Answers {"ref", "files", "left_out"}; "ref" is
+    None when there is nothing to copy or the last copy already holds exactly this."""
+    root = _root(folder)
+    keep, gone, out = _choose(root)
+    answer = {"ref": None, "files": keep + gone, "left_out": out}
+    if not keep and not gone:
+        return answer
+    head = _text(root, "rev-parse", "--verify", "-q", "HEAD^{commit}", check=False)
+    with tempfile.TemporaryDirectory(prefix="unsaved-") as tmp:
+        env = dict(os.environ, GIT_INDEX_FILE=os.path.join(tmp, "index"),
+                   GIT_AUTHOR_NAME="unsaved copy", GIT_AUTHOR_EMAIL="unsaved@localhost",
+                   GIT_COMMITTER_NAME="unsaved copy", GIT_COMMITTER_EMAIL="unsaved@localhost")
+        _git(root, "read-tree", head or "--empty", env=env)
+        _git(root, "update-index", "--add", "--remove", "-z", "--stdin", env=env,
+             data=b"".join(os.fsencode(n) + b"\0" for n in keep + gone))
+        tree = _text(root, "write-tree", env=env)
+        last = copies(root)
+        if last and last[0]["tree"] == tree:
+            return answer
+        message = "Unsaved files\n\nfolder: " + os.path.realpath(root) + "\n"
+        message += "".join(f"left out: {n} ({why})\n" for n, why in out)
+        commit = _text(root, "commit-tree", tree, *(["-p", head] if head else []), "-F", "-",
+                       env=env, data=message.encode(errors="surrogateescape"))
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    ref = f"{PREFIX}/{key(root)}/{stamp}"
+    _git(root, "update-ref", ref, commit)
+    answer["ref"] = ref
+    return answer
+
+
+def _blobs(folder: Path, rev: str, names: list[str]) -> dict[str, str]:
+    """{path: blob} of `names` as `rev` holds them. A path it lacks is absent."""
+    out = _git(folder, "ls-tree", "-z", "--full-tree", rev, "--", *[f":(literal){n}" for n in names],
+               check=False)
+    found = {}
+    for entry in out.split(b"\0"):
+        if entry:
+            meta, name = entry.split(b"\t", 1)
+            found[os.fsdecode(name)] = meta.split()[2].decode()
+    return found
+
+
+def _ancestor(root: Path, rev: str) -> bool:
+    """Whether the folder's current commit comes after `rev` (or is it)."""
+    r = subprocess.run([GIT, "-C", str(root), "merge-base", "--is-ancestor", rev, "HEAD"],
+                       capture_output=True, timeout=TIMEOUT)
+    return r.returncode == 0
+
+
+def restore(folder: str | os.PathLike, ref: str | None = None, *, into: str | os.PathLike | None = None,
+            dry_run: bool = False) -> dict:
+    """Write a copy's files back into `folder` (or into the folder `into`), the newest copy by default.
+
+    A file in the folder is replaced only when it is missing or is as the current commit has it, and a
+    file committed anew since the copy was taken is left as it is, so work done since is never written
+    over. Deleted files are not deleted again. Answers {"ref", "written",
+    "kept"}, where "kept" names each file left as it is and why.
+    """
+    root = _root(folder)
+    if ref is None:
+        found = copies(root)
+        if not found:
+            return {"ref": None, "written": [], "kept": []}
+        ref = found[0]["ref"]
+    wanted = [(mode, name) for state, mode, name in files(root, ref) if state != "D"]
+    names = [name for _, name in wanted]
+    theirs = _blobs(root, ref, names) if names else {}
+    base = Path(into) if into else root
+    head = {} if into or not names else _blobs(root, "HEAD", names)
+    newer: set[str] = set()
+    if not into and names and _ancestor(root, f"{ref}^"):
+        base_tree = _blobs(root, f"{ref}^", names)
+        newer = {n for n in names if head.get(n) != base_tree.get(n) and head.get(n) != theirs.get(n)}
+    written: list[str] = []
+    kept: list[tuple[str, str]] = []
+    for mode, name in wanted:
+        target = base / name
+        if mode == "160000" or name not in theirs:
+            continue
+        if os.path.realpath(target.parent) != os.path.join(os.path.realpath(base), *Path(name).parent.parts):
+            kept.append((name, "a folder on its way is a link"))
+            continue
+        if name in newer:
+            kept.append((name, "committed since the copy"))
+            continue
+        content = _git(root, "cat-file", "blob", theirs[name])
+        if os.path.lexists(target):
+            now = os.fsencode(os.readlink(target)) if target.is_symlink() else (
+                target.read_bytes() if target.is_file() else None)
+            if now == content:
+                continue
+            blob = _text(root, "hash-object", "--stdin", data=now) if now is not None else ""
+            if into or blob != head.get(name):
+                kept.append((name, "it holds other work now"))
+                continue
+        written.append(name)
+        if dry_run:
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if mode == "120000" or target.is_symlink():
+            target.unlink(missing_ok=True)
+        if mode == "120000":
+            os.symlink(os.fsdecode(content), target)
+        else:
+            target.write_bytes(content)
+            target.chmod(0o755 if mode == "100755" else 0o644)
+    return {"ref": ref, "written": written, "kept": kept}
+
+
+def _committed(root: Path, ref: str) -> bool:
+    """Every file of the copy is as the current commit, or the remote's default branch, has it."""
+    held = files(root, ref)
+    if not held:
+        return False
+    names = [name for _, _, name in held]
+    theirs = _blobs(root, ref, names)
+    saved = [_blobs(root, rev, names) for rev in ("HEAD", "refs/remotes/origin/HEAD")
+             if _text(root, "rev-parse", "--verify", "-q", rev, check=False)]
+    return all(any(tree.get(n) == theirs.get(n) for tree in saved) for n in names)
+
+
+def prune(folder: str | os.PathLike, *, days: float = KEEP_DAYS, now: float | None = None,
+          dry_run: bool = False) -> list[dict]:
+    """Delete the copies of `folder`'s repository that are no longer needed, and name each with why."""
+    where = _root(folder)
+    now = time.time() if now is None else now
+    deleted = []
+    for found in copies(where, every=True):
+        own = Path(found["folder"])
+        root = own if found["folder"] and own.is_dir() else where
+        if now - found["when"] > days * 86400:
+            why = f"older than {days:g} days"
+        elif _committed(root, found["ref"]):
+            why = "every file in it is committed"
+        else:
+            continue
+        if not dry_run:
+            _git(where, "update-ref", "-d", found["ref"])
+        deleted.append({"ref": found["ref"], "folder": found["folder"], "why": why})
+    return deleted
