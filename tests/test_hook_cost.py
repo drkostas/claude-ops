@@ -18,6 +18,8 @@ TEXTS = {"one long word": "a" * SIZE, "a word of digits": "0" * SIZE, "a long pa
 @pytest.mark.parametrize("shape", TEXTS)
 def test_a_long_message_costs_every_hook_less_than_a_second(shape, tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_OPS_CLOCK_AHEAD_CONFIG", "")
+    (tmp_path / "gone.jsonl").write_text("".join(json.dumps({"path": f"/work/fix-{i}", "words": "gone"}) + "\n" for i in range(500)))
+    monkeypatch.setenv("CLAUDE_OPS_GONE_FOLDERS", str(tmp_path / "gone.jsonl"))       # without a list that hook ends at once
     raw = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": str(tmp_path),
                       "tool_input": {"command": f"git commit --allow-empty -m '{TEXTS[shape]}'"}})
     slow = {}

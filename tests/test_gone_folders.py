@@ -27,7 +27,7 @@ def said(place, tool="Bash", cwd=None, **tool_input):
 @pytest.mark.parametrize("command", [
     "cd {t}/work/gone && git log -1", "git -C {t}/work/gone status", 'cat "{t}/work/gone/notes.md"', "ls ~/work/gone/",
     "ls $HOME/work/gone", "ls ${{HOME}}/work/gone", "cat work/gone/a.py", "cd work/here/../gone", "tool --folder={t}/work/gone",
-    "(cd {t}/work/gone; ls)"])
+    "(cd {t}/work/gone; ls)", "ls {t}/work/gone/*.py", "cat {t}/work/gone/$name/a.py"])
 def test_a_command_that_names_the_folder_is_told_the_newest_words(place, command):
     assert said(place, command=command.format(t=place)) == "gone is away, bring it back"
 
@@ -62,9 +62,18 @@ def test_the_list_is_opened_only_when_a_path_is_missing(place, monkeypatch):
     real = open
     monkeypatch.setattr("builtins.open", lambda name, *a, **k: opened.append(str(name)) or real(name, *a, **k))
     said(place, command=f"ls {place}/work/here")
+    said(place, command=f"ls {place}/work/here/*.py {place}/work/$name/a.py $name/a.py https://example.org/a/b")
     assert opened == []
     said(place, command=f"ls {place}/work/gone")
     assert opened == [str(place / "list.jsonl")]
+
+
+def test_only_a_folder_the_call_names_is_looked_for_on_the_disk(place, monkeypatch):
+    looked = []
+    real = os.path.isdir
+    monkeypatch.setattr(os.path, "isdir", lambda p: looked.append(str(p)) or real(p))
+    said(place, command=f"ls {place}/work/gone")
+    assert looked == [str(place / "work/gone")]
 
 
 def test_at_most_three_folders_are_named(place):

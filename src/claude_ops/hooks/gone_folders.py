@@ -11,12 +11,17 @@ and this hook reads the list when a call names a folder on it, or something in o
 back and go again, and a folder that is there is never mentioned. The call itself always goes on.
 
 What it reads of a call. For Bash it is each word of the command that holds a slash, taken from the folder the
-session stands in, with `~` and `$HOME` replaced. For a file tool it is the file's path. The session's own folder is
-read too. A command with `worktree add` in it is left alone, because it is on its way to bring one back.
+session stands in, with `~` and `$HOME` replaced. A word with a wildcard or a variable in it counts as the folder in
+front of that, and a web address does not count. For a file tool it is the file's path. The session's own folder is read
+too. A command with `worktree add` in it is left alone, because it is on its way to bring one back.
 
 The lists are `--list FILE`, as often as needed, else `CLAUDE_OPS_GONE_FOLDERS` with a `:` between two files. Without
-a list, or before the first line is written, the hook says nothing. The file is opened only when a path of the call
-is missing from the disk, so an ordinary call costs a few looks at the disk and no reading.
+a list, or before the first line is written, the hook says nothing.
+
+What it costs. Each word costs one look at the disk. The list is opened and read whole when one of them is not there,
+and that is often, because a file to be made, a branch name with a slash and a pattern of sed look like a missing path
+too. A list of 1,000 lines then takes a few milliseconds, and it grows with the list, so the program that writes the
+list should drop what is old.
 """
 from __future__ import annotations
 
@@ -31,6 +36,8 @@ from . import ending
 WORD = re.compile(r"[^\s'\"`;|&<>()=,]+")
 #: the most folders one call is told about, so a long list of paths stays short in the context
 MOST = 3
+#: where the part of a word begins that only the shell can read, a wildcard or a variable
+OPEN = re.compile(r"[*?$\[{]")
 
 
 def lists(argv: list[str]) -> list[str]:
@@ -57,7 +64,11 @@ def paths(payload: dict) -> list[str]:
         words += [w for w in WORD.findall(command) if "/" in w]
     out = []
     for w in words:
+        if "://" in w:
+            continue
         w = re.sub(r"^(~|\$HOME|\$\{HOME\})(?=/|$)", lambda _: home, w)
+        if (cut := OPEN.search(w)):
+            w = w[:cut.start()].rpartition("/")[0] or ("/" if w.startswith("/") else ".")
         out.append(os.path.normpath(os.path.join(cwd, w)))
     return list(dict.fromkeys([*out, os.path.normpath(cwd)]))
 
@@ -77,7 +88,7 @@ def told(gone: list[str], files: list[str]) -> list[str]:
                 folder, words = os.path.normpath(row["path"]), str(row["words"])
             except (ValueError, KeyError, TypeError):
                 continue                      # a line cut off by a full disk says nothing about the others
-            if folder not in out and not os.path.isdir(folder) and any(p == folder or p.startswith(folder + "/") for p in gone):
+            if folder not in out and any(p == folder or p.startswith(folder + "/") for p in gone) and not os.path.isdir(folder):
                 out[folder] = words
     return list(out.values())[:MOST]
 
