@@ -1144,7 +1144,7 @@ def gave_up_line(what: str, g: GaveUp, runs_without: str | None = None) -> str:
 
 def wait_turn(chat: str, what: str, holder_pid: int, need: float | None = None,
               declared: tuple[str, str] | None = None, max_wait: float | None = None,
-              again: bool = False) -> bool:
+              again: bool = False, max_hold: float | None = None) -> bool:
     """Wait for this caller's turn, then take the slot for `holder_pid`. False when `holder_pid`
     ended while it waited (a CI worker that was cancelled). `need` is the memory the job declares
     (declared_need), and `declared` where that came from: the gate then asks gate_gb instead of
@@ -1152,7 +1152,8 @@ def wait_turn(chat: str, what: str, holder_pid: int, need: float | None = None,
     goes, HEAVY_HOOK is told `withdrawn`, and GaveUp says whether the gate or a holder was in the way.
     `again` skips the one hold that reads this job's own history (cannot_finish_yet), for a caller that
     means to run it whatever happened last time; every other hold still applies, because they are about
-    the machine and a caller cannot waive those for everyone else."""
+    the machine and a caller cannot waive those for everyone else. `max_hold` is the job's own --max-hold in
+    minutes, kept in the slot's record for a reader; what ends the job at it is run()."""
     began = time.time()
     ask = gate_gb(what, need)
     if need is not None and ask > need:
@@ -1246,7 +1247,7 @@ def wait_turn(chat: str, what: str, holder_pid: int, need: float | None = None,
                     continue
                 (SLOT / "who.json").write_text(json.dumps(
                     {"chat": chat, "what": what, "pid": holder_pid, "since": time.strftime("%H:%M"),
-                     "at": time.time(), "session": _session(), "need_gb": need,
+                     "at": time.time(), "session": _session(), "need_gb": need, "max_hold_min": max_hold,
                      "protect": starved_last_time(done_jobs(), chat, what)}))
                 LAST.mkdir(parents=True, exist_ok=True)
                 (LAST / chat).touch()
@@ -1722,7 +1723,7 @@ def run(chat: str, what: str, cmd: list[str], max_hold: float | None = None, aga
             return 2
     need, declared = declared_need(need_gb)
     if inside is None:
-        wait_turn(chat, what, os.getpid(), need, declared, again=again)
+        wait_turn(chat, what, os.getpid(), need, declared, again=again, max_hold=max_hold)
         slot_pid, held = os.getpid(), None
         say(f"running {what} for {chat} (memory cap {MAX_GB:g} GB"
             + (f", declared need {need:g} GB)" if need is not None else ")"))
@@ -1956,7 +1957,9 @@ def status_data() -> dict:
     next. A waiter's `gate` is None when nothing but the turn holds it, else its reason `kinds` (memory,
     pressure, swap, disk), the gate's `words`, how many `held_s` seconds it has held, the `most_free_gb`
     seen in that time and the `ask_gb` that waiter's own gate asks for (None on a ticket written before this
-    was recorded). `failing` lists the jobs that fail the same way."""
+    was recorded). `max_hold_min`, of the holder and of a job past its turn, is the --max-hold it was started
+    with, None for a job that gave none: a job may run past its turn and still be inside the time it asked for.
+    `failing` lists the jobs that fail the same way."""
     m = machine()
     free, swap, disk, level, disk_gb = m
     clear_stale()
@@ -1970,11 +1973,12 @@ def status_data() -> dict:
     }
     if h:
         out["slot"] = {"chat": h["chat"], "what": h["what"], "pid": h["pid"], "since": h["since"],
-                       "held_min": round(held_min(h), 1), "need_gb": h.get("need_gb"), "past_turn": past_turn(h),
+                       "held_min": round(held_min(h), 1), "need_gb": h.get("need_gb"), "max_hold_min": h.get("max_hold_min"),
+                       "past_turn": past_turn(h),
                        **sampled(h)}
     for j in past_jobs():
         out["past_turn"].append({"chat": j["chat"], "what": j["what"], "pid": j["pid"], "since": j["since"],
-                                 "held_min": round(held_min(j), 1)})
+                                 "held_min": round(held_min(j), 1), "max_hold_min": j.get("max_hold_min")})
     for i, w in enumerate(turn_order(waiters()), 1):
         gate = None
         if w.get("short"):
