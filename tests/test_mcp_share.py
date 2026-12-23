@@ -1,6 +1,7 @@
 """mcp_share: one stdio server for many sessions, started at the first call and stopped when idle."""
 import json
 import os
+import select
 import signal
 import socket
 import subprocess
@@ -455,7 +456,9 @@ def test_a_server_whose_input_is_full_does_not_hold_up_the_look(fake):
     first = waiting(fake, hang=True)
     full = threading.Thread(target=call, args=(fake,), kwargs={"say": "x" * 2_000_000})     # blocks while it is written
     full.start()
-    until(lambda: len(fake._waiting) == 2 and fake._write.locked())
+    room = select.poll()
+    room.register(fake._proc.stdin, select.POLLOUT)
+    until(lambda: len(fake._waiting) == 2 and not room.poll(0))
     ended = []
     look = threading.Thread(target=lambda: ended.append(looks(fake, 600)), daemon=True)
     look.start()

@@ -207,9 +207,10 @@ class Shared:
             return proc
 
     def _send(self, proc: subprocess.Popen, msg: dict) -> None:
+        line = json.dumps(msg).encode() + b"\n"     # before the lock, which is for the writing alone
         try:
             with self._write:
-                proc.stdin.write(json.dumps(msg).encode() + b"\n")
+                proc.stdin.write(line)
                 proc.stdin.flush()
         except (OSError, ValueError) as e:
             raise Ended("the server ended before it could be asked") from e
