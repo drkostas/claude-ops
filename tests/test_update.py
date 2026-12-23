@@ -1491,37 +1491,58 @@ def test_remote_control_state_reads_the_newest_system_record(tmp_path):
     assert cu.remote_control_state(t, limit=1 << 20) == "active"
 
 
-def test_remote_control_state_since_a_known_moment(tmp_path):
+def test_line_end_is_after_the_last_complete_line(tmp_path):
+    t = tmp_path / "f.txt"
+    for text, at in (("a\nbb\nccc", 5), ("a\nbb\n", 5), ("", 0), ("no newline", 0), ("a\n" + "x" * 200_000, 2)):
+        t.write_text(text)
+        assert cu.line_end(t) == at, text[:20]
+    assert cu.line_end(tmp_path / "missing") is None
+
+
+def test_remote_control_state_since_a_known_byte(tmp_path):
     t = tmp_path / "chat.jsonl"
-    noon = dt.datetime(2026, 1, 5, 12, 0, tzinfo=dt.timezone.utc)
+    active = {"type": "system", "subtype": "bridge_status", "content": "/remote-control is active",
+              "timestamp": "2026-01-05T12:00:00Z"}
+    lost = {"type": "system", "subtype": "informational", "content": "Remote Control disconnected",
+            "timestamp": "2026-01-05T13:00:00Z"}
+    said = {"type": "user", "message": {"content": "x" * 3000}, "timestamp": "2026-01-05T12:30:00Z"}
+    lines = lambda *ds: "".join(json.dumps(d) + "\n" for d in ds)  # noqa: E731
 
-    def at(minutes, **record):
-        return {**record, "timestamp": (noon + dt.timedelta(minutes=minutes)).isoformat().replace("+00:00", "Z")}
+    def append(text):
+        with t.open("a") as f:
+            f.write(text)
 
-    active = {"type": "system", "subtype": "bridge_status", "content": "/remote-control is active"}
-    lost = {"type": "system", "subtype": "informational", "content": "Remote Control disconnected"}
-    said = {"type": "user", "message": {"content": "x" * 3000}}
-    write = lambda *ds: t.write_text("".join(json.dumps(d) + "\n" for d in ds))  # noqa: E731
     # the last record about it is further back than the limit, and the caller read the state in between
-    write(at(0, **active), at(30, **said), at(60, **said))
-    short = t.stat().st_size - 20
+    t.write_text(lines(active, said, said))
+    short, mark = t.stat().st_size - 20, cu.line_end(t)
     assert cu.remote_control_state(t, limit=short) is None
-    assert cu.remote_control_state(t, limit=short, since=noon + dt.timedelta(minutes=50)) == cu.UNCHANGED
-    # a change after that moment is still read, and one just before it too, since it can reach the file late
-    write(at(0, **active), at(30, **said), at(55, **lost), at(60, **said))
-    assert cu.remote_control_state(t, since=noon + dt.timedelta(minutes=50)) == "disconnected"
-    assert cu.remote_control_state(t, since=noon + dt.timedelta(minutes=56)) == "disconnected"
-    # and one well before it is not read again
-    assert cu.remote_control_state(t, since=noon + dt.timedelta(minutes=58)) == cu.UNCHANGED
-    # the limit does not reach back to the moment, so what stands in between is not known
-    assert cu.remote_control_state(t, limit=3200, since=noon + dt.timedelta(minutes=50)) is None
-    # a record's own time counts, never a time inside what it holds, and a record without one ends nothing
-    old = {"type": "user", "toolUseResult": {"timestamp": "2020-01-01T00:00:00Z"}}
-    write(at(55, **lost), at(60, **old), {"type": "summary", "summary": "x"})
-    assert cu.remote_control_state(t, since=noon + dt.timedelta(minutes=50)) == "disconnected"
-    # everything in the file is newer than the moment and says nothing
-    write(at(60, **said))
-    assert cu.remote_control_state(t, since=noon + dt.timedelta(minutes=50)) is None
+    assert cu.remote_control_state(t, limit=short, since_byte=mark) == cu.UNCHANGED
+    append(lines(said))
+    assert cu.remote_control_state(t, limit=short, since_byte=mark) == cu.UNCHANGED
+    append(lines(lost))
+    assert cu.remote_control_state(t, limit=short, since_byte=mark) == "disconnected"
+    # a record that carries an earlier time and was written later hides nothing
+    t.write_text(lines(active, said))
+    mark = cu.line_end(t)
+    append(lines(lost, {**said, "timestamp": "2026-01-05T08:00:00Z"}))
+    assert cu.remote_control_state(t, since_byte=mark) == "disconnected"
+    # a line half written when the mark was taken is read whole afterwards
+    whole = lines(lost)
+    t.write_text(lines(active) + whole[:30])
+    mark = cu.line_end(t)
+    append(whole[30:])
+    assert cu.remote_control_state(t, since_byte=mark) == "disconnected"
+    # more was written than the limit reads, and the part read says nothing: what stands before it is unknown
+    t.write_text(lines(active))
+    mark = cu.line_end(t)
+    append(lines(said, said))
+    assert cu.remote_control_state(t, limit=3200, since_byte=mark) is None
+    # a mark that no longer fits the file is read as if none were given
+    t.write_text(lines(active))
+    for stale in (10**6, 5):
+        assert cu.remote_control_state(t, since_byte=stale) == "active"
+    assert cu.remote_control_state(t, since_byte=0) == "active"
+    assert cu.remote_control_state(tmp_path / "missing", since_byte=3) is None
 
 
 def test_lines_from_end_stops_at_the_limit(tmp_path):

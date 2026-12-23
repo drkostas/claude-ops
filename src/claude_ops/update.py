@@ -463,14 +463,14 @@ def remote_control_of(path: Path | None) -> bool:
     return False
 
 
-def _lines_from_end(path: Path, block: int = 1 << 20, limit: int | None = None):
+def _lines_from_end(path: Path, block: int = 1 << 20, limit: int | None = None, floor_at: int = 0):
     """The file's lines, newest first, read backwards in blocks so a long transcript is not read
-    whole to find its last few records. With `limit`, only the last `limit` bytes are read, and a
-    line cut by that edge is not yielded."""
+    whole to find its last few records. With `limit`, only the last `limit` bytes are read, and with
+    `floor_at` nothing before that byte is. A line cut by either edge is not yielded."""
     with open(path, "rb") as f:
         f.seek(0, os.SEEK_END)
         end, rest = f.tell(), b""
-        floor = 0 if limit is None else max(0, end - limit)
+        floor = max(floor_at, 0 if limit is None else end - limit, 0)
         while end > floor:
             start = max(floor, end - block)
             f.seek(start)
@@ -488,24 +488,42 @@ REMOTE_CONTROL_STATES = ("active", "off", "disconnected", "unavailable")
 #: how far back a transcript is read for its newest Remote Control record; a session whose newest
 #: record is older than that reads as unknown rather than costing a read of the whole file
 REMOTE_CONTROL_SCAN = 64 << 20
-#: what `remote_control_state` answers when it was given `since` and nothing written after it says otherwise
+#: what `remote_control_state` answers when it was given `since_byte` and nothing after it says otherwise
 UNCHANGED = "unchanged"
-#: how much older than `since` a record must be to end the read, because a record can reach the file some
-#: seconds after the time written in it
-SINCE_MARGIN = dt.timedelta(minutes=2)
 
 
-def _written_at(record: dict) -> dt.datetime | None:
-    """When a transcript record says it was written, or None when it does not say."""
+def line_end(path: Path) -> int | None:
+    """The offset just after the file's last complete line, 0 when it has none, None when the file cannot be
+    read. It marks where a read of the file ended: everything written later starts at or after it."""
     try:
-        at = dt.datetime.fromisoformat(str(record.get("timestamp") or "").replace("Z", "+00:00"))
-    except ValueError:
+        with open(path, "rb") as f:
+            end = f.seek(0, os.SEEK_END)
+            while end > 0:
+                start = max(0, end - (1 << 16))
+                f.seek(start)
+                found = f.read(end - start).rfind(b"\n")
+                if found >= 0:
+                    return start + found + 1
+                end = start
+    except OSError:
         return None
-    return at if at.tzinfo else at.replace(tzinfo=dt.timezone.utc)
+    return 0
+
+
+def _starts_a_line(path: Path, offset: int) -> bool:
+    """Whether `offset` is still where a line starts in this file, which a mark from `line_end` is until the
+    file is written anew."""
+    if offset == 0:
+        return True
+    with open(path, "rb") as f:
+        if offset > f.seek(0, os.SEEK_END):
+            return False
+        f.seek(offset - 1)
+        return f.read(1) == b"\n"
 
 
 def remote_control_state(path: Path | None, limit: int = REMOTE_CONTROL_SCAN,
-                         since: dt.datetime | None = None) -> str | None:
+                         since_byte: int | None = None) -> str | None:
     """What the conversation's newest system record says about Remote Control: "active" (the bridge
     started), "off" (switched off in the session), "disconnected" (lost, which happens when the
     login stops working), "unavailable" (/remote-control was refused because the session runs
@@ -518,30 +536,30 @@ def remote_control_state(path: Path | None, limit: int = REMOTE_CONTROL_SCAN,
     conversation that discusses them and in the output of a command that searched for them, and a
     reader that counted those would read a session's own grep as its state.
 
-    A caller that reads the state again and again gives `since`, an aware datetime at which it knew the
-    state of this same running session. The read then ends at the first record written before it, and
-    answers `UNCHANGED` ("unchanged"), so the state the caller knew still stands. Without it, a long
-    session answers None once more than `limit` bytes follow its last such record, although nothing
-    changed, and every read costs all of them. None still means that the state cannot be told, which
-    includes a transcript where `limit` bytes do not reach back to `since`."""
+    A caller that reads the state again and again gives `since_byte`, the `line_end` of the file at a
+    read of this same running session whose answer it kept. Only what was written after it is then read,
+    and `UNCHANGED` ("unchanged") says that nothing there changes the answer. Without it, a long session
+    answers None once more than `limit` bytes follow its last such record, although nothing changed, and
+    every read costs all of them. A mark that no longer fits the file (it was written anew) is read as if
+    none were given. When more than `limit` bytes follow the mark and the last `limit` of them hold no
+    record, the answer is None. The mark is a byte and not a time because the records of a transcript do
+    not always stand in the order of their times."""
     if path is None:
         return None
-    edge = since - SINCE_MARGIN if since else None
     try:
-        for line in _lines_from_end(Path(path), limit=limit):
-            if edge is None and ("emote" not in line or '"system"' not in line):
+        nothing, edges = None, {"limit": limit}
+        if since_byte is not None and _starts_a_line(Path(path), since_byte):
+            if os.path.getsize(path) - since_byte <= limit:
+                # from the newline before the mark, so the first line after it is read whole
+                nothing, edges = UNCHANGED, {"floor_at": max(0, since_byte - 1)}
+        for line in _lines_from_end(Path(path), **edges):
+            if "emote" not in line or '"system"' not in line:
                 continue
             try:
                 d = json.loads(line)
             except ValueError:
                 continue
-            if not isinstance(d, dict):
-                continue
-            if edge is not None:
-                at = _written_at(d)
-                if at is not None and at < edge:
-                    return UNCHANGED
-            if d.get("type") != "system":
+            if not isinstance(d, dict) or d.get("type") != "system":
                 continue
             content = str(d.get("content") or "")
             if "/remote-control is active" in content:
@@ -554,7 +572,7 @@ def remote_control_state(path: Path | None, limit: int = REMOTE_CONTROL_SCAN,
                 return "off"
     except OSError:
         return None
-    return None
+    return nothing
 
 
 def model_of(path: Path | None) -> tuple[str | None, str | None]:
