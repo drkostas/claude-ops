@@ -162,3 +162,18 @@ def test_claimed_live_needs_the_sentence_to_say_so_about_that_number():
     assert claims("It closes when #12 is live.") == []
     assert claims("#12 was closed without a merge. What it asked for is live.") == []
     assert claims("Two fixes are live. See pull request 17.") == []
+    assert claims("Check whether #12 is live") == []
+    assert claims("Do you know that #12 is live?") == []
+    assert claims("#12 is live once the deploy ends.") == []
+    assert claims("It goes live in #12 when the release runs.") == []
+    assert claims("#12 is live and runs once per pass.") == [12]
+    assert claims("#12 is live? #13 is live.") == [13]
+
+
+def test_a_count_or_a_date_after_the_word_is_no_mention():
+    def numbers(text):
+        return [m.number for m in pr_refs.mentions(text, "owner/project", {"tool": "owner/tool"})]
+
+    assert numbers("a pull request 3 days old and the PR 2026-12-23") == []
+    assert numbers("tool PR 2 files long") == []
+    assert numbers("PR #3 days ago, PR 4 is open, pull request 5.") == [3, 4, 5]
