@@ -12,6 +12,11 @@ send through only when
   them) that is not used yet and has not expired. The hook marks the record used, so one approval
   lets one message through.
 
+A send with a line break in an argument that becomes a header of the message (an address, the subject, the
+message it answers, what is said about an attached file) is refused before either is looked at. A send tool
+that writes it into the message as it is starts a new header there, so a subject could carry a hidden
+recipient past every check of the recipients.
+
 Anything else is refused, with the reason and what would let it through. The hook does not decide
 who may approve. An approval record is a JSON file that whatever the person approves with writes
 into the approvals folder, for example:
@@ -117,6 +122,31 @@ def recipients(tool_input: dict) -> list[str]:
         if addr and addr not in out:
             out.append(addr)
     return out
+
+
+#: the arguments a send tool writes into the message's headers, where a line break starts another header
+HEADER_ARGS = ("account", "from", "sender", "reply_to", "to", "cc", "bcc", "subject", "thread_id", "in_reply_to",
+               "references", "message_id")
+
+
+def broken_header(tool_input: dict) -> str | None:
+    """The first argument that would start a header of its own in the message, or None. The body may hold line breaks."""
+    def breaks(value) -> bool:
+        return "\n" in str(value) or "\r" in str(value)
+    for name in HEADER_ARGS:
+        if tool_input.get(name) is not None and breaks(tool_input[name]):
+            return name
+    files = tool_input.get("attachments")
+    if isinstance(files, str) and files.strip().startswith("["):
+        try:
+            files = json.loads(files)
+        except ValueError:
+            return None                        # Attachments refuses a list nobody can read
+    for item in files if isinstance(files, list) else []:
+        for key, value in item.items() if isinstance(item, dict) else ():
+            if key != "path" and breaks(value):
+                return f"{key} of an attached file"
+    return None
 
 
 def body_hash(tool_input: dict) -> str:
@@ -295,10 +325,15 @@ def decide(cfg: dict, payload: dict, now: datetime | None = None) -> tuple[str, 
         return "pass", ""
     account, thread = str(ti.get("account") or ""), str(ti.get("thread_id") or "")
     to = recipients(ti)
+    observe = cfg.get("mode") == "observe"
+    broken = broken_header(ti)
+    if broken:
+        return ("would-refuse" if observe else "refused"), (
+            f"the argument {broken} holds a line break, which can add a header to the message, a hidden recipient "
+            "included. Write it on one line")
     name = rule_for(cfg, account, thread, to)
     if name:
         return "rule", name
-    observe = cfg.get("mode") == "observe"
     files = Attachments(ti)
     if "verify" in cfg:                        # even one that names no command: it refuses, and never opens the folder
         ok, said = ask_verify(cfg, tool, account, thread, to, body_hash(ti), now, files, spend=not observe)

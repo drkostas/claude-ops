@@ -344,3 +344,27 @@ def test_verify_is_told_every_attached_file_and_is_not_asked_when_one_cannot_be_
                                ("[not json", "cannot be read as a list")):
         decision, why = send(attachments)
         assert decision == "refused" and words in why and not asked.exists()
+
+
+@pytest.mark.parametrize("name", ["to", "cc", "bcc", "subject", "in_reply_to", "references"])
+@pytest.mark.parametrize("line_break", ["\n", "\r\n", "\r"])
+def test_a_line_break_in_a_header_argument_is_refused_whatever_allows_the_send(cfg, tmp_path, name, line_break):
+    value = {"to": "reports@example.org", "subject": "Week 43"}.get(name, "reports@example.org")
+    ti = call(**{name: f"{value}{line_break}Bcc: reports@example.org"})
+    decision, why = mg.decide(cfg, ti, NOW)                 # a rule allows every address in it
+    assert decision == "refused" and f"the argument {name} holds a line break" in why
+    cfg["verify"] = _verifier(tmp_path, "print('allow')\n")
+    assert mg.decide(cfg, ti, NOW)[0] == "refused" and not (tmp_path / "asked.json").exists()
+    cfg["mode"] = "observe"
+    assert mg.decide(cfg, ti, NOW)[0] == "would-refuse"
+
+
+def test_what_is_said_about_a_file_may_hold_no_line_break_and_a_body_may(cfg, tmp_path):
+    bill = tmp_path / "bill.pdf"
+    bill.write_bytes(b"a bill")
+    named = [{"path": str(bill), "filename": "a.pdf\nBcc: eve@example.org"}]
+    for given in (named, json.dumps(named)):
+        decision, why = mg.decide(cfg, call(attachments=given), NOW)
+        assert decision == "refused" and "filename of an attached file" in why
+    plain = call(body="One.\n\nBcc: is a word here.\r\n", attachments=[{"path": str(bill), "filename": "a.pdf"}, str(bill)])
+    assert mg.decide(cfg, plain, NOW)[0] == "rule"
