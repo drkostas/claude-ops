@@ -899,3 +899,124 @@ def test_pace_holds_nothing_on_a_guess():
     assert p.hold is None
     p = ac.pace({"north": {"weekly": (80.0, None)}}, NOW, burn=1.0)
     assert p.hold is None and "no weekly reset ahead" in p.reason
+
+
+def _own(fable=None, opus=None, weekly=40.0, resets=NOW + 60 * H, **more):
+    u = {"session": (10.0, NOW + 3 * H), "weekly": (weekly, resets), **more}
+    if fable is not None:
+        u["weekly/fable"] = (fable, resets)
+    if opus is not None:
+        u["weekly/opus"] = (opus, resets)
+    return u
+
+
+FABLE, OPUS, SONNET = "claude-fable-5-2", "claude-opus-5-6", "claude-sonnet-5-6"
+LADDER = [FABLE, OPUS, SONNET]
+
+
+def test_model_row_is_the_limit_scoped_to_that_model_and_to_nothing_else():
+    u = _own(fable=55.0, opus=20.0)
+    assert ac.model_row(u, FABLE) == ("weekly/fable", 55.0, NOW + 60 * H)
+    assert ac.model_row(u, FABLE + "[1m]") == ("weekly/fable", 55.0, NOW + 60 * H), "a context suffix is the same model"
+    assert ac.model_row(u, OPUS) == ("weekly/opus", 20.0, NOW + 60 * H)
+    assert ac.model_row(u, SONNET) is None, "another model's row binds nothing"
+    # a row named with the version binds it too, and the fullest of several is the one returned
+    both = _own(fable=55.0, **{"weekly/fable-5.2": (70.0, NOW + 60 * H)})
+    assert ac.model_row(both, FABLE) == ("weekly/fable-5.2", 70.0, NOW + 60 * H)
+    assert ac.model_row(_own(**{"weekly/fable-5.1": (70.0, NOW + 60 * H)}), FABLE) is None, "another version is another model"
+    # another version stays another model when its numbers are among the model's own, in any place or order
+    for name, model in (("weekly/opus-6", OPUS), ("weekly/opus-5", "claude-opus-4-5"),
+                        ("weekly/haiku-5", "claude-haiku-4-5"), ("weekly/fable-2.5", FABLE)):
+        assert ac.model_row(_own(**{name: (95.0, NOW + 60 * H)}), model) is None, (name, model)
+    # and a session stays on a model with room beside such a row, where the row would have moved it away
+    beside = _own(opus=20.0, **{"weekly/opus-6": (95.0, NOW + 60 * H)})
+    assert ac.model_for([OPUS, SONNET], beside, NOW, current=OPUS).model == OPUS
+    # the row of a model's family and first number binds it, since those are its first words
+    assert ac.model_row(_own(**{"weekly/opus-5": (70.0, NOW + 60 * H)}), OPUS) == ("weekly/opus-5", 70.0, NOW + 60 * H)
+    # near misses: a surface, a scope that names no model, numbers alone, a limit the account does not report
+    for name in ("weekly/cowork", "weekly/claude", "weekly/5", "weekly/claude-code"):
+        assert ac.model_row(_own(**{name: (99.0, NOW + 60 * H)}), FABLE) is None, name
+    assert ac.model_row(_own(**{"weekly/fable": (None, None)}), FABLE) is None
+    assert ac.model_row(None, FABLE) is None and ac.model_row({}, FABLE) is None
+
+
+def test_same_model_reads_an_alias_and_a_suffix_as_the_model_and_a_version_as_another():
+    assert ac.same_model("sonnet", SONNET) and ac.same_model(SONNET, "sonnet")
+    assert ac.same_model(FABLE + "[1m]", FABLE) and ac.same_model(OPUS, OPUS)
+    assert not ac.same_model("claude-opus-5-5", OPUS), "two versions of one family"
+    assert not ac.same_model("opus", SONNET) and not ac.same_model(FABLE, OPUS)
+    assert not ac.same_model(None, FABLE) and not ac.same_model("", "") and not ac.same_model("claude", FABLE)
+
+
+def test_model_level_rises_at_each_point_before_the_models_own_stop():
+    for share, want, full in ((64.9, 0, False), (65.0, 1, False), (79.9, 1, False), (80.0, 2, False), (86.9, 2, False),
+                              (87.0, 3, False), (89.9, 3, False), (90.0, 3, True), (100.0, 3, True)):
+        lv = ac.model_level(_own(fable=share), FABLE, NOW)
+        assert (lv.level, lv.full) == (want, full), (share, lv)
+    lv = ac.model_level(_own(fable=80.0), FABLE, NOW)
+    assert (lv.used, lv.left, lv.row, lv.resets) == (80.0, 10.0, "weekly/fable", NOW + 60 * H) and "level 2" in lv.reason
+    # the week's own share plays no part: only the model's row is read
+    assert ac.model_level(_own(fable=10.0, weekly=97.0), FABLE, NOW).level == 0
+    # a stop of the caller's own moves every step with it
+    assert [ac.model_level(_own(fable=s), FABLE, NOW, stop=60.0).level for s in (34.9, 35.0, 50.0, 57.0)] == [0, 1, 2, 3]
+    assert ac.model_level(_own(fable=60.0), FABLE, NOW, stop=60.0).full
+
+
+def test_model_level_reads_a_passed_reset_as_empty_and_says_what_it_cannot_know():
+    gone = ac.model_level(_own(fable=100.0, resets=NOW - H), FABLE, NOW)
+    assert (gone.level, gone.full, gone.used) == (0, False, 0.0), "the reset has passed, so the limit is empty"
+    assert ac.model_level(_own(fable=100.0, resets=NOW + H), FABLE, NOW).full, "the near miss: the reset is still ahead"
+    none = ac.model_level(_own(opus=99.0), FABLE, NOW)
+    assert (none.level, none.full, none.used, none.left, none.row) == (0, False, None, None, None)
+    assert "no limit of its own" in none.reason
+    for unknown in (None, {}):
+        lv = ac.model_level(unknown, FABLE, NOW)
+        assert lv.level is None and not lv.full and "unknown" in lv.reason
+
+
+def test_model_for_is_the_first_model_of_the_ladder_under_its_own_stop():
+    c = ac.model_for(LADDER, _own(fable=50.0), NOW)
+    assert (c.model, c.passed, c.known) == (FABLE, (), True)
+    c = ac.model_for(LADDER, _own(fable=90.0), NOW)
+    assert (c.model, c.passed) == (OPUS, (FABLE,)) and "weekly/fable is at 90%" in c.reason
+    assert ac.model_for(LADDER, _own(fable=89.9), NOW).model == FABLE, "the near miss: a tenth under the stop"
+    c = ac.model_for(LADDER, _own(fable=95.0, opus=92.0), NOW)
+    assert (c.model, c.passed) == (SONNET, (FABLE, OPUS)), "a model with no limit of its own always has room"
+    # each model's own stop, when the caller names one
+    assert ac.model_for(LADDER, _own(fable=70.0), NOW, stops={FABLE: 60.0}).model == OPUS
+    assert ac.model_for(LADDER, _own(fable=70.0), NOW, stops={OPUS: 60.0}).model == FABLE
+
+
+def test_model_for_says_when_no_model_is_left_and_when_it_cannot_tell():
+    full = _own(fable=95.0, opus=92.0, **{"weekly/sonnet": (90.0, NOW + 60 * H)})
+    c = ac.model_for(LADDER, full, NOW)
+    assert (c.model, c.known, c.passed) == (None, True, (FABLE, OPUS, SONNET)) and "every model" in c.reason
+    for unknown in (None, {}):
+        c = ac.model_for(LADDER, unknown, NOW)
+        assert (c.model, c.known) == (None, False), "unknown usage chooses nothing, so nothing moves"
+    c = ac.model_for([], _own(fable=10.0), NOW)
+    assert c.model is None and "names no model" in c.reason
+
+
+def test_model_for_goes_back_to_a_model_only_with_room_to_spare_or_after_its_reset():
+    # a session that left the first model at its stop stays where it is while that limit is within the margin
+    for share, want in ((89.0, OPUS), (85.1, OPUS), (85.0, FABLE), (40.0, FABLE)):
+        c = ac.model_for(LADDER, _own(fable=share), NOW, current=OPUS)
+        assert c.model == want, (share, c)
+    assert "less than 5 points under its stop" in ac.model_for(LADDER, _own(fable=89.0), NOW, current=OPUS).reason
+    # the session already on that model is not moved off it under the stop, and one on no ladder model has no margin
+    assert ac.model_for(LADDER, _own(fable=89.0), NOW, current=FABLE).model == FABLE
+    assert ac.model_for(LADDER, _own(fable=89.0), NOW, current="claude-haiku-5-5").model == FABLE
+    assert ac.model_for(LADDER, _own(fable=89.0), NOW).model == FABLE
+    # an alias or a suffix on the current model is that model
+    assert ac.model_for(LADDER, _own(fable=89.0), NOW, current="opus").model == OPUS
+    assert ac.model_for(LADDER, _own(fable=89.0), NOW, current=OPUS + "[1m]").model == OPUS
+    # after the limit's reset the session goes back, whatever the last reading said
+    assert ac.model_for(LADDER, _own(fable=100.0, resets=NOW - H), NOW, current=OPUS).model == FABLE
+    assert ac.model_for(LADDER, _own(fable=100.0, resets=NOW + H), NOW, current=OPUS).model == OPUS
+    # two steps down: back to the middle model while the first is still full
+    c = ac.model_for(LADDER, _own(fable=95.0, opus=50.0), NOW, current=SONNET)
+    assert (c.model, c.passed) == (OPUS, (FABLE,))
+    assert ac.model_for(LADDER, _own(fable=95.0, opus=88.0), NOW, current=SONNET).model == SONNET
+    # a margin of the caller's own
+    assert ac.model_for(LADDER, _own(fable=89.0), NOW, current=OPUS, back=0.0).model == FABLE
