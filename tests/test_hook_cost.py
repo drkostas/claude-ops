@@ -8,7 +8,7 @@ from claude_ops.hooks import chain
 
 HOOKS = ["no_session_links", "public_voice", "protected_checkouts", "merge_gate", "guarded_labels", "plain_voice",
          "held_worktrees", "conflict_markers", "stray_refs", "kept_out", "no_restore", "wide_kill", "clock_ahead",
-         "relative_time", "stale_status", "quoted_globs", "unwritten_reads", "rtk_rewrite"]
+         "relative_time", "stale_status", "quoted_globs", "unwritten_reads", "gone_folders", "rtk_rewrite"]
 SIZE = 20_000
 TEXTS = {"one long word": "a" * SIZE, "a word of digits": "0" * SIZE, "a long path": "ab/cd." * (SIZE // 6),
          "words": "plain words " * (SIZE // 12), "spaces": "12:30" + " " * SIZE + "x", "newlines": "12:30" + "\n" * SIZE + "x",
@@ -18,6 +18,8 @@ TEXTS = {"one long word": "a" * SIZE, "a word of digits": "0" * SIZE, "a long pa
 @pytest.mark.parametrize("shape", TEXTS)
 def test_a_long_message_costs_every_hook_less_than_a_second(shape, tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_OPS_CLOCK_AHEAD_CONFIG", "")
+    (tmp_path / "gone.jsonl").write_text("".join(json.dumps({"path": f"/work/fix-{i}", "words": "gone"}) + "\n" for i in range(500)))
+    monkeypatch.setenv("CLAUDE_OPS_GONE_FOLDERS", str(tmp_path / "gone.jsonl"))       # without a list that hook ends at once
     raw = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": str(tmp_path),
                       "tool_input": {"command": f"git commit --allow-empty -m '{TEXTS[shape]}'"}})
     slow = {}
