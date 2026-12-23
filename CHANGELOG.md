@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `heavy` keeps a job's `--max-hold` in its record, and `heavy status --json` shows it as `max_hold_min` for the holder and for each job past its turn, null when the job gave none. A reader that warns about a job past its turn could not tell one that runs too long from one that said it needs two hours.
 - `sessions.calls_near` reads each transcript only around the moment asked about, found by halving the file. It read backwards from the end, so a call made days ago, such as the one that last changed a file, cost everything written since.
 - The hook `chain` says when one of its steps could not run. A step that cannot be imported, raises, runs past its `timeout` or exits 2 without a reason was skipped in silence, so a check that was gone looked the same as one that found nothing. The chain now leaves one line for each skipped call, the time and the kind of error and never the call, in `~/.local/state/claude-ops/hook-chain/<step>.log`, and `chain.broken(folder)` or `python3 -P -m claude_ops.hooks.chain --broken` reads them. A step can name the calls that must not go on without it with `when_broken`, `{"tools": ..., "input": ...}`, and those are refused while it is broken. A config file that cannot be read turned every step off. The chain now runs the last copy it could read and leaves a note about that too.
 - `Board.delete` puts the answers it had into the error it raises when GitHub refuses in the middle of a run (`BoardError.done`). The issues before the refusal are deleted for good, and a caller could not say which.
