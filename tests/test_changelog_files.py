@@ -1,6 +1,8 @@
 """One file for each change in changelog.d, and CHANGELOG.md written when a version is released."""
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import shutil
 import subprocess
@@ -9,17 +11,17 @@ from pathlib import Path
 
 import pytest
 
+from claude_ops import changelog_files
+
 ROOT = Path(__file__).resolve().parent.parent
-SCRIPT = ".github/scripts/changelog_files.sh"
 OLD = "# Changelog\n\n<!-- towncrier release notes start -->\n\n## 0.4.0\n\n- An older line.\n"
 
 
 @pytest.fixture
 def repo(tmp_path):
-    """A repository with this one's own settings, script and template, on a branch from its main."""
-    for name in (SCRIPT, "changelog.d/README.md", "changelog.d/_template.md", "pyproject.toml"):
-        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ROOT / name, tmp_path / name)
+    """A repository with this one's own settings, on a branch from its main."""
+    shutil.copy2(ROOT / "pyproject.toml", tmp_path)
+    changelog_files.setup(str(tmp_path))
     put(tmp_path, "CHANGELOG.md", OLD)
     put(tmp_path, "src/a.py", "A = 1\n")
     git(tmp_path, "init", "-q", "-b", "main")
@@ -43,9 +45,11 @@ def commit(at):
     git(at, "commit", "-q", "-m", "a change")
 
 
-def asked(at, what="main"):
-    r = subprocess.run(["bash", SCRIPT, what], cwd=at, capture_output=True, text=True)
-    return r.returncode, r.stdout + r.stderr
+def asked(at, *what):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        rc = changelog_files.main([*(what or ("main",)), "--repo", str(at)])
+    return rc, out.getvalue()
 
 
 def bump(at, to):
@@ -112,6 +116,7 @@ def test_two_changes_at_once_do_not_conflict_and_a_release_gathers_both(repo):
     rc, said = asked(repo)
     assert rc == 1 and "+one.change.md" in said and "+two.change.md" in said, "a version with files left over is refused"
     assert asked(repo, "--tag")[0] == 1
+    pytest.importorskip("towncrier")        # with the test extra, so every pull request's checks gather for real
     gather(repo, "9.0.0")
     commit(repo)
     text = (repo / "CHANGELOG.md").read_text()
@@ -130,3 +135,25 @@ def test_a_version_is_refused_while_older_lines_stand_under_unreleased(repo):
 
 def test_a_base_git_does_not_know_is_no_silent_pass(repo):
     assert asked(repo, "origin/nowhere")[0] == 1
+
+
+def test_this_repository_holds_what_setup_writes():
+    for name, text in (("README.md", changelog_files.README), ("_template.md", changelog_files.TEMPLATE)):
+        assert (ROOT / "changelog.d" / name).read_text() == text
+    assert changelog_files.SETTINGS in (ROOT / "pyproject.toml").read_text()
+    assert changelog_files.START in (ROOT / "CHANGELOG.md").read_text().splitlines()
+
+
+def test_setup_keeps_a_file_that_is_there(repo):
+    put(repo, "changelog.d/README.md", "our own words\n")
+    changelog_files.setup(str(repo))
+    assert (repo / "changelog.d" / "README.md").read_text() == "our own words\n"
+
+
+def test_other_paths_and_a_version_in_package_json(repo):
+    put(repo, "lib/a.js", "1\n")
+    put(repo, "package.json", '{\n  "name": "a",\n  "version": "1.0.0"\n}\n')
+    commit(repo)
+    assert asked(repo)[0] == 0
+    assert asked(repo, "main", "--code", "lib/")[0] == 1
+    assert "a release of 1.0.0" in asked(repo, "main", "--code", "lib/", "--version-file", "package.json")[1]

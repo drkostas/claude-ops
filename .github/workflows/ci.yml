@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      - run: bash .github/scripts/changelog_files.sh "origin/$GITHUB_BASE_REF"
+      - run: PYTHONPATH=src python3 -m claude_ops.changelog_files "origin/$GITHUB_BASE_REF"
 
   look:
     # the look tests open pages in Chromium, which the test job above does not install
