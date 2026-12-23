@@ -1128,13 +1128,7 @@ def live_session(pid: int | str | None, *, folder: Path | None = None) -> str | 
 
 
 def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
+    return proclist.alive(pid) is True
 
 
 def turns(*, folder: Path | None = None, alive=_alive) -> list[dict]:

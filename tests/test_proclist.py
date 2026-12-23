@@ -103,3 +103,65 @@ def test_where_there_is_no_such_kernel_every_answer_is_none_and_ps_is_asked(monk
     procs = cc.processes_read()
     assert procs is not None and procs[os.getpid()]["ppid"] == os.getppid()
     assert os.getpid() in update.command_lines([os.getpid()])
+
+
+@pytest.fixture
+def not_collected():
+    """A program that has ended while its parent, this process, has not asked for its result."""
+    p = subprocess.Popen([sys.executable, "-c", ""])
+    os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)         # waits for the end and leaves it there
+    yield p.pid
+    p.wait()
+
+
+def test_a_program_that_ended_and_was_not_collected_is_not_alive(not_collected):
+    """A signal of 0 still answers for it, so a check by the signal alone keeps whatever it held for as long as its parent
+    lives."""
+    os.kill(not_collected, 0)
+    assert proclist.alive(not_collected) is False
+
+
+def test_alive_tells_running_gone_and_no_answer(monkeypatch):
+    done = subprocess.Popen([sys.executable, "-c", ""])
+    done.wait()
+    assert proclist.alive(os.getpid()) is True and proclist.alive(str(os.getpid())) is True
+    assert proclist.alive(1) is True, "another user's process"
+    assert proclist.alive(done.pid) is False
+    for nothing in (None, "", "x", 0, -1, -os.getpgrp(), 2 ** 80):      # 0 and below are groups of processes
+        assert proclist.alive(nothing) is None, nothing
+    monkeypatch.setattr(proclist, "_ended", lambda pid: False)          # its state could not be read
+    assert proclist.alive(os.getpid()) is True
+
+
+def test_what_an_ended_program_held_is_free(not_collected, tmp_path, monkeypatch):
+    """The heavy slot, a watcher's lock, a held worktree and a browser slot, each held by a program that has ended."""
+    from claude_ops import heavy, slots, watch
+    from claude_ops.hooks import held_worktrees
+    assert heavy.same_job(not_collected, time.time()) is False
+    monkeypatch.setattr(heavy, "SLOT", tmp_path / "slot")
+    monkeypatch.setattr(heavy, "TAKING", tmp_path / "taking")
+    for pid, left in ((not_collected, False), (os.getpid(), True)):
+        (tmp_path / "slot").mkdir(exist_ok=True)
+        (tmp_path / "slot" / "who.json").write_text(f'{{"pid": {pid}, "at": {time.time()}}}')
+        heavy.clear_stale()
+        assert (tmp_path / "slot").is_dir() is left, pid
+    for pid, taken in ((not_collected, True), (os.getpid(), False), (1, False), ("", True)):
+        lock = tmp_path / f"lock{pid}"
+        lock.mkdir()
+        (lock / "pid").write_text(str(pid))
+        with watch.lock(lock) as mine:
+            assert mine is taken, pid
+    assert held_worktrees._alive(not_collected) is False and held_worktrees._alive(1) is True
+    (tmp_path / "playwright-1").mkdir()
+    (tmp_path / "playwright-1" / "SingletonLock").symlink_to(f"host-{not_collected}")
+    assert slots.read(tmp_path / "playwright-1")["state"] == "stale"
+
+
+def test_no_module_asks_by_the_signal_alone():
+    """One place asks whether a process runs. A second copy of the question would forget the ended one again."""
+    import re
+    from pathlib import Path
+    src = Path(proclist.__file__).parent
+    asks = {str(f.relative_to(src)): n for f in sorted(src.rglob("*.py"))
+            if (n := len(re.findall(r"os\.kill\([^\n]*,\s*0\)", f.read_text(encoding="utf-8"))))}
+    assert asks == {"proclist.py": 1}, asks

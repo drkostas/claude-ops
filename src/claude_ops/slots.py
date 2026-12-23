@@ -14,19 +14,13 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from . import proclist
+
 ROOT = Path(os.environ.get("CLAUDE_OPS_PLAYWRIGHT_ROOT", Path.home() / ".claude" / "playwright-profiles"))
 
 
 def alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True  # another user's process exists
-    except OSError:
-        return False
-    return True
+    return proclist.alive(pid) is True
 
 
 def read(profile: Path) -> dict:

@@ -31,6 +31,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import proclist
 from .inject import inject
 from .update import last_message
 
@@ -68,12 +69,12 @@ def lock(path: Path):
         path.mkdir(parents=True)
     except FileExistsError:
         try:
-            pid = int((path / "pid").read_text())
-            os.kill(pid, 0)
+            held = proclist.alive(int((path / "pid").read_text())) is not False
+        except (OSError, ValueError):
+            held = False                        # it says no owner
+        if held:
             yield False
             return
-        except (OSError, ValueError):
-            pass  # the owner is gone
     (path / "pid").write_text(str(os.getpid()))
     try:
         yield True

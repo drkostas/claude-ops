@@ -61,7 +61,7 @@ import sys
 import time
 from pathlib import Path
 
-from claude_ops import merge
+from claude_ops import merge, proclist
 from claude_ops.meter import _unthrottled
 
 GREEN, RED, NO_LOCK, MACHINE, SETUP, NOT_OPEN, FORK, MOVED = 0, 1, 2, 3, 4, 5, 6, 8
@@ -152,13 +152,7 @@ def python_versions(env: dict[str, str]) -> dict[str, str]:
 
 
 def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+    return proclist.alive(pid) is not False     # one that cannot be told keeps what it holds
 
 
 def prune_leftovers(trees: Path, checkout: Path, *, now: float | None = None) -> list[str]:
