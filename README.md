@@ -699,6 +699,21 @@ claude-ops mcp-containers           # list the running MCP containers no live ch
 claude-ops mcp-containers --stop    # and stop them; docker's --rm then removes them
 ```
 
+## A sqlite-vec table that grew
+
+A `vec0` table keeps its vectors in blocks. A program that replaces vectors often leaves blocks that
+hold few rows or none, and a search still reads every block, so it turns slow while the row count
+stays the same. This reads how many blocks each table holds against how many its rows need, read-only
+and without loading the extension.
+
+```bash
+claude-ops vec-fill <database>                # every vec0 table, exit 1 when one holds over twice its need
+claude-ops vec-fill <database> --table items  # one table
+claude-ops vec-fill <database> --json
+```
+
+Rebuilding a table from its live rows packs it again.
+
 ## An SQLite database inside a container
 
 A web app with SQLite in a Docker volume can keep answering its health URL while a page of its
