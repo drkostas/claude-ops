@@ -776,3 +776,34 @@ def test_one_variable_is_free_as_a_file_and_judged_as_text(repo, named_by_the_id
     line = f"D={named_by_the_id}; gh pr comment 5 -R o/r "
     assert nsl.check(bash(line + "-F $D/a.txt", repo)) is None
     assert nsl.check(bash(line + '--body "see $D/a.txt"', repo))
+
+
+GIVEN_BY = [                                # how a line may come to the name of the file it sends
+    "for f in $K/m.txt; do gh pr comment 5 -R o/r -F $f; done",
+    "for f in $K/ok.txt $K/m.txt; do gh pr comment 5 -R o/r --body-file ${f}; done",
+    "for f in $K/*.txt; do gh api repos/o/r/issues/5/comments -F body=@$f; done",
+    "for n in m; do gh pr comment 5 -R o/r -F $K/$n.txt; done",
+    "F=$(ls $K/m.txt); gh pr comment 5 -R o/r -F $F",
+    'F="$(ls -t $K/*.txt | head -1)"; git commit --allow-empty -F "$F"',
+    "ls $K | while read f; do gh pr comment 5 -R o/r -F $K/$f; done",
+    "read F <<< $K/m.txt; gh pr comment 5 -R o/r -F $F",
+    "gh pr comment 5 -R o/r -F ${F:-$K/m.txt}",
+    "F=$K/m.txt; gh pr comment 5 -R o/r -F ${F:-none}",
+]
+
+
+@pytest.mark.parametrize("line", GIVEN_BY)
+def test_a_sent_file_named_by_a_loop_an_output_or_a_default_is_read(repo, tmp_path, line):
+    k = tmp_path / "k"
+    k.mkdir()
+    (k / "ok.txt").write_text("plain words\n")
+    (k / "m.txt").write_text(f"see {FAKE_ID}\n")
+    line = line.replace("$K", str(k))
+    why = nsl.check(bash(line, repo))
+    assert why and FAKE_ID not in why
+    (k / "m.txt").write_text("plain words too\n")
+    assert nsl.check(bash(line, repo)) is None
+
+
+def test_a_name_the_line_does_not_show_stops_nothing(repo):
+    assert nsl.check(bash("F=$(mktemp); date > $F; gh pr comment 5 -R o/r -F $F", repo)) is None
