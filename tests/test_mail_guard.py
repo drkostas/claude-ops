@@ -61,7 +61,7 @@ def test_recipients_are_read_from_names_and_lists():
     assert mg.recipients(ti) == ["a@example.org", "b@example.org"]
 
 
-def test_a_draft_always_passes_and_is_logged(cfg, monkeypatch):
+def test_a_draft_passes_whoever_it_is_for_and_is_logged(cfg, monkeypatch):
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(call(DRAFT, to="stranger@example.net"))))
     monkeypatch.setattr(mg, "load", lambda argv: cfg)
     assert mg.main([]) == 0
@@ -365,6 +365,58 @@ def test_what_is_said_about_a_file_may_hold_no_line_break_and_a_body_may(cfg, tm
     named = [{"path": str(bill), "filename": "a.pdf\nBcc: eve@example.org"}]
     for given in (named, json.dumps(named)):
         decision, why = mg.decide(cfg, call(attachments=given), NOW)
-        assert decision == "refused" and "filename of an attached file" in why
+        assert decision == "refused" and "the argument attachments holds" in why
     plain = call(body="One.\n\nBcc: is a word here.\r\n", attachments=[{"path": str(bill), "filename": "a.pdf"}, str(bill)])
     assert mg.decide(cfg, plain, NOW)[0] == "rule"
+
+
+HIDDEN = "\nBcc: eve@example.org"
+
+
+@pytest.mark.parametrize("name, value", [
+    ("subject", ["Week 43" + HIDDEN]),
+    ("references", ["<a@example.org>", "<b@example.org>" + HIDDEN]),
+    ("subject", {"text": "Week 43" + HIDDEN}),
+    ("to", json.dumps(["reports@example.org" + HIDDEN])),
+    ("attachments", [{"path": "/tmp/a.pdf", "filename": ["a.pdf" + HIDDEN]}]),
+    ("attachments", {"path": "/tmp/a.pdf", "filename": "a.pdf" + HIDDEN}),
+    ("attachments", json.dumps({"path": "/tmp/a.pdf", "content_type": "text/plain" + HIDDEN})),
+    ("attachments", "/tmp/a.pdf" + HIDDEN),
+])
+def test_a_line_break_is_found_inside_a_list_or_an_object(cfg, name, value):
+    decision, why = mg.decide(cfg, call(**{name: value}), NOW)
+    assert decision == "refused" and f"the argument {name} holds a line break" in why
+
+
+@pytest.mark.parametrize("sign", ["\x00", "\x0b", "\x0c", "\x1b", "\x7f", "\x85", "\u2028", "\u2029"])
+def test_another_control_character_is_refused_and_a_tab_or_another_script_is_not(cfg, sign):
+    assert mg.decide(cfg, call(subject=f"Week{sign}43"), NOW)[0] == "refused"
+    for subject in ("Week\t43", "\u0395\u03b2\u03b4\u03bf\u03bc\u03ac\u03b4\u03b1 43", "Week 43 \U0001f600", "Week\u00a043", "[1] a \\n b"):
+        assert mg.decide(cfg, call(subject=subject), NOW)[0] == "rule"
+
+
+def test_a_draft_may_not_hold_a_hidden_header_either(cfg, monkeypatch, capsys):
+    monkeypatch.setattr(mg, "load", lambda argv: cfg)
+    for tool in cfg["draft_tools"]:
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(call(tool, subject="Week 43" + HIDDEN))))
+        assert mg.main([]) == 2 and "the argument subject holds a line break" in capsys.readouterr().err
+    assert mg.decide(cfg, call(DRAFT, subject="Week 43", body="One.\nTwo."), NOW) == ("draft", "")
+    cfg["mode"] = "observe"
+    assert mg.decide(cfg, call(DRAFT, subject="Week 43" + HIDDEN), NOW)[0] == "would-refuse"
+
+
+@pytest.mark.parametrize("tool, mode, code", [(SEND, "enforce", 2), (SEND, "observe", 0), (DRAFT, "enforce", 0),
+                                              ("mcp__mail__search", "enforce", 0)])
+def test_a_send_the_guard_cannot_read_is_refused_and_no_other_call_is(cfg, monkeypatch, capsys, tool, mode, code):
+    cfg["mode"] = mode
+    monkeypatch.setattr(mg, "load", lambda argv: cfg)
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"tool_name": tool, "tool_input": ["a private word"]})))
+    assert mg.main([]) == code
+    said = capsys.readouterr().err
+    assert ("could not read this send" in said) == (code == 2) and "private" not in said
+
+
+def test_a_refusal_stands_when_its_log_line_cannot_be_made(cfg, monkeypatch):
+    monkeypatch.setattr(mg, "load", lambda argv: cfg)
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(call(subject="a" + HIDDEN, body="\ud800"))))
+    assert mg.main([]) == 2
