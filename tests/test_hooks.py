@@ -226,3 +226,68 @@ def test_main_holds_a_waiting_line_once(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"transcript_path": str(t), "stop_hook_active": True})))
     assert ask.main() == 0
     assert capsys.readouterr().out == ""
+
+
+# A report without headings: how a paragraph opens says whether a decision is asked for.
+OPENINGS = {"decide": "You need to decide", "no_decision": "You do not need to do anything"}
+TOLD = "**The build is live.** It went out at noon.\n\n{}\n\nI raised 5e186818 about the slow step."
+
+
+def test_a_paragraph_that_asks_for_a_decision_is_held_unless_it_was_asked():
+    text = TOLD.format("**You need to decide which port the server takes.** 80 is free,\nand 8080 is not.")
+    why = ask.check(turn(text), **OPENINGS)
+    assert why and "a paragraph that starts with 'You need to decide'" in why
+    assert "which port the server takes" in why and "and 8080 is not" in why and "5e186818" not in why
+    assert "start the paragraph with 'You do not need to do anything' and name the question's id" in why
+    assert ask.check(turn(text, asked=True), **OPENINGS) is None
+    assert ask.check(turn(text)) is None, "without the setting no opening is looked for"
+
+
+def test_a_paragraph_that_says_nothing_is_asked_goes_through():
+    for line in ("You do not need to do anything.", "You do not need to do anything. The next step starts by itself.",
+                 "You need to decide nothing."):
+        assert ask.check(turn(TOLD.format(line)), **OPENINGS) is None, line
+
+
+def test_an_opening_counts_only_where_a_line_starts_with_it():
+    for text in ('The rule says that a report ends with "You need to decide" when something is asked.',
+                 "You need to decided nothing here, it is a typing error.",
+                 "```\nYou need to decide which port the server takes.\n```\nThat is the example."):
+        assert ask.check(turn(text), **OPENINGS) is None, text
+    assert ask.check(turn("- You need to decide which port the server takes."), **OPENINGS)
+    assert ask.check(turn("```\nport 80\n```\nYou need to decide which port the server takes."), **OPENINGS)
+
+
+def test_a_paragraph_that_says_a_question_waits_names_it(monkeypatch, tmp_path):
+    monkeypatch.setenv("CLAUDE_OPS_ASK_OPEN_COMMAND", script(tmp_path, "921f9119"))
+    waits = "You do not need to do anything new. Your question {} on your phone."
+    why = ask.check(turn(TOLD.format(waits.format("is"))), **OPENINGS)
+    assert why and "names no question id" in why and "paragraph that starts with 'You do not need to do anything'" in why
+    why = ask.check(turn(TOLD.format(waits.format("253265f8 is"))), **OPENINGS)
+    assert why and "not among the open" in why
+    assert ask.check(turn(TOLD.format(waits.format("921f9119 is"))), **OPENINGS) is None
+
+
+def test_both_forms_are_read_while_the_openings_are_set():
+    assert "Pick red or blue" in ask.check(turn(REPORT), **OPENINGS)
+    both = nothing_report("Nothing.") + "\n\nYou need to decide which port the server takes."
+    assert "which port" in ask.check(turn(both), **OPENINGS)
+    assert ask.check(turn(both)) is None
+
+
+def test_the_openings_are_read_from_the_environment(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    t = tmp_path / "t.jsonl"
+    t.write_text("".join(json.dumps(r) + "\n" for r in turn(TOLD.format("You need to decide which port."))))
+    env = {**os.environ, "PYTHONPATH": str(Path(ask.__file__).parents[2])}
+    for name in ("CLAUDE_OPS_ASK_DECIDE", "CLAUDE_OPS_ASK_NO_DECISION"):
+        env.pop(name, None)
+
+    def answer(**more):
+        return subprocess.run([sys.executable, "-m", "claude_ops.hooks.ask_what_you_need"], env={**env, **more}, text=True,
+                              input=json.dumps({"transcript_path": str(t)}), capture_output=True, check=True, timeout=60).stdout
+    assert answer() == ""
+    assert "which port" in answer(CLAUDE_OPS_ASK_DECIDE="You need to decide")

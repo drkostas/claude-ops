@@ -121,3 +121,26 @@ def test_main_second_stop_missing_config_and_garbage_go_through(tmp_path, monkey
     monkeypatch.setattr("sys.stdin", io.StringIO("not json"))
     assert rg.main([]) == 0
     assert capsys.readouterr().out == ""
+
+
+SENTENCES = rg.Config({"heading": "Raised upstream", "tool_prefixes": ["mcp__svc__"], "openings": ["I raised"]})
+
+
+def test_a_sentence_that_opens_as_configured_counts_like_the_line():
+    for final in ("Done.\n\nI raised 5e186818 about the refusal.", "Done.\n\n**I raised** b3bbefd5.",
+                  "Done.\n\nI raised nothing, because the refusal was right.", "Done.\n\nI raised no item, the typo was mine.",
+                  "I raised the limit to 30 seconds.\n\nI raised 5e186818 about the refusal.",
+                  "Done.\n\nRaised upstream: none, my own typo"):
+        assert rg.check(turn(*FAULT, final=final), SENTENCES) is None, final
+
+
+def test_a_sentence_that_names_nothing_holds():
+    for final in ("Done.", "Done.\n\nI raised nothing.", "Done.\n\nI raised the limit to 30 seconds.",
+                  "Done. Later I raised 5e186818 about the refusal."):
+        why = rg.check(turn(*FAULT, final=final), SENTENCES)
+        assert why and "'I raised <item id> about it'" in why and "'I raised nothing, because <the reason>'" in why, final
+
+
+def test_no_opening_is_read_unless_it_is_configured():
+    why = rg.check(turn(*FAULT, final="Done.\n\nI raised 5e186818 about the refusal."), CFG)
+    assert why and "I raised" not in why

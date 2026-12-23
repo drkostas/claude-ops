@@ -675,7 +675,8 @@ claude-ops install hooks --write     # writes them, keeps a backup of settings.j
 ```
 
 `ask-what-you-need` (Stop) blocks the end of a turn when a "What I need from you" section asks for
-something and no AskUserQuestion was called. It lets the turn end on any unexpected input and never
+something and no AskUserQuestion was called, or when a paragraph opens with the words set in
+`CLAUDE_OPS_ASK_DECIDE`. It lets the turn end on any unexpected input and never
 blocks the same stop twice. `context-check` and `context-mark` (PostToolUse, PostCompact) warn a
 long chat before its context fills, so it writes its own summary before `/compact`.
 

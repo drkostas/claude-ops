@@ -21,13 +21,16 @@ not a watched tool, so it never counts.
 
 The final message passes when it has a line that starts with the heading (default "Raised upstream")
 and then either names an item id (eight hexadecimal characters with a digit among them), or says
-`none` followed by a reason of at least two words. A session that judged a fault not worth an item has
+`none` or `nothing` followed by a reason of at least two words. A report without headings can say the same in a
+sentence: `openings` names how such a line may start, so with "I raised" both "I raised 5e186818 about it" and "I raised
+nothing, because the refusal was right" pass. A session that judged a fault not worth an item has
 still done the thinking and has to say why.
 
 What it reads, from a JSON file:
 
     {
       "heading": "Raised upstream",
+      "openings": ["I raised"],
       "tool_prefixes": ["mcp__service__"],
       "programs": ["toolA", "toolB"],
       "modules": ["tool_a", "tool_b"],
@@ -66,7 +69,7 @@ DEFAULT_CONFIG = "~/.config/claude-ops/raise-gate.json"
 CONFIG_ENV = "CLAUDE_OPS_RAISE_GATE_CONFIG"
 DEFAULT_HEADING = "Raised upstream"
 ITEM_ID = re.compile(r"(?<![0-9a-f])(?=[0-9a-f]*\d)[0-9a-f]{8}(?![0-9a-f])", re.I)
-NONE = re.compile(r"^\W*none\b\W*(.*)$", re.I)
+NONE = re.compile(r"^\W*(?:none|nothing|no items?)\b\W*(.*)$", re.I)
 NEXT_HEADING = re.compile(r"^\s{0,3}(?:#{1,6}\s|\d+\.\s+\*{2}|\*{2}[^*]+\*{2}\s*$|---\s*$)")
 
 
@@ -76,6 +79,7 @@ class Config:
             v = data.get(key) or ()
             return tuple(str(x) for x in v) if isinstance(v, (list, tuple)) else ()
         self.heading = str(data.get("heading") or DEFAULT_HEADING)
+        self.openings = tuple(w for w in words("openings") if w.strip())
         self.tool_prefixes = words("tool_prefixes")
         self.programs = words("programs")
         self.modules = words("modules")
@@ -167,10 +171,10 @@ def final_text(records: list[dict]) -> str:
     return text
 
 
-def raised_line(message: str, heading: str) -> str | None:
-    """The line that starts with the heading and what follows it up to the next heading, or None."""
+def raised_lines(message: str, heading: str) -> list[str]:
+    """What follows the heading on each line that starts with it, up to an empty line or the next heading."""
     pat = re.compile(rf"^\s{{0,3}}(?:\d+\.\s*)?[#*\s-]*{re.escape(heading)}\b[\s*:.\-–—]*(.*)$", re.I)
-    lines = message.splitlines()
+    lines, found = message.splitlines(), []
     for i, line in enumerate(lines):
         m = pat.match(line)
         if m:
@@ -179,18 +183,20 @@ def raised_line(message: str, heading: str) -> str | None:
                 if not nxt.strip() or NEXT_HEADING.match(nxt):
                     break
                 body.append(nxt)
-            return " ".join(" ".join(body).replace("*", " ").split())
-    return None
+            found.append(" ".join(" ".join(body).replace("*", " ").split()))
+    return found
 
 
-def satisfied(message: str, heading: str) -> bool:
-    body = raised_line(message, heading)
-    if body is None:
-        return False
+def _says(body: str) -> bool:
+    """True when what follows the heading names an item, or says why there is none."""
     none = NONE.match(body)
     if none:
         return len(none.group(1).split()) >= 2
     return bool(ITEM_ID.search(body))
+
+
+def satisfied(message: str, heading: str, openings: tuple[str, ...] = ()) -> bool:
+    return any(_says(body) for start in (heading, *openings) for body in raised_lines(message, start))
 
 
 def check(records: list[dict], cfg: Config) -> str | None:
@@ -198,17 +204,19 @@ def check(records: list[dict], cfg: Config) -> str | None:
     if not cfg.watches_anything():
         return None
     hit = faults(records, cfg)
-    if not hit or satisfied(final_text(records), cfg.heading):
+    if not hit or satisfied(final_text(records), cfg.heading, cfg.openings):
         return None
     tool, text = hit[0]
     first = " ".join(text.split())[:160]
+    named = f"'{cfg.heading}: <item id>'" + "".join(f" or a sentence such as '{o} <item id> about it'" for o in cfg.openings)
+    none = f"'{cfg.heading}: none, <the reason>'" + "".join(f" or '{o} nothing, because <the reason>'" for o in cfg.openings)
     return (
         f"From the raise-gate hook. This turn a call to {tool} failed, and your message has no "
-        f"'{cfg.heading}' line that says what was raised about it:\n\n"
+        f"{' or '.join(repr(w) for w in (cfg.heading, *cfg.openings))} line that says what was raised about it:\n\n"
         f"    {first}\n\n"
         f"Raise it now (a tool that is not yours is one you are the only witness to), then end the "
-        f"message with '{cfg.heading}: <item id>'. If the fault was your own mistake or not worth an "
-        f"item, write '{cfg.heading}: none, <the reason>'."
+        f"message with {named}. If the fault was your own mistake or not worth an "
+        f"item, write {none}."
     )
 
 
