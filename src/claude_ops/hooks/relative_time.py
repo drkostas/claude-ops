@@ -163,13 +163,16 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["--config"] and len(argv) > 1:
         path = argv[1]
     try:
-        payload = json.load(sys.stdin)
-        why = check(payload, load(config_path(path)))
+        payload, cfg = json.load(sys.stdin), load(config_path(path))
+        why = check(payload, cfg)
+        note = None if why else clock_ahead.say_unread(payload, cfg, "words such as today")
     except Exception:  # noqa: BLE001 - a broken hook must never stop work
         return 0
     if why:
         print(f"Blocked: {why}", file=sys.stderr)
         return 2
+    if note:
+        print(note)
     return 0
 
 

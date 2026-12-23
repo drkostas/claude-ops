@@ -161,3 +161,15 @@ def test_the_cli_and_the_chain_offer_the_hook(config, monkeypatch):
     rc, out, err = chain.run_module("claude_ops.hooks.relative_time", ["--config", str(config)],
                                     json.dumps(mcp("nothing timed")))
     assert rc == 0 and err == ""
+
+
+def test_a_text_built_in_a_variable_is_read_and_an_unread_part_is_named(tmp_path, monkeypatch, capsys):
+    def call(command):
+        return {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": "/"}
+    assert rt.check(call('T="it broke today"; notes.sh add --text "$T"'), cfg(), TODAY)
+    assert rt.check(call('T="it broke on 9 Mar"; notes.sh add --text "$T"'), cfg(), TODAY) is None
+    path = tmp_path / "c.json"
+    path.write_text(json.dumps(CONFIG))
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(call('notes.sh add --text "$(tail -1 log)"'))))
+    assert rt.main(["--config", str(path)]) == 0
+    assert "$(tail -1 log)" in json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
