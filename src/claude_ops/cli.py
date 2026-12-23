@@ -222,7 +222,7 @@ def cmd_hook(a) -> int:
         return rtk_rewrite.main([])
     if a.name == "chain":
         from .hooks import chain
-        return chain.main([])
+        return chain.main([], age=None)
     if a.name == "raise-gate":
         from .hooks import raise_gate
         return raise_gate.main([])

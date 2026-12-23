@@ -17,6 +17,7 @@ or takes longer than GIT_TIMEOUT_S, gives nothing.
 from __future__ import annotations
 
 import ast
+import functools
 import os
 import re
 import shlex
@@ -95,16 +96,10 @@ ADD_SWEEPING = {"-A", "--all", "-u", "--update", "--no-ignore-removal"}
 
 # --- the command line -----------------------------------------------------------------------------
 
-def parse(command: str) -> list[dict]:
-    """The command line as simple commands (split on &&, ||, ;, |, & and newlines), each as
-    {"words": [...], "writes": [files its output is redirected into],
-    "appends": [those of them it only adds to], "reads": [files `<` gives it],
-    "heredoc": the body of a here-document, or the text of a here-string (`<<<`), or None,
-    "piped": whether a pipe feeds it, "after": the operator that ends it (`&&`, `||`, `|`, `;`, `&`,
-    a newline as "\\n", or "" for the last command), "frames": the subshells it runs in, each `(` or
-    `$(` as its own number, outermost first}.
-    Line continuations are joined, here-document bodies are kept apart from the words, and
-    redirections and subshell parentheses are not words. An unfinished quote gives []."""
+@functools.lru_cache(maxsize=256)
+def _tokens(command: str) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+    """(the tokens of the line, the bodies of its here-documents), or None for an unfinished quote. Kept, because
+    several hooks in one process read the same line, and one of them many times."""
     command = CONTINUATION.sub(r"\1", command)
     bodies: list[str] = []
 
@@ -118,9 +113,25 @@ def parse(command: str) -> list[dict]:
     lex.whitespace_split = True
     lex.commenters = ""
     try:
-        tokens = [part for t in lex for part in split_punctuation(t)]
+        return tuple(part for t in lex for part in split_punctuation(t)), tuple(bodies)
     except ValueError:
+        return None
+
+
+def parse(command: str) -> list[dict]:
+    """The command line as simple commands (split on &&, ||, ;, |, & and newlines), each as
+    {"words": [...], "writes": [files its output is redirected into],
+    "appends": [those of them it only adds to], "reads": [files `<` gives it],
+    "heredoc": the body of a here-document, or the text of a here-string (`<<<`), or None,
+    "piped": whether a pipe feeds it, "after": the operator that ends it (`&&`, `||`, `|`, `;`, `&`,
+    a newline as "\\n", or "" for the last command), "frames": the subshells it runs in, each `(` or
+    `$(` as its own number, outermost first}.
+    Line continuations are joined, here-document bodies are kept apart from the words, and
+    redirections and subshell parentheses are not words. An unfinished quote gives []."""
+    read = _tokens(command)
+    if read is None:
         return []
+    tokens, bodies = read
 
     def fresh(piped: bool = False) -> dict:
         return {"words": [], "writes": [], "appends": [], "reads": [], "heredoc": None,
@@ -1731,7 +1742,8 @@ GIT_NAMES = {"add", "push", "pull", "checkout", "switch", "branch", "merge", "re
              "cherry-pick"}
 #: `gh` commands that only read
 GH_READS = {"view", "list", "status", "checks", "diff", "watch"}
-_FUNCTION = re.compile(r"[\w.:-]+[ \t]*\([ \t]*\)")
+#: looked for only where a name starts, since from every letter of a long word the search takes its length squared
+_FUNCTION = re.compile(r"(?<![\w.:-])[\w.:-]+[ \t]*\([ \t]*\)")
 #: a file descriptor other than the three standard ones, which this parser does not follow
 _OTHER_FD = re.compile(r"(?<![\w.])[3-9][<>]|[<>]&[ \t]*[3-9]|<>")
 _ARITHMETIC = re.compile(r"\$\(\([^()]*\)\)")

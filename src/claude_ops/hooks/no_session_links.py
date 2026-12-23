@@ -64,7 +64,7 @@ from .commandline import (  # noqa: F401 - the parser's names stay importable fr
 #: a link to a Claude Code session. The pattern is written in two parts so that the whole address
 #: never appears in this source, which the repository's own term check would refuse.
 LINK = re.compile(r"claude\.ai/code/sess" r"ion_[A-Za-z0-9]{6,}")
-TRAILER = re.compile(r"(?m)^\s*Claude-Session:\s*\S+")
+TRAILER = re.compile(r"(?m)^[^\S\n]*Claude-Session:\s*\S+")
 UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
 #: what a refusal shows in place of any uuid in a path
 REDACTED = "<session id>"
