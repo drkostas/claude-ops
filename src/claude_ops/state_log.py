@@ -90,15 +90,16 @@ def due(lines: Iterable[str], paths: Iterable[str | Path], *,
         if logged is None:
             logged = list(_newest_first(paths))
         floor = since.replace(microsecond=0) if since is not None else None   # a stamp keeps whole seconds
+        # The words are matched first and a time is read only from a line that has them. A condition that lasts is
+        # said once and lies further back each day, so reading every newer line's time would cost more each day.
         for line in logged:
-            if floor is not None:
-                at = time_of(line)
-                if at is None:
-                    continue
-                if at < floor:
-                    return None
-            if all(m in line for m in marks):
+            if not all(m in line for m in marks):
+                continue
+            if floor is None:
                 return line
+            at = time_of(line)
+            if at is not None:
+                return line if at >= floor else None
         return None
 
     for line in lines:
