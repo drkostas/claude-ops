@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- `worktree.prepare` links the main checkout's private files and memory folder when the folder it is given is a worktree itself. It read `.git/info/exclude` there, where `.git` is a file, found nothing and linked nothing, so a session started from another session's worktree had no `CLAUDE.md` and a memory folder of its own.
 - `meter.assignments` works out once what a turn that only background jobs woke was for. It followed those jobs back again for every response and along every path, so a session where many jobs woke each other's turns took minutes. 158 sessions over 30 days are now read in 3.5 seconds.
 - `heavy` keeps a job's `--max-hold` in its record, and `heavy status --json` shows it as `max_hold_min` for the holder and for each job past its turn, null when the job gave none. A reader that warns about a job past its turn could not tell one that runs too long from one that said it needs two hours.
 - `sessions.calls_near` reads each transcript only around the moment asked about, found by halving the file. It read backwards from the end, so a call made days ago, such as the one that last changed a file, cost everything written since.
