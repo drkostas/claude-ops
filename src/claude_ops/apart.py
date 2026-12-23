@@ -16,8 +16,8 @@ child that dies and an answer that is not JSON raise `Failed`, with the reason. 
 the function's own, and never an empty one standing in for a read that failed. A child whose caller has
 died ends within a few seconds.
 
-Starting a Python costs a few hundredths of a second of processor time and more on a busy machine, so this
-is for work that takes longer than that. How many run at once is the caller's to limit, with a
+Starting a Python costs about 0.08 seconds of processor time, and on a very busy machine it can wait two
+seconds for its turn, so this is for work that takes longer than that. How many run at once is the caller's to limit, with a
 `threading.BoundedSemaphore` for example.
 """
 from __future__ import annotations
