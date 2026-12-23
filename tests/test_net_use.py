@@ -55,8 +55,8 @@ def test_kind(address, expected):
 def test_summary_leaves_the_home_network_out_and_counts_copies():
     out = net_use.summary(net_use.parse(NETTOP))
     assert out["bytes"] == {"internet": 680, "local": 100, "unknown": 10}
-    assert [(e["name"], e["received"], e["pids"]) for e in out["programs"]] == [
-        ("fetch", 650, [100, 101]), ("Two Words", 30, [200])]
+    assert [(e["name"], e["received"], e["unknown"], e["pids"]) for e in out["programs"]] == [
+        ("fetch", 650, 0, [100, 101]), ("Two Words", 30, 10, [200])]
     assert out["most_shared"] == {"address": "1.1.1.1", "processes": 2}
 
 
@@ -77,3 +77,12 @@ def test_ancestor():
     assert net_use.ancestor_in(30, parents, {30}) == 30
     assert net_use.ancestor_in(30, parents, {99}) is None
     assert net_use.ancestor_in(5, {5: 6, 6: 5}, {99}) is None
+
+
+def test_bytes_of_ended_connections_are_not_lost():
+    ended = net_use.Program("fetch", 1, 1000, (net_use.Connection("1.1.1.1", 100),))
+    gone = net_use.Program("once", 2, 500, ())
+    out = net_use.summary([ended, gone])
+    assert out["bytes"] == {"internet": 100, "local": 0, "unknown": 1400}
+    assert [(e["name"], e["received"], e["unknown"], e["pids"]) for e in out["programs"]] == [
+        ("fetch", 100, 900, [1]), ("once", 0, 500, [2])]

@@ -9,6 +9,14 @@ each program talked, so that traffic inside the home network is told apart from 
 
     python3 -m claude_ops.net_use --seconds 20
 
+A connection that ended during the window has no row of its own any more, but its bytes stay in the program's row.
+Where they went cannot be told, so they are counted as unknown beside what went to the internet, and the program is
+named either way. The number of processes under one name is the better sign of many copies of a download.
+`most_shared` can name a connection every copy of a program holds open all the time.
+
+Two limits. A download that takes under a second loses its beginning, so trust the interface's count for the amount.
+On a home network with public IPv6 addresses, traffic between two devices at home counts as internet.
+
 Every answer that could not be read is None or an error, never a zero. macOS only.
 """
 from __future__ import annotations
@@ -90,12 +98,14 @@ def received_by_kind(program: Program) -> dict:
     out = {INTERNET: 0, LOCAL: 0, UNKNOWN: 0}
     for connection in program.connections:
         out[kind(connection.remote)] += connection.received
+    # what the program received on connections that had ended by the time of the second reading
+    out[UNKNOWN] += max(0, program.received - sum(c.received for c in program.connections))
     return out
 
 
 def summary(programs: list) -> dict:
-    """Who took the internet traffic: by program name, largest first, and the far address that the most processes
-    are connected to at once, which tells one large download from many copies of it."""
+    """Who took the traffic: by program name, the largest first, with what went to the internet (`received`) and
+    what cannot be told (`unknown`), and the far address that the most processes are connected to at once."""
     names: dict = {}
     same: dict = {}
     total = {INTERNET: 0, LOCAL: 0, UNKNOWN: 0}
@@ -103,16 +113,18 @@ def summary(programs: list) -> dict:
         split = received_by_kind(program)
         for key, value in split.items():
             total[key] += value
-        entry = names.setdefault(program.name, {"name": program.name, "received": 0, "pids": []})
-        if split[INTERNET]:
+        entry = names.setdefault(program.name, {"name": program.name, "received": 0, "unknown": 0, "pids": []})
+        if split[INTERNET] or split[UNKNOWN]:
             entry["received"] += split[INTERNET]
+            entry["unknown"] += split[UNKNOWN]
             entry["pids"].append(program.pid)
         for connection in program.connections:
             if kind(connection.remote) == INTERNET:
                 same.setdefault(connection.remote, set()).add(program.pid)
     address, pids = max(same.items(), key=lambda item: (len(item[1]), item[0]), default=(None, set()))
     return {"bytes": total,
-            "programs": sorted((e for e in names.values() if e["received"]), key=lambda e: -e["received"]),
+            "programs": sorted((e for e in names.values() if e["pids"]),
+                               key=lambda e: -(e["received"] + e["unknown"])),
             "most_shared": {"address": address, "processes": len(pids)} if address else None}
 
 

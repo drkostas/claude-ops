@@ -1257,7 +1257,7 @@ Some jobs cut the network the chat reaches the Mac over (joining a device's setu
 python3 -m claude_ops.net_use --seconds 20
 ```
 
-One sample of what the Mac downloads, on macOS. It prints the bytes the network interface counted, which programs took them from the internet (traffic inside the home network is left out), and the address the most processes are connected to at once.
+One sample of what the Mac downloads, on macOS. It prints the bytes the network interface counted, which programs took them from the internet (traffic inside the home network is left out, and bytes of connections that have already ended are shown as unknown), and the address the most processes are connected to at once.
 
 ## Limits
 
