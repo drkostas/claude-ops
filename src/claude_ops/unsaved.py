@@ -60,7 +60,8 @@ _SECRET_TEXT = re.compile(
       | \bAIza[0-9A-Za-z_-]{35}
       | \btvly-[A-Za-z0-9_-]{16,}
       | \beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}
-      | \b[a-z][a-z0-9+.-]*://[^/\s:@'"]+:[^/\s:@'"$<{*]{6,}@
+      | \b[a-z][a-z0-9+.-]*://[\x21\x23-\x26\x28-\x2e\x30-\x39\x3b-\x3f\x41-\x7e]+
+        :(?![$<{*])[\x21\x23-\x26\x28-\x2e\x30-\x39\x3b\x3d\x3e\x3f\x41-\x7e]{6,}@
       | (?i:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)
         ["']?\s*[:=]\s*(["'])[^"'\s$<{*]{8,}\2
     )""",
@@ -102,9 +103,19 @@ def key(folder: str | os.PathLike) -> str:
 
 
 def _changed(root: Path) -> list[str]:
-    """Every path that differs from the current commit, new files included, ignored ones not."""
+    """Every path that differs from the current commit, new files included, ignored ones not. Changes to
+    files git already tracks come first, then new files, the last written first: when a copy is full,
+    what is left out is the oldest of the new files."""
     out = _git(root, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all")
-    return [os.fsdecode(e[3:]) for e in out.split(b"\0") if len(e) > 3]
+    entries = [(e[:2] == b"??", os.fsdecode(e[3:])) for e in out.split(b"\0") if len(e) > 3]
+
+    def age(entry: tuple[bool, str]) -> tuple[bool, float]:
+        try:
+            return entry[0], -os.lstat(root / entry[1]).st_mtime
+        except OSError:
+            return entry[0], 0.0
+
+    return [name for _, name in sorted(entries, key=age)]
 
 
 def _left_out(path: Path) -> str | None:
@@ -137,11 +148,13 @@ def _choose(root: Path) -> tuple[list[str], list[str], list[tuple[str, str]]]:
         if path.is_dir() and not path.is_symlink():
             out.append((name, "a repository of its own"))
             continue
-        why = _left_out(path)
-        if why is None:
-            total += path.lstat().st_size
-            if len(keep) >= MAX_FILES or total > MAX_TOTAL:
-                why = "past the size of one copy"
+        size = path.lstat().st_size
+        if len(keep) >= MAX_FILES or (size <= MAX_FILE and total + size > MAX_TOTAL):
+            why = "past the size of one copy"  # not read: a folder of media would be read for nothing
+        else:
+            why = _left_out(path)
+        if not why:
+            total += size
         if why:
             out.append((name, why))
         else:
