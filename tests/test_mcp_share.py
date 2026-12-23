@@ -2,6 +2,7 @@
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -241,7 +242,7 @@ def test_an_odd_line_from_the_server_stops_nothing(fake):
     assert text(call(fake, say="again")) == "again" and fake.starts() == 1
 
 
-def test_a_path_outside_the_named_folder_never_reaches_the_server(fake, tmp_path):
+def test_a_path_outside_the_named_folder_never_reaches_the_server(fake, tmp_path, monkeypatch):
     kept, beside = tmp_path / "kept", tmp_path / "kept-too"
     for folder in (kept / "sub", beside):
         folder.mkdir(parents=True)
@@ -251,7 +252,10 @@ def test_a_path_outside_the_named_folder_never_reaches_the_server(fake, tmp_path
     fake.path_in = mcp_share.Shared([], path_in={"file": str(kept)}).path_in
     for bad in (beside / "a.txt", kept / ".." / "kept-too" / "a.txt", kept / "out" / "a.txt", "/etc/hosts", "", "a.txt", "a\0b"):
         said = call(fake, file=str(bad))["error"]
-        assert said["code"] == -32602 and "file must be a file in" in said["message"], bad
+        assert said["code"] == -32602 and "file must be the whole path of a file in" in said["message"], bad
+    monkeypatch.chdir(kept)                  # where a value that is no whole path would be taken for a file in the folder
+    for bad in ("sub/a.txt", "a.txt", "", "~/a.txt", "$HOME/a.txt", f"file://{beside}/a.txt"):
+        assert call(fake, file=bad)["error"]["code"] == -32602, bad
     for bad in (None, 5, ["/etc/hosts"], {"a": 1}):
         assert call(fake, file=bad)["error"]["code"] == -32602, bad
     assert fake.starts() == 0
@@ -323,14 +327,14 @@ def post(url, body, **headers):
 
 
 @pytest.fixture
-def program(tmp_path):
+def program(tmp_path, request):
     (tmp_path / "server.py").write_text(SERVER)
     (tmp_path / "log").write_text("")
     token = tmp_path / "token"
     token.write_text("a-made-up-word\n")
     token.chmod(0o600)
     p = subprocess.Popen([sys.executable, "-m", "claude_ops.mcp_share", "--listen", "127.0.0.1:0", "--token-file", str(token),
-                          "--", sys.executable, str(tmp_path / "server.py")], stderr=subprocess.PIPE, text=True,
+                          *getattr(request, "param", []), "--", sys.executable, str(tmp_path / "server.py")], stderr=subprocess.PIPE, text=True,
                          env={**os.environ, "PYTHONPATH": SRC, "FAKE_LOG": str(tmp_path / "log"),
                               "FAKE_STAYS": "1"})
     p.url = p.stderr.readline().split()[2]
@@ -351,6 +355,37 @@ def test_a_request_needs_the_token_and_no_foreign_origin(program, tmp_path):
     assert post(program.url, HELLO, **ME)[1]["result"]["serverInfo"] == {"name": "fake"}
     assert post(program.url, {"jsonrpc": "2.0", "method": "notifications/initialized"}, **ME) == (202, None)
     assert post(program.url, b"not json", **ME)[0] == 400
+
+
+@pytest.mark.parametrize("program", [["--warm"]], indirect=True)
+def test_a_warm_server_is_ready_before_anybody_asks(program, tmp_path):
+    until(lambda: (tmp_path / "log").read_text().count("got resources/templates/list") == 1)      # the last it is asked
+    assert program.stderr.readline().startswith("started the server in ")
+    before = (tmp_path / "log").read_text()
+    assert before.count("got initialize") == 1 and before.count("got tools/list") == 1
+    assert post(program.url, HELLO, **ME)[1]["result"]["serverInfo"] == {"name": "fake"}
+    assert (tmp_path / "log").read_text() == before       # the session was answered from what was kept
+    program.terminate()
+    assert program.wait(20) == 0
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(before.split()[1]), 0)
+
+
+def test_a_warm_start_that_fails_is_said_and_asked_for_again(fake):
+    good, fake.command = fake.command, ["/nowhere/at-all"]
+    assert "could not be started" in fake.warm()
+    fake.command = good
+    assert fake.warm() is None and fake.starts() == 1
+    assert text(call(fake, say="hi")) == "hi" and fake.starts() == 1
+
+
+def test_an_address_in_use_starts_no_server(tmp_path, capfd, monkeypatch):
+    began = []
+    monkeypatch.setattr(mcp_share.Shared, "warm", lambda self: began.append(1))
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        at = f"127.0.0.1:{taken.getsockname()[1]}"
+        assert mcp_share.main(["--listen", at, "--warm", "--", "true"]) == 1
+    assert not began and "cannot be used" in capfd.readouterr().err
 
 
 def test_ending_the_program_ends_the_server(program, tmp_path):

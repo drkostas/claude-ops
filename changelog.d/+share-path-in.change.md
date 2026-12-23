@@ -1,1 +1,1 @@
-`claude-ops mcp-share --path-in ARG=FOLDER` refuses a tool call whose argument ARG is a path outside FOLDER, with links followed. It is for a server that opens any file it is given, which a shared address would open for everyone who reaches it.
+`claude-ops mcp-share --path-in ARG=FOLDER` refuses a tool call whose argument ARG is a path outside FOLDER, with links followed, or is not a whole path. It is for a server that opens any file it is given, which a shared address would open for everyone who reaches it.

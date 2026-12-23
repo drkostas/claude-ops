@@ -109,6 +109,15 @@ class Shared:
         self._kept: dict[str, dict] = {}
         self._used = clock()
 
+    def warm(self) -> str | None:
+        """Start the server now, so the first session to connect does not wait for it. What went wrong, or None:
+        the next request tries again, so nothing is lost by it."""
+        try:
+            self._running()
+        except (Ended, TimeoutError) as e:
+            return str(e)
+        return None
+
     # -- the process ------------------------------------------------------------------------------
 
     @property
@@ -292,17 +301,19 @@ class Shared:
         return {"jsonrpc": "2.0", "id": theirs, **said}
 
     def _outside(self, params: object) -> str | None:
-        """Why a call's path is refused, or None. Links are followed, so one inside the folder leads nowhere else."""
+        """Why a call's path is refused, or None. Links are followed, so one inside the folder leads nowhere else.
+        Only a whole path is accepted, since the server may read any other (a.txt, ~/a.txt, file:///a.txt) in its own way."""
         given = params.get("arguments") if isinstance(params, dict) else None
         for name, folder in self.path_in.items() if isinstance(given, dict) else ():
             if name not in given:
                 continue
             try:
-                inside = os.path.commonpath([os.path.realpath(given[name]), folder]) == folder
+                inside = (os.path.isabs(given[name])
+                          and os.path.commonpath([os.path.realpath(given[name]), folder]) == folder)
             except (TypeError, ValueError, OSError):     # not a path at all
                 inside = False
             if not inside:
-                return f"{name} must be a file in {folder}, since this server is shared"
+                return f"{name} must be the whole path of a file in {folder}, since this server is shared"
         return None
 
     def _kept_or_asked(self, method: str, params: dict | None) -> dict:
@@ -363,6 +374,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="the plugin whose folder ${CLAUDE_PLUGIN_ROOT} in the command stands for")
     ap.add_argument("--path-in", action="append", default=[], metavar="ARG=FOLDER",
                     help="refuse a tool call whose argument ARG is a path outside FOLDER (may be given more than once)")
+    ap.add_argument("--warm", action="store_true",
+                    help="start the server at once, for one that needs longer to start than a session waits to connect")
     argv = list(sys.argv[1:] if argv is None else argv)
     cut = argv.index("--") if "--" in argv else len(argv)
     a, command = ap.parse_args(argv[:cut]), argv[cut + 1:]
@@ -392,10 +405,20 @@ def main(argv: list[str] | None = None) -> int:
             if shared.stop_if_idle():
                 print("stopped the server: nothing asked for it", file=sys.stderr, flush=True)
 
+    def warm() -> None:
+        began, wrong = time.monotonic(), shared.warm()
+        if not stop.is_set():
+            print(f"not started yet: {wrong}" if wrong else f"started the server in {time.monotonic() - began:.1f} s",
+                  file=sys.stderr, flush=True)
+
+    def ready(at: int) -> None:
+        print(f"listening on http://{host}:{at}/mcp (pid {os.getpid()})", file=sys.stderr, flush=True)
+        if a.warm:                               # only now, since an address in use needs no server
+            threading.Thread(target=warm, daemon=True).start()
+
     threading.Thread(target=watch, daemon=True).start()
     try:
-        return mcp_http.serve(shared.answer, host, port, token=token, stop=stop, ready=lambda p: print(
-            f"listening on http://{host}:{p}/mcp (pid {os.getpid()})", file=sys.stderr, flush=True))
+        return mcp_http.serve(shared.answer, host, port, token=token, stop=stop, ready=ready)
     except OSError as e:
         print(f"refused: {host}:{port} cannot be used: {e}", file=sys.stderr)
         return 1
