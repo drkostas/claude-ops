@@ -184,8 +184,12 @@ _AFTER = re.compile(r"^(?:\s*\([^)]{0,40}\))?(?:'s \w+)?\s*(?:(?:is|are|went|has
                     r"(?:live|deployed|in production)|(?:has\s+|was\s+)?shipped)\b", re.I)
 #: right before a mention: live in, as, with or through it
 _BEFORE = re.compile(r"\b(?:live|deployed)(?:\s+since\s+[^,.;]{1,30}?)?\s+(?:in|as|with|through)\s+$", re.I)
-#: a word before the claim that turns it into a plan or a denial
-_NOT_YET = re.compile(r"\b(?:not|when|once|until|after|before|will|would|if|unless|waits?|waiting)\b", re.I)
+#: a word before the claim that turns it into a plan, a question or a denial
+_NOT_YET = re.compile(r"\b(?:not|when|once|until|after|before|will|would|if|unless|whether|waits?|waiting)\b", re.I)
+#: a word right after the claim that turns it into a plan: `#12 is live once the deploy ends`
+_LATER = re.compile(r"^\s*,?\s*(?:once|when|until)\b", re.I)
+#: what follows a number that is a count or a date rather than a pull request, when no `#` marks it
+_NOT_A_NUMBER = re.compile(r"-\d|[ \t]+(?:second|minute|hour|day|week|month|year|line|file|commit|time)s?\b", re.I)
 
 
 class Mention(NamedTuple):
@@ -211,16 +215,21 @@ def mentions(text: str, repo: str | None = None, names: dict[str, str] | None = 
 
     for m in _URL.finditer(text):
         add(m.group("repo"), m.group("n"), m.start(), m.end())
+    def a_count(m: re.Match) -> bool:
+        return "#" not in m.group(0) and bool(_NOT_A_NUMBER.match(text, m.end()))
+
     for short, full in sorted((names or {}).items(), key=lambda kv: -len(kv[0])):
         pat = rf"(?<![\w/.-]){re.escape(short)}(?:[ \t]*#|[ \t]+{_SPELLED})(\d{{1,7}})(?!\w)"
         for m in re.finditer(pat, text, re.I):
-            add(full, m.group(1), m.start(), m.end())
+            if not a_count(m):
+                add(full, m.group(1), m.start(), m.end())
     for m in REF.finditer(text):
         if m.group("repo"):
             add(m.group("repo"), m.group("n"), m.start(), m.end())
     if repo:
         for m in re.finditer(rf"(?<![\w/.-]){_SPELLED}(\d{{1,7}})(?!\w)", text, re.I):
-            add(repo, m.group(1), m.start(), m.end())
+            if not a_count(m):
+                add(repo, m.group(1), m.start(), m.end())
         for m in REF.finditer(text):
             if not m.group("repo"):
                 add(repo, m.group("n"), m.start(), m.end())
@@ -229,12 +238,15 @@ def mentions(text: str, repo: str | None = None, names: dict[str, str] | None = 
 
 def claimed_live(text: str, mention: Mention) -> bool:
     """Whether the sentence around `mention` states that it is live: `#12 is live`, `#12 shipped`, or `live in
-    #12`. A plan or a denial (`when #12 is live`, `#12 is not live`) is not a claim."""
+    #12`. A plan, a question or a denial (`when #12 is live`, `is #12 live?`, `#12 is not live`) is not a claim."""
     starts = [m.end() for m in _SENTENCE_END.finditer(text, 0, mention.start)]
     start = starts[-1] if starts else 0
     stop = _SENTENCE_END.search(text, mention.end)
     end = stop.start() if stop else len(text)
     before, after = text[start:mention.start], text[mention.end:end]
-    if _NOT_YET.search(before):
+    if _NOT_YET.search(before) or (stop and stop.group(0) == "?"):
         return False
-    return bool(_AFTER.match(after) or _BEFORE.search(before))
+    said = _AFTER.match(after)
+    if not said and not _BEFORE.search(before):
+        return False
+    return not _LATER.match(after[said.end():] if said else after)
