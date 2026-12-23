@@ -103,13 +103,8 @@ def config(argv: list[str]) -> tuple[str | None, str]:
 
 
 def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+    from claude_ops import proclist             # noqa: PLC0415 - only a commit in a folder that somebody holds asks
+    return proclist.alive(pid) is not False     # one that cannot be told keeps what it holds
 
 
 def _started(pid: int) -> str | None:

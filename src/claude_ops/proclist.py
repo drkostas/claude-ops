@@ -10,9 +10,10 @@ milliseconds and the names and arguments of every process in 30 of processor tim
 - `snapshot()`: `listing()` with those words beside each row.
 - `program(pid, row, words)`: what `ps -o comm=` prints for it.
 - `processor_seconds(pid)`: the processor time it has used, for a process of the same user.
+- `alive(pid)`: whether it runs. One that has ended and was not collected by its parent does not.
 
 Each returns None when there is no answer, and never an empty one for "could not look". Off macOS every answer is
-None, so a caller keeps its `ps` for there.
+None, so a caller keeps its `ps` for there. `alive` answers there too.
 """
 from __future__ import annotations
 
@@ -89,6 +90,43 @@ def listing() -> dict[int, Process] | None:
             me = rows.get(os.getpid())
             return rows if me is not None and me[:3] == (os.getppid(), os.getpgrp(), os.getuid()) else None
     return None
+
+
+def alive(pid) -> bool | None:
+    """Whether `pid` runs, another user's process included. None when it cannot be told.
+
+    ⛔ A signal of 0 answers for a program that has ended too, as long as its parent has not collected it, and a parent
+    that never does keeps it so for days. Whatever such a program held (a place in a queue, a lock) was then held by
+    nobody. So the kernel is asked for its state as well. A process whose state cannot be read counts as running."""
+    try:
+        pid = int(pid)
+        if pid <= 0:                            # 0 and below name groups of processes, and this one is in one of them
+            return None
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    except (OSError, ValueError, TypeError, OverflowError):
+        return None
+    return not _ended(pid)
+
+
+def _ended(pid: int) -> bool:
+    """Whether `pid` has ended and waits for its parent to collect it. False when that cannot be read."""
+    libs = _libraries()
+    if libs is not None:
+        row = ctypes.create_string_buffer(ROW)
+        size = ctypes.c_size_t(ROW)             # CTL_KERN, KERN_PROC, KERN_PROC_PID
+        if libs[0].sysctl((ctypes.c_int * 4)(1, 14, 1, pid), 4, row, ctypes.byref(size), None, 0) or size.value != ROW:
+            return False
+        got = _parse(row.raw).get(pid)
+        return got is not None and got.ended
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:                     # Linux: "1234 (a name) Z 1 ..."
+            return f.read().rpartition(b")")[2].split()[:1] == [b"Z"]
+    except OSError:
+        return False
 
 
 def arguments(pid: int, room=None) -> list[str] | None:
