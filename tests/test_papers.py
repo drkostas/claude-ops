@@ -305,6 +305,22 @@ def test_an_end_marker_in_the_first_part_does_not_make_a_cut_pdf_whole(tmp_path,
         assert r["tried"][0]["why"] == "not_a_pdf" and f"ended early, after 3000{said}" in r["tried"][0]["detail"]
 
 
+FIRST_PART = FAST[:FAST.index(b"%%EOF") + 6]                 # its own end marker closes this part
+
+
+@pytest.mark.parametrize("length, body", [
+    (9000, breaks(FIRST_PART)), (None, breaks(FIRST_PART)), (None, FIRST_PART), (len(FIRST_PART), FIRST_PART)])
+def test_a_pdf_shorter_than_it_says_is_never_whole(tmp_path, length, body):
+    row = why(tmp_path, reply(200, body, **({} if length is None else {"content_length": str(length)})))
+    assert row["why"] == "not_a_pdf" and row["detail"] == f"the PDF ended early, after {len(FIRST_PART)} of 9000 bytes"
+
+
+def test_a_length_in_another_dictionary_is_not_the_length_of_the_file(tmp_path):
+    body = PDF.replace(b"\n", b"\n1 0 obj\n<< /Type /Example /L 500000 >>\nendobj\n", 1)
+    r = p.fetch(DOI, tmp_path, get=Net(openalex(place(REPO))).site(REPO, reply(200, body)))
+    assert (r["status"], r["size"]) == ("saved", len(body))
+
+
 def test_a_connection_that_breaks_in_the_middle_saves_nothing(tmp_path):
     def broken():
         yield PDF[:3000]

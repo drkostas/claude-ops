@@ -24,9 +24,9 @@ ONLY THE FIRST BYTES DECIDE whether an answer is a PDF. A server that refuses a 
 a web page, or calls a web page a PDF, so the status and the content type are reported and never trusted.
 
 A PDF THAT ENDED EARLY is not saved. A file is whole when it is as long as the server said, or when the PDF end
-marker closes it. When the server gave no length and the answer simply ends, a marker near the end is enough,
-unless the PDF itself says that it is longer. A PDF made for fast web view says so and has a second end marker
-near its start. One limit is left. A PDF that names no length, from a server that names none, and that was cut
+marker closes it. When the server gave no length and the answer simply ends, a marker near the end is enough. A
+PDF made for fast web view has a second end marker near its start and also says how long it is, so one that is
+shorter than it says is never whole, whatever else speaks for it. One limit is left. A PDF that names no length, from a server that names none, and that was cut
 just after an end marker in its middle cannot be told from a whole one.
 
 `tried` has one row for each copy, in the order they were tried, with its `address`, the last HTTP `status`,
@@ -780,14 +780,16 @@ def _save(reply: Reply, head: bytes, body: Iterator[bytes], target: Path, limit:
                         raise
                     data, broke = None, True
         # A marker somewhere in the last bytes is not enough for a file that is known to be short, because a PDF made
-        # for fast web view has one near its start, which is still there when the transfer stops soon after it.
-        own = _own_length(start)
+        # for fast web view has one near its start, which is still there when the transfer stops soon after it. When
+        # it stops exactly there, that marker even closes the part that came, and only the PDF's own length tells.
+        own = _own_length(start) or 0
         if length is not None or broke:
-            whole = length is not None and size >= length
+            whole = tail.rstrip(_BLANK).endswith(_END) or (length is not None and size >= length)
         else:
-            whole = _END in tail and size >= (own or 0)
-        if not whole and not tail.rstrip(_BLANK).endswith(_END):
-            of = f" of {length or own}" if length or own else ""
+            whole = _END in tail
+        if size < own or not whole:
+            said = max(length or 0, own)
+            of = f" of {said}" if said else ""
             raise Unreached("not_a_pdf", f"the PDF ended early, after {size}{of} bytes", reply.status)
         os.replace(temporary, target)
     except BaseException:
