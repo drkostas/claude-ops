@@ -214,11 +214,15 @@ def test_a_git_or_github_that_does_not_answer_in_time_is_said_and_another_error_
 
 
 def test_a_line_the_parser_cannot_read_is_said(place, monkeypatch, capsys):
-    """Valid for the shell, and lost here: the quote inside the substitution ends the outer one, and the apostrophe opens another."""
-    line = bash("""gh pr merge 5 -R example-org/service --body "$(printf %s "the user's word")\"""")
+    """Valid for the shell, and lost here: a `)` of a `case` ends the substitution, so the next quote ends the outer one and the
+    apostrophe opens another."""
+    line = bash("""gh pr merge 5 -R example-org/service --body "$(case a in a) printf %s "the user's word" ;; esac)\"""")
     assert subprocess.run(["bash", "-n", "-c", line[1]["command"]]).returncode == 0
     rc, _ = run("merge_gate", line, CASES["merge_gate"][0], place, monkeypatch, capsys)
     assert isinstance(rc, ending.Unjudged) and "a quote of the command line" in rc.why
+    # the same words without the `case` are read, and the merge they hold is judged
+    assert run("merge_gate", bash("""gh pr merge 5 -R example-org/service --body "$(printf %s "the user's word")\""""),
+               CASES["merge_gate"][0], place, monkeypatch, capsys)[0] == 2
     near = bash("""gh pr view 5 -R example-org/service --jq "$(printf %s "the word")\"""")
     assert not isinstance(run("merge_gate", near, CASES["merge_gate"][0], place, monkeypatch, capsys)[0], ending.Unjudged)
 
