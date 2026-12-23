@@ -25,6 +25,10 @@ that file, so the entry itself holds no secret.
 
 `--plugin name@marketplace` is for a server a Claude Code plugin brings. `${CLAUDE_PLUGIN_ROOT}` in the
 command is then that plugin's folder, looked up at each start, since an update moves a plugin to a new one.
+
+`--path-in path=/folder` refuses a tool call whose argument `path` names a file outside that folder. Use it
+when a tool opens any file it is given: in a session of its own it could read no more than the session, but
+behind an address it would read it for whoever reaches the address.
 """
 from __future__ import annotations
 
@@ -89,7 +93,10 @@ class Shared:
     """One stdio MCP server, run while it is used. `answer(message)` may be called from many threads."""
 
     def __init__(self, command: list[str] | Callable[[], list[str]], *, idle_s: float = IDLE_S, call_s: float = CALL_S,
-                 env: dict | None = None, clock: Callable[[], float] = time.monotonic):
+                 env: dict | None = None, clock: Callable[[], float] = time.monotonic,
+                 path_in: dict[str, str] | None = None):
+        #: a tool argument that is a path, and the folder it has to be in
+        self.path_in = {name: os.path.realpath(os.path.expanduser(folder)) for name, folder in (path_in or {}).items()}
         #: the server's command, or a function that says it at each start
         self.command, self.idle_s, self.call_s, self.env = command, idle_s, call_s, env
         self._clock, self._ids = clock, itertools.count(1)
@@ -101,6 +108,15 @@ class Shared:
         self._waiting: dict[int, dict] = {}
         self._kept: dict[str, dict] = {}
         self._used = clock()
+
+    def warm(self) -> str | None:
+        """Start the server now, so the first session to connect does not wait for it. What went wrong, or None:
+        the next request tries again, so nothing is lost by it."""
+        try:
+            self._running()
+        except (Ended, TimeoutError) as e:
+            return str(e)
+        return None
 
     # -- the process ------------------------------------------------------------------------------
 
@@ -275,11 +291,30 @@ class Shared:
             return {"jsonrpc": "2.0", "id": theirs, "result": {}}
         if method == DISCOVER:
             return {"jsonrpc": "2.0", "id": theirs, "error": {"code": -32601, "message": "method not found"}}
+        outside = self._outside(msg.get("params")) if method == "tools/call" else None
+        if outside:
+            return {"jsonrpc": "2.0", "id": theirs, "error": {"code": -32602, "message": outside}}
         try:
             said = self._kept_or_asked(method, msg.get("params"))
         except (Ended, TimeoutError) as e:
             said = {"error": {"code": -32000, "message": str(e)}}
         return {"jsonrpc": "2.0", "id": theirs, **said}
+
+    def _outside(self, params: object) -> str | None:
+        """Why a call's path is refused, or None. Links are followed, so one inside the folder leads nowhere else.
+        Only a whole path is accepted, since the server may read any other (a.txt, ~/a.txt, file:///a.txt) in its own way."""
+        given = params.get("arguments") if isinstance(params, dict) else None
+        for name, folder in self.path_in.items() if isinstance(given, dict) else ():
+            if name not in given:
+                continue
+            try:
+                inside = (os.path.isabs(given[name])
+                          and os.path.commonpath([os.path.realpath(given[name]), folder]) == folder)
+            except (TypeError, ValueError, OSError):     # not a path at all
+                inside = False
+            if not inside:
+                return f"{name} must be the whole path of a file in {folder}, since this server is shared"
+        return None
 
     def _kept_or_asked(self, method: str, params: dict | None) -> dict:
         first_page = method in KEPT and not (params or {}).get("cursor")
@@ -337,6 +372,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--token-file", metavar="FILE", help="a file with the token each request must carry, made if it does not exist")
     ap.add_argument("--plugin", metavar="NAME@MARKETPLACE",
                     help="the plugin whose folder ${CLAUDE_PLUGIN_ROOT} in the command stands for")
+    ap.add_argument("--path-in", action="append", default=[], metavar="ARG=FOLDER",
+                    help="refuse a tool call whose argument ARG is a path outside FOLDER (may be given more than once)")
+    ap.add_argument("--warm", action="store_true",
+                    help="start the server at once, for one that needs longer to start than a session waits to connect")
     argv = list(sys.argv[1:] if argv is None else argv)
     cut = argv.index("--") if "--" in argv else len(argv)
     a, command = ap.parse_args(argv[:cut]), argv[cut + 1:]
@@ -346,12 +385,18 @@ def main(argv: list[str] | None = None) -> int:
         host, port = mcp_http.listen_at(a.listen)
         if not a.token_file and not mcp_http.loopback(host):
             raise ValueError(f"{host} can be reached from other machines, so name a --token-file")
+        path_in = {}
+        for given in a.path_in:
+            name, _, folder = given.partition("=")
+            if not name or not os.path.isabs(os.path.expanduser(folder)):
+                raise ValueError(f"--path-in {given}: write ARG=FOLDER, with the whole path of the folder")
+            path_in[name] = folder
         token = read_token(a.token_file) if a.token_file else None
     except (OSError, ValueError) as e:
         print(f"refused: {e}", file=sys.stderr)
         return 2
     run = (lambda: in_plugin(command, a.plugin)) if a.plugin else command
-    shared, stop = Shared(run, idle_s=a.idle, call_s=a.call), threading.Event()
+    shared, stop = Shared(run, idle_s=a.idle, call_s=a.call, path_in=path_in), threading.Event()
     for s in (signal.SIGTERM, signal.SIGINT):
         signal.signal(s, lambda *_: stop.set())
 
@@ -360,10 +405,20 @@ def main(argv: list[str] | None = None) -> int:
             if shared.stop_if_idle():
                 print("stopped the server: nothing asked for it", file=sys.stderr, flush=True)
 
+    def warm() -> None:
+        began, wrong = time.monotonic(), shared.warm()
+        if not stop.is_set():
+            print(f"not started yet: {wrong}" if wrong else f"started the server in {time.monotonic() - began:.1f} s",
+                  file=sys.stderr, flush=True)
+
+    def ready(at: int) -> None:
+        print(f"listening on http://{host}:{at}/mcp (pid {os.getpid()})", file=sys.stderr, flush=True)
+        if a.warm:                               # only now, since an address in use needs no server
+            threading.Thread(target=warm, daemon=True).start()
+
     threading.Thread(target=watch, daemon=True).start()
     try:
-        return mcp_http.serve(shared.answer, host, port, token=token, stop=stop, ready=lambda p: print(
-            f"listening on http://{host}:{p}/mcp (pid {os.getpid()})", file=sys.stderr, flush=True))
+        return mcp_http.serve(shared.answer, host, port, token=token, stop=stop, ready=ready)
     except OSError as e:
         print(f"refused: {host}:{port} cannot be used: {e}", file=sys.stderr)
         return 1

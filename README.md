@@ -771,6 +771,13 @@ with Claude Code's `headersHelper`, so the entry holds no secret. No request is 
 For a server that a plugin brings, `--plugin name@marketplace` makes `${CLAUDE_PLUGIN_ROOT}` in the command that
 plugin's folder, looked up at each start, so an update of the plugin is followed.
 
+A server that needs long to start can make the first session give up before it is connected. `--warm` starts the
+server together with `mcp-share`, and what it says about itself is kept after that, so every session connects at once.
+
+Some servers have a tool that opens any file it is given. `--path-in path=/folder` refuses a call whose argument
+`path` is outside that folder, links followed, before it reaches the server. The value has to be a whole path, so
+`notes.txt` and `~/notes.txt` are refused too.
+
 Keep it running with a launch agent or any other service manager. From Python it is `claude_ops.mcp_share.Shared`, and
 `claude_ops.mcp_http.serve(answer, host, port)` is the HTTP side alone, for a server written in Python.
 
