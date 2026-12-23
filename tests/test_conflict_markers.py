@@ -3,7 +3,9 @@ record, and what goes through. The marker lines are built at run time, so that n
 file is itself one."""
 import io
 import json
+import shutil
 import subprocess
+import warnings
 
 import pytest
 
@@ -320,6 +322,11 @@ STOPS = [                                   # its failure keeps the add and the 
     f"! egrep -q '{EACH}' b.txt a.txt && ",
     f"F=a.txt && ! grep -qE '{EACH}' $F && ",
     "! grep -qE '^[<=>]{7}' a.txt && ",
+    "! grep -qE '^(<{7}|={7}|>{7})' a.txt && ",
+    f"! grep -qE '^{OPEN}|^{MID}|^{CLOSE}' a.txt && ",
+    f"! grep -qE '(^{OPEN}|^{MID}|^{CLOSE})' a.txt && ",
+    f'! grep -qE "{EACH}" a.txt && ',
+    "! grep -q '^[<=>][<=>][<=>][<=>][<=>][<=>][<=>]' a.txt && ",
     "git diff --check && ",
     "git diff --check -- a.txt && ",
     "git diff HEAD --check && ",
@@ -337,6 +344,14 @@ GOES_ON = [                                 # the commit runs whatever it finds,
     f"! grep -qE '{EACH}' a.txt | head -1 && ",
     f"(! grep -qE '{EACH}' a.txt) && ",
     f"! grep -nE '{EACH}' a.txt none.txt && ",                             # grep ends with an error, which ! turns around
+    # patterns a grep reads in another way than Python does, or not at all
+    *(f"! grep -qE '{p}' a.txt && " for p in (
+        r"^(\<{7}|={7}|\>{7})", "^(?=[<=>]{7})", "^[<=>]{,7}", f"\\A({OPEN}|{MID}|{CLOSE})", f"\\B({OPEN}|{MID}|{CLOSE})",
+        f"^(?:{OPEN}|{MID}|{CLOSE})", f"(?i)^({OPEN}|{MID}|{CLOSE})", "^[<=>]{7}?", "^[<=>]{1,7}", r"^(\x3c{7}|={7}|\x3e{7})",
+        "^[[:punct:]]{7}", "^[^a-z]{7}", f"^({OPEN}|{MID}|{CLOSE}|)", f"^(|{OPEN}|{MID}|{CLOSE})", f"{EACH}|", "^[<=>]{7}{1}", "^[<->]{7}",
+        "^^[<=>]{7}", "^([<=>]{7}", "^()[<=>]{7}", "^{7}[<=>]", "^[<=>]+", "^.{7}")),
+    f"! grep -q '{EACH}' a.txt && ",                                       # signs that stand for themselves without -E
+    "! grep -q '^[<=>]{7}' a.txt && ",
     "git diff --check --output=c.txt && ",
     "git diff --check; ",
     "! git diff --check && ",
@@ -385,16 +400,30 @@ def test_git_s_own_check_is_not_believed_for_a_marker_it_does_not_name(repo):
     assert "a.txt:2" in cm.check(bash("git diff --check && git add a.txt && git commit -m x", repo))
 
 
-def test_the_form_the_refusal_shows_stops_a_real_commit(repo):
-    line = f"! grep -qE '{EACH}' a.txt && git add a.txt && git -c user.name=t -c user.email=t@example.org commit -qm x"
+@pytest.mark.parametrize("shell", ["bash", "sh", "zsh"])
+@pytest.mark.parametrize("checks", STOPS)
+def test_every_believed_check_stops_a_real_commit(repo, checks, shell):
+    if not shutil.which(shell):
+        pytest.skip(f"no {shell} here")
+    (repo / "b.txt").write_text("plain\n")
+    git(repo, "add", "b.txt")
+    git(repo, "commit", "-qm", "b")
+    line = checks + "git add a.txt && git -c user.name=t -c user.email=t@example.org commit -qm x"
     conflicted(repo)
     before = git(repo, "rev-parse", "HEAD").stdout
-    for shell in ("bash", "sh"):
-        assert subprocess.run([shell, "-c", line], cwd=repo).returncode != 0
-        assert git(repo, "rev-parse", "HEAD").stdout == before and not git(repo, "diff", "--cached", "--name-only").stdout
+    assert cm.check(bash(line, repo)) is None
+    assert subprocess.run([shell, "-c", line], cwd=repo, capture_output=True).returncode != 0
+    assert git(repo, "rev-parse", "HEAD").stdout == before and not git(repo, "diff", "--cached", "--name-only").stdout
     (repo / "a.txt").write_text("settled\n")
-    assert subprocess.run(["bash", "-c", line], cwd=repo).returncode == 0
+    assert subprocess.run([shell, "-c", line], cwd=repo, capture_output=True).returncode == 0
     assert git(repo, "rev-parse", "HEAD").stdout != before
+
+
+def test_a_pattern_is_judged_without_a_warning(repo):
+    conflicted(repo)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert "a.txt:2" in cm.check(bash("! grep -qE '^[[:punct:]]{7}' a.txt && git add a.txt && git commit -m x", repo))
 
 
 def test_a_commit_the_check_does_not_stop_is_not_freed_by_it(repo):

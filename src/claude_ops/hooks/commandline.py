@@ -153,10 +153,12 @@ def parse(command: str) -> list[dict]:
             mark = HEREDOC_MARK.fullmatch(t)
             if pending == "<<" and mark:
                 out[-1]["heredoc"] = bodies[int(mark.group(1))]
-            elif pending in WRITE_REDIRECTS:
+            elif pending in WRITE_REDIRECTS or pending == ">&" and not (t.isdigit() or t == "-"):
                 out[-1]["writes"].append(t)
                 if pending.endswith(">>"):
                     out[-1]["appends"].append(t)
+                if "&" in pending:            # `&>` and `>&` in front of a file send the errors there too
+                    out[-1]["errors"].append("1")
             elif pending == "<":
                 out[-1]["reads"].append(t)
             elif pending == "2":
@@ -167,6 +169,9 @@ def parse(command: str) -> list[dict]:
             continue
         if t and set(t) <= SEPARATORS:
             op = t.replace("\n", "") or "\n"     # shlex joins `;` and the newline after it in one token
+            if op == "|&":                       # a pipe that carries the errors too
+                op = "|"
+                out[-1]["errors"].append("1")
             if out[-1]["words"]:
                 out[-1]["after"] = op
                 out.append(fresh(piped=op == "|"))
@@ -1679,21 +1684,33 @@ def _outputs(command: str) -> dict[str, str]:
     return out
 
 
+def _sent_by_name(command: str, cwd: str) -> set[str]:
+    """The variables that stand where the line names a file it sends (`-F $f`, `--input $f`, `-F body=@$f`). Only
+    their values can name a file whose text goes out as `published_from` reads it."""
+    return {m.group(1) or m.group(2) for cmd, _here in steps(command, cwd) if _sends(cmd["words"])
+            for before, w in zip(cmd["words"], cmd["words"][1:])
+            if _NAMES_A_FILE.match(w) or _TAKES_A_FILE.match(w) or _TAKES_A_FILE.fullmatch(before) for m in VARIABLE.finditer(w)}
+
+
 def _with_each_value(command: str, cwd: str) -> list[str]:
     """The line once for each value a variable of it may take that a loop, a command's output or `read` gives it,
-    with that value written in its place. A value the line does not show (`mktemp`, a download) gives none."""
+    with that value written in its place, where the variable names a file that is sent. A value the line does not
+    show (`mktemp`, a download) gives none."""
     if not re.search(r"\bfor\s|=\"?\$\(|\bread\s", command):
         return []
+    sent = _sent_by_name(command, cwd)
+    if not sent:
+        return []
     values: dict[str, list[str]] = {}
-    outputs = _outputs(command)
+    outputs = {name: inner for name, inner in _outputs(command).items() if name in sent}
     before: list[str] = []                     # the words of the steps piped into this one
     for cmd, here in steps(command, cwd):
         words = cmd["words"]
         prog = os.path.basename(words[0])
         before = before if cmd["piped"] else []
-        if prog == "for" and words[2:3] == ["in"]:
+        if prog == "for" and words[2:3] == ["in"] and words[1] in sent:
             values.setdefault(words[1], []).extend([*words[3:], *_file_values(words[3:], here, cmd["names"])])
-        elif prog == "read" and len(words) > 1:
+        elif prog == "read" and len(words) > 1 and words[-1] in sent:
             given = [*before, *(cmd["heredoc"] or "").split()]
             values.setdefault(words[-1], []).extend(_file_values(given, here, cmd["names"]))
         before = [*before, *words[1:]]
@@ -1704,8 +1721,7 @@ def _with_each_value(command: str, cwd: str) -> list[str]:
     out = []
     for name, given in values.items():
         used = re.compile(r"\$(?:\{%s\}|%s\b)" % (name, name))
-        if used.search(command):
-            out += [used.sub(lambda _m, v=v: v, command) for v in dict.fromkeys(given)]
+        out += [used.sub(lambda _m, v=v: v, command) for v in dict.fromkeys(given)]
     return out[:VALUES_MAX]
 
 
@@ -1782,7 +1798,7 @@ def sent_file_words(command: str, cwd: str) -> list[re.Pattern]:
     is read and checked on its own, and the name only says where it is kept. The same name typed
     as the text of a field (`-f body=NAME`, or `-f body=@NAME`) is not matched, since that text is sent as it stands."""
     found: list[str] = []
-    published_from(command, cwd, found)
+    _published_as_written(command, cwd, found)   # the places are those of the line as it stands
     return [re.compile(p) for p in found]
 
 
@@ -2062,24 +2078,60 @@ _NAMES_A_FILE = re.compile(r"--(?:body-|notes-)?file=|--input=|[\w\[\]]+=@")
 _A_FILE = re.compile(r"(?:[/~.]|\$\{?\w+\}?/)[^\s'\"=]*")
 
 
+#: an option that makes grep, head or tail leave the names of their files out
+_NAMES_NONE = {"grep": re.compile(r"(?:^| )-(?:-no-filename|(?!-)[a-zA-Z]*h)"), "head": re.compile(r"(?:^| )-q"),
+               "tail": re.compile(r"(?:^| )-q")}
+#: those whose errors name a file that they could open (awk and jq say where they stopped, `sort -c` which line)
+_ERRORS_NAME_ANY = {"awk", "sort", "jq"}
+#: programs that print nothing about the folder they run in. Any other one may (`pwd`, `realpath x`, a test runner)
+_NOT_THE_FOLDER = (READERS | CONTENT | {"tee", "cp", "mv", "rm", "mkdir", "touch", "chmod", "ln", "for", "do", "read", "set", "export"}) - {
+    "pwd", "realpath", "readlink"}
+#: git subcommands that do not print it either
+_GIT_NOT_THE_FOLDER = (GIT_READS | GIT_NAMES | {"commit", "tag", "notes", "stash", "config"}) - {"rev-parse", "worktree"}
+
+
 def _says(cmd: dict, here: str, names: dict, errors: bool) -> str:
-    """The words of this command that its output may hold, with the line's variables filled in. A program that
-    prints only what its one file holds does not print the file's name, unless it cannot open it and its errors
-    go the same way. Any other program may print each word it is given."""
+    """The words of this command that its output may hold, with the line's variables filled in, and the folder it
+    runs in when it may print that. A program that prints only what its one file holds does not print the file's
+    name, unless it cannot open it, or stops inside it, and its errors go the same way. Any other program may print
+    each word it is given."""
     words = unwrap(cmd["words"]) or cmd["words"]
     prog, args = os.path.basename(words[0]), words[1:]
     said = [*args, cmd["heredoc"] or ""]
     if prog == "git":
-        while said[:1] == ["-C"]:              # where it works, which it does not print
+        while said[:1] == ["-C"]:              # where it works, which only some subcommands print
             said = said[2:]
+        inv = parse_git(args, here, names)
+        if errors or not inv or inv["sub"] not in _GIT_NOT_THE_FOLDER:
+            said.append(inv["dir"] if inv else here)
+    elif prog not in _NOT_THE_FOLDER:
+        said.append(here)
     if prog in CONTENT:
-        named = _NAMES_ITS_FILES.get("grep" if prog.endswith("grep") else prog)
+        kind = "grep" if prog.endswith("grep") else prog
+        given, named, none = " ".join(args), _NAMES_ITS_FILES.get(kind), _NAMES_NONE.get(kind)
         files = [a for a in args if _A_FILE.fullmatch(a)]
-        there = all(os.path.exists(os.path.join(here, expand(f, names))) for f in files)
-        if not (named and named.search(" ".join(args))) and (prog in ("cat", "sort", "awk", "sed", "cut", "jq") or len(files) < 2) \
-                and (there or not errors):
+        several = len(files) > 1 or any(c in f for f in files for c in "*?[{")
+        heads = kind in ("grep", "head", "tail") and several and not (none and none.search(given))
+        opened = [os.path.join(here, expand(f, names)) for f in files]
+        quiet = not errors or kind not in _ERRORS_NAME_ANY and all(map(os.path.isfile, opened))
+        if not (named and named.search(given)) and not heads and quiet and not (
+                kind == "grep" and any(map(_not_text, opened))):
             said = [w for w in said if w not in files]
     return filled(" ".join(said), names, here)[0]
+
+
+def _not_text(path: str) -> bool:
+    """Whether grep takes this file for a binary one, and then names it ("Binary file x matches")."""
+    try:
+        with open(path, "rb") as f:
+            return b"\0" in f.read(32768)
+    except OSError:
+        return False
+
+
+#: `<(...)`, a command whose output is read as a file, and the word that stands for it while the line is split
+_READ_AS_A_FILE = re.compile(r"<" + SUBSTITUTION.pattern[2:])
+_AS_A_FILE_MARK = re.compile(r"__output_(\d+)__")
 
 
 def names_sent(command: str, cwd: str) -> list[str]:
@@ -2092,6 +2144,13 @@ def names_sent(command: str, cwd: str) -> list[str]:
     one that prints every word it is given, so a doubt adds a text and never leaves one out."""
     said: list[str] = []
     given = _outputs(command)
+    inside: list[str] = []                     # the commands whose output the line reads as a file
+
+    def set_aside(m: re.Match) -> str:
+        inside.append(m.group(1))
+        return f"__output_{len(inside) - 1}__"
+
+    command = _READ_AS_A_FILE.sub(set_aside, command)
 
     def printed(line: str, here: str, names: dict) -> str:
         return "\n".join(_says(c, h, {**names, **c["names"]}, "1" in c["errors"]) for c, h in steps(line, here))
@@ -2133,6 +2192,7 @@ def names_sent(command: str, cwd: str) -> list[str]:
         words, prog = cmd["words"], os.path.basename(cmd["words"][0])
         if _sends(words) or prog == "xargs":
             sent |= {path(w.rsplit("=", 1)[-1].lstrip("@"), here, names) for w in [*words[1:], *cmd["reads"]]}
+            said += [w for w in [*words[1:], *cmd["reads"]] if _AS_A_FILE_MARK.search(w)]
             typed = [text(w, names, here) for before, w in zip(words, words[1:]) if "$" in w and not (
                 _A_FILE.fullmatch(w) and not _TAKES_TEXT.fullmatch(before) or "=" not in w and _TAKES_A_FILE.fullmatch(before) or _NAMES_A_FILE.match(w))]
             said += typed + says(feeders)
@@ -2154,4 +2214,7 @@ def names_sent(command: str, cwd: str) -> list[str]:
         if (ends or len(cmd["frames"]) > len(after["frames"])) and (
                 cmd["after"] == "|" or any(goes(t, cwd, {}) for t in cmd["writes"] if t not in NOT_FILES)):
             whole = True
-    return said + (says(found) if whole else [])
+    said += says(found) if whole else []
+    # what a command read as a file prints goes where that file's text goes
+    read = {int(n) for t in said for n in _AS_A_FILE_MARK.findall(t)}
+    return said + [printed(inside[n], h, names) for n in read for _c, h, names, _f in found[-1:]]

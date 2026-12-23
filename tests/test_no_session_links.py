@@ -12,6 +12,7 @@ import subprocess
 import pytest
 
 from claude_ops import cli
+from claude_ops.hooks import commandline
 from claude_ops.hooks import no_session_links as nsl
 
 FAKE_ID = "0d0e0f10-1111-4222-8333-444455556666"
@@ -729,6 +730,26 @@ BECOMES_TEXT = [                            # what a reader sees holds the path,
     "cat $D/none.txt 2>&1 | gh pr comment 5 -R o/r -F -",
     "bash -c 'ls " + "/tmp/{id} | gh pr comment 5 -R o/r -F -'",
     "./report $D/a.txt | gh pr comment 5 -R o/r -F -",       # a program nobody knows may print what it is given
+    "cd $D && pwd | gh pr comment 5 -R o/r -F -",            # the folder it runs in, which no word of it names
+    "cd $D && realpath a.txt | gh pr comment 5 -R o/r -F -",
+    "cd $D && ./report | gh pr comment 5 -R o/r -F -",
+    "git -C $D rev-parse --show-toplevel | gh pr comment 5 -R o/r -F -",
+    "git -C $D log 2>&1 | gh pr comment 5 -R o/r -F -",
+    "cat $D/none.txt |& gh pr comment 5 -R o/r -F -",        # errors that go with the output
+    "cat $D/none.txt &> body.md; gh pr comment 5 -R o/r -F body.md",
+    "cat $D/none.txt >& body.md; gh pr comment 5 -R o/r -F body.md",
+    "cat $D 2>&1 | gh pr comment 5 -R o/r -F -",
+    "awk '{print $1/0}' $D/a.txt 2>&1 | gh pr comment 5 -R o/r -F -",
+    "sort -c $D/a.txt 2>&1 | gh pr comment 5 -R o/r -F -",
+    "jq . $D/a.txt 2>&1 | gh pr comment 5 -R o/r -F -",
+    "grep -c x $D/*.txt | gh pr comment 5 -R o/r -F -",      # one word that stands for several files
+    "head -2 $D/*.txt | gh pr comment 5 -R o/r -F -",
+    "tail -n 2 $D/{a,b}.txt | gh pr comment 5 -R o/r -F -",
+    "grep word $D/bin.dat | gh pr comment 5 -R o/r -F -",    # "Binary file ... matches"
+    "gh pr comment 5 -R o/r -F <(ls -d $D/*)",
+    "gh pr comment 5 -R o/r -F - < <(ls -d $D/*)",
+    "cat <(ls -d $D) | gh pr comment 5 -R o/r -F -",
+    "cat <(ls -d $D) > body.md; gh pr comment 5 -R o/r -F body.md",
 ]
 STAYS_A_PATH = [                            # the path only says where a file is
     "gh pr comment 5 -R o/r -F $D/a.txt",
@@ -746,6 +767,17 @@ STAYS_A_PATH = [                            # the path only says where a file is
     "git commit --allow-empty -m plain > $D/out.log 2>&1",
     "ls $D > $D/list.txt; git commit --allow-empty -m plain",
     "git commit --allow-empty -m plain; grep -c x $D/a.txt $D/b.txt | tail -1",
+    "cd $D && cat a.txt | gh pr comment 5 -R o/r -F -",
+    "cd $D && ls | gh pr comment 5 -R o/r -F -",
+    "git -C $D log -1 --format=%s | gh pr comment 5 -R o/r -F -",
+    "cat $D/a.txt 2>&1 | gh pr comment 5 -R o/r -F -",
+    "cat $D/a.txt |& gh pr comment 5 -R o/r -F -",
+    "cat $D/*.txt | gh pr comment 5 -R o/r -F -",
+    "sort $D/a.txt | gh pr comment 5 -R o/r -F -",
+    "grep -h x $D/*.txt | gh pr comment 5 -R o/r -F -",
+    "tail -q -n 2 $D/a.txt $D/b.txt | gh pr comment 5 -R o/r -F -",
+    "gh pr comment 5 -R o/r -F <(cat $D/a.txt)",
+    "diff <(ls $D) <(ls $D/a.txt); git commit --allow-empty -m plain",
 ]
 
 
@@ -755,6 +787,7 @@ def named_by_the_id(tmp_path):
     d.mkdir()
     for n in "ab":
         (d / f"{n}.txt").write_text("plain words\n")
+    (d / "bin.dat").write_bytes(b"\0 a word\n")
     return d
 
 
@@ -789,6 +822,7 @@ GIVEN_BY = [                                # how a line may come to the name of
     "read F <<< $K/m.txt; gh pr comment 5 -R o/r -F $F",
     "gh pr comment 5 -R o/r -F ${F:-$K/m.txt}",
     "F=$K/m.txt; gh pr comment 5 -R o/r -F ${F:-none}",
+    "for f in $K/*.txt; do git commit --allow-empty -qF $f; done",
 ]
 
 
@@ -803,6 +837,22 @@ def test_a_sent_file_named_by_a_loop_an_output_or_a_default_is_read(repo, tmp_pa
     assert why and FAKE_ID not in why
     (k / "m.txt").write_text("plain words too\n")
     assert nsl.check(bash(line, repo)) is None
+
+
+@pytest.mark.parametrize("line, times", [
+    ("for f in $K/*.txt; do wc -l $f; done; git commit --allow-empty -m plain", 0),
+    ('for f in $K/*.txt; do gh pr comment 5 -R o/r --body "read $f"; done', 0),
+    ("for f in $K/*.txt; do wc -l $f; done; git commit --allow-empty -F $K/0.txt", 0),
+    ("for f in $K/*.txt; do cat $f > $K/x; done; git commit --allow-empty -m plain", 0),
+    ("for f in $K/*.txt; do gh pr comment 5 -R o/r -F $f; done", 9),
+])
+def test_only_the_values_that_name_a_sent_file_are_followed(repo, tmp_path, line, times):
+    """The line is read again for each value, so a loop over many files beside a commit would cost a second."""
+    k = tmp_path / "k"
+    k.mkdir()
+    for n in range(8):
+        (k / f"{n}.txt").write_text("plain\n")
+    assert len(commandline._with_each_value(line.replace("$K", str(k)), str(repo))) == times
 
 
 def test_a_name_the_line_does_not_show_stops_nothing(repo):

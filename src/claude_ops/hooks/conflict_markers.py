@@ -192,6 +192,16 @@ def rewritten_by(cmd: dict, here: str, settled: dict[str, str] | None = None) ->
 #: a line of each kind a conflict always leaves, which a check has to find
 EACH_KIND = ("<<<<<<< a", "=======", ">>>>>>> a")
 
+# The only patterns a check is believed for. Every grep reads these few signs as Python does: the start of the line, a
+# group, a bar, a class, one number as a count, the three signs of a marker and a space. Anything else (a backslash, a
+# question mark, a count with a comma, a named class, an empty branch) is another pattern to some grep, or an error,
+# which `!` turns into going on.
+_SIGNS = r"(?:[<=> ]|\[[<=> ]+\])"
+_COUNTED = _SIGNS + r"(?:\{[1-9][0-9]?\})?"
+_GROUP = rf"\(\^?(?:{_COUNTED})+(?:\|\^?(?:{_COUNTED})+)*\)"
+_BRANCH = rf"\^?(?:{_COUNTED}|{_GROUP})+"
+SAME_IN_EVERY_GREP = {True: re.compile(rf"{_BRANCH}(?:\|{_BRANCH})*"), False: re.compile(rf"\^?{_SIGNS}+")}
+
 
 def _finds(words: list[str], held: list[str]) -> list[str]:
     """The files a `grep` looks for the markers in, when it answers by its exit alone whether they hold one: its
@@ -213,12 +223,9 @@ def _finds(words: list[str], held: list[str]) -> list[str]:
         i += 1
     if not patterns:
         patterns, plain = plain[:1], plain[1:]
-    if not extended and any(re.search(r"[\\+?|(){}]", p) for p in patterns):
-        return []                              # signs that mean something else, or nothing, without -E
-    try:
-        found = [re.compile(p) for p in patterns]
-    except re.error:
+    if not patterns or not all(map(SAME_IN_EVERY_GREP[extended].fullmatch, patterns)):
         return []
+    found = [re.compile(p) for p in patterns]
     return plain if all(any(p.search(line) for p in found) for line in (*EACH_KIND, *held)) else []
 
 
