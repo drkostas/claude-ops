@@ -78,7 +78,7 @@ _INLINE = re.compile(r"`[^`\n]*`")
 _LINK_TARGET = re.compile(r"\]\([^)\s]*\)")
 _URL = re.compile(r"\b[a-z][a-z0-9+.-]*://\S+")
 _COMMENT = re.compile(r"<!--.*?-->", re.S)
-_TABLE = re.compile(r"^\s*\|.*$", re.M)
+_TABLE = re.compile(r"^[^\S\n]*\|.*$", re.M)
 #: a span in straight or curly double quotes on one line. A straight quote opens before a character
 #: and closes after one, so an inch mark never pairs with a later quotation
 _QUOTED = re.compile(r'''(?<![\w"])"(?=[^\s"])[^"\n]*?(?<=[^\s"])"(?![\w"])|“[^“”\n]*”''')

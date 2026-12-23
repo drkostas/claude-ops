@@ -121,7 +121,7 @@ _MONTH_DAY = re.compile(r"([A-Za-z]{3,9})\.?\s+(\d{1,2}),?(?:\s+(\d{4}))?,?\s+(?
 #: start of the text that follows the time, and the connector between them is only what a sentence actually
 #: writes there (a comma, "on", "of"). A full stop is not one of them, so a date in the next sentence cannot
 #: reach back and exempt this time.
-_JOIN = r"^(?:\s*,)?\s*(?:on|of)?\s*"
+_JOIN = r"^\s*(?:,\s*)?(?:(?:on|of)\s*)?"
 _ISO_DATE_AFTER = re.compile(_JOIN + r"(\d{4})-(\d{2})-(\d{2})\b")
 _DAY_MONTH_AFTER = re.compile(_JOIN + r"(\d{1,2})\s+([A-Za-z]{3,9})\.?(?:,?\s+(\d{4}))?\b")
 _MONTH_DAY_AFTER = re.compile(_JOIN + r"([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:,?\s+(\d{4}))?\b")
