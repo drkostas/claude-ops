@@ -58,7 +58,8 @@ for line in sys.stdin:
         threading.Thread(target=call, args=(m,)).start()
     elif m.get("method") == "nothing/here":
         say({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "no such method"}})
-while os.environ.get("FAKE_STAYS"):              # a server that does not end when its input does
+end = time.monotonic() + 120                     # so that one a failed test left behind goes by itself
+while os.environ.get("FAKE_STAYS") and time.monotonic() < end:      # a server that does not end when its input does
     time.sleep(0.05)
 '''
 
@@ -339,8 +340,16 @@ def program(tmp_path, request):
                               "FAKE_STAYS": "1"})
     p.url = p.stderr.readline().split()[2]
     yield p
-    p.kill()
-    p.wait()
+    p.terminate()                # never kill: a killed program cannot end its server, which then stays
+    try:
+        p.wait(20)
+    finally:
+        p.kill()
+        p.wait()
+    for line in (tmp_path / "log").read_text().splitlines():
+        if line.startswith("start "):
+            with pytest.raises(ProcessLookupError):
+                os.kill(int(line.split()[1]), 0)
 
 
 ME = {"Authorization": "Bearer a-made-up-word"}
