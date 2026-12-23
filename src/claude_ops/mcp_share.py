@@ -29,6 +29,10 @@ command is then that plugin's folder, looked up at each start, since an update m
 `--path-in path=/folder` refuses a tool call whose argument `path` names a file outside that folder. Use it
 when a tool opens any file it is given: in a session of its own it could read no more than the session, but
 behind an address it would read it for whoever reaches the address.
+
+One copy for all sessions also means that one copy can hold all of them up. A server that still runs and does
+nothing is ended after `--stuck` seconds (2 minutes by default, on macOS), each call that waits on it is answered with an
+error that says so, and the next call starts it again. A slow server is left alone: see `Shared.stop_if_stuck`.
 """
 from __future__ import annotations
 
@@ -37,6 +41,7 @@ import itertools
 import json
 import os
 import secrets
+import select
 import signal
 import subprocess
 import sys
@@ -45,14 +50,18 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from claude_ops import __version__, config, mcp_http
+from claude_ops import __version__, config, mcp_http, proclist
 
 PROTOCOL = "2025-06-18"
 IDLE_S = 15 * 60
 #: how long one call may take. A first call may load a model or wait on a busy disk
 CALL_S = 10 * 60
+#: how long a call may wait on a server that shows no sign of life
+STUCK_S = 2 * 60
 #: how long a server has to end by itself before it is killed
 STOP_S = 5
+#: how many times in `stuck_s` it is looked at
+LOOKS = 8
 #: what a session asks when it connects, by the capability that offers it. Each is asked of the server when it
 #: starts and answered from that, so that a session which only connects starts nothing
 LISTS = {"tools": ("tools/list",), "prompts": ("prompts/list",), "resources": ("resources/list", "resources/templates/list")}
@@ -72,6 +81,18 @@ def _signal_group(group: int, sig: int) -> bool:
     return True
 
 
+def work_done(group: int) -> dict[int, float] | None:
+    """The processor time of each process of a server, by pid. None when it cannot be told: off macOS, and when
+    one of them cannot be read."""
+    from claude_ops import heavy  # only a call that waits long needs it
+    rows = proclist.listing()
+    if rows is None:
+        return None
+    members, outside = heavy.job_tree(group, {pid: (row.ppid, row.pgid, "") for pid, row in rows.items() if not row.ended})
+    used = {pid: proclist.processor_seconds(pid) for pid in (*members, *outside)}
+    return None if not used or None in used.values() else used
+
+
 def _ended(proc: subprocess.Popen) -> bool:
     """True when the process ended. It is not reaped here where the system allows that (os.waitid, which
     Python has on macOS since 3.13), so its number stays its own until _end has ended its group."""
@@ -80,7 +101,8 @@ def _ended(proc: subprocess.Popen) -> bool:
     if not hasattr(os, "waitid"):
         return proc.poll() is not None
     try:
-        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+        said = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        return said is not None and said.si_code in (os.CLD_EXITED, os.CLD_KILLED, os.CLD_DUMPED)    # macOS says a paused one too
     except ChildProcessError:                    # reaped just now, by _end in another thread
         return True
 
@@ -89,16 +111,24 @@ class Ended(Exception):
     """The server ended, or could not be started, while a request waited for it."""
 
 
+def _stuck(proc: subprocess.Popen) -> str | None:
+    """Why the server was ended while it still ran, or None."""
+    return getattr(proc, "stuck", None)
+
+
 class Shared:
     """One stdio MCP server, run while it is used. `answer(message)` may be called from many threads."""
 
     def __init__(self, command: list[str] | Callable[[], list[str]], *, idle_s: float = IDLE_S, call_s: float = CALL_S,
                  env: dict | None = None, clock: Callable[[], float] = time.monotonic,
-                 path_in: dict[str, str] | None = None):
+                 path_in: dict[str, str] | None = None, stuck_s: float = STUCK_S,
+                 work: Callable[[int], object | None] = work_done):
         #: a tool argument that is a path, and the folder it has to be in
         self.path_in = {name: os.path.realpath(os.path.expanduser(folder)) for name, folder in (path_in or {}).items()}
         #: the server's command, or a function that says it at each start
         self.command, self.idle_s, self.call_s, self.env = command, idle_s, call_s, env
+        #: how long it may show no sign of life, and what reads the work its processes did
+        self.stuck_s, self._work = stuck_s, work
         self._clock, self._ids = clock, itertools.count(1)
         self._lock = threading.Lock()            # the process, what waits on it, and what it said
         self._start = threading.Lock()           # held by the one request that starts it
@@ -109,6 +139,9 @@ class Shared:
         self._kept: dict[str, dict] = {}
         self._used = clock()
         self._closed = False
+        self._alive = clock()                    # its last sign of life while a call waits
+        self._did: object | None = None          # the work its processes had done when that was last read
+        self._asked: float | None = None         # when it was asked whether it is there, if it wrote nothing since
 
     def warm(self) -> str | None:
         """Start the server now, so the first session to connect does not wait for it. What went wrong, or None:
@@ -133,7 +166,7 @@ class Shared:
                 raise Ended("the shared server is being stopped")
             with self._lock:
                 proc = self._proc
-                if proc and not _ended(proc):
+                if proc and not _ended(proc) and not _stuck(proc):
                     self._used = self._clock()       # so it is not stopped between here and the question
                     return proc
             if proc:
@@ -146,6 +179,9 @@ class Shared:
                 raise Ended(f"the server could not be started: {e}") from e
             with self._lock:
                 self._proc, self._kept = proc, {}
+            if self._closed:                     # closed since the look above, by one that saw no server to end
+                self._end(proc)
+                raise Ended("the shared server is being stopped")
             threading.Thread(target=self._read, args=(proc,), daemon=True).start()
             try:
                 said = self._ask(proc, "initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
@@ -171,9 +207,10 @@ class Shared:
             return proc
 
     def _send(self, proc: subprocess.Popen, msg: dict) -> None:
+        line = json.dumps(msg).encode() + b"\n"     # before the lock, which is for the writing alone
         try:
             with self._write:
-                proc.stdin.write(json.dumps(msg).encode() + b"\n")
+                proc.stdin.write(line)
                 proc.stdin.flush()
         except (OSError, ValueError) as e:
             raise Ended("the server ended before it could be asked") from e
@@ -182,6 +219,8 @@ class Shared:
         """One request under an id of our own, since two sessions may use the same one."""
         mine, slot = next(self._ids), {"done": threading.Event(), "proc": proc}
         with self._lock:
+            if not any(other["proc"] is proc for other in self._waiting.values()):
+                self._alive, self._did, self._asked = self._clock(), None, None    # its silence counts from now
             self._waiting[mine] = slot
         try:
             msg = {"jsonrpc": "2.0", "id": mine, "method": method}
@@ -198,11 +237,13 @@ class Shared:
                 self._waiting.pop(mine, None)
                 self._used = self._clock()
         if "said" not in slot:
-            raise Ended(f"the server ended (exit {proc.returncode}) before it answered")
+            raise Ended(_stuck(proc) or f"the server ended (exit {proc.returncode}) before it answered")
         return slot["said"]
 
     def _read(self, proc: subprocess.Popen) -> None:
         for line in proc.stdout:
+            with self._lock:
+                self._alive, self._asked = self._clock(), None
             try:
                 msg = json.loads(line)
             except ValueError:
@@ -287,6 +328,75 @@ class Shared:
                 self._proc = None
             self._end(proc)
             return True
+
+    def stop_if_stuck(self) -> bool:
+        """End the server when a call waits on it and it showed no sign of life for `stuck_s`. True when it was ended.
+        Call it a few times in that long.
+
+        A sign of life is anything it writes, or any work of its processes. It is asked once whether it is there. A
+        server that waits on something else (a web page, a lock) answers that. One that computes in the thread that
+        reads its messages cannot, and its processor time moves. When the work cannot be read it is not ended, since
+        nothing then tells it from one that computes.
+
+        ⛔ It is asked once and not at each look. A server may read a question in one thread and be stuck in another,
+        and reading it is work, so a second question would look like life.
+
+        ⛔ And its silence counts from the question. One that was not asked, because somebody was writing to it at
+        that moment, is asked at the next look. Only one whose input is full, so that it does not read, is ended
+        without it. `stuck_s` of 0 ends none."""
+        if self.stuck_s <= 0:
+            return False
+        with self._lock:
+            proc, now = self._proc, self._clock()
+            if (not proc or _ended(proc) or _stuck(proc) or now - self._alive < self.stuck_s / LOOKS
+                    or not any(slot["proc"] is proc for slot in self._waiting.values())):
+                return False
+            ask = self._asked is None
+            if ask:
+                self._asked = now                # before it is sent, since the answer takes it back
+        asked = self._ping(proc) if ask else True
+        did = self._work(proc.pid)
+        with self._lock:
+            if not asked:
+                self._asked = None
+            if did is None or did != self._did:
+                self._alive, self._did = max(self._alive, now), did
+                return False
+            if self._asked is None and asked is not False:
+                return False                     # it wrote something since the look above, or was not asked yet
+            quiet = now - max(self._alive, self._asked or self._alive)
+            if quiet < self.stuck_s:
+                return False
+            proc.stuck = (f"the server showed no sign of life for {quiet:.0f} s, so it was ended. What this call asked "
+                          "for may have been done. The next call starts the server again")
+        self._end(proc)
+        with self._lock:                         # here too, since something it started may hold its output open
+            for slot in self._waiting.values():
+                if slot["proc"] is proc:
+                    slot["done"].set()
+        return True
+
+    def _ping(self, proc: subprocess.Popen) -> bool | None:
+        """Ask the server whether it is there. True when it was asked, False when its input is full, and None when
+        somebody was writing to it. Neither is waited for: a server that does not read would hold this up as well.
+        The answer has an id nobody waits for, so it is only heard."""
+        try:
+            room = select.poll()
+            room.register(proc.stdin, select.POLLOUT)
+            if not room.poll(0):
+                return False
+            if not self._write.acquire(blocking=False):
+                return None
+            try:
+                if not room.poll(0):
+                    return False
+                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": next(self._ids), "method": "ping"}).encode() + b"\n")
+                proc.stdin.flush()
+                return True
+            finally:
+                self._write.release()
+        except (OSError, ValueError):
+            return None                          # it ended, which its reader sees
 
     # -- the messages -----------------------------------------------------------------------------
 
@@ -377,6 +487,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--idle", type=float, default=IDLE_S, metavar="S",
                     help="stop the server after this many seconds without a request (%(default)s)")
     ap.add_argument("--call", type=float, default=CALL_S, metavar="S", help="longest one call may take (%(default)s)")
+    ap.add_argument("--stuck", type=float, default=STUCK_S, metavar="S",
+                    help="end the server when a call waits and it shows no sign of life for this long, 0 for never (%(default)s)")
     ap.add_argument("--token-file", metavar="FILE", help="a file with the token each request must carry, made if it does not exist")
     ap.add_argument("--plugin", metavar="NAME@MARKETPLACE",
                     help="the plugin whose folder ${CLAUDE_PLUGIN_ROOT} in the command stands for")
@@ -393,6 +505,8 @@ def main(argv: list[str] | None = None) -> int:
         host, port = mcp_http.listen_at(a.listen)
         if not a.token_file and not mcp_http.loopback(host):
             raise ValueError(f"{host} can be reached from other machines, so name a --token-file")
+        if a.stuck < 0:
+            raise ValueError(f"--stuck {a.stuck:g}: write a number of seconds, or 0 to never end a server that hangs")
         path_in = {}
         for given in a.path_in:
             name, _, folder = given.partition("=")
@@ -404,7 +518,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"refused: {e}", file=sys.stderr)
         return 2
     run = (lambda: in_plugin(command, a.plugin)) if a.plugin else command
-    shared, stop = Shared(run, idle_s=a.idle, call_s=a.call, path_in=path_in), threading.Event()
+    shared, stop = Shared(run, idle_s=a.idle, call_s=a.call, path_in=path_in, stuck_s=a.stuck), threading.Event()
     for s in (signal.SIGTERM, signal.SIGINT):
         signal.signal(s, lambda *_: stop.set())
 
@@ -412,6 +526,11 @@ def main(argv: list[str] | None = None) -> int:
         while not stop.wait(max(1.0, min(60.0, a.idle / 4))):
             if shared.stop_if_idle():
                 print("stopped the server: nothing asked for it", file=sys.stderr, flush=True)
+
+    def look() -> None:                          # apart from watch, which waits for a server that is starting
+        while not stop.wait(max(0.1, a.stuck / LOOKS)):
+            if shared.stop_if_stuck():
+                print("ended the server: a call waited and it showed no sign of life", file=sys.stderr, flush=True)
 
     def warm() -> None:
         began, wrong = time.monotonic(), shared.warm()
@@ -424,7 +543,8 @@ def main(argv: list[str] | None = None) -> int:
         if a.warm:                               # only now, since an address in use needs no server
             threading.Thread(target=warm, daemon=True).start()
 
-    threading.Thread(target=watch, daemon=True).start()
+    for each in (watch, look) if a.stuck else (watch,):
+        threading.Thread(target=each, daemon=True).start()
     try:
         return mcp_http.serve(shared.answer, host, port, token=token, stop=stop, ready=ready)
     except OSError as e:

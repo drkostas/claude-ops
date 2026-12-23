@@ -1,6 +1,7 @@
 """mcp_share: one stdio server for many sessions, started at the first call and stopped when idle."""
 import json
 import os
+import select
 import signal
 import socket
 import subprocess
@@ -54,6 +55,10 @@ for line in sys.stdin:
     elif m.get("method", "").endswith("/list"):
         starts = sum(l.startswith("got " + m["method"]) for l in open(os.environ["FAKE_LOG"]))
         say({"jsonrpc": "2.0", "id": m["id"], "result": {m["method"].split("/")[-2]: ["asked %d" % starts]}})
+    elif m.get("method") == "ping":
+        say({"jsonrpc": "2.0", "id": m["id"], "result": {}})
+    elif m.get("method") == "tools/call" and (m["params"].get("arguments") or {}).get("hang"):
+        threading.Event().wait()                 # in the thread that reads: it runs, and does nothing more
     elif m.get("method") == "tools/call":
         threading.Thread(target=call, args=(m,)).start()
     elif m.get("method") == "nothing/here":
@@ -190,6 +195,22 @@ def test_a_call_that_takes_long_is_not_idle(fake, tmp_path):
     assert fake.stop_if_idle()
 
 
+def test_a_paused_server_has_not_ended(fake):
+    """macOS answers the question for ended children with a paused one as well."""
+    call(fake, say="before")
+    pid = fake.pid
+    os.kill(pid, signal.SIGSTOP)
+    time.sleep(0.2)
+    try:
+        assert fake.pid == pid and not fake.stop_if_idle()
+        said = waiting(fake, say="after") if fake.pid else None
+    finally:
+        os.kill(pid, signal.SIGCONT)
+    assert text(said()[0]) == "after" and fake.starts() == 1
+    os.kill(pid, signal.SIGKILL)
+    until(lambda: fake.pid is None)                      # and one that was killed has ended
+
+
 def test_a_server_that_dies_is_said_and_the_call_is_not_made_again(fake):
     said = call(fake, die=True)
     assert "ended (exit 7)" in said["error"]["message"]
@@ -284,6 +305,203 @@ def test_no_answer_in_time_is_said(fake, tmp_path):
     fake.call_s = 0.2
     assert "no answer within" in call(fake, wait=str(tmp_path / "never"))["error"]["message"]
     (tmp_path / "never").write_text("")
+
+
+def waiting(shared, n=1, **args):
+    """`n` calls under way, each in a thread. What they were answered is in the list this gives back."""
+    said = []
+    threads = [threading.Thread(target=lambda: said.append(call(shared, **args))) for _ in range(n)]
+    for t in threads:
+        t.start()
+    until(lambda: len(shared._waiting) == n and any("tools/call" in line for line in shared.log()))
+
+    def answers():
+        for t in threads:
+            t.join(20)
+        return said
+    return answers
+
+
+def looks(shared, seconds, step=15):
+    """Look every `step` seconds for so long. The second at which the server was ended, or None."""
+    for at in range(step, seconds + 1, step):
+        shared.clock.now += step
+        if shared.stop_if_stuck():
+            return at
+    return None
+
+
+def looks_while_written_to(shared, seconds):
+    """`looks`, while somebody is in the middle of writing to the server. It is let go after 20 s, so that an end
+    that waits for the writer fails the test and does not hang it."""
+    ended = []
+    look = threading.Thread(target=lambda: ended.append(looks(shared, seconds)))
+    with shared._write:
+        look.start()
+        look.join(20)
+    look.join(20)
+    return ended[0]
+
+
+def pings(shared):
+    return shared.log().count("got ping")
+
+
+def test_a_silence_nobody_waited_in_counts_for_nothing(fake, tmp_path):
+    fake._work = lambda group: {group: 1.0}
+    said = waiting(fake, wait=str(tmp_path / "go"))
+    assert looks(fake, 30) is None                       # so its work has been read once
+    (tmp_path / "go").touch()
+    said()
+    fake.clock.now += 5000
+    assert not fake.stop_if_stuck()
+    said = waiting(fake, hang=True)
+    assert looks(fake, 600) in range(120, 151)
+    said()
+
+
+def test_a_server_that_runs_and_does_nothing_is_ended_and_every_call_is_told(fake):
+    fake._work = lambda group: {group: 1.0}
+    call(fake, say="before")
+    said, old = waiting(fake, 3, hang=True), fake.pid
+    assert looks(fake, 600) in range(120, 151)
+    for answer in said():
+        assert answer["error"]["message"].startswith("the server showed no sign of life for 1")
+        assert "may have been done" in answer["error"]["message"]
+    assert len(said()) == 3
+    with pytest.raises(ProcessLookupError):
+        os.kill(old, 0)
+    assert text(call(fake, say="again")) == "again" and fake.starts() == 2
+
+
+def test_a_server_that_computes_is_left_alone(fake):
+    """It cannot answer whether it is there, since the thread that reads computes."""
+    did = iter(range(10 ** 6))
+    fake._work = lambda group: {group: next(did)}
+    said = waiting(fake, hang=True)
+    assert looks(fake, 3000) is None and pings(fake) == 0
+    fake._work = lambda group: {group: 5.0}              # and once it stops computing it is found
+    assert looks(fake, 600) in range(120, 151)
+    said()
+
+
+def test_a_server_that_waits_for_something_else_is_left_alone(fake, tmp_path):
+    """It does no work, and says that it is there each time it is asked."""
+    fake._work = lambda group: {group: 1.0}
+    said = waiting(fake, wait=str(tmp_path / "go"), say="late")
+    for n in range(1, 41):
+        fake.clock.now += 15
+        before = pings(fake)
+        assert not fake.stop_if_stuck()
+        if pings(fake) > before or fake._asked is not None:
+            until(lambda: fake._asked is None)           # its answer was read
+    assert pings(fake) > 10
+    (tmp_path / "go").touch()
+    assert text(said()[0]) == "late" and fake.starts() == 1
+
+
+@pytest.mark.parametrize("busy", [1, 7, 30])
+def test_a_server_that_was_not_asked_yet_is_left_alone(fake, tmp_path, busy):
+    """Somebody was writing to it at each of the first looks, so its silence says nothing."""
+    fake._work = lambda group: {group: 1.0}
+    said = waiting(fake, wait=str(tmp_path / "go"), say="late")
+    assert looks_while_written_to(fake, 15 * busy) is None and pings(fake) == 0
+    for _ in range(20):
+        fake.clock.now += 15
+        assert not fake.stop_if_stuck()
+        until(lambda: fake._asked is None)
+    (tmp_path / "go").touch()
+    assert text(said()[0]) == "late" and pings(fake) > 5
+
+
+def test_a_question_that_went_out_late_gets_the_whole_time(fake):
+    fake._work = lambda group: {group: 1.0}
+    said = waiting(fake, hang=True)
+    assert looks_while_written_to(fake, 300) is None
+    assert looks(fake, 600) in range(120, 151)
+    said()
+
+
+def test_zero_ends_no_server_and_less_is_refused(fake, capsys, monkeypatch):
+    fake._work, fake.stuck_s = lambda group: {group: 1.0}, 0
+    said = waiting(fake, hang=True)
+    assert looks(fake, 600) is None
+    fake.stop()
+    said()
+    monkeypatch.setattr(mcp_http, "serve", lambda *a, **k: 0)
+    assert mcp_share.main(["--stuck", "-1", "--", "true"]) == 2 and "--stuck -1" in capsys.readouterr().err
+    assert mcp_share.main(["--stuck", "0", "--", "true"]) == 0
+
+
+def test_work_that_cannot_be_read_is_not_taken_for_none(fake):
+    fake._work = lambda group: None
+    said = waiting(fake, hang=True)
+    assert looks(fake, 3000) is None
+    fake.stop()
+    assert "the server ended" in said()[0]["error"]["message"]
+
+
+def test_a_server_that_reads_and_does_nothing_is_asked_once(fake, monkeypatch):
+    """Reading a question is work, so a question at each look would keep a stuck server for ever."""
+    asked = []
+    monkeypatch.setattr(fake, "_ping", lambda proc: asked.append(proc) or True)
+    fake._work = lambda group: {group: len(asked)}
+    said = waiting(fake, hang=True)
+    assert looks(fake, 600) is not None and len(asked) == 1
+    said()
+
+
+def test_a_server_whose_input_is_full_does_not_hold_up_the_look(fake):
+    fake._work = lambda group: {group: 1.0}
+    first = waiting(fake, hang=True)
+    full = threading.Thread(target=call, args=(fake,), kwargs={"say": "x" * 2_000_000})     # blocks while it is written
+    full.start()
+    room = select.poll()
+    room.register(fake._proc.stdin, select.POLLOUT)
+    until(lambda: len(fake._waiting) == 2 and not room.poll(0))
+    ended = []
+    look = threading.Thread(target=lambda: ended.append(looks(fake, 600)), daemon=True)
+    look.start()
+    look.join(20)
+    if look.is_alive():
+        os.killpg(fake.pid, signal.SIGKILL)              # so that a failure lets everybody go
+    assert ended and ended[0] is not None
+    assert "no sign of life" in first()[0]["error"]["message"]
+    full.join(20)
+    assert not full.is_alive()
+
+
+def behind_a_wrapper(code):
+    """A program of Python started by a shell that waits for it."""
+    return subprocess.Popen(["/bin/sh", "-c", '"$0" -c "$1"; true', sys.executable, code], start_new_session=True)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the work of a process is read on macOS")
+def test_the_work_of_a_server_is_that_of_all_its_processes():
+    """A wrapper around the server does none itself."""
+    proc = behind_a_wrapper("import time\nend = time.monotonic() + 60\nwhile time.monotonic() < end: pass")
+    try:
+        until(lambda: len(mcp_share.work_done(proc.pid) or ()) == 2)
+        before = mcp_share.work_done(proc.pid)
+        until(lambda: mcp_share.work_done(proc.pid) != before)
+    finally:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the work of a process is read on macOS")
+def test_a_server_that_only_sleeps_does_no_work():
+    proc = behind_a_wrapper("import time; time.sleep(60)")
+
+    def still():
+        before = mcp_share.work_done(proc.pid)
+        time.sleep(0.5)
+        return before and len(before) == 2 and before == mcp_share.work_done(proc.pid)
+    try:
+        until(still)                                     # starting is work too
+    finally:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
 
 
 def test_the_servers_own_error_is_passed_on(fake):
@@ -397,14 +615,26 @@ def test_nothing_is_started_after_the_end(fake):
     assert fake.starts() == 1 and fake.pid is None
 
 
+def test_an_end_between_the_look_and_the_start_is_seen(fake):
+    """The end saw no server to end, so the start ends its own, and does not wait for a first answer."""
+    def command():
+        threading.Thread(target=fake.close).start()
+        until(lambda: fake._closed)
+        return [sys.executable, "-c", "import time; time.sleep(60)"]
+    fake.command = command
+    assert "being stopped" in fake.warm()
+    assert fake.pid is None
+
+
 def test_a_start_that_came_first_is_ended_by_the_end(fake, monkeypatch):
-    """The start passed the look at the end just before it: the end waits for it, and then ends what it started."""
-    began, go, real = threading.Event(), threading.Event(), subprocess.Popen
+    """The start passed the look at the end just before it: what it started is ended, whoever does it."""
+    began, go, real, made = threading.Event(), threading.Event(), subprocess.Popen, []
 
     def held(*a, **k):
         began.set()
         go.wait(20)
-        return real(*a, **k)
+        made.append(real(*a, **k))
+        return made[-1]
     monkeypatch.setattr(mcp_share.subprocess, "Popen", held)
     start = threading.Thread(target=fake.warm)
     start.start()
@@ -415,7 +645,8 @@ def test_a_start_that_came_first_is_ended_by_the_end(fake, monkeypatch):
     go.set()
     start.join(20)
     end.join(20)
-    assert not start.is_alive() and not end.is_alive() and fake.starts() == 1 and fake.pid is None
+    assert not start.is_alive() and not end.is_alive()
+    assert [p.returncode is not None for p in made] == [True] and fake.pid is None
 
 
 def test_an_address_in_use_starts_no_server(tmp_path, capfd, monkeypatch):
@@ -425,6 +656,14 @@ def test_an_address_in_use_starts_no_server(tmp_path, capfd, monkeypatch):
         at = f"127.0.0.1:{taken.getsockname()[1]}"
         assert mcp_share.main(["--listen", at, "--warm", "--", "true"]) == 1
     assert not began and "cannot be used" in capfd.readouterr().err
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the work of a process is read on macOS")
+@pytest.mark.parametrize("program", [["--stuck", "2"]], indirect=True)
+def test_the_program_looks_by_itself(program):
+    hang = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "t", "arguments": {"hang": True}}}
+    assert "no sign of life" in post(program.url, hang, **ME)[1]["error"]["message"]
+    assert "ended the server" in program.stderr.readline()
 
 
 def test_ending_the_program_ends_the_server(program, tmp_path):
