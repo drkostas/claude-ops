@@ -1403,6 +1403,7 @@ class _Turns:
             elif place in ("prompt", "call"):
                 named.setdefault(self.turn(at), {}).setdefault(at, set()).add(key(tag))
         self.named = {turn: sorted(events.items()) for turn, events in named.items()}
+        self.linked: dict[tuple[int, int], tuple[tuple, str]] = {}
 
     def turn(self, at: float) -> int:
         return bisect.bisect_right(self.starts, at) - 1
@@ -1421,12 +1422,16 @@ class _Turns:
             i = max(bisect.bisect_right([at for at, _items in events], when) - 1, 0)
             items = tuple(sorted(events[i][1]))
             return items, "split" if len(items) == 1 else "shared"
-        got: set = set()
-        if depth < 8:
-            for tag in self.notices.get(turn, ()):
-                if tag in self.started:
-                    got.update(self.at(self.started[tag], depth + 1)[0])
-        return (tuple(sorted(got)), "linked") if got else ((), "unattributed")
+        # Every moment of a turn that names nothing has the same answer, so it is worked out once. A turn that several
+        # jobs woke, each started in such a turn too, asked for the same turns again along every path between them.
+        if (turn, depth) not in self.linked:
+            got: set = set()
+            if depth < 8:
+                for tag in self.notices.get(turn, ()):
+                    if tag in self.started:
+                        got.update(self.at(self.started[tag], depth + 1)[0])
+            self.linked[turn, depth] = (tuple(sorted(got)), "linked") if got else ((), "unattributed")
+        return self.linked[turn, depth]
 
 
 def _skips(conn: sqlite3.Connection, session_id: str) -> list[tuple[float, float]]:

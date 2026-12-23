@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `meter.assignments` works out once what a turn that only background jobs woke was for. It followed those jobs back again for every response and along every path, so a session where many jobs woke each other's turns took minutes. 158 sessions over 30 days are now read in 3.5 seconds.
 - `union` parses the two sides of a merged Python file only when the merged text repeats a name or a key. A merge that repeats nothing, which is nearly every one, takes a little over half the processor time it took for this check.
 - `clone_tree.clone_tree(src, dst)` clones a folder of many small files on macOS with one call for each entry directly inside it. A `node_modules` of 58,354 entries took 3.9 seconds, where `cp -cR` took over 14 minutes on a busy Mac. Where a folder cannot be cloned it is copied, with the same result.
 - `heavy` takes back the ticket of a job that is stopped while it tells `HEAVY_HOOK` that it `asked`, and tells it `withdrawn`. The hook is a program, so on a loaded machine that moment is seconds long, and a job stopped in it left its ticket behind and read as waiting for ever.
