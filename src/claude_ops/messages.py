@@ -59,9 +59,6 @@ _COMMAND = re.compile(r"<command-name>\s*(/[^<\s]*)\s*</command-name>")
 _ARGS = re.compile(r"<command-args>(.*?)</command-args>", re.S)
 #: copies of one queued message arrive within this many seconds of each other
 QUEUE_WINDOW = 6 * 3600
-#: a plain record holding a slash command's bare text, written this many seconds or less before the
-#: command's own record, is that command stored twice (some Claude Code versions do), not a message
-SHADOW_WINDOW = 5.0
 #: a record that hands a tool's output back to Claude. It is a "user" record that nobody typed, and most
 #: of the bytes of a transcript's "user" records are in these. The quotes are bare, so the words of a
 #: message (where a quote is written \") never match
@@ -335,25 +332,21 @@ def start_of(path: Path | str, since: float, *, program_tag: re.Pattern = PROGRA
 DEADLINE_CHECK_LINES = 2000
 
 
-def _fold_shadow(out: list[dict], command: dict) -> None:
-    """Fold into `command` the plain record that stored its bare text just before it, if there is one:
-    a person's record with the same text, not itself a command, at most SHADOW_WINDOW seconds earlier.
-    Its place joins the command's `copies_at` (and its line `copies`, when lines are known), so it is
-    listed once, as the command, and still opens its conversation. The look back stops at the first
-    entry older than the window."""
-    want = _norm(command.get("text") or "")
-    if not want or command.get("at") is None:
+def _fold_shadow(out: list[dict], command: dict, plain: dict | None) -> None:
+    """Fold into `command` the plain record that stored its bare text, if there is one: a person's
+    record with the same text and the same prompt id, so one thing sent once and stored twice (some
+    Claude Code versions do that with a slash command). Its place joins the command's `copies_at` (and
+    its line `copies`, when lines are known), so it is listed once, as the command, and still opens its
+    conversation."""
+    if plain is None:
         return
-    for i in range(len(out) - 1, -1, -1):
-        e = out[i]
-        if e.get("at") is None or command["at"] - e["at"] > SHADOW_WINDOW:
-            return
-        if (e.get("source") == "user" and e["role"] == "person" and not e.get("command")
-                and _norm(e.get("text") or "") == want):
+    for i in range(len(out) - 1, -1, -1):   # it is a few entries back
+        if out[i] is plain:
             del out[i]
-            command["copies_at"] = sorted([e["offset"], *e.get("copies_at", ()), *command.get("copies_at", ())])
-            if e["line"] is not None:
-                command["copies"] = sorted([e["line"], *e.get("copies", ()), *command.get("copies", ())])
+            command["copies_at"] = sorted([plain["offset"], *plain.get("copies_at", ()),
+                                           *command.get("copies_at", ())])
+            if plain["line"] is not None:
+                command["copies"] = sorted([plain["line"], *plain.get("copies", ()), *command.get("copies", ())])
             return
 
 
@@ -379,6 +372,7 @@ def timeline(path: Path | str, *, program_tag: re.Pattern = PROGRAM_TAG,
     path = Path(path)
     out: list[dict] = []
     pending: dict[str, dict] = {}   # a queued message's text -> its entry, until its copy arrives
+    bare: dict[tuple[str, str], dict] = {}   # (prompt id, a text that starts with "/") -> its plain record
     start = start_of(path, since, program_tag=program_tag) if since is not None else 0
     try:
         fh = path.open("rb")
@@ -422,8 +416,11 @@ def timeline(path: Path | str, *, program_tag: re.Pattern = PROGRAM_TAG,
                     continue
                 if e.get("source") == "queue":
                     pending[key] = e
-            if e.get("command") and e.get("source") == "user":
-                _fold_shadow(out, e)
+            if e.get("source") == "user" and d.get("promptId"):
+                if e.get("command"):
+                    _fold_shadow(out, e, bare.pop((d["promptId"], _norm(e.get("text") or "")), None))
+                elif e["role"] == "person" and (e.get("text") or "").startswith("/"):
+                    bare[(d["promptId"], _norm(e["text"]))] = e
             out.append(e)
     return [e for e in out if e["role"] == "person"] if only_person else out
 
