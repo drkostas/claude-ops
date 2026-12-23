@@ -135,3 +135,45 @@ def test_clip_never_splits_a_reference():
     assert pr_refs.clip("short", 200) == "short"
     assert pr_refs.clip("owner/project#12 is next", 15) == ""
     assert pr_refs.clip("plain words only here", 8) == "plain wo"
+
+
+def test_mentions_read_every_spelling_once_and_in_order():
+    text = ("See https://github.com/owner/project/pull/7 and tool pull request 12, then tool#13, "
+            "other/thing#4, PR 15 and #16. Not a mention: #3d6a or page#2.")
+    got = pr_refs.mentions(text, "owner/project", {"tool": "owner/tool"})
+    assert [(m.repo, m.number) for m in got] == [
+        ("owner/project", 7), ("owner/tool", 12), ("owner/tool", 13), ("other/thing", 4),
+        ("owner/project", 15), ("owner/project", 16)]
+    assert all(text[m.start:m.end].rstrip().endswith(str(m.number)) for m in got)
+    bare = pr_refs.mentions("#16 and pull request 9 and other/thing#4")
+    assert [(m.repo, m.number) for m in bare] == [("other/thing", 4)]
+
+
+def test_claimed_live_needs_the_sentence_to_say_so_about_that_number():
+    def claims(text):
+        return [m.number for m in pr_refs.mentions(text, "owner/project", {"tool": "owner/tool"})
+                if pr_refs.claimed_live(text, m)]
+
+    assert claims("#12 is live.") == [12]
+    assert claims("#12 (merge abc1234) is now live, and #13 is replaced.") == [12]
+    assert claims("Live since 3 Nov in tool pull request 14.") == [14]
+    assert claims("The repair is live through #15 and #16 shipped.") == [15, 16]
+    assert claims("#12 is not live yet.") == []
+    assert claims("It closes when #12 is live.") == []
+    assert claims("#12 was closed without a merge. What it asked for is live.") == []
+    assert claims("Two fixes are live. See pull request 17.") == []
+    assert claims("Check whether #12 is live") == []
+    assert claims("Do you know that #12 is live?") == []
+    assert claims("#12 is live once the deploy ends.") == []
+    assert claims("It goes live in #12 when the release runs.") == []
+    assert claims("#12 is live and runs once per pass.") == [12]
+    assert claims("#12 is live? #13 is live.") == [13]
+
+
+def test_a_count_or_a_date_after_the_word_is_no_mention():
+    def numbers(text):
+        return [m.number for m in pr_refs.mentions(text, "owner/project", {"tool": "owner/tool"})]
+
+    assert numbers("a pull request 3 days old and the PR 2026-12-23") == []
+    assert numbers("tool PR 2 files long") == []
+    assert numbers("PR #3 days ago, PR 4 is open, pull request 5.") == [3, 4, 5]
