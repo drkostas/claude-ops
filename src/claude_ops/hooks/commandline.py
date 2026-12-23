@@ -1456,23 +1456,25 @@ def _read_from(path: str, written: dict | None = None) -> tuple[str, str | None]
 
 
 def _message_texts(args: list[str], here: str, stdin: str | None = None,
-                   written: dict | None = None) -> list[str]:
+                   written: dict | None = None, names: dict | None = None) -> list[str]:
     """The message texts of a `git commit`, `tag`, `merge` or `notes`: -m (also bundled, -am, and
     attached, -mtext), --message, --message=, --trailer, and -F/--file, which is a file (written
     earlier on the line, or on disk) or, as `-`, the here-document given on stdin."""
-    return [text for text, _source in _message_sources(args, here, stdin, written)]
+    return [text for text, _source in _message_sources(args, here, stdin, written, names=names)]
 
 
 def _message_sources(args: list[str], here: str, stdin: str | None = None,
-                     written: dict | None = None, files: list | None = None) -> list[tuple[str, str | None]]:
-    """`_message_texts` with each text's file: the path when the text is what a file holds now.
+                     written: dict | None = None, files: list | None = None,
+                     names: dict | None = None) -> list[tuple[str, str | None]]:
+    """`_message_texts` with each text's file: the path when the text is what a file holds now. `names` are the
+    variables the line set before this command, for a file it names through one (`-F $D/msg.txt`).
     `files`, when given, collects the pattern of each message file's name as it stands in the command."""
     def file_text(name: str) -> tuple[str, str | None]:
         if name == "-":
             return stdin or "", None
         if files is not None:
             files.append(_word_pattern(name, r"--file(?:\s+|=)|-[A-Za-z]*F\s*"))
-        return _read_from(os.path.join(here, expand(name)), written)
+        return _read_from(os.path.join(here, expand(name, names)), written)
 
     out = []
     i = 0
@@ -1508,22 +1510,24 @@ def _message_sources(args: list[str], here: str, stdin: str | None = None,
     return out
 
 
-def _with_cat(text: str, here: str, written: dict | None) -> str:
+def _with_cat(text: str, here: str, written: dict | None, names: dict | None = None) -> str:
     """A message with each `$(cat FILE)` followed by the file's text, which is what is sent."""
-    return text + "".join("\n" + _read(os.path.join(here, expand(m.group(1))), written)
+    return text + "".join("\n" + _read(os.path.join(here, expand(m.group(1), names)), written)
                           for m in CAT_SUBST.finditer(text))
 
 
-def _gh_api(words: list[str], here: str, written: dict, heredoc: str | None = None) -> tuple[str | None, list[str]]:
+def _gh_api(words: list[str], here: str, written: dict, heredoc: str | None = None,
+            names: dict | None = None) -> tuple[str | None, list[str]]:
     """The repository a `gh api` call writes to (from its `repos/OWNER/REPO/...` path) and the text
     it sends, or (None, []) for a read or a call with no repository in its path. `--input -` sends
     the command's here-document."""
-    slug, sources = _gh_api_sources(words, here, written, heredoc)
+    slug, sources = _gh_api_sources(words, here, written, heredoc, names=names)
     return slug, [text for text, _source in sources]
 
 
 def _gh_api_sources(words: list[str], here: str, written: dict,
-                    heredoc: str | None = None, files: list | None = None) -> tuple[str | None, list[tuple[str, str | None]]]:
+                    heredoc: str | None = None, files: list | None = None,
+                    names: dict | None = None) -> tuple[str | None, list[tuple[str, str | None]]]:
     """`_gh_api` with each text's file: the path when the text is what a file holds now."""
     method, slug, texts = None, None, []
     i = 2
@@ -1538,13 +1542,13 @@ def _gh_api_sources(words: list[str], here: str, written: dict,
             value = nxt.split("=", 1)[1] if "=" in nxt else ""
             if files is not None and a in ("-F", "--field") and value.startswith("@"):
                 files.append(_word_pattern(nxt.split("=", 1)[0] + "=@" + value[1:], re.escape(a) + r"\s+"))
-            texts.append(_read_from(os.path.join(here, expand(value[1:])), written)
+            texts.append(_read_from(os.path.join(here, expand(value[1:], names)), written)
                          if a in ("-F", "--field") and value.startswith("@") else (value, None))
             i += 1
         elif a == "--input" and nxt is not None:
             if files is not None and nxt != "-":
                 files.append(_word_pattern(nxt, r"--input(?:\s+|=)"))
-            texts.append((heredoc or "", None) if nxt == "-" else _read_from(os.path.join(here, expand(nxt)), written))
+            texts.append((heredoc or "", None) if nxt == "-" else _read_from(os.path.join(here, expand(nxt, names)), written))
             i += 1
         elif not a.startswith("-") and slug is None:
             m = re.match(r"/?repos/([^/\s]+)/([^/?#\s]+)", a)
@@ -1599,7 +1603,8 @@ def _gh_file(name: str, cmd: dict, here: str, written: dict, files: list | None 
     """A gh text file's text and source, as `_read_from` gives them; `-` is the here-document."""
     if files is not None and name != "-":
         files.append(_word_pattern(name, re.escape(flag) + r"(?:\s+|=)"))
-    return (cmd["heredoc"] or "", None) if name == "-" else _read_from(os.path.join(here, expand(name)), written)
+    return (cmd["heredoc"] or "", None) if name == "-" else _read_from(
+        os.path.join(here, expand(name, cmd.get("names"))), written)
 
 
 def published(command: str, cwd: str) -> list[tuple[str, str, str]]:
@@ -1625,14 +1630,14 @@ def published_from(command: str, cwd: str, files: list | None = None) -> list[tu
     found = []
     for inv in git_invocations(command, cwd):
         if inv["sub"] in MESSAGE_SUBCOMMANDS:
-            for text, source in _message_sources(inv["args"], inv["dir"], inv.get("stdin"), written, files):
-                found.append((f"the {inv['sub']} message", inv["dir"], _with_cat(text, inv["dir"], written), source))
+            for text, source in _message_sources(inv["args"], inv["dir"], inv.get("stdin"), written, files, inv["names"]):
+                found.append((f"the {inv['sub']} message", inv["dir"], _with_cat(text, inv["dir"], written, inv["names"]), source))
     for cmd, here in steps(command, cwd):
         words, repo = _gh_words(cmd["words"])
         if os.path.basename(words[0]) != "gh" or len(words) < 2:
             continue
         if words[1] == "api":
-            slug, sources = _gh_api_sources(words, here, written, cmd.get("heredoc"), files)
+            slug, sources = _gh_api_sources(words, here, written, cmd.get("heredoc"), files, cmd.get("names"))
             found += [("the gh api call", "slug:" + slug, t, s) for t, s in sources] if slug else []
             continue
         if len(words) < 3 or words[2] not in GH_WRITES.get(words[1], ()):
