@@ -103,6 +103,9 @@ SECRETS = {
     "note.txt": f"token {KEY}\n",
     "conf.py": 'password = "' + "hunter2-hunter2" + '"\n',
     "url.txt": "postgres://app:" + "s3cretvalue" + "@db.example.org/app\n",
+    "dollar.txt": "postgres://app:" + "s3cr$tvalue" + "@db.example.org/app\n",
+    "wide.txt": "mysql://root:" + "pässwörd-ünï" + "@localhost/app\n",
+    "wide_user.txt": "mysql://müller:" + "s3cretvalue" + "@localhost/app\n",
 }
 #: close to a secret and not one, so each must be copied
 NEAR_MISSES = {
@@ -128,6 +131,22 @@ def test_secrets_are_never_stored_and_near_misses_are(repo):
     message = git(repo, "log", "-1", "--format=%B", done["ref"])
     assert "left out: .env (named like a secret)" in message
     assert KEY not in message
+
+
+def test_a_full_copy_keeps_changes_and_the_newest_files(repo, monkeypatch):
+    monkeypatch.setattr(unsaved, "MAX_FILES", 2)
+    for i, name in enumerate(["a_old.txt", "b_mid.txt", "c_new.txt"]):
+        (repo / name).write_text("x\n")
+        os.utime(repo / name, (1_000_000 + i, 1_000_000 + i))
+    (repo / "app.py").write_text("two\n")
+    done = unsaved.copy(repo)
+    assert done["files"] == ["app.py", "c_new.txt"]
+    assert sorted(n for n, _ in done["left_out"]) == ["a_old.txt", "b_mid.txt"]
+
+
+def test_random_bytes_are_not_an_address_with_a_password(repo):
+    (repo / "shot.bin").write_bytes(b"\0\x89PNG c://\x81\x02:\x93\x94\x95\x96\x97\x98@ \0")
+    assert unsaved.copy(repo)["files"] == ["shot.bin"]
 
 
 def test_a_push_does_not_send_the_copies(repo, tmp_path):

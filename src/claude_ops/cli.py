@@ -149,7 +149,7 @@ def cmd_unsaved(a) -> int:
         else:
             out = [dict(c, files=[n for _, _, n in unsaved.files(a.folder, c["ref"])])
                    for c in unsaved.copies(a.folder)]
-    except unsaved.NotARepository as e:
+    except RuntimeError as e:  # no checkout, or git refused
         print(e, file=sys.stderr)
         return 2
     print(json.dumps(out, indent=2))
