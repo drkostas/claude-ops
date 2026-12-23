@@ -92,6 +92,13 @@ def test_a_process_the_kernel_says_nothing_about_is_looked_for_in_the_whole_tabl
     assert proclist.alive(os.getpid()) is True, "a state that cannot be read counts as running"
 
 
+def test_a_kernel_that_refuses_is_not_a_process_that_does_not_run(monkeypatch):
+    refuses = type("Kernel", (), {"sysctl": staticmethod(lambda *a: -1)})()
+    monkeypatch.setattr(proclist, "_libraries", lambda: (refuses, None))
+    with pytest.raises(OSError, match="did not say whether process 7 runs"):
+        proclist.one(7)
+
+
 @mac
 def test_a_kernel_that_does_not_know_this_process_is_not_asked_one_by_one(monkeypatch):
     whole, real = {1: {"ppid": 0}}, proclist.one
