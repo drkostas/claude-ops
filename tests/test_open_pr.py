@@ -154,6 +154,28 @@ def test_the_existence_look_uses_rest_and_never_graphql():
     assert not any("graphql" in " ".join(c).lower() for c in gh.calls)
 
 
+def test_a_run_that_names_neither_repository_nor_base_asks_rest_alone():
+    # GraphQL's hourly allowance is its own, and once it is spent every `gh repo` and `gh pr` read
+    # is refused while `gh api` still answers. So with GraphQL refused the command still finds the
+    # repository, its default branch and the pull request it opens.
+    spent = answer(1, err="GraphQL: API rate limit already exceeded for user ID 1")
+    gh = Gh([(("repo", "view"), spent), (("graphql",), spent), (("pr", "create"), spent),
+             (("{owner}/{repo}", ".full_name"), answer(0, "o/n\n")),
+             (("repos/o/n", ".default_branch"), answer(0, "trunk\n")),
+             HEAD_THERE, NONE_OPEN, MADE])
+    code, said = opened(repo=None, base=None, gh=gh)
+    assert (code, said) == (0, "https://github.com/o/n/pull/7")
+    assert gh.calls and all(c[0] == "api" and "graphql" not in c for c in gh.calls)
+    assert gh.asked("-X POST", "base=trunk") == 1
+
+
+def test_a_default_branch_that_cannot_be_read_is_never_guessed():
+    # gh prints the answer's body on stdout for a refusal too, which must not become the base
+    gh = Gh([((".default_branch",), answer(1, '{"message": "Not Found"}', "HTTP 404: Not Found"))])
+    code, said = opened(base=None, gh=gh)
+    assert code == 2 and "--base" in said and gh.asked("-X", "POST") == 0
+
+
 MADE_NO_URL = (("-X POST",), answer(0, out='HTTP/2.0 201 Created\n\n{"number": 7}'))
 
 

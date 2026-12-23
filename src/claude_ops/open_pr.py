@@ -89,8 +89,12 @@ def allowance(gh=_gh) -> str:
 
 
 def repo_here(gh=_gh) -> str | None:
-    """The owner/name of the repository the current folder belongs to, or None when there is none."""
-    r = gh(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"])
+    """The owner/name of the repository the current folder belongs to, or None when there is none.
+
+    gh fills the placeholders from the folder's remotes (or GH_REPO) by itself, and the read is a
+    REST one. `gh repo view` asks GraphQL, whose hourly allowance is separate and can be spent while
+    REST has room, and then this command could not name the repository it was standing in."""
+    r = gh(["api", "repos/{owner}/{repo}", "--jq", ".full_name"])
     name = (r.stdout or "").strip()
     return name if r.returncode == 0 and "/" in name else None
 
@@ -103,10 +107,11 @@ def branch_here(run=subprocess.run) -> str | None:
 
 
 def default_base(repo: str, gh=_gh) -> str | None:
-    """The repository's own default branch, so a caller need not name the base."""
-    r = gh(["repo", "view", repo, "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"])
+    """The repository's own default branch, so a caller need not name the base. A REST read, for the
+    reason repo_here gives."""
+    r = gh(["api", f"repos/{repo}", "--jq", ".default_branch"])
     name = (r.stdout or "").strip()
-    return name or None
+    return name if r.returncode == 0 and name else None
 
 
 def on_remote(repo: str, branch: str, gh=_gh) -> bool:

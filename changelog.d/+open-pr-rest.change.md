@@ -1,0 +1,1 @@
+- `claude-ops open-pr` without `--repo` or `--base` finds the repository and its default branch over GitHub's REST API. It asked `gh repo view`, which reads GraphQL, so once the hourly GraphQL allowance was spent it answered "no repository" inside a checkout of one, while the calls that open the pull request still worked.
