@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The hook `chain` says when one of its steps could not run. A step that cannot be imported, raises, runs past its `timeout` or exits 2 without a reason was skipped in silence, so a check that was gone looked the same as one that found nothing. The chain now leaves one line for each skipped call, the time and the kind of error and never the call, in `~/.local/state/claude-ops/hook-chain/<step>.log`, and `chain.broken(folder)` or `python3 -P -m claude_ops.hooks.chain --broken` reads them. A step can name the calls that must not go on without it with `when_broken`, `{"tools": ..., "input": ...}`, and those are refused while it is broken. A config file that cannot be read turned every step off. The chain now runs the last copy it could read and leaves a note about that too.
 - `Board.delete` puts the answers it had into the error it raises when GitHub refuses in the middle of a run (`BoardError.done`). The issues before the refusal are deleted for good, and a caller could not say which.
 - `union` parses the two sides of a merged Python file only when the merged text repeats a name or a key. A merge that repeats nothing, which is nearly every one, takes a little over half the processor time it took for this check.
 - `clone_tree.clone_tree(src, dst)` clones a folder of many small files on macOS with one call for each entry directly inside it. A `node_modules` of 58,354 entries took 3.9 seconds, where `cp -cR` took over 14 minutes on a busy Mac. Where a folder cannot be cloned it is copied, with the same result.
