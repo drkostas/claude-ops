@@ -196,3 +196,115 @@ def test_the_cli_and_the_chain_offer_the_hook(repo, monkeypatch):
     assert rc == 2 and err.startswith("Blocked:") and out == ""
     rc, out, err = chain.run_module("claude_ops.hooks.conflict_markers", [], json.dumps(bash("git status", repo)))
     assert rc == 0 and err == ""
+
+
+# --- a line that settles the file before it stages it --------------------------------------------------
+
+OPEN, CLOSE = "<" * 7, ">" * 7
+STRIP = f"sed -i '' -e '/^{OPEN} /d' -e '/^{MID}$/d' -e '/^{CLOSE} /d' a.txt"
+SCRIPT = ("python3 - <<'EOF'\nimport re\np = 'a.txt'\ns = open(p).read()\n"
+          "s = re.sub(r'^([<=>])\\1{6}.*\\n', '', s, flags=re.M)\nassert '" + OPEN + "' not in s\nopen(p, 'w').write(s)\nEOF\n")
+
+
+KNOWN = [                                   # what the file holds after it can be read, or git puts it there
+    "git checkout --ours a.txt && ",
+    "git checkout HEAD -- a.txt; ",
+    "git restore a.txt && ",
+    "git show :2:a.txt > a.txt; ",
+    "claude-ops union a.txt && ",
+    "python3 -m claude_ops.cli union a.txt && ",
+    "cp settled.txt a.txt && ",
+    "cat settled.txt > a.txt; ",
+    "printf 'one\\ntwo\\n' > a.txt && ",
+    "cat > a.txt <<'EOF'\none\ntwo\nEOF\n",
+    "printf 'one\\n' > b.txt; mv b.txt a.txt; ",
+]
+UNSEEN = [                                  # what it holds is known only once the step has run
+    STRIP + " && ",
+    f"sed -i '' '/^{OPEN} /d' a.txt && ",    # takes one kind of three
+    SCRIPT,
+    SCRIPT.replace("p = 'a.txt'", "import sys\np = sys.argv[1]").replace("python3 -", "python3 - a.txt"),
+    f"python3 -c \"import pathlib; p = pathlib.Path('a.txt'); p.write_text(p.read_text().replace('{OPEN} HEAD', ''))\"; ",
+    f"grep -v '^{OPEN}' a.txt > b.txt; cp b.txt a.txt; ",
+    "./settle.sh > a.txt; ",
+]
+
+
+@pytest.mark.parametrize("settle", KNOWN)
+def test_a_file_an_earlier_step_settles_is_not_refused_when_it_is_staged_or_committed(repo, settle):
+    conflicted(repo)
+    (repo / "settled.txt").write_text("one\ntwo\n")
+    assert cm.check(bash(settle + "git add a.txt && git rebase --continue", repo)) is None
+    assert cm.check(bash(settle + "git add -A && git commit -m settled", repo)) is None
+    assert cm.check(bash(settle + "git commit -am settled", repo)) is None
+
+
+@pytest.mark.parametrize("settle", UNSEEN)
+def test_an_edit_nobody_can_see_yet_frees_the_add_and_not_the_commit(repo, settle):
+    conflicted(repo)
+    assert cm.check(bash(settle + "git add a.txt", repo)) is None
+    for record in ("git add a.txt && git commit -m x", "git add a.txt && git rebase --continue", "git commit -am x",
+                   "git commit -m x a.txt"):
+        why, todo = cm.review(bash(settle + record, repo))
+        assert why and why.startswith("this may record") and "a.txt:2" in why and "commit or continue in the next one" in todo
+
+
+def test_the_commit_after_such_an_edit_is_read_from_what_was_staged(repo):
+    conflicted(repo)
+    subprocess.run(["bash", "-c", f"sed -i.bak '/^{OPEN} /d' a.txt && git add a.txt"], cwd=repo, check=True)
+    assert "a.txt:3" in cm.check(bash("git commit -m x", repo))
+    subprocess.run(["bash", "-c", f"sed -i.bak -e '/^{MID}$/d' -e '/^{CLOSE} /d' a.txt && git add a.txt"], cwd=repo, check=True)
+    assert cm.check(bash("git commit -m x", repo)) is None
+
+
+def test_a_file_settled_for_good_after_such_an_edit_may_be_committed(repo):
+    conflicted(repo)
+    line = STRIP + "; git add a.txt; git checkout --ours a.txt; git add a.txt; git commit -m x"
+    assert cm.check(bash(line, repo)) is None
+
+
+@pytest.mark.parametrize("copy", [
+    "cp other.txt a.txt && ", "mv other.txt a.txt && ", "cat other.txt > a.txt; ", "cat settled.txt other.txt > a.txt; ",
+    "cp other.txt b.txt; cp b.txt a.txt; ", "head -20 other.txt > a.txt; ", "cat < other.txt > a.txt; ", "cp missing.txt a.txt; ",
+])
+def test_a_copy_of_a_file_that_holds_the_markers_settles_nothing(repo, copy):
+    conflicted(repo)
+    (repo / "settled.txt").write_text("one\ntwo\n")
+    (repo / "other.txt").write_text((repo / "a.txt").read_text())
+    for record in ("git add a.txt", "git add a.txt && git commit -m x", "git commit -am x"):
+        assert "would record" in (cm.check(bash(copy + record, repo)) or "")
+
+
+@pytest.mark.parametrize("line", [
+    "git add a.txt && " + STRIP,                             # the rewrite comes after the add
+    "git commit -am x; " + STRIP,
+    "sed -i '' 's/two/2/' a.txt && git add a.txt",           # an edit that leaves the markers
+    "echo more >> a.txt; git add a.txt",                     # so does adding a line at the end
+    f"grep -c '^{OPEN}' a.txt; git add a.txt",               # only looks for them
+    STRIP.replace(" a.txt", " b.txt") + "; git add a.txt",   # settles another file
+    SCRIPT.replace("open(p, 'w')", "open('b.txt', 'w')") + "git add a.txt",      # reads it, writes another
+    "git checkout --merge a.txt && git add a.txt",           # writes the conflict out again
+    "git restore --staged a.txt && git add a.txt",           # changes the index alone
+    f"printf '%s\\n' '{OURS}' > a.txt && git add a.txt",
+])
+def test_a_step_that_leaves_the_markers_in_the_staged_file_is_still_refused(repo, line):
+    conflicted(repo)
+    assert "a.txt:2" in (cm.check(bash(line, repo)) or "")
+
+
+def test_a_second_conflicted_file_the_line_does_not_settle_is_refused(repo):
+    conflicted(repo)
+    conflicted(repo, "new.md")
+    why = cm.check(bash(STRIP + " && git add -A", repo))
+    assert why and "new.md:2" in why and "a.txt" not in why
+
+
+def test_markers_left_in_the_index_are_refused_unless_the_line_stages_the_file_again(repo):
+    conflicted(repo)
+    git(repo, "add", "a.txt")
+    (repo / "a.txt").write_text("one\ntwo\ndos\nthree\n")
+    assert "a.txt:2" in cm.check(bash("git commit -m x", repo))
+    assert "a.txt:2" in cm.check(bash("git commit -m x && git add a.txt", repo))
+    assert cm.check(bash("git add a.txt && git commit -m x", repo)) is None
+    conflicted(repo)
+    assert "a.txt:2" in cm.check(bash(STRIP + " && git rebase --continue", repo)), "settled and not staged again"
