@@ -27,6 +27,22 @@ contents do. A path must be absolute (`~` is the home folder), since the hook ca
 send tool reads a relative one against. An empty list approves a message with no files. A record without the field does not
 look at attachments at all, as before the field existed.
 
+⛔ A FOLDER THE SESSION CAN WRITE IS NO APPROVAL. The session runs as the same user as the approvals
+folder, so it could write a record for the message it wants to send and then send it. When the
+configuration has a `verify` command, the hook never reads the folder. It asks `verify` instead, with
+one JSON object on its standard input:
+
+    {"account": "work", "recipients": ["someone@example.org"], "thread": "", "body_sha256": "...",
+     "attachments": [{"path": "/path/to/invoice.pdf", "sha256": "..."}], "tool": "mcp__mail__send_email",
+     "time": "2026-01-01T12:10:00+00:00", "spend": true}
+
+`attachments` always lists every file the send names, so the verifier can refuse one that was not
+approved, and a send whose files the hook cannot read is refused without asking. `spend` is false in
+observe mode, where the question must use nothing up. A send goes through only when `verify` exits 0
+with `allow` as its first line within its time (the same contract as the permission_request hook).
+Anything else refuses it, a crash and a `verify` that is no command included. The verifier has to answer
+from something only the person can change, and to let one approval through once.
+
 `mode` "observe" checks and logs every call the same way but refuses nothing, which shows what a
 rule set would refuse before it is enforced. Each log line is one JSON object with the time, the
 tool, the decision (draft, rule, approval, refused, would-refuse), the account, the recipients, the
@@ -41,6 +57,7 @@ The configuration is a JSON file:
       "rules": [{"name": "weekly report", "account": "work", "thread": "18c2f00000000000",
                  "recipients": ["reports@example.org"]}],
       "approvals": "~/.config/claude-ops/mail-approvals",
+      "verify": ["/path/to/did-they-approve"],
       "log": "~/.local/state/claude-ops/mail-guard.jsonl",
       "message": "Draft it for the person to send, or ask for an approval of this message."
     }
@@ -62,6 +79,8 @@ import sys
 from datetime import datetime, timezone
 from email.utils import getaddresses
 from pathlib import Path
+
+from .permission_request import verified
 
 DEFAULT_CONFIG = "~/.config/claude-ops/mail-guard.json"
 DEFAULT_LOG = "~/.local/state/claude-ops/mail-guard.jsonl"
@@ -155,6 +174,19 @@ class Attachments:
             self._digests = [file_digest(p) for p in self.paths or []]
         return self._digests
 
+    def unreadable(self) -> str | None:
+        """Why the hook cannot say which files this send attaches, or None when it can."""
+        if self.paths is None:
+            return "the send's attachments cannot be read as a list of files"
+        for path in self.paths:
+            if not os.path.isabs(os.path.expanduser(path)):
+                # which file a relative path names depends on the send tool's own folder, which the guard cannot know
+                return f"the attached file {path} is not an absolute path, so which file it names is unknown"
+        for path, got in zip(self.paths, self.digests()):
+            if got is None:
+                return f"the attached file {path} cannot be read"
+        return None
+
     def differs(self, rec: dict) -> str | None:
         """Why these files are not the ones `rec` approved, or None when they are, or when `rec` lists none."""
         if "attachments" not in rec:
@@ -165,15 +197,9 @@ class Attachments:
         want = sorted(str((a or {}).get("sha256") or "").lower() for a in approved if isinstance(a, dict))
         if len(want) != len(approved):
             return "the approval's list of files cannot be read"
-        if self.paths is None:
-            return "the send's attachments cannot be read as a list of files"
-        for path in self.paths:
-            if not os.path.isabs(os.path.expanduser(path)):
-                # which file a relative path names depends on the send tool's own folder, which the guard cannot know
-                return f"the attached file {path} is not an absolute path, so which file it names is unknown"
-        for path, got in zip(self.paths, self.digests()):
-            if got is None:
-                return f"the attached file {path} cannot be read"
+        why = self.unreadable()
+        if why:
+            return why
         if len(self.paths) != len(want):
             return f"the approval lists {len(want)} file(s) and the send attaches {len(self.paths)}"
         left = list(want)
@@ -244,6 +270,19 @@ def use_approval(cfg: dict, account: str, thread: str, to: list[str], digest: st
     return None
 
 
+def ask_verify(cfg: dict, tool: str, account: str, thread: str, to: list[str], digest: str, now: datetime,
+               files: Attachments, *, spend: bool) -> tuple[bool, str]:
+    """(whether the configured `verify` allows exactly this message, what it said)."""
+    why = files.unreadable()
+    if why:
+        return False, f"{why}, so the approval check cannot be asked about this message"
+    ok, said = verified(cfg, {
+        "account": account, "recipients": to, "thread": thread, "body_sha256": digest,
+        "attachments": [{"path": p, "sha256": d} for p, d in zip(files.paths or [], files.digests())],
+        "tool": tool, "time": now.isoformat(), "spend": spend})
+    return ok, said if ok else f"the approval check did not allow this exact message ({said})"
+
+
 def decide(cfg: dict, payload: dict, now: datetime | None = None) -> tuple[str, str]:
     """(decision, detail) for one tool call: "pass" for a tool the guard does not cover, "draft",
     "rule", "approval", "refused", or "would-refuse" in observe mode."""
@@ -261,6 +300,13 @@ def decide(cfg: dict, payload: dict, now: datetime | None = None) -> tuple[str, 
         return "rule", name
     observe = cfg.get("mode") == "observe"
     files = Attachments(ti)
+    if "verify" in cfg:                        # even one that names no command: it refuses, and never opens the folder
+        ok, said = ask_verify(cfg, tool, account, thread, to, body_hash(ti), now, files, spend=not observe)
+        if ok:
+            return "approval", said
+        why = (f"no rule allows a send from {account or 'this account'} to {', '.join(to) or 'nobody'}"
+               + (f" in thread {thread}" if thread else "") + f", and {said}")
+        return ("would-refuse" if observe else "refused"), why
     used = use_approval(cfg, account, thread, to, body_hash(ti), now, mark=not observe, files=files)
     if used:
         return "approval", used
