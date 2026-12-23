@@ -1,0 +1,1 @@
+`config.processes_asked()` is `processes_read()` for a caller that looks up a few processes, such as one of them and its parents. On macOS each is read from the kernel when it is asked for, in under a millisecond, where the whole table with every command line took up to 16 seconds on an overloaded Mac. `proclist.one(pid)` is the row of one process.

@@ -24,7 +24,7 @@ def children():
     runs = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)  # proclist marker"], start_new_session=True)
     ended = subprocess.Popen(["/usr/bin/true"])
     end = time.monotonic() + 20
-    while time.monotonic() < end and not (proclist.listing() or {ended.pid: proclist.Process(0, 0, 0, 0, True, "")})[ended.pid].ended:
+    while time.monotonic() < end and not (proclist.one(ended.pid) or proclist.Process(0, 0, 0, 0, True, "")).ended:
         time.sleep(0.01)
     yield runs, ended
     runs.kill()
@@ -45,6 +45,37 @@ def test_every_reader_answers_with_no_program_started(children, monkeypatch):
     assert procs[ended.pid]["comm"] == table[ended.pid][2] == proclist.DEFUNCT
     assert procs[1]["ppid"] == 0 and procs[1]["comm"].endswith("launchd") and procs[1]["cpu"] is None
     assert update.command_lines([runs.pid, ended.pid]) == {runs.pid: table[runs.pid][2]}
+
+
+@mac
+def test_a_few_processes_are_read_without_the_others(children, monkeypatch):
+    runs, ended = children
+    whole, asked = cc.processes_read(), []
+    monkeypatch.setattr(subprocess, "Popen", _no_program)
+    monkeypatch.setattr(proclist, "listing", lambda: pytest.fail("the whole list was read"))
+    monkeypatch.setattr(proclist, "arguments", lambda pid, real=proclist.arguments: asked.append(pid) or real(pid))
+    few = cc.processes_asked()
+    line, pid = [], runs.pid
+    while pid and pid in few:
+        line.append(pid)
+        pid = few[pid]["ppid"]
+    assert line[:2] == [runs.pid, os.getpid()] and line[-1] == 1
+    for p in (*line, ended.pid):
+        assert {k: v for k, v in few[p].items() if k != "cpu"} == {k: v for k, v in whole[p].items() if k != "cpu"}, p
+    assert few[ended.pid]["comm"] == proclist.DEFUNCT and few[runs.pid]["cpu"] >= 0
+    assert asked == line, "each once, however often it is asked for, and one that has ended has no words"
+    assert few and few.get(2 ** 22) is None and 2 ** 22 not in few and few.get(None, 7) == 7 and few.get(-1) is None
+    with pytest.raises(KeyError):
+        few[2 ** 22]
+
+
+@mac
+def test_a_kernel_that_does_not_know_this_process_is_not_asked_one_by_one(monkeypatch):
+    monkeypatch.setattr(cc, "processes_read", lambda *, env=None: {1: env})
+    real = proclist.one
+    for wrong in (lambda pid: None, lambda pid: real(pid)._replace(ppid=0), lambda pid: real(pid)._replace(uid=1)):
+        monkeypatch.setattr(proclist, "one", wrong)
+        assert cc.processes_asked(env={"A": "b"}) == {1: {"A": "b"}}
 
 
 @mac
@@ -99,7 +130,9 @@ def test_a_list_that_does_not_know_this_process_is_not_believed(monkeypatch):
 def test_where_there_is_no_such_kernel_every_answer_is_none_and_ps_is_asked(monkeypatch):
     monkeypatch.setattr(proclist, "_libraries", lambda: None)
     assert (proclist.listing(), proclist.snapshot(), proclist.arguments(os.getpid()),
-            proclist.processor_seconds(os.getpid()), proclist.command_lines([os.getpid()])) == (None,) * 5
+            proclist.processor_seconds(os.getpid()), proclist.command_lines([os.getpid()]),
+            proclist.one(os.getpid())) == (None,) * 6
+    assert cc.processes_asked()[os.getpid()]["ppid"] == os.getppid(), "and it is the whole table"
     procs = cc.processes_read()
     assert procs is not None and procs[os.getpid()]["ppid"] == os.getppid()
     assert os.getpid() in update.command_lines([os.getpid()])

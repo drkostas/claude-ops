@@ -6,6 +6,7 @@ milliseconds and the names and arguments of every process in 30 of processor tim
 `ps` for "no processes" then reports that everything has ended.
 
 - `listing()`: every process of every user, with its parent, group, owner and start.
+- `one(pid)`: the row of one process, without reading the others.
 - `arguments(pid)`: the words a process was started with, for a process of the same user.
 - `snapshot()`: `listing()` with those words beside each row.
 - `program(pid, row, words)`: what `ps -o comm=` prints for it.
@@ -92,6 +93,18 @@ def listing() -> dict[int, Process] | None:
     return None
 
 
+def one(pid: int) -> Process | None:
+    """The row of `pid` as `listing` gives it, or None when there is no such process or it could not be read."""
+    libs = _libraries()
+    if libs is None:
+        return None
+    row = ctypes.create_string_buffer(ROW)
+    size = ctypes.c_size_t(ROW)                 # CTL_KERN, KERN_PROC, KERN_PROC_PID
+    if libs[0].sysctl((ctypes.c_int * 4)(1, 14, 1, pid), 4, row, ctypes.byref(size), None, 0) or size.value != ROW:
+        return None
+    return _parse(row.raw).get(pid)
+
+
 def alive(pid) -> bool | None:
     """Whether `pid` runs, another user's process included. None when it cannot be told.
 
@@ -114,13 +127,8 @@ def alive(pid) -> bool | None:
 
 def _ended(pid: int) -> bool:
     """Whether `pid` has ended and waits for its parent to collect it. False when that cannot be read."""
-    libs = _libraries()
-    if libs is not None:
-        row = ctypes.create_string_buffer(ROW)
-        size = ctypes.c_size_t(ROW)             # CTL_KERN, KERN_PROC, KERN_PROC_PID
-        if libs[0].sysctl((ctypes.c_int * 4)(1, 14, 1, pid), 4, row, ctypes.byref(size), None, 0) or size.value != ROW:
-            return False
-        got = _parse(row.raw).get(pid)
+    if _libraries() is not None:
+        got = one(pid)
         return got is not None and got.ended
     try:
         with open(f"/proc/{pid}/stat", "rb") as f:                     # Linux: "1234 (a name) Z 1 ..."

@@ -372,9 +372,48 @@ def _from_kernel() -> dict[int, dict] | None:
     table = proclist.snapshot()
     if table is None:
         return None
-    return {pid: {"ppid": row.ppid, "started": dt.datetime.fromtimestamp(int(row.started)).astimezone(),
-                  "cpu": proclist.processor_seconds(pid), "comm": proclist.program(pid, row, words)}
-            for pid, (row, words) in table.items()}
+    return {pid: _row(pid, row, words) for pid, (row, words) in table.items()}
+
+
+def _row(pid: int, row: proclist.Process, words: list[str] | None) -> dict:
+    return {"ppid": row.ppid, "started": dt.datetime.fromtimestamp(int(row.started)).astimezone(),
+            "cpu": proclist.processor_seconds(pid), "comm": proclist.program(pid, row, words)}
+
+
+class OneByOne:
+    """The table of `processes_read` for a caller that looks up a few processes. Each is read when it is first asked
+    for and then kept, so two questions about one process get one answer. It cannot be listed or counted."""
+
+    def __init__(self) -> None:
+        self._rows: dict = {}
+
+    def get(self, pid, default=None):
+        if pid not in self._rows:
+            row = proclist.one(pid) if isinstance(pid, int) and pid >= 0 else None
+            self._rows[pid] = None if row is None else _row(pid, row, None if row.ended else proclist.arguments(pid))
+        got = self._rows[pid]
+        return default if got is None else got
+
+    def __contains__(self, pid) -> bool:
+        return self.get(pid) is not None
+
+    def __getitem__(self, pid) -> dict:
+        got = self.get(pid)
+        if got is None:
+            raise KeyError(pid)
+        return got
+
+
+def processes_asked(*, env: Mapping[str, str] | None = None) -> OneByOne | dict[int, dict] | None:
+    """`processes_read` for a caller that looks up a few processes, such as one of them and its parents.
+
+    The whole table holds the command line of every process, and on a Mac with 1,700 of them at 20 times its load
+    that took from 4 to 16 seconds, where one process takes less than a millisecond. The kernel is believed when it
+    knows this process. Otherwise, and off macOS, the answer is the whole table, or None when it cannot be read."""
+    me = proclist.one(os.getpid())
+    if me is not None and me[:3] == (os.getppid(), os.getpgrp(), os.getuid()):
+        return OneByOne()
+    return processes_read(env=env)
 
 
 #: the conversation a `claude --resume <id>` process was started for: only a session id, never a title
