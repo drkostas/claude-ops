@@ -64,12 +64,15 @@ def test_every_judging_hook_ends_the_same_way_and_has_a_case_here():
 
 @pytest.mark.parametrize("name", judging())
 @pytest.mark.parametrize("raw", ["not json", "[1]", '"text"', ""], ids=["no json", "a list", "a text", "nothing"])
-def test_a_call_that_is_no_call_is_not_judged_or_harmless(name, raw, monkeypatch, capsys):
+def test_a_call_that_is_no_call_is_not_judged_or_harmless(name, raw, tmp_path, monkeypatch, capsys):
     """Nothing here can be a call that a hook refuses, so what counts is that no error leaves the hook and that an
     error is said."""
     mod = importlib.import_module(f"claude_ops.hooks.{name}")
     monkeypatch.setattr("sys.stdin", io.StringIO(raw))
-    monkeypatch.setattr("sys.argv", [name])
+    settings = CASES[name][0]
+    (tmp_path / "settings.json").write_text(json.dumps(settings))
+    monkeypatch.setenv("HOME", str(tmp_path))   # so that no settings of this machine count
+    monkeypatch.setattr("sys.argv", [name, *(["--config", str(tmp_path / "settings.json")] if settings else [])])
     rc = mod.main()
     assert rc == 0 and capsys.readouterr().err == ""
     if raw in ("not json", ""):
