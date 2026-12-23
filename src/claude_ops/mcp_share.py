@@ -68,6 +68,19 @@ def _signal_group(group: int, sig: int) -> bool:
     return True
 
 
+def _ended(proc: subprocess.Popen) -> bool:
+    """True when the process ended. It is not reaped here where the system allows that (os.waitid, which
+    Python has on macOS since 3.13), so its number stays its own until _end has ended its group."""
+    if proc.returncode is not None:
+        return True
+    if not hasattr(os, "waitid"):
+        return proc.poll() is not None
+    try:
+        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except ChildProcessError:                    # reaped just now, by _end in another thread
+        return True
+
+
 class Ended(Exception):
     """The server ended, or could not be started, while a request waited for it."""
 
@@ -83,6 +96,7 @@ class Shared:
         self._lock = threading.Lock()            # the process, what waits on it, and what it said
         self._start = threading.Lock()           # held by the one request that starts it
         self._write = threading.Lock()
+        self._ending = threading.Lock()          # one thread ends a group, and it is ended once
         self._proc: subprocess.Popen | None = None
         self._waiting: dict[int, dict] = {}
         self._kept: dict[str, dict] = {}
@@ -93,14 +107,14 @@ class Shared:
     @property
     def pid(self) -> int | None:
         with self._lock:
-            return self._proc.pid if self._proc and self._proc.poll() is None else None
+            return self._proc.pid if self._proc and not _ended(self._proc) else None
 
     def _running(self) -> subprocess.Popen:
         """The server, started and introduced when it is not running."""
         with self._start:
             with self._lock:
                 proc = self._proc
-                if proc and proc.poll() is None:
+                if proc and not _ended(proc):
                     self._used = self._clock()       # so it is not stopped between here and the question
                     return proc
             if proc:
@@ -155,8 +169,9 @@ class Shared:
             if params is not None:
                 msg["params"] = params
             self._send(proc, msg)
-            if proc.poll() is not None and not slot["done"].wait(1):
-                raise Ended(f"the server ended (exit {proc.poll()})")
+            if _ended(proc) and not slot["done"].wait(1):
+                self._end(proc)
+                raise Ended(f"the server ended (exit {proc.returncode})")
             if not slot["done"].wait(self.call_s):
                 raise TimeoutError(f"the server gave no answer within {self.call_s:.0f} s")
         finally:
@@ -164,7 +179,7 @@ class Shared:
                 self._waiting.pop(mine, None)
                 self._used = self._clock()
         if "said" not in slot:
-            raise Ended(f"the server ended (exit {proc.poll()}) before it answered")
+            raise Ended(f"the server ended (exit {proc.returncode}) before it answered")
         return slot["said"]
 
     def _read(self, proc: subprocess.Popen) -> None:
@@ -176,7 +191,7 @@ class Shared:
             if not isinstance(msg, dict):
                 continue
             if "method" in msg:
-                changed = msg["method"].split("/")       # notifications/tools/list_changed
+                changed = str(msg["method"]).split("/")       # notifications/tools/list_changed
                 if changed[0] == "notifications" and changed[-1] == "list_changed":
                     with self._lock:
                         for method in LISTS.get(changed[1], ()):
@@ -188,28 +203,37 @@ class Shared:
                     except Ended:
                         pass
                 continue
+            mine = msg.get("id")
             with self._lock:
-                slot = self._waiting.get(msg.get("id"))
+                slot = self._waiting.get(mine) if isinstance(mine, int) else None
             if slot and slot["proc"] is proc:
                 slot["said"] = {k: v for k, v in msg.items() if k in ("result", "error")}
                 slot["done"].set()
-        proc.wait()
+        self._end(proc)                          # nothing more can be read from it, so end what is left of it now
         with self._lock:                         # it ended: nobody waits for an answer that cannot come
             for slot in self._waiting.values():
                 if slot["proc"] is proc:
                     slot["done"].set()
 
     def _end(self, proc: subprocess.Popen) -> None:
-        """End the server and everything it started: a command may be a wrapper (sh, npx) around the server."""
-        until = time.monotonic() + STOP_S
-        alive = _signal_group(proc.pid, signal.SIGTERM)
-        while alive and time.monotonic() < until:
-            proc.poll()                          # a process that ended is in its group until it is reaped
-            time.sleep(0.02)
-            alive = _signal_group(proc.pid, 0)
-        if alive:
-            _signal_group(proc.pid, signal.SIGKILL)
-        proc.wait()
+        """End the server and everything it started: a command may be a wrapper (sh, npx) around the server.
+
+        ⛔ A group is ended once, and its process is reaped only here. A number is the group's own while one of
+        its processes is left or not yet reaped. After that the system may give it to something else, which a
+        later signal would end."""
+        with self._ending:
+            if getattr(proc, "group_ended", False):
+                return
+            until = time.monotonic() + STOP_S
+            alive = _signal_group(proc.pid, signal.SIGTERM)
+            while alive and time.monotonic() < until:
+                proc.poll()                      # a process that ended is in its group until it is reaped
+                time.sleep(0.02)
+                alive = _signal_group(proc.pid, 0)
+            if alive:
+                _signal_group(proc.pid, signal.SIGKILL)
+            proc.wait()
+            proc.group_ended = True
         with self._write:
             try:
                 proc.stdin.close()
@@ -233,7 +257,7 @@ class Shared:
         with self._start:                        # no request can start or find it between the look and the end
             with self._lock:
                 proc = self._proc
-                if (not proc or proc.poll() is not None or self._waiting
+                if (not proc or _ended(proc) or self._waiting
                         or self._clock() - self._used < self.idle_s):
                     return False
                 self._proc = None

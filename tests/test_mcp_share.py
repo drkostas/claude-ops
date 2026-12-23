@@ -35,6 +35,9 @@ def call(m):
             time.sleep(0.01)
     if a.get("ask"):
         say({"jsonrpc": "2.0", "id": "s1", "method": "roots/list"})
+    if a.get("odd"):
+        for o in ({"method": 5}, {"method": None, "id": 1}, {"id": [1], "result": {}}, {"id": {}, "result": {}}, {"id": None, "error": {}}, [], 3):
+            say(o)
     if a.get("changed"):
         say({"jsonrpc": "2.0", "method": "notifications/%s/list_changed" % a["changed"]})
     say({"jsonrpc": "2.0", "id": m["id"], "result": {"content": [{"type": "text", "text": str(a.get("say"))}]}})
@@ -190,6 +193,52 @@ def test_a_server_that_dies_is_said_and_the_call_is_not_made_again(fake):
     assert "ended (exit 7)" in said["error"]["message"]
     assert fake.log().count("got tools/call") == 1
     assert text(call(fake, say="back")) == "back" and fake.starts() == 2
+
+
+@pytest.mark.parametrize("then", ["the next call", "a stop", "an idle stop"])
+@pytest.mark.parametrize("waitid", [True, False])
+def test_a_process_number_is_signalled_only_while_it_is_the_servers(fake, monkeypatch, then, waitid):
+    """A server that ended by itself gives its number back, and the system may give it to anything else."""
+    if waitid and not hasattr(os, "waitid"):
+        pytest.skip("this Python cannot look at a process without reaping it")
+    if not waitid:
+        monkeypatch.delattr(os, "waitid", raising=False)
+    call(fake)
+    old, sent, real = fake._proc, [], os.killpg
+
+    def killpg(group, sig):
+        if group == old.pid:
+            sent.append((sig, old.returncode))
+        return real(group, sig)
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    said = []
+    dies = threading.Thread(target=lambda: said.append(call(fake, die=True)))
+    with fake._ending:                                   # it has ended, and its group is not ended yet
+        dies.start()
+        until(lambda: fake.pid is None)
+        if waitid:
+            assert old.returncode is None                # looking did not reap it, so its number is still its own
+    dies.join()
+    assert "exit 7" in said[0]["error"]["message"]
+    until(lambda: getattr(old, "group_ended", False))
+    assert [sig for sig, _ in sent if sig] == [signal.SIGTERM]
+    if waitid:
+        assert sent[0] == (signal.SIGTERM, None)
+    sent.clear()
+    if then == "the next call":
+        assert text(call(fake, say="new")) == "new"
+    elif then == "a stop":
+        fake.stop()
+    else:
+        fake.clock.now += 1000
+        fake.stop_if_idle()
+    assert sent == []
+
+
+def test_an_odd_line_from_the_server_stops_nothing(fake):
+    assert text(call(fake, odd=True, say="here")) == "here"
+    assert text(call(fake, say="again")) == "again" and fake.starts() == 1
 
 
 def test_a_command_that_cannot_start_is_said():
