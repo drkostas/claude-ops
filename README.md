@@ -371,7 +371,7 @@ claude-ops paper 10.1371/journal.pone.0185809 --out ~/papers
 claude-ops paper arXiv:1505.04597 --json
 ```
 
-It exits 0 when the PDF is saved, 3 when both indexes answered and neither knows a free copy, 4 when a copy or an index could not be reached, 2 when the text is not a DOI and 1 when the file cannot be written. Only the first bytes of an answer decide whether it is a PDF, because a site that refuses programs often answers 200 with a web page. A PDF that ended before its end is not saved.
+It exits 0 when the PDF is saved, 3 when both indexes answered and neither knows a free copy, 4 when a copy or an index could not be reached, 2 when the text is not a DOI or the OpenAlex key cannot be sent, and 1 when the file cannot be written. Only the first bytes of an answer decide whether it is a PDF, because a site that refuses programs often answers 200 with a web page. A PDF that ended before its end is not saved.
 
 In Python, the answer says what stopped each copy, so a program with a library subscription knows whether it still has to visit the publisher's page (`landing`).
 

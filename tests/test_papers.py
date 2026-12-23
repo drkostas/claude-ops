@@ -2,9 +2,13 @@
 stand-in, and `request` speaks to one end of a socket pair whose other end the test writes."""
 import hashlib
 import json
+import shutil
 import socket
+import ssl
 import stat
+import subprocess
 import threading
+import time
 
 import pytest
 
@@ -12,6 +16,9 @@ from claude_ops import cli, papers as p
 
 DOI = "10.1000/example.5"
 PDF = b"%PDF-1.7\n" + b"x" * 5000 + b"\nstartxref\n9\n%%EOF\n"
+#: one made for fast web view, which names its own length and has an end marker near its start too
+FAST = b"%PDF-1.5\n1 0 obj\n<< /Linearized 1 /L 9000 /H [ 687 160 ] /O 5 /N 3 >>\nendobj\nstartxref\n0\n%%EOF\n"
+FAST += b"x" * (9000 - len(FAST) - 7) + b"\n%%EOF\n"
 HTML = {"content-type": "text/html; charset=utf-8"}
 REPO = "https://repository.example.org/5.pdf"
 PRESS = "https://press.example.org/5.pdf"
@@ -185,6 +192,18 @@ def test_two_indexes_that_answer_and_know_no_copy_are_no_free_copy(tmp_path):
     assert r["status"] == "no_free_copy" and r["unread"] == [] and r["landing"] == f"https://doi.org/{DOI}"
 
 
+def test_an_index_that_never_stops_answering_is_not_read_for_ever(monkeypatch):
+    monkeypatch.setattr(p, "_INDEX_BYTES", 5000)
+    read = []
+
+    def endless():
+        while len(read) < 50:
+            read.append(1)
+            yield b" " * 1000
+    r = p.copies(DOI, get=Net(reply(200, endless())))
+    assert [(u["index"], u["why"]) for u in r["unread"]] == [("OpenAlex", "too_large")] and len(read) == 6
+
+
 def test_one_index_that_fails_does_not_stop_the_other(tmp_path):
     link = {"documentStyle": "pdf", "availabilityCode": "F", "site": "Unpaywall", "url": REPO}
     r = p.fetch(DOI, tmp_path, get=Net(reply(500), europe(link)).site(REPO, reply(200, PDF)))
@@ -205,6 +224,10 @@ def test_a_key_goes_to_openalex_alone_and_only_when_there_is_one(monkeypatch, tm
         "https://elsewhere.example.org/x", reply(404))
     p.copies(DOI, get=moved)
     assert [h.get("Authorization") for _, h, _ in moved.asked[:3]] == ["Bearer invented-key"] * 2 + [None]
+    # nor does one to the same name without encryption, where anyone on the way could read it
+    plain = Net(reply(302, location="http://api.openalex.org/moved")).site("http://api.openalex.org/moved", reply(404))
+    p.copies(DOI, get=plain)
+    assert [h.get("Authorization") for _, h, _ in plain.asked[:2]] == ["Bearer invented-key", None]
     with pytest.raises(ValueError) as e:
         p.copies(DOI, key="two words", get=moved)
     assert "two words" not in str(e.value)
@@ -254,6 +277,33 @@ def test_a_pdf_that_ended_early_is_not_saved(tmp_path, length, body, saved):
         assert r["tried"][0]["why"] == "not_a_pdf" and "ended early, after 3000" in r["tried"][0]["detail"]
 
 
+def breaks(body):
+    yield body
+    raise ConnectionResetError("reset")
+
+
+@pytest.mark.parametrize("length, body, saved", [
+    (500_000, FAST[:3000], None),                            # the marker of its first part is in what came
+    (500_000, breaks(FAST[:3000]), None),                    # the server's length still counts when it breaks
+    (None, breaks(FAST[:3000]), None),
+    (None, FAST[:3000], None),                               # no length from the server, but the PDF names its own
+    (None, FAST.replace(b"/L 9000", b"/X 9000")[:3000], 3000),     # and the limit the module's text names
+    (len(FAST), FAST, 9000),
+    (None, FAST, 9000),
+    (None, breaks(FAST), 9000),                              # it broke after the marker that closes the file
+    (None, FAST + b"added later\n%%EOF", 9017),
+    (None, PDF + b"<!-- a line some servers add -->", len(PDF) + 32),
+    (len(PDF) + 50, PDF + b"\r\n\0 ", len(PDF) + 4),
+])
+def test_an_end_marker_in_the_first_part_does_not_make_a_cut_pdf_whole(tmp_path, length, body, saved):
+    headers = {} if length is None else {"content_length": str(length)}
+    r = p.fetch(DOI, tmp_path, get=Net(openalex(place(REPO))).site(REPO, reply(200, body, **headers)))
+    assert r["size"] == saved and len(list(tmp_path.iterdir())) == int(saved is not None)
+    if saved is None:
+        said = f" of {length or 9000}" if length or not hasattr(body, "gi_frame") else ""
+        assert r["tried"][0]["why"] == "not_a_pdf" and f"ended early, after 3000{said}" in r["tried"][0]["detail"]
+
+
 def test_a_connection_that_breaks_in_the_middle_saves_nothing(tmp_path):
     def broken():
         yield PDF[:3000]
@@ -289,6 +339,7 @@ def page(title, text="", status=200, **headers):
     return reply(status, f"<html><head><title>{title}</title></head><body>{text}</body></html>".encode(), **HTML, **headers)
 
 
+SIGN_IN = b"<html><head><title>Sign in</title></head><body>Sign in to read this paper.</body></html>"
 LONG = "<p>" + "The abstract of a paper about people and machines. " * 60 + "</p>"
 
 
@@ -313,6 +364,7 @@ LONG = "<p>" + "The abstract of a paper about people and machines. " * 60 + "</p
     (reply(402), "sign_in_or_payment"),
     (page("Sign in to your account"), "sign_in_or_payment"),
     (page("Login | Example Press"), "sign_in_or_payment"),
+    (reply(200, SIGN_IN, content_type="application/pdf", content_length=str(len(SIGN_IN))), "sign_in_or_payment"),
     (page("A study", LONG + "Access through your institution", 403), "sign_in_or_payment"),
     (page("A study", LONG + "Log in"), "not_a_pdf"),                             # every repository has that link
     (page("Login behaviour of library users", LONG), "not_a_pdf"),
@@ -368,6 +420,19 @@ def test_a_redirect_within_the_public_web_is_followed(tmp_path):
 def test_a_loop_of_redirects_ends(tmp_path):
     row = why(tmp_path, lambda: reply(302, location=REPO))
     assert row["why"] == "refused" and "redirects" in row["detail"] and row["status"] == 302
+
+
+@pytest.mark.parametrize("redirects, status", [(p.MAX_REDIRECTS, "saved"), (p.MAX_REDIRECTS + 1, "not_reached")])
+def test_a_chain_of_redirects_is_followed_up_to_its_limit(tmp_path, redirects, status):
+    net = Net(openalex(place(f"{REPO}?{redirects}"))).site(f"{REPO}?0", reply(200, PDF))
+    for i in range(redirects):
+        net.site(f"{REPO}?{i + 1}", reply(302, location=f"{REPO}?{i}"))
+    assert p.fetch(DOI, tmp_path, get=net)["status"] == status and len(net.sites) == p.MAX_REDIRECTS + 1
+
+
+def test_a_host_with_a_space_in_it_is_never_asked(tmp_path):
+    net = Net(openalex(place("https://repository .example.org/5.pdf")))
+    assert p.fetch(DOI, tmp_path, get=net)["tried"][0]["why"] == "refused" and net.sites == []
 
 
 # ── the time ───────────────────────────────────────────────────────────────────
@@ -449,6 +514,64 @@ def test_request_ends_at_its_deadline_wherever_the_answer_stops(wire, sent):
     with pytest.raises(p.Unreached) as e:
         list(p.request("http://example.org/", {}, 0.4).chunks)
     assert e.value.why == "timed_out"
+
+
+def test_request_ends_at_its_deadline_when_the_headers_come_one_byte_at_a_time(wire):
+    _, far = wire(b"HTTP/1.1 200 OK\r\nX-Slow: ", end=False)
+    over = threading.Event()
+
+    def drip():
+        while not over.wait(0.02):
+            try:
+                far.send(b"a")
+            except OSError:
+                return
+    threading.Thread(target=drip, daemon=True).start()
+    threading.Timer(4, over.set).start()
+    began = time.monotonic()
+    with pytest.raises(p.Unreached) as e:
+        p.request("http://example.org/", {}, 0.4)
+    over.set()
+    assert e.value.why == "timed_out" and time.monotonic() - began < 3
+
+
+@pytest.fixture(scope="module")
+def certificate(tmp_path_factory):
+    """A certificate for example.org that nobody has signed, made here so that no key is kept in the repository."""
+    if not shutil.which("openssl"):
+        pytest.skip("openssl is not installed, so no certificate can be made")
+    d = tmp_path_factory.mktemp("certificate")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=example.org",
+                    "-addext", "subjectAltName=DNS:example.org", "-keyout", d / "key", "-out", d / "cert"],
+                   check=True, capture_output=True)
+    return d
+
+
+@pytest.mark.parametrize("trusted, host, answers", [
+    (True, "example.org", True), (True, "other.example.org", False), (False, "example.org", False)])
+def test_a_certificate_must_be_trusted_and_name_the_host(wire, certificate, monkeypatch, trusted, host, answers):
+    if trusted:
+        monkeypatch.setenv("SSL_CERT_FILE", str(certificate / "cert"))
+    _, far = wire(b"", end=False)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(certificate / "cert", certificate / "key")
+
+    def serve():
+        try:
+            with context.wrap_socket(far, server_side=True) as s:
+                s.recv(4096)
+                s.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        except OSError:
+            far.close()
+    threading.Thread(target=serve, daemon=True).start()
+    if answers:
+        r = p.request(f"https://{host}/", {}, 20)
+        assert r.status == 200 and b"".join(r.chunks) == b"ok"
+        r.close()
+    else:
+        with pytest.raises(p.Unreached) as e:
+            p.request(f"https://{host}/", {}, 20)
+        assert e.value.why == "refused" and "CERTIFICATE_VERIFY_FAILED" in e.value.detail
 
 
 def test_a_body_cut_short_on_the_wire_is_not_saved(wire, tmp_path):

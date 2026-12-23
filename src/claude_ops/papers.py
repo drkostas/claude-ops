@@ -23,6 +23,12 @@ that does not answer is listed in `unread` with the reason, and never counted as
 ONLY THE FIRST BYTES DECIDE whether an answer is a PDF. A server that refuses a program often answers 200 with
 a web page, or calls a web page a PDF, so the status and the content type are reported and never trusted.
 
+A PDF THAT ENDED EARLY is not saved. A file is whole when it is as long as the server said, or when the PDF end
+marker closes it. When the server gave no length and the answer simply ends, a marker near the end is enough,
+unless the PDF itself says that it is longer. A PDF made for fast web view says so and has a second end marker
+near its start. One limit is left. A PDF that names no length, from a server that names none, and that was cut
+just after an end marker in its middle cannot be told from a whole one.
+
 `tried` has one row for each copy, in the order they were tried, with its `address`, the last HTTP `status`,
 `why` it was not saved (None for the one that was) and a `detail` in words. `why` is one of these.
   bot_check           the site wants to check that a person is asking. This module never tries to pass such a check
@@ -94,6 +100,10 @@ EXIT = {"saved": 0, "not_a_doi": 2, "no_free_copy": 3, "not_reached": 4}
 _PDF = b"%PDF-"
 _END = b"%%EOF"
 _END_WITHIN = 4096                  # a PDF's end marker is looked for in this many last bytes
+_BLANK = b"\0\t\n\f\r "               # what may follow the end marker that closes a file
+_START = 1024                       # a PDF made for fast web view says so, and gives its length, in these first bytes
+_FAST_VIEW = re.compile(rb"<<[^<>]*/Linearized\b[^<>]*>>")
+_OWN_LENGTH = re.compile(rb"/L\s+(\d+)")
 _CHUNK = 64 * 1024
 _PAGE_BYTES = 256 * 1024            # how much of a web page is read to learn why it is not a PDF
 _INDEX_BYTES = 16 * 1024 * 1024     # the longest answer of an index that is read
@@ -330,6 +340,8 @@ def request(address: str, headers: dict, timeout: float) -> Reply:
         conn.sock = sock
         conn.request("GET", (parts.path or "/") + (f"?{parts.query}" if parts.query else ""), headers=headers)
         response = conn.getresponse()
+        if limit.over.is_set():        # headers cut by the end of the time read like headers that ended
+            raise socket.timeout()
     except _BROKEN as e:
         close()
         raise failed(e) from None
@@ -731,6 +743,14 @@ def _length(headers: dict) -> "int | None":
     return int(value) if value.isascii() and value.isdigit() else None
 
 
+def _own_length(start: bytes) -> "int | None":
+    """The length a PDF made for fast web view gives for itself, or None. A later change of such a file is added at
+    its end, so the file may be longer than this and is never shorter."""
+    fast = _FAST_VIEW.search(start)
+    said = _OWN_LENGTH.search(fast.group()) if fast else None
+    return int(said.group(1)) if said else None
+
+
 def _save(reply: Reply, head: bytes, body: Iterator[bytes], target: Path, limit: int) -> dict:
     """Write a PDF whose first bytes are `head`, through a temporary file beside `target`. A file that is over the
     limit or that ended early raises Unreached and leaves nothing. An OSError here is this machine's disk."""
@@ -740,7 +760,8 @@ def _save(reply: Reply, head: bytes, body: Iterator[bytes], target: Path, limit:
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=".paper-", suffix=".part")
     try:
-        digest, size, tail, data = hashlib.sha256(), 0, b"", head
+        digest, size, start, tail, data = hashlib.sha256(), 0, b"", b"", head
+        broke = False
         with os.fdopen(fd, "wb") as f:
             os.fchmod(f.fileno(), 0o600)
             while data is not None:
@@ -749,16 +770,24 @@ def _save(reply: Reply, head: bytes, body: Iterator[bytes], target: Path, limit:
                     raise Unreached("too_large", f"over the limit of {limit} bytes", reply.status)
                 f.write(data)
                 digest.update(data)
+                if len(start) < _START:
+                    start += data[:_START]
                 tail = (tail + data)[-_END_WITHIN:]
                 try:
                     data = next(body, None)
                 except Unreached as e:
                     if e.why == "timed_out":
                         raise
-                    data, length = None, None      # the connection broke, so only the end marker can say it is whole
-        # Without the marker at the end, only a length the server gave and kept shows the file is whole.
-        if _END not in tail and (length is None or size < length):
-            of = f" of {length}" if length is not None else ""
+                    data, broke = None, True
+        # A marker somewhere in the last bytes is not enough for a file that is known to be short, because a PDF made
+        # for fast web view has one near its start, which is still there when the transfer stops soon after it.
+        own = _own_length(start)
+        if length is not None or broke:
+            whole = length is not None and size >= length
+        else:
+            whole = _END in tail and size >= (own or 0)
+        if not whole and not tail.rstrip(_BLANK).endswith(_END):
+            of = f" of {length or own}" if length or own else ""
             raise Unreached("not_a_pdf", f"the PDF ended early, after {size}{of} bytes", reply.status)
         os.replace(temporary, target)
     except BaseException:
@@ -855,8 +884,8 @@ def _report(r: dict) -> str:
 def main(argv: "list[str] | None" = None) -> int:
     ap = argparse.ArgumentParser(
         prog="claude-ops paper", description="Save the first free copy of a scientific paper that is a PDF.",
-        epilog="Exit codes: 0 saved, 1 the file could not be written, 2 the text is not a DOI, 3 no free copy is "
-               f"known, 4 a copy or an index could not be reached. {KEY_ENV} may hold an OpenAlex key.")
+        epilog="Exit codes: 0 saved, 1 the file could not be written, 2 the text is not a DOI or the key cannot be sent, "
+               f"3 no free copy is known, 4 a copy or an index could not be reached. {KEY_ENV} may hold an OpenAlex key.")
     ap.add_argument("doi", help="a DOI, an arXiv id, or an address at doi.org or arxiv.org")
     ap.add_argument("--out", metavar="FOLDER", default=".", help="where the PDF is saved (default: this folder)")
     ap.add_argument("--json", action="store_true", help="print the whole result as JSON")
