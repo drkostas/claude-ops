@@ -1069,9 +1069,31 @@ def test_delete_lets_a_refused_delete_through_so_a_run_without_rights_stops_at_o
     b.ensure()
     a = b.put("a", title="t", body="b")
     gh.deny_delete = True
-    with pytest.raises(BoardError, match="permission"):
+    with pytest.raises(BoardError, match="permission") as refused:
         b.delete([("a", a)])
-    assert a["node"] in gh.issues
+    assert a["node"] in gh.issues and refused.value.done == []
+
+
+@pytest.mark.parametrize("stops", ["issue", "deleteIssue"])
+def test_a_refusal_in_the_middle_of_a_delete_carries_what_was_done_before_it(stops):
+    gh = FakeGitHub()
+    b = board(gh)
+    b.ensure()
+    a, c, d = (b.put(k, title="t", body="b") for k in ("a", "c", "d"))
+    asked, whole = [], b.graphql
+
+    def graphql(query, *args, **more):
+        op = "deleteIssue" if "deleteIssue" in query else "issue"
+        asked.append(op)
+        if op == stops and asked.count(op) == 3:           # the third issue, at its read or at its deletion
+            raise BoardError("gh: HTTP 502")
+        return whole(query, *args, **more)
+    b.graphql = graphql
+    with pytest.raises(BoardError, match="502") as refused:
+        b.delete([("a", a), ("x", {"node": "I-gone", "number": 4}), ("c", c), ("d", d)][: 4 if stops == "deleteIssue" else 3])
+    done = [(x["key"], x["outcome"]) for x in refused.value.done]
+    assert done == [("a", "deleted"), ("x", "gone")] + ([("c", "deleted")] if stops == "deleteIssue" else [])
+    assert a["node"] not in gh.issues and d["node"] in gh.issues     # what `done` says is what GitHub holds
 
 
 def test_not_written_here_names_each_reason_and_passes_only_the_exact_issue():
