@@ -746,15 +746,17 @@ def same_model(a: str | None, b: str | None) -> bool:
 
 def model_row(u: dict | None, model: str) -> tuple[str, float, dt.datetime | None] | None:
     """The limit of `u` that binds the model `model` alone, as (name, percent, resets_at), or None
-    when the account reports none for it. A scoped row binds a model when every word of its scope
-    is a word of the model's name, so "weekly/fable" and "weekly/fable-5.2" both bind
-    "claude-fable-5-2", and a row scoped to another model or to a surface binds nothing. A scope of
-    numbers alone names no model. When several rows bind the model, the fullest one is returned."""
+    when the account reports none for it. A scoped row binds a model when the words of its scope
+    are the first words of the model's name, in order, so "weekly/fable" and "weekly/fable-5.2"
+    both bind "claude-fable-5-2". A row scoped to another model or to a surface binds nothing, and
+    neither does a row for another version whose numbers are among the model's: "weekly/opus-6"
+    does not bind "claude-opus-5-6". A scope with no word, or of numbers alone, names no model.
+    When several rows bind the model, the fullest one is returned."""
     want = _model_words(model)
     rows = []
     for name, (pct, resets) in scoped_rows(u).items():
         scope = _model_words(name.split("/", 1)[1])
-        if any(not w.isdigit() for w in scope) and all(w in want for w in scope):
+        if any(not w.isdigit() for w in scope) and want[:len(scope)] == scope:
             rows.append((name, float(pct), resets))
     return max(rows, key=lambda r: r[1], default=None)
 

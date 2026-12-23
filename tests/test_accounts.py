@@ -924,6 +924,15 @@ def test_model_row_is_the_limit_scoped_to_that_model_and_to_nothing_else():
     both = _own(fable=55.0, **{"weekly/fable-5.2": (70.0, NOW + 60 * H)})
     assert ac.model_row(both, FABLE) == ("weekly/fable-5.2", 70.0, NOW + 60 * H)
     assert ac.model_row(_own(**{"weekly/fable-5.1": (70.0, NOW + 60 * H)}), FABLE) is None, "another version is another model"
+    # another version stays another model when its numbers are among the model's own, in any place or order
+    for name, model in (("weekly/opus-6", OPUS), ("weekly/opus-5", "claude-opus-4-5"),
+                        ("weekly/haiku-5", "claude-haiku-4-5"), ("weekly/fable-2.5", FABLE)):
+        assert ac.model_row(_own(**{name: (95.0, NOW + 60 * H)}), model) is None, (name, model)
+    # and a session stays on a model with room beside such a row, where the row would have moved it away
+    beside = _own(opus=20.0, **{"weekly/opus-6": (95.0, NOW + 60 * H)})
+    assert ac.model_for([OPUS, SONNET], beside, NOW, current=OPUS).model == OPUS
+    # the row of a model's family and first number binds it, since those are its first words
+    assert ac.model_row(_own(**{"weekly/opus-5": (70.0, NOW + 60 * H)}), OPUS) == ("weekly/opus-5", 70.0, NOW + 60 * H)
     # near misses: a surface, a scope that names no model, numbers alone, a limit the account does not report
     for name in ("weekly/cowork", "weekly/claude", "weekly/5", "weekly/claude-code"):
         assert ac.model_row(_own(**{name: (99.0, NOW + 60 * H)}), FABLE) is None, name
