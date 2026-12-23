@@ -1,0 +1,298 @@
+"""One copy of a stdio MCP server for every session on a machine, started when it is first used.
+
+Claude Code starts its own copy of every stdio server in every session, used or not. With many sessions
+open that is many copies of the same program, and most of them never answer a call. This runs one copy
+behind an HTTP address that all sessions share:
+
+    claude-ops mcp-share --listen 127.0.0.1:8770 -- node /path/to/server.js
+
+    {"type": "http", "url": "http://127.0.0.1:8770/mcp"}
+
+The server is started at the first request that needs it and stopped after `--idle` seconds without one
+(15 minutes by default), so a server nobody uses holds no memory. What it said about itself and its tools
+is kept, so a new session that only asks which tools there are starts nothing. They are asked for again
+each time the server starts, and when it says that its tools changed.
+
+What it suits: a server that offers tools and answers each call by itself. Every session talks to the same
+copy, with the environment and the folder this command was started with, so a server that must know which
+session is calling, or that asks the session something back, needs a copy of its own.
+
+`--token-file` names a file holding a token that each request must carry (`"headers": {"Authorization":
+"Bearer ..."}` in the entry). Use it when the tools can read private data: other users of the machine, and
+containers, may be able to reach its loopback address. The file must be readable by its owner alone.
+"""
+from __future__ import annotations
+
+import argparse
+import itertools
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Callable
+
+from claude_ops import __version__, mcp_http
+
+PROTOCOL = "2025-06-18"
+IDLE_S = 15 * 60
+#: how long one call may take. A first call may load a model or wait on a busy disk
+CALL_S = 10 * 60
+#: how long a server has to end by itself before it is killed
+STOP_S = 5
+#: requests answered from what the server said when it started
+KEPT = ("initialize", "tools/list")
+
+
+class Ended(Exception):
+    """The server ended, or could not be started, while a request waited for it."""
+
+
+class Shared:
+    """One stdio MCP server, run while it is used. `answer(message)` may be called from many threads."""
+
+    def __init__(self, command: list[str], *, idle_s: float = IDLE_S, call_s: float = CALL_S,
+                 env: dict | None = None, clock: Callable[[], float] = time.monotonic):
+        self.command, self.idle_s, self.call_s, self.env = list(command), idle_s, call_s, env
+        self._clock, self._ids = clock, itertools.count(1)
+        self._lock = threading.Lock()            # the process, what waits on it, and what it said
+        self._start = threading.Lock()           # held by the one request that starts it
+        self._write = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+        self._waiting: dict[int, dict] = {}
+        self._kept: dict[str, dict] = {}
+        self._used = clock()
+
+    # -- the process ------------------------------------------------------------------------------
+
+    @property
+    def pid(self) -> int | None:
+        with self._lock:
+            return self._proc.pid if self._proc and self._proc.poll() is None else None
+
+    def _running(self) -> subprocess.Popen:
+        """The server, started and introduced when it is not running."""
+        with self._start:
+            with self._lock:
+                proc = self._proc
+                if proc and proc.poll() is None:
+                    self._used = self._clock()       # so it is not stopped between here and the question
+                    return proc
+            try:
+                proc = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=self.env)
+            except OSError as e:
+                raise Ended(f"the server could not be started: {e}") from e
+            with self._lock:
+                self._proc, self._kept = proc, {}
+            threading.Thread(target=self._read, args=(proc,), daemon=True).start()
+            try:
+                said = self._ask(proc, "initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
+                                                      "clientInfo": {"name": "claude-ops", "version": __version__}})
+                if "error" in said:
+                    raise Ended(f"the server refused to start: {said['error'].get('message')}")
+                self._send(proc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+            except Ended:
+                self._end(proc)
+                raise
+            # no event stream is offered, so nothing can be announced to a session later
+            for offer in (said["result"].get("capabilities") or {}).values():
+                if isinstance(offer, dict):
+                    offer.pop("listChanged", None)
+                    offer.pop("subscribe", None)
+            with self._lock:
+                self._kept["initialize"] = {"result": said["result"]}
+            if "tools" in (said["result"].get("capabilities") or {}):
+                tools = self._ask(proc, "tools/list", {})    # so a session that only looks starts nothing later
+                if "result" in tools:
+                    with self._lock:
+                        self._kept["tools/list"] = tools
+            return proc
+
+    def _send(self, proc: subprocess.Popen, msg: dict) -> None:
+        try:
+            with self._write:
+                proc.stdin.write(json.dumps(msg).encode() + b"\n")
+                proc.stdin.flush()
+        except (OSError, ValueError) as e:
+            raise Ended("the server ended before it could be asked") from e
+
+    def _ask(self, proc: subprocess.Popen, method: str, params: dict | None) -> dict:
+        """One request under an id of our own, since two sessions may use the same one."""
+        mine, slot = next(self._ids), {"done": threading.Event(), "proc": proc}
+        with self._lock:
+            self._waiting[mine] = slot
+        try:
+            msg = {"jsonrpc": "2.0", "id": mine, "method": method}
+            if params is not None:
+                msg["params"] = params
+            self._send(proc, msg)
+            if proc.poll() is not None and not slot["done"].wait(1):
+                raise Ended(f"the server ended (exit {proc.poll()})")
+            if not slot["done"].wait(self.call_s):
+                raise TimeoutError(f"the server gave no answer within {self.call_s:.0f} s")
+        finally:
+            with self._lock:
+                self._waiting.pop(mine, None)
+                self._used = self._clock()
+        if "said" not in slot:
+            raise Ended(f"the server ended (exit {proc.poll()}) before it answered")
+        return slot["said"]
+
+    def _read(self, proc: subprocess.Popen) -> None:
+        for line in proc.stdout:
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue                         # a line a server prints beside the protocol
+            if not isinstance(msg, dict):
+                continue
+            if "method" in msg:
+                if msg["method"] == "notifications/tools/list_changed":
+                    with self._lock:
+                        self._kept.pop("tools/list", None)
+                elif "id" in msg:                # it asks the session something, and no session can be told apart
+                    try:
+                        self._send(proc, {"jsonrpc": "2.0", "id": msg["id"], "error": {
+                            "code": -32601, "message": "a shared server cannot ask a session"}})
+                    except Ended:
+                        pass
+                continue
+            with self._lock:
+                slot = self._waiting.get(msg.get("id"))
+            if slot and slot["proc"] is proc:
+                slot["said"] = {k: v for k, v in msg.items() if k in ("result", "error")}
+                slot["done"].set()
+        proc.wait()
+        with self._lock:                         # it ended: nobody waits for an answer that cannot come
+            for slot in self._waiting.values():
+                if slot["proc"] is proc:
+                    slot["done"].set()
+
+    def _end(self, proc: subprocess.Popen) -> None:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(STOP_S)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        with self._write:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    def stop(self) -> None:
+        """End the server now. What it said about itself is kept, and the next call starts it again."""
+        with self._lock:
+            proc = self._proc
+        if proc:
+            self._end(proc)                      # first, so that a start still waiting for its answer lets go
+        with self._start:
+            with self._lock:
+                proc, self._proc = self._proc, None
+            if proc:
+                self._end(proc)
+
+    def stop_if_idle(self) -> bool:
+        """End the server when nothing waits on it and nothing was asked for `idle_s`. True when it was ended."""
+        with self._start:                        # no request can start or find it between the look and the end
+            with self._lock:
+                proc = self._proc
+                if (not proc or proc.poll() is not None or self._waiting
+                        or self._clock() - self._used < self.idle_s):
+                    return False
+                self._proc = None
+            self._end(proc)
+            return True
+
+    # -- the messages -----------------------------------------------------------------------------
+
+    def answer(self, msg: dict) -> dict | None:
+        """One message from a session, and the answer to it. None for a notification or a response."""
+        method, theirs = msg.get("method"), msg.get("id")
+        if theirs is None or method is None:
+            return None                          # a cancel names an id of the session's own, which tells nothing here
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": theirs, "result": {}}
+        try:
+            said = self._kept_or_asked(method, msg.get("params"))
+        except (Ended, TimeoutError) as e:
+            said = {"error": {"code": -32000, "message": str(e)}}
+        return {"jsonrpc": "2.0", "id": theirs, **said}
+
+    def _kept_or_asked(self, method: str, params: dict | None) -> dict:
+        first_page = method in KEPT and not (method == "tools/list" and (params or {}).get("cursor"))
+        if first_page:
+            with self._lock:
+                if method in self._kept:
+                    return self._kept[method]
+        proc = self._running()
+        if first_page:                           # starting it asked for both
+            with self._lock:
+                if method in self._kept:
+                    return self._kept[method]
+        # ⛔ never asked twice: a call the server took before it ended may have done its work already
+        said = self._ask(proc, method, params)
+        if first_page and "result" in said:
+            with self._lock:
+                if self._proc is proc:
+                    self._kept[method] = said
+        return said
+
+
+def read_token(path: str) -> str:
+    """The token in `path`, refused when anyone but its owner may read the file."""
+    p = Path(path).expanduser()
+    if p.stat().st_mode & 0o077:
+        raise ValueError(f"{p} can be read by others. Run chmod 600 on it")
+    token = p.read_text().strip()
+    if not token:
+        raise ValueError(f"{p} is empty")
+    return token
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="claude-ops mcp-share", allow_abbrev=False,
+                                 description="run one copy of a stdio MCP server for every session, while it is used")
+    ap.add_argument("--listen", default="127.0.0.1:8770", metavar="HOST:PORT", help="where to listen (%(default)s)")
+    ap.add_argument("--idle", type=float, default=IDLE_S, metavar="S",
+                    help="stop the server after this many seconds without a request (%(default)s)")
+    ap.add_argument("--call", type=float, default=CALL_S, metavar="S", help="longest one call may take (%(default)s)")
+    ap.add_argument("--token-file", metavar="FILE", help="a file with the token each request must carry")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    cut = argv.index("--") if "--" in argv else len(argv)
+    a, command = ap.parse_args(argv[:cut]), argv[cut + 1:]
+    if not command:
+        ap.error("name the server's command after --")
+    try:
+        host, port = mcp_http.listen_at(a.listen)
+        token = read_token(a.token_file) if a.token_file else None
+    except (OSError, ValueError) as e:
+        print(f"refused: {e}", file=sys.stderr)
+        return 2
+    shared, stop = Shared(command, idle_s=a.idle, call_s=a.call), threading.Event()
+    for s in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(s, lambda *_: stop.set())
+
+    def watch() -> None:
+        while not stop.wait(max(1.0, min(60.0, a.idle / 4))):
+            if shared.stop_if_idle():
+                print("stopped the server: nothing asked for it", file=sys.stderr, flush=True)
+
+    threading.Thread(target=watch, daemon=True).start()
+    try:
+        return mcp_http.serve(shared.answer, host, port, token=token, stop=stop, ready=lambda p: print(
+            f"listening on http://{host}:{p}/mcp (pid {os.getpid()})", file=sys.stderr, flush=True))
+    except OSError as e:
+        print(f"refused: {host}:{port} cannot be used: {e}", file=sys.stderr)
+        return 1
+    finally:
+        shared.stop()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
