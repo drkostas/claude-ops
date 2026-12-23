@@ -468,12 +468,15 @@ def test_a_run_over_its_need_makes_the_next_run_wait_for_its_peak(monkeypatch, t
                    for x in said), said
         assert h.gate_gb("invented sheet job", 1.0) == 1.4
         monkeypatch.setenv("HEAVY_FAKE_MACHINE", "1.2 0 50")
+        note_log = tmp_path / "held.log"
         held = subprocess.Popen([sys.executable, "-m", "claude_ops.heavy", "t-chat", "invented sheet job",
                                  "--need-gb", "1", "--", "echo", "ran"], stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True,
-                                env={**os.environ, "PYTHONPATH": SRC})
+                                env={**os.environ, "PYTHONPATH": SRC, "HEAVY_LOG": str(note_log)})
         try:
-            time.sleep(1.5)
+            # it says two lines, its last run's peak and then the gate that holds it. A fixed 1.5 s ended it
+            # between the two on a loaded machine, so the test waits for the second
+            _Queue.said_until(note_log, lambda s: "(needs 1.4)" in s)
             assert held.poll() is None, "with 1.2 GB free the next run waits for the 1.4 GB its last run took"
         finally:
             held.terminate()
@@ -956,7 +959,7 @@ def test_a_limit_out_of_reach_is_said_once(hq):
              "⭐ and it names the WAITER's ask (50), never its own HEAVY_MIN_FREE_GB: status runs in another "
              f"process, so a reader that took its own default would print the wrong number: {st.strip()[-190:]!r}")
     out_of_reach.terminate()
-    said = out_of_reach.communicate(timeout=10)[0]
+    said = out_of_reach.communicate(timeout=60)[0]
     hq.check(said.count("in that time was 10.6 GB, 39.4 GB short of the 50 GB it asks for") == 1
              and "Lower HEAVY_MIN_FREE_GB" in said,
              f"⭐ the waiter is told once the most memory it saw free and how to act: {said.strip()[-230:]!r}")
