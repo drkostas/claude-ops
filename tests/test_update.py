@@ -850,6 +850,54 @@ def test_model_of_reads_backwards_across_blocks(tmp_path):
     assert cu.model_of(t) == ("claude-opus-5-5", "xhigh")
 
 
+def _stamped(at, record):
+    return json.dumps({**(json.loads(record) if isinstance(record, str) else record), "timestamp": f"2026-01-02T{at}:00.000Z"})
+
+
+def _said(text, **more):
+    return {"type": "user", "message": {"role": "user", "content": f"<local-command-stdout>{text}</local-command-stdout>"}, **more}
+
+
+def test_model_now_is_the_newest_of_an_answer_and_a_typed_model(tmp_path):
+    """After a /model the last answer still names the model before it, and after the next answer both agree."""
+    t = tmp_path / "c.jsonl"
+
+    def now(*records, **kw):
+        t.write_text("\n".join(_stamped(at, r) for at, r in records) + "\n")
+        return cu.model_now(t, **kw)
+
+    old, new = _assistant("claude-opus-5-6", "high"), _assistant("claude-sonnet-5-6", "high")
+    typed = _said("Set model to `Sonnet 5.6` and saved as your default for new sessions")
+    at = dt.datetime(2026, 1, 2, 10, 5, tzinfo=dt.timezone.utc)
+    assert now(("10:00", old)) == ("claude-opus-5-6", None, None)
+    assert now(("10:00", old), ("10:05", typed)) == ("Sonnet 5.6", "Sonnet 5.6", at)
+    assert cu.model_of(t)[0] == "claude-opus-5-6"
+    assert now(("10:00", old), ("10:05", typed), ("10:06", new)) == ("claude-sonnet-5-6", "Sonnet 5.6", at)
+    for words in ("Set model to \x1b[1mSonnet 5.6\x1b[22m", "Set model to `Sonnet 5.6` for this session only · it was not saved",
+                  "Set model to Sonnet 5.6 (default)", "Set model to `Sonnet 5.6` with high effort"):
+        assert now(("10:00", old), ("10:05", _said(words))).typed == "Sonnet 5.6", words
+    # what sets no model, and what only holds the words
+    for other in (_said("Kept model as Sonnet 5.6"), {"type": "user", "message": {"content": "Set model to `Sonnet 5.6` please"}},
+                  {"type": "user", "message": {"content": [{"type": "tool_result", "content": "Set model to `Sonnet 5.6`"}]}},
+                  _said("Set model to `Sonnet 5.6`", isSidechain=True), _assistant("claude-sonnet-5-6", "low", sidechain=True)):
+        assert now(("10:00", old), ("10:05", other)) == ("claude-opus-5-6", None, None), other
+    assert cu.model_now(None) == cu.model_now(tmp_path / "missing.jsonl") == (None, None, None)
+
+
+def test_model_now_leaves_out_what_is_older_than_the_session(tmp_path):
+    """A restart can start the session on another model, so what was said before it says nothing. One record out of its
+    order does not end the reading, and a long run of older ones does."""
+    t = tmp_path / "c.jsonl"
+    typed, old = _said("Set model to `Sonnet 5.6`"), _assistant("claude-opus-5-6", "high")
+    since = dt.datetime(2026, 1, 2, 11, 0, tzinfo=dt.timezone.utc)
+    t.write_text("\n".join([_stamped("10:00", old), _stamped("10:05", typed)]) + "\n")
+    assert cu.model_now(t, since) == (None, None, None)
+    t.write_text("\n".join([_stamped("11:01", typed), _stamped("10:05", old), _stamped("11:02", old)]) + "\n")
+    assert cu.model_now(t, since)[:2] == ("claude-opus-5-6", "Sonnet 5.6")
+    t.write_text("\n".join([_stamped("11:01", typed), *[_stamped("10:05", old)] * 200]) + "\n")
+    assert cu.model_now(t, since) == (None, None, None)
+
+
 def test_ultracode_of_reads_the_newest_record_of_it(tmp_path):
     t = tmp_path / "c.jsonl"
 

@@ -34,6 +34,7 @@ import subprocess
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import NamedTuple
 
 from . import chat as _chat
 from . import config as _config
@@ -605,6 +606,71 @@ def model_of(path: Path | None) -> tuple[str | None, str | None]:
     except OSError:
         pass
     return None, None
+
+
+#: what /model prints when it put the session on another model, as the first words of a command's own output. The name
+#: that follows stands in backticks, in older versions in bold
+_MODEL_SAID = re.compile(r"^<local-command-stdout>\s*Set model to (.+?)(?: and saved| for this session| \(| with |</local-|$)", re.S)
+_STYLED = re.compile(r"\x1b\[[0-9;]*m|`")
+#: how many answers older than `since` in a row end `model_now`'s reading, as records do not always stand in time order
+_OLDER_IN_A_ROW = 200
+
+
+class ModelNow(NamedTuple):
+    """`model_now`'s answer. `model` is the model the session is on, from its newest answer or a `/model` after it.
+    `typed` is what the newest `/model` put it on, in Claude Code's words ("Sonnet 5.6"), and `typed_at` when. Each is
+    None when the transcript does not say. `accounts.same_model` compares either with a model's id."""
+    model: str | None = None
+    typed: str | None = None
+    typed_at: dt.datetime | None = None
+
+
+def model_now(path: Path | None, since: dt.datetime | None = None) -> ModelNow:
+    """The model a session is on now, and the newest `/model` that set one.
+
+    `model_of` reads the last answer alone, so right after a switch it still names the model before it, and a program
+    that switches sessions by it would switch the same one again at every look. `typed_at` tells a model that was
+    chosen in the session from one its start gave it. `since`, such as the start of the session's process, leaves out what
+    is older, since a restart can start the session on another model. A subagent's records (`isSidechain`) are skipped."""
+    if path is None:
+        return ModelNow()
+    model, older = None, 0
+    try:
+        for line in _lines_from_end(Path(path)):
+            if '"assistant"' not in line and "Set model to" not in line:
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(d, dict):
+                continue
+            try:
+                at = dt.datetime.fromisoformat(str(d.get("timestamp")).replace("Z", "+00:00"))
+            except ValueError:
+                at = None
+            if since is not None:
+                if at is None:
+                    continue
+                if at < since:
+                    older += 1
+                    if older >= _OLDER_IN_A_ROW:
+                        break
+                    continue
+                older = 0
+            if d.get("isSidechain"):
+                continue
+            message = d.get("message") or {}
+            if d.get("type") == "assistant" and model is None:
+                name = d.get("requestedModel") or message.get("model")
+                model = name if name and not name.startswith("<") else None
+            elif d.get("type") == "user" and isinstance(message.get("content"), str):
+                said = _MODEL_SAID.match(_STYLED.sub("", message["content"]))
+                if said:
+                    return ModelNow(model or said.group(1).strip(), said.group(1).strip(), at)
+    except OSError:
+        pass
+    return ModelNow(model)
 
 
 #: what the /effort command prints when it turns ultracode on or off
