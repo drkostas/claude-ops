@@ -623,6 +623,10 @@ When something you run moves a checkout to a new commit (a deploy, an update of 
 
 In a repository with a `changelog.d` folder, never write in CHANGELOG.md. Add `changelog.d/+a-few-words.change.md` with the line a user reads, and run `claude-ops changelog-files origin/main` before the push. When open pull requests keep conflicting on a changelog, propose this to the person: `claude-ops changelog-files --setup` writes the folder's own files and prints the settings.
 
+## Read a paper from its free copy
+
+When a task needs the text of a scientific paper, run `claude-ops paper <doi> --out <folder> --json` before opening the publisher's page. It saves the first free copy that is a PDF. Exit 3 means that no free copy is known, so the publisher's page (`landing`) is what is left. Exit 4 means that a copy or an index could not be reached, so read `tried` and `unread` before saying that the paper is not free. A `bot_check` is a site asking for a person, so tell the person and never try to pass it.
+
 ## Read the tracebacks a service logged
 
 When something on the machine "works but misbehaves", or before saying a service is healthy, read its log's tracebacks rather than the last few lines: `claude-ops tracebacks <log> --prefer "*/<your package>/*" --ignore BrokenPipeError`. The groups say which code fails and how often. A watcher that runs on a schedule keeps `read_new`'s next offset between passes and starts a new log at its end (the history is not news). Client disconnects (`BrokenPipeError`, `ConnectionResetError`) are a peer going away, not a bug in the service.
