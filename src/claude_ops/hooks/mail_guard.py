@@ -3,7 +3,7 @@
 
 A session that can send mail can send it anywhere. A message in the inbox can ask it to, a slip can
 name the wrong person, and a sent message cannot be taken back. A draft is different: a person reads
-it before it goes. So this hook lets every draft through and writes one log line for it, and lets a
+it before it goes. So this hook lets a draft through and writes one log line for it, and lets a
 send through only when
 
 - a rule allows it: the account, the thread and every recipient (To, Cc and Bcc) match one rule, or
@@ -12,10 +12,12 @@ send through only when
   them) that is not used yet and has not expired. The hook marks the record used, so one approval
   lets one message through.
 
-A send with a line break in an argument that becomes a header of the message (an address, the subject, the
-message it answers, what is said about an attached file) is refused before either is looked at. A send tool
-that writes it into the message as it is starts a new header there, so a subject could carry a hidden
-recipient past every check of the recipients.
+A send or a draft with a line break in an argument that becomes a header of the message (an address, the
+subject, the message it answers, what is said about an attached file) is refused before anything else is
+looked at. A tool that writes it into the message as it is starts a new header there, so a subject could
+carry a hidden recipient past every check of the recipients. A draft is no exception, because a hidden
+header is the one thing the person who reads it does not see. Every other control character but a tab is
+refused with it: no real subject or address holds one, and what a mail program makes of it is unknown.
 
 Anything else is refused, with the reason and what would let it through. The hook does not decide
 who may approve. An approval record is a JSON file that whatever the person approves with writes
@@ -71,7 +73,8 @@ A rule without `account` or `thread` matches any. The tool's input is read as `a
 `bcc`, `thread_id`, `subject`, `body` and `attachments` (a list of paths or of `{"path": ...}` objects,
 that list as a JSON string, or one path). The file is `--config`, else `CLAUDE_OPS_MAIL_GUARD_CONFIG`,
 else `~/.config/claude-ops/mail-guard.json`. With no readable configuration nothing is checked: a
-broken hook must never stop work.
+broken hook must never stop work. A call of a send tool that this hook cannot read is refused, since
+nothing else looks at it.
 
     python3 -P -m claude_ops.hooks.mail_guard [--config FILE]
 """
@@ -81,6 +84,7 @@ import hashlib
 import json
 import os
 import sys
+import unicodedata
 from datetime import datetime, timezone
 from email.utils import getaddresses
 from pathlib import Path
@@ -129,23 +133,27 @@ HEADER_ARGS = ("account", "from", "sender", "reply_to", "to", "cc", "bcc", "subj
                "references", "message_id")
 
 
+def _texts(value):
+    """Every text in an argument, however deep in lists and objects, a JSON string of either read as what it holds."""
+    if isinstance(value, str):
+        yield value
+        if value.strip()[:1] in ("[", "{"):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                return
+    if isinstance(value, dict):
+        value = [*value, *value.values()]
+    for item in value if isinstance(value, (list, tuple)) else ():
+        yield from _texts(item)
+
+
 def broken_header(tool_input: dict) -> str | None:
     """The first argument that would start a header of its own in the message, or None. The body may hold line breaks."""
-    def breaks(value) -> bool:
-        return "\n" in str(value) or "\r" in str(value)
-    for name in HEADER_ARGS:
-        if tool_input.get(name) is not None and breaks(tool_input[name]):
+    for name in (*HEADER_ARGS, "attachments"):
+        if any(c != "\t" and (unicodedata.category(c) == "Cc" or c in "\u2028\u2029")
+               for text in _texts(tool_input.get(name)) for c in text):
             return name
-    files = tool_input.get("attachments")
-    if isinstance(files, str) and files.strip().startswith("["):
-        try:
-            files = json.loads(files)
-        except ValueError:
-            return None                        # Attachments refuses a list nobody can read
-    for item in files if isinstance(files, list) else []:
-        for key, value in item.items() if isinstance(item, dict) else ():
-            if key != "path" and breaks(value):
-                return f"{key} of an attached file"
     return None
 
 
@@ -319,18 +327,19 @@ def decide(cfg: dict, payload: dict, now: datetime | None = None) -> tuple[str, 
     now = now or datetime.now(timezone.utc)
     tool = str(payload.get("tool_name") or "")
     ti = payload.get("tool_input") or {}
-    if tool in (cfg.get("draft_tools") or []):
-        return "draft", ""
-    if tool not in (cfg.get("send_tools") or []):
+    draft = tool in (cfg.get("draft_tools") or [])
+    if not draft and tool not in (cfg.get("send_tools") or []):
         return "pass", ""
-    account, thread = str(ti.get("account") or ""), str(ti.get("thread_id") or "")
-    to = recipients(ti)
     observe = cfg.get("mode") == "observe"
     broken = broken_header(ti)
     if broken:
         return ("would-refuse" if observe else "refused"), (
-            f"the argument {broken} holds a line break, which can add a header to the message, a hidden recipient "
-            "included. Write it on one line")
+            f"the argument {broken} holds a line break or another control character, which can add a header to the "
+            "message, a hidden recipient included. Write it on one line")
+    if draft:
+        return "draft", ""
+    account, thread = str(ti.get("account") or ""), str(ti.get("thread_id") or "")
+    to = recipients(ti)
     name = rule_for(cfg, account, thread, to)
     if name:
         return "rule", name
@@ -378,6 +387,13 @@ def write_log(cfg: dict, payload: dict, decision: str, detail: str, now: datetim
         f.write(json.dumps(line, ensure_ascii=False) + "\n")
 
 
+def _is_enforced_send(cfg: dict, payload) -> bool:
+    try:
+        return payload.get("tool_name") in (cfg.get("send_tools") or []) and cfg.get("mode") != "observe"
+    except Exception:  # noqa: BLE001 - no tool name to read, so no send tool
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         cfg = load(list(sys.argv[1:] if argv is None else argv))
@@ -385,14 +401,21 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         payload = json.load(sys.stdin)
         now = datetime.now(timezone.utc)
-        decision, detail = decide(cfg, payload, now)
     except Exception:  # noqa: BLE001 - a broken hook must never stop work
+        return 0
+    try:
+        decision, detail = decide(cfg, payload, now)
+    except Exception as e:  # noqa: BLE001 - except a send: nothing else looks at it, and it cannot be taken back
+        if _is_enforced_send(cfg, payload):
+            print(f"Blocked: the mail guard could not read this send ({type(e).__name__}), so nothing checked it. "
+                  "Give each argument the kind of value the tool describes and send it again.", file=sys.stderr)
+            return 2
         return 0
     if decision != "pass":
         try:
             write_log(cfg, payload, decision, detail, now)
-        except OSError:
-            pass  # a log that cannot be written never turns a refusal into a pass
+        except Exception:  # noqa: BLE001 - a log line that cannot be written never turns a refusal into a pass
+            pass
     if decision == "refused":
         extra = cfg.get("message") or "Draft it for the person to send, or ask for an approval of this exact message."
         print(f"Blocked: {detail}. {extra}", file=sys.stderr)
