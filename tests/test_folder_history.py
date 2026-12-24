@@ -191,3 +191,43 @@ def test_a_configured_pattern_holds_a_file(made):
 ])
 def test_only_an_ssh_address_on_a_named_machine_is_ones_own(remote, own):
     assert fh.on_own_host(remote, ["nas", "github.com"]) is own
+
+
+def test_what_is_saved_is_what_was_scanned(made, monkeypatch):
+    folder, _, cfg = made
+    p = put(folder, "a.md", "one\n")
+    scan_then = fh.files
+
+    def written_after_the_scan(c):
+        out = scan_then(c)
+        p.write_text("-----BEGIN PRIVATE KEY-----\n")
+        return out
+
+    monkeypatch.setattr(fh, "files", written_after_the_scan)
+    assert fh.commit(cfg)["saved"] == 0
+    monkeypatch.setattr(fh, "files", scan_then)
+    assert fh.run(cfg, private=yes)["held"] == {"a.md": ["private key"]}
+    assert git_out("--git-dir", str(cfg["history"]), "log", "--all", "--format=%H") == ""
+
+
+def test_a_file_too_long_to_scan_is_held(made, monkeypatch):
+    folder, _, cfg = made
+    monkeypatch.setattr(fh, "SCAN_LIMIT", 100)
+    put(folder, "long.md", "x\n" * 100)
+    put(folder, "short.md", "x\n")
+    assert fh.run(cfg, private=yes)["held"] == {"long.md": ["too long to scan"]}
+    assert in_history(cfg) == {"short.md"}
+
+
+@pytest.mark.parametrize("rel", ["Private/a.md", "deep/PRIVATE/a.md", "Work/Client/a.md"])
+def test_left_out_names_are_compared_without_case(rel):
+    assert fh.left_out(rel, ["private", "work/client"])
+
+
+def test_nothing_goes_to_a_second_push_address(made, tmp_path):
+    folder, remote, cfg = made
+    put(folder, "a.md", "one\n")
+    fh.commit(cfg)
+    git_out("--git-dir", str(cfg["history"]), "config", "remote.origin.pushurl", str(tmp_path / "elsewhere.git"))
+    assert "another address" in fh.upload(cfg, private=yes)
+    assert git_out("--git-dir", str(remote), "for-each-ref") == ""
