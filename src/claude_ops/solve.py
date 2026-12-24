@@ -220,7 +220,10 @@ def solve(model, time_limit_s: float | None = None, allow: tuple[str, ...] = ORD
           threads: int | None = None) -> Answer:
     """Solve an OR-Tools MathOpt model with the best allowed solver that accepts it. Raises RuntimeError
     when none can run (nothing allowed is installed), and never raises for a model that is infeasible:
-    that is a status."""
+    that is a status.
+
+    `threads` is the most threads a solver may use. HiGHS takes its number from the whole process and refuses one
+    given for a single solve, so with any number here it runs on one thread, which keeps to the limit."""
     import datetime
 
     from ortools.math_opt.python import mathopt
@@ -244,7 +247,9 @@ def solve(model, time_limit_s: float | None = None, allow: tuple[str, ...] = ORD
                 params = mathopt.SolveParameters()
                 if time_limit_s is not None:
                     params.time_limit = datetime.timedelta(seconds=time_limit_s)
-                if threads is not None:
+                if threads is not None and s == HIGHS:
+                    params.highs.string_options["parallel"] = "off"
+                elif threads is not None:
                     params.threads = threads
                 result = mathopt.solve(model, kind[s], params=params)
                 status, objective, by_id = _status(result.termination.reason), None, {}

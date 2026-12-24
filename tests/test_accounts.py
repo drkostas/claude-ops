@@ -18,7 +18,7 @@ H = dt.timedelta(hours=1)
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the macOS keychain")
 def test_item_round_trip_never_puts_the_secret_on_a_command_line():
-    service = "claude-ops-test-accounts"
+    service = f"claude-ops-test-accounts-{os.getpid()}"      # its own entry, so two runs at once do not delete each other's
     seen = []
 
     def run(argv, **kw):
