@@ -19,6 +19,7 @@ folder's current commit or on the remote's default branch). It names each copy i
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -138,8 +139,44 @@ def _left_out(path: Path) -> str | None:
     return None
 
 
-def _choose(root: Path) -> tuple[list[str], list[str], list[tuple[str, str]]]:
-    """(paths to copy, deleted paths, [(path, why left out)])."""
+def _rules() -> str:
+    """What `_left_out` judges by, as one short name, so a verdict made by other rules is never used again."""
+    said = repr((_SECRET_NAME.pattern, _SECRET_TEXT.pattern, MAX_FILE, MAX_FILES, MAX_TOTAL))
+    return hashlib.sha1(said.encode()).hexdigest()
+
+
+def _recalled(kept: Path | None) -> dict:
+    """What the last copy of a folder left in its cache file: {"files": {path: [stamp, why]}, "state", "tree"}."""
+    empty = {"files": {}, "state": "", "tree": ""}
+    if kept is None:
+        return empty
+    try:
+        found = json.loads(kept.read_text())
+        if found["rules"] == _rules() and isinstance(found["files"], dict):
+            return {**empty, **found}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return empty
+
+
+def _recall_next(kept: Path | None, **what) -> None:
+    if kept is None:
+        return
+    try:
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        part = kept.with_name(f"{kept.name}.{os.getpid()}")
+        part.write_text(json.dumps({"rules": _rules(), **what}))
+        os.replace(part, kept)
+    except OSError:
+        pass  # the next copy reads every file again
+
+
+def _choose(root: Path, seen: dict | None = None, now: dict | None = None
+            ) -> tuple[list[str], list[str], list[tuple[str, str]]]:
+    """(paths to copy, deleted paths, [(path, why left out)]). `seen` is {path: [stamp, why]} of an earlier look: a
+    file with the same stamp is not read again. The stamps of this look are put in `now`."""
+    seen = seen or {}
+    now = {} if now is None else now
     keep: list[str] = []
     gone: list[str] = []
     out: list[tuple[str, str]] = []
@@ -152,11 +189,20 @@ def _choose(root: Path) -> tuple[list[str], list[str], list[tuple[str, str]]]:
         if path.is_dir() and not path.is_symlink():
             out.append((name, "a repository of its own"))
             continue
-        size = path.lstat().st_size
+        at = path.lstat()
+        size = at.st_size
+        # taken before the file is read, so one written meanwhile has another stamp next time. No program can set
+        # the change time (ctime), so a file whose old write time was put back is read again too
+        stamp = [size, at.st_mtime_ns, at.st_ctime_ns, at.st_ino]
         if len(keep) >= MAX_FILES or (size <= MAX_FILE and total + size > MAX_TOTAL):
             why = "past the size of one copy"  # not read: a folder of media would be read for nothing
+        elif seen.get(name, [None])[0] == stamp:
+            why = seen[name][1]
+            now[name] = [stamp, why]
         else:
             why = _left_out(path)
+            if why != "could not be read":
+                now[name] = [stamp, why]
         if not why:
             total += size
         if why:
@@ -193,15 +239,29 @@ def files(folder: str | os.PathLike, ref: str) -> list[tuple[str, str, str]]:
     return found
 
 
-def copy(folder: str | os.PathLike) -> dict:
+def copy(folder: str | os.PathLike, *, cache: str | os.PathLike | None = None) -> dict:
     """Store what `folder` has that is saved nowhere. Answers {"ref", "files", "left_out"}; "ref" is
-    None when there is nothing to copy or the last copy already holds exactly this."""
+    None when there is nothing to copy or the last copy already holds exactly this.
+
+    Every file is read whole to see whether it holds a secret. A caller that copies the same folder again and again
+    names a `cache` folder: what was found in each file is kept there with its size and times, and only a file that
+    changed since is read again. When none did, and the copy made then is still there, nothing is stored."""
     root = _root(folder)
-    keep, gone, out = _choose(root)
+    kept = Path(cache) / f"{key(root)}.json" if cache is not None else None
+    before = _recalled(kept)
+    looked: dict = {}
+    keep, gone, out = _choose(root, before["files"], looked)
     answer = {"ref": None, "files": keep + gone, "left_out": out}
     if not keep and not gone:
         return answer
     head = _text(root, "rev-parse", "--verify", "-q", "HEAD^{commit}", check=False)
+    whole = all(n in looked for n in keep)  # a file nobody stamped can have changed unseen
+    state = hashlib.sha1(json.dumps([head, [[n, looked.get(n)] for n in keep], gone]).encode()).hexdigest()
+    if whole and before["state"] == state:
+        last = copies(root)
+        if last and last[0]["tree"] == before["tree"]:
+            _recall_next(kept, files=looked, state=state, tree=before["tree"])
+            return answer
     with tempfile.TemporaryDirectory(prefix="unsaved-") as tmp:
         env = dict(os.environ, GIT_INDEX_FILE=os.path.join(tmp, "index"),
                    GIT_AUTHOR_NAME="unsaved copy", GIT_AUTHOR_EMAIL="unsaved@localhost",
@@ -210,6 +270,7 @@ def copy(folder: str | os.PathLike) -> dict:
         _git(root, "update-index", "--add", "--remove", "-z", "--stdin", env=env,
              data=b"".join(os.fsencode(n) + b"\0" for n in keep + gone))
         tree = _text(root, "write-tree", env=env)
+        _recall_next(kept, files=looked, state=state, tree=tree)
         last = copies(root)
         if last and last[0]["tree"] == tree:
             return answer
