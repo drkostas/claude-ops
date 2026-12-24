@@ -191,6 +191,15 @@ def test_a_call_over_several_lines_is_found_from_any_of_them():
     ("printf '%s\\n' \"${old[@]}\" | xargs rm -rf", "runs rm"),
     ("find /srv -name .git -type d -exec rm -rf {} +", "runs rm"),
     ("git push origin +main", "runs git"),
+    ("docker exec db rm -rf /data", "runs rm"),
+    ("docker compose exec -T db rm -rf /data", "runs rm"),
+    ("docker run --rm -v data:/d alpine rm -rf /d", "runs rm"),
+    ("podman exec db rm -f /data/one", "runs rm"),
+    ("rsync -a --delete new/ /srv/app/", "runs rsync"),
+    ("rsync -a --delete-after new/ host.example.org:/srv/app/", "runs rsync"),
+    ("rsync -a --del new/ \"$KEEP\"", "runs rsync"),
+    ("rsync -a --delete new/ /srv/app/ --exclude /tmp/x", "runs rsync"),
+    ("rsync -a --remove-source-files \"$KEEP/\" \"$T\"", "runs rsync"),
     ('B=/tmp/x; B=$HOME; D="${D:-$B}"; rm -rf "$D"', "runs rm"),
 ])
 def test_shell_that_loses_something_is_found(line, found):
@@ -204,7 +213,9 @@ def test_shell_that_loses_something_is_found(line, found):
     'for d in "$T/a" "$T/b"; do rm -rf "$d"; done', "dropdb -h /srv -p 5433 app_test", "D=app_test; dropdb \"$D\"", "mv -f a b",
     'psql app_test -c "DROP TABLE message"',
     'for f in "$KEEP"/*; do rm -rf "$T/${f##*/}"; done', "echo 'a | rm -rf /srv'", 'rm -f "${KEEP}/x.tmp"', 'W=${WORK:-/tmp/w}; rm -f "$W/ready"',
-    "echo rm -rf /srv", "# rm -rf /srv", "docker rm -f web", "git rm -r old", "git push origin main", "git branch --list", "find . -name x",
+    "echo rm -rf /srv", "# rm -rf /srv", "docker rm -f web", "docker compose rm -f web",
+    "docker container rm web", "docker run --rm alpine true", "docker exec db rm -f /tmp/one", "rsync -a new/ /srv/app/", 'rsync -a --delete new/ "$T/"',
+    "rsync -a --deleted-names new/ /srv/app/", "git rm -r old", "git push origin main", "git branch --list", "find . -name x",
     'psql app_test -c "DELETE FROM message"', "dropdb app_test", "git commit -m x",
 ])
 def test_shell_that_loses_nothing_stays_quiet(line):

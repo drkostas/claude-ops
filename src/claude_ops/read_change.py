@@ -16,7 +16,10 @@ counts as an approval.
 The folder is closed. The two commits are copied out of the repository, so the reader sees no other branch, no history and no
 remote. It has two tools, reading files and running commands, and Claude Code's sandbox keeps both inside the folder: no home
 folder, no other disk, no data of a service, no network and no local port. Its commands can also read the programs of the
-machine and what they need to start (PROGRAMS), and every other folder is closed. No instructions of the user, no memory, no
+machine and what they need to start (PROGRAMS), and every other folder is closed. The folders with the settings of those
+programs are open with them (`/etc`, `/usr/local/etc`, and `etc` in Homebrew's folder), so a password that a service keeps
+there in a file you may read, the reader may read too. The closed folders are listed when the reader starts, so one that
+appears beside them during the reading stays open. No instructions of the user, no memory, no
 MCP server and no hook is loaded (`--safe-mode`). Of the environment it gets the few names in KEPT, which hold how to run and
 how Claude Code signs in. What it may spend and how long it may take both have a limit. The folder is removed at the end.
 
