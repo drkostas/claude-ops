@@ -704,6 +704,23 @@ claude-ops unsaved prune               # delete copies older than 30 days or alr
 
 The folder, its index and its branches are not touched, and an ordinary push does not send the copies (`git push --mirror` would). Ignored files, files named like a key or password file, files whose text looks like a key, and very large files are left out and named. A secret that looks like ordinary text can still be copied. `restore` replaces a file only when it is missing or as the current commit has it, and `--into FOLDER` writes the copy somewhere else. Run `copy` from a schedule or before ending a session.
 
+## A history for a folder of notes
+
+A folder that many sessions write keeps only the newest version of each page. `folder-history` saves
+the text files into a git history that sits outside the folder, and uploads it to a private GitHub
+repository. Run it every few minutes from a scheduler.
+
+    claude-ops folder-history run --config history.json
+
+    {"folder": "~/notes", "history": "~/notes-history.git",
+     "remote": "https://github.com/you/notes-history.git", "leave_out": ["private-folder"]}
+
+It does not save a file that looks like it holds a password, a key or an account number, and it
+reports the file's name and the kind of match, never the value. It uploads only when GitHub says at
+that moment that the repository is private, and it never forces a push. `run` and `check` exit 1 when
+a file changed more than half an hour ago is in no save, or saves have waited two hours to go up.
+`scan` lists every file that looks like it holds a secret.
+
 ## A job that outlives the chat
 
 ```bash

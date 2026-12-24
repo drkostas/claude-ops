@@ -670,6 +670,7 @@ TOOLS = {"union": ("union", "settle a rebase conflict where both sides only adde
          "secret-shapes": ("secret_shapes", "refuse commits that add a line of a known secret shape"),
          "mutate": ("mutate", "change code on purpose and check the tests catch it"),
          "plan-apply": ("plan_apply", "apply a written plan's Write and Edit steps exactly"),
+         "folder-history": ("folder_history", "keep a git history of a folder of text files, with a private copy"),
          "heavy": ("heavy", "run heavy jobs one at a time across chats, under a memory cap"),
          "answer-sizes": ("answer_sizes", "how long each tool's answers were, read from the transcripts"),
          "checks": ("checks", "wait for a pull request's checks over REST: 0 passed, 3 failed, 4 unreadable, 2 still running"),
