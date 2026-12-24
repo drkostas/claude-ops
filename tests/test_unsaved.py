@@ -103,6 +103,23 @@ def test_restore_leaves_a_commit_that_was_moved_onto_another_history(repo):
     assert (repo / "app.py").read_text() == "three\n"
 
 
+def test_restore_after_a_rebase_with_nothing_newer_committed(repo):
+    git(repo, "switch", "-qc", "topic")
+    (repo / "app.py").write_text("committed on the branch\n")
+    git(repo, "commit", "-qam", "the branch's own commit")
+    (repo / "app.py").write_text("unfinished\n")
+    unsaved.copy(repo)
+    git(repo, "checkout", "-q", "app.py")
+    git(repo, "switch", "-q", "main")
+    (repo / "old.py").write_text("work on main\n")
+    git(repo, "commit", "-qam", "main moves")
+    git(repo, "switch", "-q", "topic")
+    git(repo, "rebase", "-q", "main")
+    back = unsaved.restore(repo)
+    assert (back["written"], back["kept"]) == (["app.py"], [])
+    assert (repo / "app.py").read_text() == "unfinished\n"
+
+
 def test_restore_after_a_reset_to_an_older_commit(repo):
     (repo / "app.py").write_text("two\n")
     git(repo, "commit", "-qam", "second")

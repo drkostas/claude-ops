@@ -275,7 +275,10 @@ def restore(folder: str | os.PathLike, ref: str | None = None, *, into: str | os
         # commit. After a reset to an older commit that point is HEAD itself, and nothing counts as newer.
         base_rev = _merge_base(root, f"{ref}^")
         base_tree = _blobs(root, base_rev, names) if base_rev else {}
-        newer = {n for n in names if head.get(n) != base_tree.get(n) and head.get(n) != theirs.get(n)}
+        # the branch's own commits from before the copy differ from that point too, so HEAD must also differ from the
+        # commit the copy was made on
+        parent = _blobs(root, f"{ref}^", names) if base_rev else {}
+        newer = {n for n in names if base_rev and head.get(n) not in (base_tree.get(n), theirs.get(n), parent.get(n))}
     written: list[str] = []
     kept: list[tuple[str, str]] = []
     for mode, name in wanted:
