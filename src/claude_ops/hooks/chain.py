@@ -43,8 +43,9 @@ must never stop all work. A skipped check looks the same as one that found nothi
 things say that it was skipped:
 
 - the chain leaves a note, one line for each skipped call, in the file `<step>.log` of `--state`, else
-  `CLAUDE_OPS_HOOK_CHAIN_STATE`, else `~/.local/state/claude-ops/hook-chain`. A line holds the time and the
-  kind of error, never the call. The first call the step judges again adds a line that says so, and a note
+  `CLAUDE_OPS_HOOK_CHAIN_STATE`, else a folder of this config file's own in `~/.local/state/claude-ops/hook-chain`,
+  so a trial with a copy of the settings never writes into the notes of the chain that guards the sessions. A line
+  holds the time and the kind of error, never the call. The first call the step judges again adds a line that says so, and a note
   that has said so for a week is removed. `--broken` prints what the notes say as JSON, one object for each
   step, and `broken(folder)` returns it.
 - a step can name the calls that must not go on without it:
@@ -161,11 +162,24 @@ def _option(argv: list[str], name: str) -> str | None:
     return found
 
 
+def config_path(argv: list[str]) -> str:
+    """The whole path of the config file, from `--config`, the environment or the default."""
+    return os.path.abspath(os.path.expanduser(
+        _option(argv, "--config") or os.environ.get("CLAUDE_OPS_HOOK_CHAIN_CONFIG") or DEFAULT_CONFIG))
+
+
 def state_dir(argv: list[str]) -> str:
-    """The folder of the notes, from `--state`, the environment or the default."""
+    """The folder of the notes, from `--state`, the environment, or the default one of this config file.
+
+    Two chains with the same steps would read as one in a shared folder: a trial whose copied settings are gone
+    marks the live checks as broken, and its next good call says that a broken live check works again."""
+    given = _option(argv, "--state") or os.environ.get(STATE_ENV)
+    if given:
+        return os.path.expanduser(given)
+    path = config_path(argv)
     base = os.environ.get("XDG_STATE_HOME") or os.path.join("~", ".local", "state")
-    return os.path.expanduser(_option(argv, "--state") or os.environ.get(STATE_ENV)
-                              or os.path.join(base, "claude-ops", "hook-chain"))
+    name = re.sub(r"[^A-Za-z0-9_.-]", "_", os.path.splitext(os.path.basename(path))[0])[:60]
+    return os.path.expanduser(os.path.join(base, "claude-ops", "hook-chain", f"{name}-{zlib.crc32(path.encode()):08x}"))
 
 
 def _steps(text: str) -> list[dict]:
@@ -188,8 +202,7 @@ def config(argv: list[str], state: str | None = None) -> list[dict]:
 def settings(argv: list[str], state: str | None = None) -> tuple[list[dict], float]:
     """(the steps, how many seconds they may take), from `--config`, the environment or the default file; [] when none is readable. With `state`
     the last readable text is kept there, and a file that cannot be read is answered from it, with a note."""
-    path = _option(argv, "--config") or os.environ.get("CLAUDE_OPS_HOOK_CHAIN_CONFIG") or DEFAULT_CONFIG
-    path = os.path.abspath(os.path.expanduser(path))
+    path = config_path(argv)
     kept = state and os.path.join(state, f"config-{zlib.crc32(path.encode()):08x}.json")
     try:
         with open(path) as f:
