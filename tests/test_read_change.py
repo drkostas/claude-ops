@@ -18,7 +18,7 @@ import json, os, pathlib, sys, time
 here = pathlib.Path.cwd()
 args = sys.argv[1:]
 seen = {{"args": args, "cwd": str(here), "files": sorted(p.name for p in here.iterdir()), "tmp": os.environ["TMPDIR"],
-        "chat": os.environ.get("CLAUDECODE"), "extra": os.environ.get("EXTRA"), "diff": (here / "CHANGE.diff").read_text(),
+        "chat": os.environ.get("CLAUDECODE"), "extra": os.environ.get("EXTRA"), "keys": os.environ.get("SSH_AUTH_SOCK"), "diff": (here / "CHANGE.diff").read_text(),
         "author": (here / "AUTHOR.txt").read_text(), "app": (here / "app.py").read_text(),
         "settings": json.loads(pathlib.Path(args[args.index("--settings") + 1]).read_text())}}
 pathlib.Path({seen!r}).write_text(json.dumps(seen))
@@ -70,7 +70,7 @@ def answers(said, **more):
 
 
 def test_the_reader_gets_the_change_and_nothing_else(repo, reader):
-    r = rc.read_change(repo, "main", "topic", about="A small greeter.", claude=reader(answers(GOOD)), env={**os.environ, "CLAUDECODE": "1", "EXTRA": "x"})
+    r = rc.read_change(repo, "main", "topic", about="A small greeter.", claude=reader(answers(GOOD)), env={**os.environ, "CLAUDECODE": "1", "SSH_AUTH_SOCK": "/k", "EXTRA": "x"})
     seen = reader.seen()
     assert (r.answer, r.error, r.faults, r.dollars, r.turns) == ("approve", "", [], 0.5, 7)
     assert r.head == git(repo, "rev-parse", "topic") and r.base == git(repo, "merge-base", "main", "topic")
@@ -79,7 +79,7 @@ def test_the_reader_gets_the_change_and_nothing_else(repo, reader):
     assert "other.txt" not in seen["diff"], "what main gained since is not part of the change"
     assert seen["author"].strip() == "Say hello\n\nBecause nobody did." and "hello" in seen["app"]
     assert "A small greeter." in seen["args"][1] and "{about}" not in seen["args"][1]
-    assert seen["chat"] is None and seen["extra"] == "x" and seen["tmp"].startswith(seen["cwd"])
+    assert seen["chat"] is None and seen["keys"] is None and seen["extra"] == "x" and seen["tmp"].startswith(seen["cwd"])
     assert not os.path.exists(seen["cwd"]), "the folder is gone afterwards"
 
 

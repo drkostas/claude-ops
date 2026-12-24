@@ -185,7 +185,8 @@ def read_change(repo: str | Path, base: str, head: str = "HEAD", *, about: str =
         inside = {**(os.environ if env is None else env), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
                   "TMPDIR": str(folder / ".tmp"), "CLAUDE_CODE_TMPDIR": str(folder / ".tmp"), "DISABLE_AUTOUPDATER": "1",
                   "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1"}
-        inside.pop("CLAUDECODE", None)       # a reader started from a chat is no part of that chat
+        for name in ("CLAUDECODE", "SSH_AUTH_SOCK"):      # it is no part of the chat that starts it, and it signs nothing
+            inside.pop(name, None)
         said = prompt.replace("{about}", about.strip() + "\n\n" if about.strip() else "")
         started = time.monotonic()
         try:
