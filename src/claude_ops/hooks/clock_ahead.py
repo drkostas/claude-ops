@@ -268,7 +268,14 @@ def ahead(text: str, now: dt.datetime, cfg: Config) -> list[tuple[str, float]]:
     """(the time as written, minutes ahead of `now`) for each bare time of day in `text` that is more
     than `min_minutes` and at most `max_minutes` ahead of the clock, with what is left alone (see the
     module's words) taken out first."""
-    clean, out = prose(text, cfg), []
+    return [(m.group(0), minutes)
+            for m, minutes in ahead_in(prose(text, cfg), now, cfg, cfg.min_minutes, cfg.max_minutes)]
+
+
+def ahead_in(clean: str, now: dt.datetime, cfg: Config, least: float, most: float) -> list[tuple[re.Match, float]]:
+    """`ahead` over a text `prose` has already cleaned, with the caller's own window, and with each time's
+    place in that text, for a reader that judges the words around it (`claude_ops.claimed_times`)."""
+    out = []
     for m in times(clean, now.date()):
         after = clean[m.end():m.end() + 12]
         if _OFFSET.match(after) or (cfg.zone_re and cfg.zone_re.match(after)):
@@ -296,8 +303,8 @@ def ahead(text: str, now: dt.datetime, cfg: Config) -> list[tuple[str, float]]:
             continue
         written = now.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0)
         minutes = (written - now).total_seconds() / 60
-        if cfg.min_minutes < minutes <= cfg.max_minutes:
-            out.append((m.group(0), minutes))
+        if least < minutes <= most:
+            out.append((m, minutes))
     return out
 
 
