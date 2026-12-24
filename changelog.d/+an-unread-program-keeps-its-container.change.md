@@ -1,0 +1,1 @@
+`mcp-containers` keeps a container that may belong to a program whose command line could not be read. A live program of the same user that started with the container and gave no words counts as its possible client. Before, it counted as none, and `--stop` could stop the container of a running session.
