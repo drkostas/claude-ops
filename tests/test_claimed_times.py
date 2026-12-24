@@ -77,7 +77,7 @@ def test_a_time_written_twice_is_judged_in_each_place():
 
 
 def test_the_words_a_configuration_adds_are_used():
-    text = "I moved the check, re-armed at 14:02."
+    text = "I restarted the check, re-armed at 14:02."
     assert found(text) == ["14:02"]
     assert found(text, cfg=ca.Config({"forward_words": ["re-armed"]})) == []
 
@@ -95,3 +95,39 @@ def test_a_clock_rounded_to_its_nearest_five_minutes_is_left_alone():
     assert found("Read at 13:20 on 9 Mar 2026.") == ["13:20"]
     assert found("Read at about 13:19 on 9 Mar 2026.") == ["13:19"]
     assert found("Read at about 13:20 on 9 Mar 2026.", now=dt.datetime(2026, 3, 9, 13, 17, 20)) == ["13:20"]
+
+
+@pytest.mark.parametrize("text", [
+    # the time belongs to a second verb
+    "I checked that the release starts at 14:02.",
+    "I checked the release starts at 14:02.",
+    "I approved it, and the release starts at 14:02.",
+    "I merged it and the deploy starts at 14:02.",
+    "I told them that the build ends at 14:02.",
+    "I found that the usage resets at 14:02.",
+    "I changed the job to start at 14:02.",
+    "I restarted the job, which ends at 14:02.",
+    "Checked that the release starts at 14:02.",
+    "Sent them the link for the call at 14:02.",
+    # the verb makes a plan
+    "I scheduled the second look at 14:02.",
+    "I asked them to call at 14:02.",
+    "I promised them an answer at 14:02.",
+    "I need it at 14:02.",
+    "I booked a table at 14:02 on 9 Mar 2026.",
+    "The meeting planned at 14:02 on 9 Mar 2026 has a new room.",
+    # the thing has a time of its own
+    "I removed the reminder at 14:02.",
+    "I deleted the run at 14:02 on 9 March 2026.",
+])
+def test_a_time_that_belongs_to_something_else_is_left_alone(text):
+    assert found(text) == []
+    assert found(text.replace(" at 14:02", " on 9 Mar 2026 at 14:02").replace(" on 9 Mar 2026 on 9 Mar", " on 9 Mar")) == []
+
+
+@pytest.mark.parametrize("text", [
+    "I checked that the queue was empty, and I restarted it at 14:02.",
+    "I need a second look, so I measured it at 14:02.",
+])
+def test_the_act_nearest_to_the_time_is_the_one_that_counts(text):
+    assert found(text) == ["14:02"]
