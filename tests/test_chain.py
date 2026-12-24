@@ -494,12 +494,11 @@ def test_refusals_of_many_processes_at_once_are_all_there(hooks, tmp_path):
     f, state = tmp_path / "chain.json", tmp_path / "state"
     f.write_text(json.dumps({"steps": [{"module": "h_refuse"}]}))
     path = os.pathsep.join([os.path.dirname(os.path.dirname(os.path.dirname(chain.__file__))), str(tmp_path)])
-    argv = [sys.executable, "-P", "-m", "claude_ops.hooks.chain", "--config", str(f), "--state", str(state)]
+    argv = [sys.executable, "-m", "claude_ops.hooks.chain", "--config", str(f), "--state", str(state)]
     env = {**os.environ, "PYTHONPATH": path}
     ps = [subprocess.Popen(argv, stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env) for _ in range(6)]
-    for n, p in enumerate(ps):
-        p.communicate(session_call("bad", n))
-    assert [p.returncode for p in ps] == [2] * 6
+    said = [p.communicate(session_call("bad", n))[1] for n, p in enumerate(ps)]
+    assert [p.returncode for p in ps] == [2] * 6 and all(e.startswith("Blocked:") for e in said), said
     assert {r["call"] for r in chain.refusals(str(state))} == {f"toolu_{n}" for n in range(6)}
     out = subprocess.run([*argv, "--refusals", "--since", "5"], capture_output=True, text=True, env=env)
     assert out.returncode == 0 and len(out.stdout.splitlines()) == 6 and json.loads(out.stdout.splitlines()[0])["step"] == "h_refuse"
