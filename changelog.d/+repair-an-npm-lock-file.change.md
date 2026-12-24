@@ -1,0 +1,1 @@
+`claude-ops npm-lock repair --repo owner/name` moves the packages that open Dependabot alerts cover in an npm lock file, each to the first version no alert covers and nothing else, and ends with the alerts that stay open and the package that holds back each one.

@@ -654,6 +654,7 @@ claude-ops pr-list --json number,headRefName --lines                    # every 
 claude-ops removed-work origin/main                                     # recent commits this branch would mostly remove
 claude-ops risky-lines origin/main                                      # lines that delete for good, publish or decide who signs in
 claude-ops read-change origin/main                                      # a fresh Claude reads the branch and says approve or hold
+claude-ops npm-lock repair --repo owner/name --severity critical        # move what open security alerts cover, and nothing else
 ```
 
 - `union` settles a rebase conflict where both sides only added lines, by keeping both, the
@@ -696,6 +697,15 @@ claude-ops read-change origin/main                                      # a fres
   that needs a person. `--upstream COMMIT` moves only the commits after COMMIT for a bottom branch that
   sits on commits which are not its own, such as one whose base pull request merged with its commits
   rewritten.
+- `npm-lock repair` answers the open Dependabot alerts of a repository's npm lock files by the smallest
+  change. For each installed copy an alert covers it takes the first version that no alert covers, or else the
+  best one that every package that asks for the copy admits, writes that one entry with the registry's
+  checksum, and lets npm settle the file (`npm install --package-lock-only --ignore-scripts`). `npm audit fix`
+  resolves a part of the tree again, and on a mobile app's lock file with 72 open alerts it moved 82 packages,
+  56 of them without an alert and among them the app's framework, where `repair` moved 27. Some alerts stay
+  open with both. `repair` ends with those, each with the package that holds it back, the range and the chain
+  up to the project, so you see which one to raise. `--dry-run` only says so. It exits 3 while an alert is
+  still open. Nothing is installed and no package's code runs.
 - `plan-apply` applies a written plan's `(Write `path`)` and `(Edit on `path`)` steps exactly, and
   stops at the first step that cannot be applied.
 - `pr-changes` reads every open pull request (`gh pr list`) and the files and functions its branch
