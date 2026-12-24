@@ -231,3 +231,12 @@ def test_nothing_goes_to_a_second_push_address(made, tmp_path):
     git_out("--git-dir", str(cfg["history"]), "config", "remote.origin.pushurl", str(tmp_path / "elsewhere.git"))
     assert "another address" in fh.upload(cfg, private=yes)
     assert git_out("--git-dir", str(remote), "for-each-ref") == ""
+
+
+def test_an_address_with_a_space_in_it_is_one_address(made, tmp_path):
+    folder, _remote, cfg = made
+    put(folder, "a.md", "x\n")
+    home = tmp_path / "a folder with spaces.git"
+    git_out("init", "-q", "--bare", "-b", "main", str(home))
+    cfg["remote"] = str(home)
+    assert fh.run(cfg, private=yes)["upload"] == "uploaded"
