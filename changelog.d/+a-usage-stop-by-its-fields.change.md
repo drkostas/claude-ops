@@ -1,0 +1,1 @@
+`accounts.limit_hit` reads which limit stopped a session from the record's own fields (`quotaLimits`) before it reads the sentence. A stop that said "monthly spend limit" was missed, and one that says "5-hour limit" would have been.

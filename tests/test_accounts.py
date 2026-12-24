@@ -228,6 +228,35 @@ def test_limit_hit(tmp_path):
     assert ac.limit_hit(tmp_path / "missing.jsonl") is None
 
 
+@pytest.mark.parametrize("words, quota, kind", [
+    # the record names the limit, whatever the sentence calls it
+    ("You've hit your 5-hour limit · resets 2:50pm", {"status": "rejected", "rateLimitType": "five_hour"}, "session"),
+    ("You've hit your monthly spend limit", {"status": "rejected", "rateLimitType": "seven_day"}, "weekly"),
+    ("A sentence nobody has seen yet", {"status": "rejected", "rateLimitType": "seven_day"}, "weekly"),
+    # the fields win over the words when they differ
+    ("You've hit your weekly limit", {"status": "rejected", "rateLimitType": "five_hour"}, "session"),
+    # an older record has the sentence alone, and an unknown limit is left to it
+    ("You've hit your weekly limit · resets Dec 10", None, "weekly"),
+    ("You've hit your Weekly limit", {}, "weekly"),
+    ("You've hit your limit", {"status": "rejected", "rateLimitType": "seven_day_other"}, "limit"),
+    ("You've hit your Fable limit", {"status": "rejected", "rateLimitType": "seven_day_other"}, None),
+    # an error that is no stop of the account
+    ("API Error: Server is temporarily limiting requests (not your usage limit)", None, None),
+    ("API Error: 529 Overloaded", {"status": "allowed", "rateLimitType": "five_hour"}, None),
+    ("API Error: 529 Overloaded", "not a block", None),
+])
+def test_a_stop_is_read_from_its_fields_before_its_words(tmp_path, words, quota, kind):
+    rec = {"type": "assistant", "isApiErrorMessage": True, "timestamp": "2026-10-18T10:00:00Z", "error": "rate_limit",
+           "message": {"content": [{"type": "text", "text": words}]}}
+    if quota is not None:
+        rec["quotaLimits"] = quota
+    t = tmp_path / "c.jsonl"
+    t.write_text(json.dumps(rec) + "\n")
+    hit = ac.limit_hit(t)
+    assert (hit and hit["kind"]) == kind
+    assert hit is None or (hit["text"], hit["at"]) == (words, "2026-10-18T10:00:00Z")
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="the macOS keychain")
 def test_a_login_as_long_as_a_real_one_is_saved_whole_and_a_longer_one_is_refused():
     service = "claude-ops-test-accounts-long"
