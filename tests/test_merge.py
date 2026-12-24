@@ -651,6 +651,34 @@ def test_decision_comment_without_a_reason_is_just_the_outcome():
     assert merge.decision_comment(False, "   ") == "Auto-merge held."
 
 
+def test_decision_comment_never_mentions_an_account():
+    """GitHub notifies the account named types for a bare @types/node."""
+    assert merge.decision_comment(False, "it adds @types/node 24.1.0, and @scope/pkg.js (new)") == (
+        "Auto-merge held. it adds `@types/node` 24.1.0, and `@scope/pkg.js` (new)")
+    assert merge.decision_comment(True, "@octocat") == "Auto-merged. `@octocat`"
+    # near misses: an address, a version after a name, and a name that stands in code already
+    for reason in ("sent by bot@example.org", "ws@8.23.1 replaces ws@7.5.13", "run `npm i @types/node` first"):
+        assert merge.decision_comment(True, reason) == f"Auto-merged. {reason}"
+    assert merge.decision_comment(True, "a sentence about @types/node.") == (
+        "Auto-merged. a sentence about `@types/node`.")
+
+
+def test_leave_decision_posts_one_comment_on_the_pull_request():
+    asked = []
+
+    def gh(args):
+        asked.append(args)
+        return run(out="https://github.com/owner/repo/pull/7#issuecomment-1\n")
+    assert merge.leave_decision("7", "owner/repo", False, "a major bump", gh=gh) == (
+        True, "https://github.com/owner/repo/pull/7#issuecomment-1")
+    assert asked == [["pr", "comment", "7", "--repo", "owner/repo", "--body", "Auto-merge held. a major bump"]]
+
+
+def test_leave_decision_says_why_it_could_not_post():
+    assert merge.leave_decision("7", None, True, "", gh=lambda a: run(code=1, err="HTTP 403: locked")) == (
+        False, "HTTP 403: locked")
+
+
 # --- the pull request and its checks are read over REST ---------------------
 
 RATE_LIMIT = run(1, out='{"message":"API rate limit exceeded for user ID 1.","status":"403"}',
