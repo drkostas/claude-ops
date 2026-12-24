@@ -290,7 +290,7 @@ def test_the_folder_of_a_path_is_named_whole(capsys, monkeypatch):
     monkeypatch.setattr(mcp_http, "serve", lambda *a, **k: 0)    # so a missing refusal opens nothing
     for bad in ("path", "=/tmp", "path=", "path=some/folder"):
         assert mcp_share.main(["--listen", "127.0.0.1:0", "--path-in", bad, "--", "true"]) == 2
-        assert "write ARG=FOLDER" in capsys.readouterr().err
+        assert "write --path-in ARG=FOLDER" in capsys.readouterr().err
 
 
 def test_a_command_that_cannot_start_is_said():
@@ -784,7 +784,7 @@ def test_a_plugins_server_is_found_again_after_an_update(tmp_path):
         assert ask(shared, "initialize")["result"]["serverInfo"] == {"name": "version 2"}
         installed.write_text('{"plugins": {}}')
         shared.stop()
-        assert "docs@market is not in" in call(shared)["error"]["message"]
+        assert "docs@market is not installed" in call(shared)["error"]["message"]
     finally:
         shared.stop()
 
@@ -792,3 +792,175 @@ def test_a_plugins_server_is_found_again_after_an_update(tmp_path):
 def test_where_to_listen():
     assert mcp_http.listen_at("127.0.0.1:8770") == ("127.0.0.1", 8770)
     assert mcp_http.listen_at("8770") == mcp_http.listen_at(":8770") == ("127.0.0.1", 8770)
+
+
+# -- several servers behind one address ---------------------------------------------------------------
+
+def parked(home, **servers):
+    f = home / ".claude" / "mcp-parked.json"
+    f.parent.mkdir(exist_ok=True)
+    f.write_text(json.dumps(servers))
+    return f
+
+
+def stdio(tmp_path, name, **env):
+    """A definition of the fake server, with a log of its own."""
+    (tmp_path / "server.py").write_text(SERVER)
+    (tmp_path / name).write_text("")
+    return {"command": sys.executable, "args": [str(tmp_path / "server.py")], "env": {"FAKE_LOG": str(tmp_path / name), **env}}
+
+
+def starts(tmp_path, name):
+    return [int(line.split()[1]) for line in (tmp_path / name).read_text().splitlines() if line.startswith("start ")]
+
+
+@pytest.fixture
+def several(tmp_path):
+    """The program with a file of three: one parked, one written out, and one nobody can run."""
+    own = tmp_path / "mail-token"
+    for f, word in ((tmp_path / "token", "a-made-up-word"), (own, "another-made-up-word")):
+        f.write_text(word)
+        f.chmod(0o600)
+    parked(tmp_path, **{"notes-stdio": stdio(tmp_path, "notes")})
+    (tmp_path / "shared.json").write_text(json.dumps({"listen": "127.0.0.1:0", "token_file": str(tmp_path / "token"), "servers": {
+        "notes": {"definition": "notes-stdio"}, "mail": {**stdio(tmp_path, "mail"), "token_file": str(own)}, "gone": {}}}))
+    p = subprocess.Popen([sys.executable, "-m", "claude_ops.mcp_share", "--config", str(tmp_path / "shared.json")],
+                         stderr=subprocess.PIPE, text=True, env={**os.environ, "PYTHONPATH": SRC, "HOME": str(tmp_path)})
+    p.wrong = p.stderr.readline()
+    p.url = {}
+    for _ in range(3):
+        url = p.stderr.readline().split()[2]
+        p.url[url.split("/")[3]] = url
+    yield p
+    p.terminate()
+    try:
+        p.wait(20)
+    finally:
+        p.kill()
+        p.wait()
+    for name in ("notes", "mail"):
+        for pid in starts(tmp_path, name):
+            with pytest.raises(ProcessLookupError):      # each was ended with the program
+                os.kill(pid, 0)
+
+
+OTHER = {"Authorization": "Bearer another-made-up-word"}
+
+
+def said(answer):
+    return text(answer[1])
+
+
+def please(**args):
+    return {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "t", "arguments": args}}
+
+
+def test_each_server_of_the_file_has_its_own_path_and_token(several, tmp_path):
+    assert said(post(several.url["notes"], please(say="n"), **ME)) == "n"
+    assert said(post(several.url["mail"], please(say="m"), **OTHER)) == "m"
+    assert post(several.url["mail"], please(say="m"), **ME)[0] == 401
+    assert post(several.url["notes"], please(say="n"), **OTHER)[0] == 401
+    assert post(several.url["notes"].replace("/notes/", "/nobody/"), HELLO, **ME)[0] == 404
+    assert len(starts(tmp_path, "notes")) == len(starts(tmp_path, "mail")) == 1
+
+
+def test_a_fault_in_one_server_leaves_the_others_alone(several, tmp_path):
+    assert said(post(several.url["mail"], please(say="m"), **OTHER)) == "m"
+    assert "ended" in post(several.url["notes"], please(die=True), **ME)[1]["error"]["message"]
+    assert said(post(several.url["mail"], please(say="again"), **OTHER)) == "again"
+    assert said(post(several.url["notes"], please(say="back"), **ME)) == "back"
+    assert len(starts(tmp_path, "mail")) == 1 and len(starts(tmp_path, "notes")) == 2
+
+
+def test_an_entry_that_is_wrong_says_so_to_whoever_asks(several):
+    assert several.wrong.startswith("gone: not set up: gone has no command, and ")
+    code, answer = post(several.url["gone"], HELLO, **ME)
+    assert code == 200 and "holds no server called gone" in answer["error"]["message"]
+    assert post(several.url["gone"], {"jsonrpc": "2.0", "method": "notifications/initialized"}, **ME) == (202, None)
+    assert post(several.url["gone"], HELLO)[0] == 401
+
+
+def test_a_changed_definition_is_used_at_the_next_start(tmp_path):
+    f = parked(tmp_path, notes=stdio(tmp_path, "before"))
+    shared = mcp_share.member("notes", {}, f)
+    try:
+        assert text(call(shared, say="one")) == "one"
+        parked(tmp_path, notes=stdio(tmp_path, "after"))
+        assert text(call(shared, say="two")) == "two" and starts(tmp_path, "after") == []
+        shared.stop()
+        assert text(call(shared, say="three")) == "three" and len(starts(tmp_path, "after")) == 1
+        shared.stop()
+        parked(tmp_path)                                 # and one that is gone then is said to whoever asks
+        assert "holds no server called notes" in call(shared)["error"]["message"]
+    finally:
+        shared.stop()
+
+
+def test_a_plugin_that_is_not_installed_is_named(tmp_path):
+    plugins = tmp_path / "installed_plugins.json"        # a machine where nobody ever installed one has no such file
+    for body in (None, "{}", '{"plugins": {}}', '{"plugins": {"docs@market": []}}'):
+        if body:
+            plugins.write_text(body)
+        with pytest.raises(ValueError, match="the plugin docs@market is not installed"):
+            mcp_share.in_plugin(["node"], "docs@market", plugins)
+
+
+def test_a_definition_is_read_once_for_each_start(tmp_path, monkeypatch):
+    """Read twice, a file written between the two gives the new command the old keys."""
+    f = parked(tmp_path, notes=stdio(tmp_path, "notes"))
+    shared = mcp_share.member("notes", {}, f)
+    read, look = [], mcp_share.mcp_park.parked
+    monkeypatch.setattr(mcp_share.mcp_park, "parked", lambda path: read.append(1) or look(path))
+    try:
+        assert text(call(shared, say="one")) == "one" and len(read) == 1
+    finally:
+        shared.stop()
+
+
+def test_what_is_wrong_in_an_entry_is_named(tmp_path):
+    f = parked(tmp_path, far={"type": "http", "url": "http://192.0.2.1/mcp"}, near={"command": "true"})
+    for entry, why in (({"definition": "far"}, "reached at an address"), ({"definition": "nobody"}, "holds no server called nobody"),
+                       ({"idel": 5}, "idel is not a setting"), ({"idle": "5"}, "idle has a value of the wrong kind"),
+                       ({"idle": True}, "idle has a value of the wrong kind"), ({"warm": 1}, "warm has a value of the wrong kind"),
+                       ({"stuck": -1}, "stuck is a number of seconds"), ({"path_in": {"path": "some/folder"}}, "the whole path of the folder"),
+                       ({"plugin": "nobody@nowhere"}, "the plugin nobody@nowhere is not installed"), ("near", "write an object")):
+        with pytest.raises((OSError, ValueError)) as e:
+            mcp_share.member("near", {"definition": "near", **entry} if isinstance(entry, dict) else entry, f)
+        assert why in str(e.value), entry
+    kept = mcp_share.member("near", {"idle": 5, "call": 6, "stuck": 0, "path_in": {"path": "~/x"}}, f)
+    assert (kept.idle_s, kept.call_s, kept.stuck_s) == (5, 6, 0) and kept.path_in["path"].endswith("/x")
+
+
+def test_a_file_that_cannot_be_used_starts_nothing(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(mcp_http, "serve", lambda *a, **k: 0)    # so a missing refusal opens nothing
+    f, near = tmp_path / "shared.json", {"near": {"command": "true"}}
+    loose = tmp_path / "loose"
+    loose.write_text("a-made-up-word")
+    loose.chmod(0o644)
+    for body, why in (("not json", "refused"), ("[]", 'write {"servers"'), ('{"servers": {}}', 'write {"servers"'),
+                      ({"servers": near, "port": 5}, "port is not a setting"), ({"servers": {"a/b": {}}}, "part of an address"),
+                      ({"servers": near, "listen": "0.0.0.0:0"}, "name a token_file"),
+                      ({"servers": {"near": {"command": "true", "token_file": str(loose)}}}, "can be read by others")):
+        f.write_text(body if isinstance(body, str) else json.dumps(body))
+        assert mcp_share.main(["--config", str(f)]) == 2, body
+        assert why in capsys.readouterr().err, body
+    assert mcp_share.main(["--config", str(tmp_path / "none.json")]) == 2
+
+
+def test_check_says_what_is_wrong_and_starts_nothing(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(mcp_http, "serve", lambda *a, **k: pytest.fail("it served"))
+    f = tmp_path / "shared.json"
+    f.write_text(json.dumps({"servers": {"near": {"command": "true"}}}))
+    assert mcp_share.main(["--config", str(f), "--check"]) == 0 and capsys.readouterr().err == ""
+    f.write_text(json.dumps({"servers": {"near": {"command": "true"}, "bad": {"idel": 5}}}))
+    assert mcp_share.main(["--config", str(f), "--check"]) == 1
+    assert "bad: not set up: idel is not a setting" in capsys.readouterr().err
+
+
+def test_the_options_of_one_server_do_not_go_beside_a_file(tmp_path, capsys):
+    f = str(tmp_path / "shared.json")
+    for bad, why in ((["--config", f, "--idle", "5"], "write --idle in the --config file"), (["--config", f, "--warm"], "--warm"),
+                     (["--config", f, "--", "true"], "write none after --"), (["--check"], "--check reads"), ([], "after --")):
+        with pytest.raises(SystemExit):
+            mcp_share.main(bad)
+        assert why in capsys.readouterr().err, bad

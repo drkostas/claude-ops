@@ -963,12 +963,36 @@ else still answers when it is asked whether it is there, and one that computes u
 this off. Do not run it at the background priority of macOS (`taskpolicy -b`, or `ProcessType` `Background` in a launch
 agent): on a busy machine a process there can get no processor time for minutes, which looks the same.
 
+### Several servers behind one address
+
+```bash
+claude-ops mcp-share --config ~/.config/shared-servers.json
+```
+
+```json
+{"listen": "127.0.0.1:8771", "token_file": "~/.config/shared-servers.token",
+ "servers": {"notes": {"command": "node", "args": ["/path/to/notes.js"], "idle": 900},
+             "search": {"definition": "search-stdio"}}}
+```
+
+One `mcp-share` then holds them all, each at a path of its own (`http://127.0.0.1:8771/notes/mcp`). Each server is still a
+process of its own that starts at its first call and stops when nobody uses it, so a fault in one leaves the others alone.
+One more server is one more entry.
+
+`definition` names a server that `claude-ops mcp-park` keeps in `~/.claude/mcp-parked.json`, so its keys stay in that one
+file. The definition is read again each time the server starts, so a changed key is used from the next start on. Give the
+parked definition another name than the entry that sessions use. Parking that entry later would otherwise write over it.
+
+An entry may also set `idle`, `call`, `stuck`, `warm`, `plugin`, `path_in` (`{"path": "/folder"}`), `env` and a
+`token_file` of its own, so that the token of one server does not open another. An entry that is wrong answers every
+session with what is wrong, and the other servers run. `--check` says what is wrong in the file and starts nothing.
+
 Keep it running with a launch agent or any other service manager. From Python it is `claude_ops.mcp_share.Shared`, and
 `claude_ops.mcp_http.serve(answer, host, port)` is the HTTP side alone, for a server written in Python.
 
 ## One Tavily server for several keys
 
-Each Tavily API key has its own usage limit. One MCP server per key means one process per key in every chat, and moving to the next server by hand when one says its limit is reached. `claude_ops.tavily` is one MCP server that holds all the keys and moves to the next by itself when Tavily refuses a key for its limit (HTTP 429, 432 or 433) or as invalid (401). It offers the tools of the tavily-mcp package, with the same names and arguments (`tavily_search`, `tavily_extract`, `tavily_crawl`, `tavily_map`, `tavily_research`), and needs nothing beyond the standard library.
+Each Tavily API key has its own usage limit. One MCP server per key means one process per key in every chat, and moving to the next server by hand when one says its limit is reached. `claude_ops.tavily` is one MCP server that holds all the keys and moves to the next by itself when Tavily refuses a key for its limit (HTTP 429, 432 or 433) or as invalid (401). It answers several calls at once, so one copy can serve every session (see above). It offers the tools of the tavily-mcp package, with the same names and arguments (`tavily_search`, `tavily_extract`, `tavily_crawl`, `tavily_map`, `tavily_research`), and needs nothing beyond the standard library.
 
 ```json
 {"mcpServers": {"tavily": {"command": "python3", "args": ["-m", "claude_ops.tavily"],
