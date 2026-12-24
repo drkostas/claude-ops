@@ -1,0 +1,193 @@
+import json
+import os
+import subprocess
+import time
+
+import pytest
+
+from claude_ops import folder_history as fh
+
+LATER = 3600 * 24
+
+
+def git_out(*args):
+    return subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout
+
+
+@pytest.fixture
+def made(tmp_path, monkeypatch):
+    for k, v in (("GIT_CONFIG_GLOBAL", os.devnull), ("HOME", str(tmp_path))):
+        monkeypatch.setenv(k, v)
+    (tmp_path / ".gitconfig").write_text("[user]\n name = T\n email = t@example.org\n")
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL")
+    folder, remote = tmp_path / "notes", tmp_path / "remote.git"
+    folder.mkdir()
+    git_out("init", "-q", "--bare", "-b", "main", str(remote))
+    conf = tmp_path / "c.json"
+    conf.write_text(json.dumps({"folder": str(folder), "history": str(tmp_path / "h.git"), "remote": str(remote),
+                                "leave_out": ["private", "work/client"]}))
+    return folder, remote, fh.load(conf)
+
+
+def put(folder, rel, text):
+    p = folder / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+    return p
+
+
+def yes(_):
+    return True
+
+
+def in_history(cfg):
+    return set(git_out("--git-dir", str(cfg["history"]), "ls-tree", "-r", "--name-only", "HEAD").split("\n")) - {""}
+
+
+def test_saves_text_uploads_and_leaves_the_folder_alone(made):
+    folder, remote, cfg = made
+    put(folder, "a.md", "one\n")
+    put(folder, "figs/a.svg", "<svg/>\n")
+    put(folder, "big.json", "x" * 1_000_001)
+    put(folder, "picture.png", "not saved")
+    out = fh.run(cfg, private=yes)
+    assert out["ok"] and out["saved"] == 2 and out["upload"] == "uploaded"
+    assert in_history(cfg) == {"a.md", "figs/a.svg"}
+    assert "Save 2 files" in git_out("--git-dir", str(remote), "log", "--format=%s", "main")
+    assert not (folder / ".git").exists()
+    assert fh.run(cfg, private=yes)["saved"] == 0
+
+
+def test_left_out_folders_are_never_saved(made):
+    folder, _, cfg = made
+    for rel in ("private/x.md", "deep/private/x.md", "work/client/x.md", "work/clientele.md", "ok.md"):
+        put(folder, rel, "text\n")
+    fh.run(cfg, private=yes)
+    assert in_history(cfg) == {"work/clientele.md", "ok.md"}
+
+
+@pytest.mark.parametrize("answer", [False, None])
+def test_nothing_goes_up_unless_the_repository_is_private(made, answer):
+    folder, remote, cfg = made
+    put(folder, "a.md", "one\n")
+    out = fh.run(cfg, private=lambda _: bool(answer))
+    assert out["upload"].startswith("not uploaded")
+    assert git_out("--git-dir", str(remote), "for-each-ref") == ""
+
+
+def test_privacy_is_read_from_github_and_a_failed_read_is_not_private():
+    def says(code, text):
+        return lambda *a, **k: subprocess.CompletedProcess(a, code, text, "")
+    assert fh.is_private("https://github.com/o/r.git", run=says(0, "true\n"))
+    assert not fh.is_private("https://github.com/o/r.git", run=says(0, "false\n"))
+    assert not fh.is_private("https://github.com/o/r.git", run=says(1, "true\n"))
+    assert not fh.is_private("/a/local/folder", run=says(0, "true\n"))
+
+
+def test_a_secret_is_held_and_its_value_is_never_reported(made):
+    folder, _, cfg = made
+    put(folder, "a.md", "clean\n")
+    fh.run(cfg, private=yes)
+    value = "ghp_" + "a1B2" * 9
+    put(folder, "a.md", f"clean\n{value}\n")
+    put(folder, "keys/.env.json", "{}")
+    put(folder, "bank.md", "pay to GR16 0110 1250 0000 0001 2300 695\n")
+    out = fh.run(cfg, private=yes)
+    assert out["ok"]
+    assert out["held"]["a.md"] == ["GitHub token"] and "bank.md" in out["held"] and "keys/.env.json" in out["held"]
+    assert value not in json.dumps(out)
+    history = git_out("--git-dir", str(cfg["history"]), "log", "-p")
+    assert value not in history and "+clean" in history
+    assert "bank.md" not in in_history(cfg)
+
+
+@pytest.mark.parametrize("text,kind", [
+    ("-----BEGIN OPENSSH PRIVATE KEY-----", "private key"),
+    ('password = "hunter2hunter2"', "password or key value"),
+    ("postgres://me:s3cretpass@db.example.org/x", "password in a web address"),
+    ("card 4111 1111 1111 1111 ok", "card number"),
+])
+def test_kinds(text, kind):
+    assert kind in fh.kinds_in("a.md", text)
+
+
+@pytest.mark.parametrize("text", [
+    "the password is kept in the vault", "token: ${GITHUB_TOKEN}", "password=<your-password>",
+    "postgres://user:${PASSWORD}@host/db", '<path d="M 4111.5 1111 1111 1112"/>', "task-list and risk-based",
+    "id 4111 1111 1111 1112", "max_tokens: 1000000",
+    '<path d="M 1 2\nC 4111 1111 1111 1111 Z"/>',
+])
+def test_near_misses_are_not_secrets(text):
+    assert fh.kinds_in("a.md", text) == []
+
+
+def test_a_removed_file_stays_in_the_older_saves(made):
+    folder, _, cfg = made
+    p = put(folder, "a.md", "one\n")
+    fh.run(cfg, private=yes)
+    p.unlink()
+    fh.run(cfg, private=yes)
+    assert "a.md" not in in_history(cfg)
+    assert git_out("--git-dir", str(cfg["history"]), "show", "HEAD~1:a.md") == "one\n"
+
+
+def test_the_check_sees_a_saver_that_saved_nothing(made):
+    folder, _, cfg = made
+    put(folder, "a.md", "one\n")
+    fh.run(cfg, private=yes)
+    put(folder, "a.md", "two\n")
+    put(folder, "new.md", "new\n")
+    assert fh.check(cfg)["ok"]                                    # just written, not late yet
+    out = fh.check(cfg, now=time.time() + LATER)
+    assert out["late"] == ["a.md", "new.md"] and not out["ok"]
+
+
+def test_the_check_sees_an_upload_that_stopped(made):
+    folder, _, cfg = made
+    put(folder, "a.md", "one\n")
+    fh.run(cfg, private=lambda _: False)
+    assert fh.check(cfg, now=time.time() + LATER)["upload_late"]
+
+
+def test_it_never_forces_over_what_the_remote_has(made, tmp_path):
+    folder, remote, cfg = made
+    other = tmp_path / "other"
+    git_out("clone", "-q", str(remote), str(other))
+    put(other, "theirs.md", "theirs\n")
+    git_out("-C", str(other), "add", "theirs.md")
+    git_out("-C", str(other), "commit", "-qm", "theirs")
+    git_out("-C", str(other), "push", "-q", "origin", "HEAD:main")
+    put(folder, "a.md", "one\n")
+    assert fh.run(cfg, private=yes)["upload"].startswith("not uploaded")
+    assert "theirs" in git_out("--git-dir", str(remote), "log", "--format=%s", "main")
+
+
+def test_the_history_must_sit_outside_the_folder(tmp_path):
+    conf = tmp_path / "c.json"
+    conf.write_text(json.dumps({"folder": str(tmp_path), "history": str(tmp_path / "h.git")}))
+    with pytest.raises(ValueError):
+        fh.load(conf)
+
+
+def test_scan_reads_left_out_files_too(made):
+    folder, _, cfg = made
+    put(folder, "private/a.md", "-----BEGIN PRIVATE KEY-----\n")
+    assert fh.scan(cfg) == {"private/a.md": ["private key"]}
+
+
+def test_a_configured_pattern_holds_a_file(made):
+    folder, _, cfg = made
+    cfg.update(hold={"draft": r"DO NOT SHARE"})
+    put(folder, "a.md", "DO NOT SHARE\n")
+    put(folder, "b.md", "text\n")
+    assert fh.run(cfg, private=yes)["held"] == {"a.md": ["draft"]}
+    assert in_history(cfg) == {"b.md"}
+
+
+@pytest.mark.parametrize("remote,own", [
+    ("nas:notes.git", True), ("me@nas:notes.git", True), ("ssh://me@nas/srv/notes.git", True),
+    ("nas.example.org:notes.git", False), ("https://nas/notes.git", False), ("/a/nas/notes.git", False),
+    ("git@github.com:o/r.git", False),
+])
+def test_only_an_ssh_address_on_a_named_machine_is_ones_own(remote, own):
+    assert fh.on_own_host(remote, ["nas", "github.com"]) is own
