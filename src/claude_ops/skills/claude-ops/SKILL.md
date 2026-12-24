@@ -649,6 +649,10 @@ A branch rebuilt from an older copy of a file takes away whatever was added to t
 
 When you review a change, run `claude-ops risky-lines origin/main` in the branch's checkout and read those lines first. It names each line that deletes something for good, each that decides who may publish and each that decides who signs in. For a line that deletes, ask what its target is when a name is empty, wrong or somebody else's. It follows a name inside one file only and does not see a deletion that another file does, so a quiet answer is no proof that nothing is lost.
 
+## Let a fresh Claude read a change before it goes live
+
+You are a poor judge of a change you wrote or watched being written. `claude-ops read-change origin/main --about "<what the program is and who uses it>"` starts a new Claude that knows only the change, in a closed folder without a network, and answers approve or hold with the case behind each fault. Check a fault it names before you act on it, because it cannot run your database or services and it can be wrong. Exit 3 means that there was no answer, and no answer is never an approval. It costs from about 0.20 to 3 dollars a change, so run it once the tests are green and not after every edit.
+
 ## Read the tracebacks a service logged
 
 When something on the machine "works but misbehaves", or before saying a service is healthy, read its log's tracebacks rather than the last few lines: `claude-ops tracebacks <log> --prefer "*/<your package>/*" --ignore BrokenPipeError`. The groups say which code fails and how often. A watcher that runs on a schedule keeps `read_new`'s next offset between passes and starts a new log at its end (the history is not news). Client disconnects (`BrokenPipeError`, `ConnectionResetError`) are a peer going away, not a bug in the service.
