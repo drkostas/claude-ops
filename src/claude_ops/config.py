@@ -382,10 +382,11 @@ def _row(pid: int, row: proclist.Process, words: list[str] | None) -> dict:
 
 class _Asked(Mapping):
     """The table of `processes_read`, read as far as it is asked for. A lookup reads that one process and keeps it, so
-    two questions about one process get one answer. Going through the table, or counting it, reads all of it once."""
+    two questions about one process get one answer. Going through the table, or counting it, reads all of it once.
+    `unread` is true once the whole table was wanted and could not be read (`unread` below)."""
 
     def __init__(self, env: Mapping[str, str] | None) -> None:
-        self._env, self._rows, self._whole = env, {}, False
+        self._env, self._rows, self._whole, self.unread = env, {}, False, False
 
     def __getitem__(self, pid) -> dict:
         if not self._whole and pid not in self._rows:
@@ -401,7 +402,8 @@ class _Asked(Mapping):
 
     def _all(self) -> dict:
         if not self._whole:
-            self._rows, self._whole = processes(env=self._env), True
+            table = processes_read(env=self._env)
+            self._rows, self._whole, self.unread = table or {}, True, table is None
         return self._rows
 
     def __iter__(self):
@@ -428,6 +430,12 @@ def processes_asked(*, env: Mapping[str, str] | None = None) -> Mapping[int, dic
     if me is not None and me[:3] == (os.getppid(), os.getpgrp(), os.getuid()):
         return _Asked(env)
     return processes(env=env)
+
+
+def unread(table: Mapping[int, dict]) -> bool:
+    """Whether a table from `processes` or `processes_asked` could not be read, so that a process it does not hold may
+    still run. Ask after the look-ups, because `processes_asked` reads only when it is asked for something."""
+    return table.unread if isinstance(table, _Asked) else not table
 
 
 #: the conversation a `claude --resume <id>` process was started for: only a session id, never a title
