@@ -103,6 +103,7 @@ CASES = {
     "relative_time": lambda tmp, w: (tool(f"{w} ran today {w}"), NOTES),
     "stale_status": stale,
     "stray_refs": lambda tmp, w: (bash(f"git fetch origin refs/pull/7/head:refs/remotes/{w}/7", repo(tmp)), None),
+    "unexplained_words": lambda tmp, w: (tool(f"The {w} stopped."), {**NOTES, "glossary": {w: f"a {w} of its own"}}),
     "unwritten_reads": lambda tmp, w: (bash(f"sometool --no-record {w} && cat LAST_{w}"), {"pairs": [
         {"program": "sometool", "flag": "--no-record", "reads": [f"LAST_{w}"]}]}),
     "wide_kill": lambda tmp, w: (bash(f"pkill -u {w}"), {}),
