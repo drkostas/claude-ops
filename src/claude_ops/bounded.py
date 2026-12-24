@@ -40,7 +40,8 @@ passed since it was last written, so a quick block sends no statement more than 
 ends at most a tenth late. When nothing is left, the next statement is ended by Postgres with the same
 error as any other cancelled read. Only statements are counted. Work in Python between two of them is seen
 when the next one starts. A cursor made before the block keeps the limit of a plain block, each statement
-alone, so make the cursors of a whole block inside it.
+alone, so make the cursors of a whole block inside it. A cursor with a name (`conn.cursor("x")`) comes from
+psycopg's own class for those and does not ask what is left, so it runs under the limit written last.
 
 Only `statement_timeout` is read and written. `lock_timeout`, `idle_in_transaction_session_timeout`
 and every other setting are left alone. Blocks can be nested: the inner block runs at the smaller of
