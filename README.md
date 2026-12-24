@@ -610,6 +610,7 @@ claude-ops pr-changes --repo owner/name --text "fix spawn_helpers"     # which o
 claude-ops pr-changes --repo owner/name --same-as 12                   # the open PRs most alike to #12
 claude-ops pr-list --json number,headRefName --lines                    # every open PR, or exit 1 and why
 claude-ops removed-work origin/main                                     # recent commits this branch would mostly remove
+claude-ops risky-lines origin/main                                      # lines that delete for good, publish or decide who signs in
 ```
 
 - `union` settles a rebase conflict where both sides only added lines, by keeping both, the
@@ -684,6 +685,18 @@ claude-ops removed-work origin/main                                     # recent
   there, and a file that loses many of them is `unknown` too. `--days`,
   `--min-lines`, `--min-share` and `--path` change the rule, `--json` prints the reading, and in Python
   `removed_work.removed_work(base, head, repo=...)` returns it, with `env` for the git processes.
+- `risky-lines BASE [HEAD]` names the lines of a change that a reviewer should see first, because
+  taking the change back does not take back what they did. `loses` is a line that deletes or overwrites
+  something for good (files, rows, a database, work in git, a release on GitHub). A line that removes
+  what the program made for itself is left out, and for that its target is followed back through the
+  names in the same file to a temporary folder, a lock or a test database. A target that cannot be
+  followed counts. `publishes` is a line that decides who may publish a package or write to a
+  repository, and `signs_in` one that decides how a person signs in. For these two the whole function
+  around a changed line counts (up to 60 lines), and the name of the file plays no part. It reports
+  and never refuses, and a file it cannot read is `unknown`. `--json` prints the reading. In Python
+  `risky_lines.risky_lines(base, head, repo=...)` returns it, `risky_lines.losses(path, text, at)` and
+  `risky_lines.doors(path, text, at, removed)` read one file and need no git, and `also` adds a
+  pattern of your own to a kind.
 - `github_remote` (Python only) is the one reading of which GitHub repository an address names.
   `slug("git@github.com:owner/app.git")` gives `owner/app`, for every form git writes a remote
   in (https, ssh, `git://`, git's short ssh form, with a user name, a token or a port), with the

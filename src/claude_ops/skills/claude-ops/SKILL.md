@@ -645,6 +645,10 @@ When a task needs the text of a scientific paper, run `claude-ops paper <doi> --
 
 A branch rebuilt from an older copy of a file takes away whatever was added to that file since, and when that work's test goes too, every test still passes. Before you ask for a review, and when you review, run `claude-ops removed-work origin/main` in the branch's checkout (or give the head as a second argument). It prints one sentence for each commit of the last 14 days that would lose most of its lines, and says `unknown` for what it could not read. For each commit it names, say in the review request why its lines go (a rewrite on purpose, or a mistake to repair). It only reports, so a quiet answer is no proof that the change is right.
 
+## See which lines of a change cannot be taken back
+
+When you review a change, run `claude-ops risky-lines origin/main` in the branch's checkout and read those lines first. It names each line that deletes something for good, each that decides who may publish and each that decides who signs in. For a line that deletes, ask what its target is when a name is empty, wrong or somebody else's. It follows a name inside one file only and does not see a deletion that another file does, so a quiet answer is no proof that nothing is lost.
+
 ## Read the tracebacks a service logged
 
 When something on the machine "works but misbehaves", or before saying a service is healthy, read its log's tracebacks rather than the last few lines: `claude-ops tracebacks <log> --prefer "*/<your package>/*" --ignore BrokenPipeError`. The groups say which code fails and how often. A watcher that runs on a schedule keeps `read_new`'s next offset between passes and starts a new log at its end (the history is not news). Client disconnects (`BrokenPipeError`, `ConnectionResetError`) are a peer going away, not a bug in the service.
