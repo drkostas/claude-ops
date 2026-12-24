@@ -896,13 +896,17 @@ def test_a_changed_definition_is_used_at_the_next_start(tmp_path):
         shared.stop()
 
 
-def test_what_is_wrong_in_an_entry_is_named(tmp_path):
+def test_what_is_wrong_in_an_entry_is_named(tmp_path, monkeypatch):
+    plugins = tmp_path / "plugins.json"                  # never the list of the machine this runs on
+    plugins.write_text('{"plugins": {}}')
+    look = mcp_share.in_plugin
+    monkeypatch.setattr(mcp_share, "in_plugin", lambda command, plugin: look(command, plugin, plugins))
     f = parked(tmp_path, far={"type": "http", "url": "http://192.0.2.1/mcp"}, near={"command": "true"})
     for entry, why in (({"definition": "far"}, "reached at an address"), ({"definition": "nobody"}, "holds no server called nobody"),
                        ({"idel": 5}, "idel is not a setting"), ({"idle": "5"}, "idle has a value of the wrong kind"),
                        ({"idle": True}, "idle has a value of the wrong kind"), ({"warm": 1}, "warm has a value of the wrong kind"),
                        ({"stuck": -1}, "stuck is a number of seconds"), ({"path_in": {"path": "some/folder"}}, "the whole path of the folder"),
-                       ({"plugin": "nobody@nowhere"}, "nobody@nowhere"), ("near", "write an object")):
+                       ({"plugin": "nobody@nowhere"}, "the plugin nobody@nowhere is not in"), ("near", "write an object")):
         with pytest.raises((OSError, ValueError)) as e:
             mcp_share.member("near", {"definition": "near", **entry} if isinstance(entry, dict) else entry, f)
         assert why in str(e.value), entry
