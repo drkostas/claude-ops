@@ -684,6 +684,7 @@ TOOLS = {"union": ("union", "settle a rebase conflict where both sides only adde
          "restack": ("restack", "rebuild a stack of branches on a new base, settling add-only conflicts"),
          "detach": ("detach", "start a command in its own session, so it outlives the chat"),
          "own-share": ("own_share", "run a command so that macOS gives it a share of the processor of its own"),
+         "closed-box": ("closed_box", "run a command in a box that refuses every way out it does not name, or prove such a box"),
          "look": ("look", "pictures of web pages at a phone's size, each button's states, and broken layout"),
          "adb-reach": ("adb", "reach an Android device over adb again after a restart undid tcpip"),
          "adb-log": ("adb_log", "cut the adb server's log when it is over a size, while the server runs"),
