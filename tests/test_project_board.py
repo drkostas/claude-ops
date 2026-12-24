@@ -1198,6 +1198,18 @@ def test_marker_key_reads_back_the_key_body_with_marker_wrote():
         assert marker_key(body) is None
 
 
+ANONYMOUS = ("gh: API rate limit exceeded for 192.0.2.1. (But here's the good news: Authenticated "
+             "requests get a higher rate limit. Check out the documentation for more details.) (HTTP 403)")
+
+
+@pytest.mark.parametrize("write", [False, True])
+def test_a_call_that_lost_its_login_once_is_sent_again(write):
+    """GitHub refused it before it did anything, so a write is as safe to send again as a read."""
+    gh, calls = failing(ANONYMOUS)
+    assert Board(repo="o/r", title="Work", gh=gh, sleep=lambda s: None).graphql("mutation { a }", write=write) == {}
+    assert len(calls) == 2 and calls[0] == calls[1]
+
+
 def test_anonymous_rate_limit_is_reported_as_a_missing_credential():
     """A rate limit that offers a higher one is the reply to a request with no credential.
 
@@ -1205,15 +1217,11 @@ def test_anonymous_rate_limit_is_reported_as_a_missing_credential():
     anonymous one waits for nothing, because the allowance it hit belongs to its address and is
     shared with everything else calling from there.
     """
-    anon = ("gh: API rate limit exceeded for 192.0.2.1. (But here's the good news: Authenticated "
-            "requests get a higher rate limit. Check out the documentation for more details.) (HTTP 403)")
-
-    def gh(args, stdin=None):
-        return run(1, "", anon)
-
-    board = Board(repo="o/r", title="Work", gh=gh)
+    gh, calls = failing(*[ANONYMOUS] * project_board.REFUSED_TRIES)
+    board = Board(repo="o/r", title="Work", gh=gh, sleep=lambda s: None)
     with pytest.raises(NotAuthenticated) as raised:
         board.graphql("query { viewer { login } }")
+    assert len(calls) == project_board.REFUSED_TRIES
     assert "192.0.2.1" in str(raised.value), "the refusal keeps GitHub's own words, address included"
 
 
