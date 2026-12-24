@@ -421,3 +421,86 @@ def test_a_trial_with_copied_settings_leaves_the_notes_of_the_real_chain_alone(h
     assert chain.state_dir(["--state", "/x/y", "--config", str(real)]) == "/x/y"
     monkeypatch.setenv("CLAUDE_OPS_HOOK_CHAIN_CONFIG", str(tmp_path / "trial" / ".." / "real" / "hook-chain.json"))
     assert chain.state_dir([]) == here
+
+
+def session_call(command, n=1, **more):
+    return json.dumps({**json.loads(call(command)), "session_id": "s1", "tool_use_id": f"toolu_{n}", **more})
+
+
+def test_each_refused_call_leaves_one_line_and_an_allowed_one_none(hooks, tmp_path):
+    state = str(tmp_path / "state")
+    steps = [{"module": "h_allow"}, {"module": "h_refuse"}]
+    began = time.time()
+    assert chain.chain(session_call("a fine word"), steps, state)[0] == 0
+    assert not os.path.exists(state)                                            # a call that goes on costs no file
+    for n in (1, 2):
+        assert chain.chain(session_call("bad hunter2", n), steps, state)[0] == 2
+    a, b = chain.refusals(state)
+    assert began - 1 <= a.pop("at") <= b["at"] <= time.time() + 1
+    assert a == {"step": "h_refuse", "kind": "judged", "tool": "Bash", "session": "s1", "call": "toolu_1", "why": "the command says bad."}
+    assert b["call"] == "toolu_2"
+    file = tmp_path / "state" / chain.REFUSED
+    assert "hunter2" not in file.read_text() and stat.S_IMODE(file.stat().st_mode) == 0o600
+    assert chain.refusals(state, b["at"]) == [] and [r["call"] for r in chain.refusals(state, b["at"] - 1e-3)][-1] == "toolu_2"
+    assert chain.broken(state) == []                                            # a refusal is no broken step
+    chain.chain(call("bad"), steps, state)                                      # a call typed by hand names no session
+    assert chain.refusals(state)[-1]["session"] is None is chain.refusals(state)[-1]["call"]
+
+
+def test_a_deny_a_broken_guard_and_a_late_one_say_which_they_were(hooks, tmp_path):
+    folder, _ = hooks
+    (folder / "h_deny.py").write_text(
+        "import json\ndef main(argv=None):\n    print(json.dumps({'hookSpecificOutput': {'permissionDecision': 'deny', "
+        "'permissionDecisionReason': 'not `rm x` now'}}))\n    return 0\n")
+    (folder / "h_slow.py").write_text(SLOW["waits"])
+    state, guard = str(tmp_path / "state"), {"input": "push"}
+    chain.chain(session_call("push"), [{"module": "h_deny"}], state)
+    chain.chain(session_call("push"), [{"module": "h_broken", "when_broken": guard}], state)
+    chain.chain(session_call("push"), [{"module": "h_slow", "when_broken": guard}], state, limit=0.3, age=0)
+    chain.chain(session_call("ls"), [{"module": "h_broken", "when_broken": guard}], state)              # skipped, not refused
+    assert [(r["step"], r["kind"]) for r in chain.refusals(state)] == [
+        ("h_deny", "judged"), ("h_broken", "broken"), ("h_slow", "no time")]
+    assert chain.refusals(state)[0]["why"] == "not [...] now"
+
+
+@pytest.mark.parametrize("reason, want", [
+    ('Blocked: "a b" and `c` are in\nthe text', "[...] and [...] are in the text"),
+    ("Blocked: 'secret' would go out", "[...] would go out"),
+    ("Blocked: it isn't the session's word", "it isn't the session's word"),            # no quote, a near miss
+    ("Blocked: the text has a colon in 'secret that never ends", "the text has a colon in [...]"),
+    ("Blocked: \u201csecret\u201d and it's 'secret'.", "[...] and it's [...]."),
+])
+def test_what_a_reason_quotes_is_left_out(reason, want):
+    assert chain.first_words(reason) == want
+    assert len(chain.first_words("Blocked: " + "word " * 200)) <= chain.WHY_MAX
+
+
+def test_the_lines_keep_two_files_and_a_folder_that_cannot_be_written_stops_nothing(hooks, tmp_path, monkeypatch):
+    state, steps = str(tmp_path / "state"), [{"module": "h_refuse"}]
+    monkeypatch.setattr(chain, "REFUSED_MAX", 600)
+    for n in range(20):
+        chain.chain(session_call("bad", n), steps, state)
+    assert chain.REFUSED + ".1" in os.listdir(state) and set(os.listdir(state)) <= {chain.REFUSED, chain.REFUSED + ".1"}
+    got = [r["call"] for r in chain.refusals(state)]
+    assert 3 < len(got) < 12 and got == [f"toolu_{n}" for n in range(20 - len(got), 20)]                # the newest, none lost between
+    with open(os.path.join(state, chain.REFUSED), "a") as f:
+        f.write('{"at": 1, "st\n[1]\n')                                                                # a line cut in half
+    assert [r["call"] for r in chain.refusals(state)] == got
+    (tmp_path / "a-file").write_text("")
+    assert chain.chain(session_call("bad"), steps, str(tmp_path / "a-file"))[0] == 2
+
+
+def test_refusals_of_many_processes_at_once_are_all_there(hooks, tmp_path):
+    f, state = tmp_path / "chain.json", tmp_path / "state"
+    f.write_text(json.dumps({"steps": [{"module": "h_refuse"}]}))
+    path = os.pathsep.join([os.path.dirname(os.path.dirname(os.path.dirname(chain.__file__))), str(tmp_path)])
+    argv = [sys.executable, "-P", "-m", "claude_ops.hooks.chain", "--config", str(f), "--state", str(state)]
+    env = {**os.environ, "PYTHONPATH": path}
+    ps = [subprocess.Popen(argv, stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env) for _ in range(6)]
+    for n, p in enumerate(ps):
+        p.communicate(session_call("bad", n))
+    assert [p.returncode for p in ps] == [2] * 6
+    assert {r["call"] for r in chain.refusals(str(state))} == {f"toolu_{n}" for n in range(6)}
+    out = subprocess.run([*argv, "--refusals", "--since", "5"], capture_output=True, text=True, env=env)
+    assert out.returncode == 0 and len(out.stdout.splitlines()) == 6 and json.loads(out.stdout.splitlines()[0])["step"] == "h_refuse"
+    assert subprocess.run([*argv, "--refusals", "--since", "noon"], capture_output=True, text=True, env=env).returncode == 1

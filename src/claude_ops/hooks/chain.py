@@ -68,15 +68,25 @@ step has judged it makes that step judge it again.
 
     {"limit_s": 24, "steps": [...]}
 
+Each call the chain refused leaves one line in the file `refusals.jsonl` of the same folder, so that a refusal that
+happened can be told from the same words in a document or a test, and counted. A line is a JSON object with the time
+(`at`), the `step`, the `kind` ("judged" for a step that said no, "broken" and "no time" for a call that must not go
+on without a step), the `tool`, the `session`, the id of the `call` and the first words of the reason (`why`). What
+the reason quotes from the call is left out and the call itself is never written, because it can hold a password.
+The session's transcript has it, under that id. A call without a session or an id was no tool call of a session.
+The folder keeps the newest two files of 1 MB. `--refusals` prints the lines, and `--since` leaves out what came
+before a time, in seconds since 1970. `refusals(folder, since)` returns them.
+
 When the config file cannot be read, the chain runs the last copy it could read, which it keeps in the same
 folder, and leaves a note under the name `config`. Without such a copy nothing is checked. To switch the
 chain off, give it an empty list of `steps` or take it out of settings.json.
 
-    python3 -P -m claude_ops.hooks.chain [--config FILE] [--state DIR] [--broken]
+    python3 -P -m claude_ops.hooks.chain [--config FILE] [--state DIR] [--broken | --refusals [--since SECONDS]]
 """
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import importlib
 import io
 import json
@@ -98,6 +108,9 @@ WORKS = "works-again"
 NOTE_MAX = 64 * 1024                 # a note is cut here, so a step nobody repairs cannot fill the disk
 NOTE_LINES = 200                     # and keeps this many of its newest lines
 NOTE_KEEP_S = 7 * 86400              # how long a note stays once its step works again
+REFUSED = "refusals.jsonl"           # one line for each refused call, never read by `broken`, which reads *.log
+REFUSED_MAX = 1024 * 1024            # a file this long becomes the older one, and the one before it goes
+WHY_MAX = 200                        # how much of a reason a line holds
 
 
 LIMIT_S = 24.0                       # how long the steps may take, some seconds below a hook timeout of 30
@@ -316,6 +329,48 @@ def broken(state: str, now: float | None = None) -> list[dict]:
     return out
 
 
+def first_words(reason: str) -> str:
+    """The start of a refusal's reason on one line, with what stands in quotes or backticks left out, because a hook
+    quotes the call there. An apostrophe inside a word opens no quote."""
+    text = " ".join(reason.split()).removeprefix("Blocked:").strip()
+    text = re.sub(r"`[^`]*(`|$)|\"[^\"]*(\"|$)|\u201c[^\u201d]*(\u201d|$)|(?<!\w)'.*?('(?!\w)|$)", "[...]", text)
+    return text if len(text) <= WHY_MAX else text[:WHY_MAX - 3].rstrip() + "..."
+
+
+def refused(state: str | None, payload: dict, step: str, kind: str, reason: str) -> None:
+    """One line about a call that was refused. Never raises, and never holds the call."""
+    if not state:
+        return
+    line = json.dumps({"at": round(time.time(), 3), "step": step, "kind": kind, "tool": payload.get("tool_name"),
+                       "session": payload.get("session_id"), "call": payload.get("tool_use_id"),
+                       "why": first_words(reason)}) + "\n"
+    path = os.path.join(state, REFUSED)
+    with contextlib.suppress(OSError):
+        os.makedirs(state, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, line.encode())                         # one write, so two sessions never mix their lines
+            if os.fstat(fd).st_size > REFUSED_MAX:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # one of them moves it, and the others go on
+                if os.path.samestat(os.fstat(fd), os.stat(path)):
+                    os.replace(path, path + ".1")
+        finally:
+            os.close(fd)
+
+
+def refusals(state: str, since: float = 0) -> list[dict]:
+    """The calls refused after `since`, in seconds since 1970, oldest first, as far as the two files go back."""
+    out = []
+    for name in (REFUSED + ".1", REFUSED):
+        with contextlib.suppress(OSError):
+            with open(os.path.join(state, name), errors="replace") as f:
+                for ln in f:
+                    got = _answer(ln)
+                    if got and isinstance(got.get("at"), (int, float)) and got["at"] > since:
+                        out.append(got)
+    return sorted(out, key=lambda r: r["at"])
+
+
 def applies(step: dict, tool: str, event: str) -> bool:
     try:
         if not re.fullmatch(step.get("tools") or ".*", tool or ""):
@@ -487,9 +542,12 @@ def chain(raw: str, steps: list[dict], state: str | None = None, limit: float = 
         waiting = step_name(steps[todo[0]]) if todo else "the last step"
         note(state, "chain", f"no time for {waiting}" + (f" and {len(todo) - 1} more" if len(todo) > 1 else ""))
         if first is not None:
-            return 2, "", (f"Blocked: the machine was too busy for the check {step_name(steps[first])} (no answer after "
-                           f"{limit:.0f} s), and this call must not go on without it. That says nothing against the call, "
-                           "so run the same call again. If it ends the same way, put a long text into a file and name the file.")
+            late = step_name(steps[first])
+            err = (f"Blocked: the machine was too busy for the check {late} (no answer after "
+                   f"{limit:.0f} s), and this call must not go on without it. That says nothing against the call, "
+                   "so run the same call again. If it ends the same way, put a long text into a file and name the file.")
+            refused(state, payload, late, "no time", err)
+            return 2, "", err
     else:
         works(state, "chain", run.noted)
     finally:
@@ -529,18 +587,23 @@ class _Run:
         if isinstance(got, Broken):
             note(self.state, name, got.why)
             if self.guards[i]:
-                return 2, "", (f"Blocked: the check {name} cannot run ({got.why}), and this call must not go on "
-                               f"without it. Run it once more, and repair the check when it ends the same way. Other calls go on.")
+                err = (f"Blocked: the check {name} cannot run ({got.why}), and this call must not go on "
+                       f"without it. Run it once more, and repair the check when it ends the same way. Other calls go on.")
+                refused(self.state, self.payload, name, "broken", err)
+                return 2, "", err
             return None
         works(self.state, name, self.noted)
         rc, out, err = got
         if rc == 2:
+            refused(self.state, self.payload, name, "judged", err)
             return 2, "", err
         self.judged.append(i)
         self.answers.pop(i, None)
         self.plain.pop(i, None)
         ans = _answer(out.strip()) if out.strip() else None
         if ans is not None and _denies(ans):
+            refused(self.state, self.payload, name, "judged",
+                    str(ans["hookSpecificOutput"].get("permissionDecisionReason") or ""))
             return 0, json.dumps(ans), ""
         if ans is not None:
             self.answers[i] = ans
@@ -577,6 +640,15 @@ def main(argv: list[str] | None = None, age: float | None = 0.0) -> int:
     state = state_dir(args)
     if "--broken" in args:
         print(json.dumps(broken(state)))
+        return 0
+    if "--refusals" in args:
+        try:
+            since = float(_option(args, "--since") or 0)
+        except ValueError:
+            print("--since takes a time in seconds since 1970", file=sys.stderr)
+            return 1
+        for line in refusals(state, since):
+            print(json.dumps(line))
         return 0
     try:
         steps, limit = settings(args, state)
