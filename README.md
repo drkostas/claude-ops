@@ -831,6 +831,27 @@ SIGTERM, SIGINT and SIGHUP, and is stopped when the caller is killed. Its share 
 so it is for the one thing somebody waits for. Without launchd (on Linux, say) the command runs in the
 ordinary way, and a line on standard error says so.
 
+## A test copy that cannot reach anybody
+
+```bash
+claude-ops closed-box --python --read ~/app --write ~/run --socket /tmp/.s.PGSQL.5433 --listen 8080 \
+    --env APP_DB=copy -- python3 -m app.server
+claude-ops closed-box --prove --write ~/run --elsewhere example.org:443     # tries the ways out, exit 0 when all are closed
+```
+
+A copy of an application usually holds the code that sends real mail and answers real people. A check in each of
+those places works until somebody adds a new one and forgets it. `closed-box` refuses everything that it does not
+name, for the command and for every program that one starts, and macOS enforces it. The command may start, read,
+write and reach only what the options name. It does not get your environment either, because that often holds keys.
+
+`--prove` makes the same harmless attempts outside the box and in it, for example a connection to a port that the
+box does not name, a shell, a file outside its folders and the keychain. An attempt that fails outside as well proves
+nothing, and is reported as "not proved" (exit 2) and never as closed. A way that is open and must not be is exit 1.
+
+A server that the box may reach stands outside it and acts with its own rights. Sign in to a database there with an
+account that may not start programs. The box uses `sandbox-exec`, which Apple calls deprecated without a date, so run
+the proof before each run that relies on it. From Python it is `closed_box.start(closed_box.Box(...), [...])`.
+
 ## Telling a chat before acting on it
 
 ```python
