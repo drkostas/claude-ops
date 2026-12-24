@@ -102,7 +102,7 @@ def test_no_attempt_at_all_and_a_missing_one_are_not_a_proof():
 def test_the_box_closes_every_way_it_does_not_name(box):
     tried = cb.prove(box)
     assert cb.report(tried)[0] == 0, cb.report(tried)[1]
-    assert len(tried) == 11 and sum(t.must_close for t in tried) == 9
+    assert len(tried) == 12 and sum(t.must_close for t in tried) == 10
 
 
 HOLES = {
@@ -118,6 +118,9 @@ HOLES = {
     "the keychain": '(allow mach-lookup (global-name "com.apple.SecurityServer"))(allow file-read* ' + " ".join(
         f'(subpath "{p}")' for lib in ("/Library", os.path.realpath(os.path.expanduser("~/Library")))
         for p in (f"{lib}/Keychains", f"{lib}/Preferences")) + ")",
+    "opening another app, as a link in a page can": '(allow lsopen)(allow mach-lookup (global-name-prefix "com.apple.lsd.")'
+        ' (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.CoreServices.coreservicesd")'
+        ' (global-name "com.apple.coreservices.quarantine-resolver"))(allow file-read* (regex #"^/private/tmp/closed-box-[^/]*/attempt.app"))',
 }
 
 
@@ -133,6 +136,12 @@ def test_the_proof_sees_each_way_that_was_left_open(box, monkeypatch, name):
 
 def test_every_way_that_must_close_has_a_hole_that_tests_it(box):
     assert cb._ATTEMPTS.count('way("') - 2 - len(cb.MUST_WORK) == len(HOLES)   # two are made only with elsewhere
+
+
+@on_a_mac
+def test_what_a_browser_needs_opens_none_of_the_ways(box):
+    tried = cb.prove(cb.Box(**{**box.__dict__, "browser": True}))
+    assert cb.report(tried)[0] == 0, cb.report(tried)[1]
 
 
 @on_a_mac

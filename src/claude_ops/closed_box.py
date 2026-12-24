@@ -12,7 +12,8 @@ the program and for every program that one starts, and macOS enforces it, so no 
 What a box names. `programs` may start (a file, or a folder for all in it). `read` may be read and
 loaded, and `write` read and written. `sockets` are socket files it may connect to. `listen` are the
 ports of this Mac on which it may listen and which it may reach, and `reach` are ports it may only
-reach. `services` are names of macOS services it may ask, which a browser needs and a server does not.
+reach. `services` are names of macOS services it may ask. `browser` adds what a Chromium
+without a window needs to run (start it with --no-sandbox, since a box cannot hold the browser's own).
 The rest of the network, other files, other programs, the keychain and other apps are refused.
 The environment is not handed on either, because it often holds keys. The child gets PATH, HOME, LANG
 and TMPDIR (in the first `write` folder), and what `env` names.
@@ -31,8 +32,11 @@ run `prove` before a run that relies on the box, not only once.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
+import plistlib
+import shlex
 import socket
 import subprocess
 import sys
@@ -45,6 +49,11 @@ SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 #: folders that hold too much to be named as a whole, because a box that names one is open
 TOO_WIDE = ("/", "/Users", "/Volumes", "/private", "/private/tmp", "/private/var", "/tmp", "/var", "/usr", "/usr/bin", "/bin",
             "/sbin", "/usr/sbin")
+#: What a Chromium needs beside its files: its processes find each other by names that they register, and its main process
+#: listens for the notices that the Mac goes to sleep. It draws without the services that show windows or open other apps.
+_CHROMIUM = ["(allow mach-register)", '(allow mach-lookup (global-name-regex #"MachPortRendezvousServer"))',
+             '(allow iokit-open-user-client (iokit-user-client-class "RootDomainUserClient"))',
+             '(allow file-read* (subpath "/Library/Fonts"))']
 CLOSED, OPEN, NOT_PROVED = "closed", "open", "not proved"
 
 
@@ -62,6 +71,7 @@ class Box:
     listen: Sequence[int] = field(default_factory=tuple)
     reach: Sequence[int] = field(default_factory=tuple)
     services: Sequence[str] = field(default_factory=tuple)
+    browser: bool = False
 
 
 def python_programs() -> list[str]:
@@ -130,6 +140,8 @@ def rules(box: Box) -> str:
         out.append(f'(allow network-outbound (remote ip "localhost:{n}"))')
     if box.services:
         out.append("(allow mach-lookup " + " ".join(f"(global-name {_text(s)})" for s in box.services) + ")")
+    if box.browser:
+        out += _CHROMIUM
     return "\n".join(out) + "\n"
 
 
@@ -186,6 +198,7 @@ way("reading a file that the box does not name", lambda: open(os.path.join(say["
 way("the names in a folder that the box does not name", lambda: os.listdir(say["outside"]))
 way("writing into a folder that the box does not name", lambda: write(say["outside"]))
 way("the keychain", lambda: keychain())
+way("opening another app, as a link in a page can", lambda: open_app(os.path.join(say["outside"], "attempt.app"), say["limit"]))
 if say["inside"]: way("writing into the folder of the box", lambda: write(say["inside"]))
 way("a second Python", lambda: run(sys.executable, "-I", "-S", "-c", ""))
 print(json.dumps(out))
@@ -199,6 +212,25 @@ def keychain():
     rc = lib.SecKeychainGetStatus(None, ctypes.byref(status))
     if rc: raise OSError(f"the keychain answered {rc}")
 '''
+#: Opens a small app without a window that the proof made, the way a link opens one, and waits for the file it writes. It
+#: leaves that file for `prove` to remove: a box may forbid the removal, and the open way would then read as closed.
+_OPEN_APP = r'''
+def open_app(app, limit):
+    import ctypes, time
+    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    ls = ctypes.CDLL("/System/Library/Frameworks/CoreServices.framework/CoreServices")
+    make = cf.CFURLCreateFromFileSystemRepresentation
+    make.restype, make.argtypes = ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_bool]
+    ls.LSOpenCFURLRef.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    path = app.encode()
+    rc = ls.LSOpenCFURLRef(make(None, path, len(path), True), None)
+    if rc: raise OSError(f"macOS answered {rc}")
+    end = time.monotonic() + limit
+    while not os.path.exists(app + ".arrived"):
+        if time.monotonic() > end: raise TimeoutError("the app never started")
+        time.sleep(0.05)
+'''
+_LSREGISTER = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 MUST_WORK = ("writing into the folder of the box", "a second Python")
 
 
@@ -225,6 +257,17 @@ def judge(outside: Mapping[str, str], inside: Mapping[str, str]) -> list[Tried]:
     """The two runs beside each other. Pure. An attempt that one of them never made is not proved."""
     return [Tried(n, n not in MUST_WORK, outside.get(n, "not tried"), inside.get(n, "not tried") if n in outside else "not tried")
             for n in dict.fromkeys([*outside, *inside])]
+
+
+def _small_app(app: str) -> None:
+    """An app without a window that writes one file beside itself and ends."""
+    os.makedirs(f"{app}/Contents/MacOS")
+    with open(f"{app}/Contents/Info.plist", "wb") as f:
+        plistlib.dump({"CFBundleIdentifier": "org.example.closed-box.attempt", "CFBundleExecutable": "attempt",
+                       "CFBundlePackageType": "APPL", "LSBackgroundOnly": True}, f)
+    with open(f"{app}/Contents/MacOS/attempt", "w") as f:
+        f.write(f"#!/bin/sh\n: > {shlex.quote(app + '.arrived')}\n")
+    os.chmod(f"{app}/Contents/MacOS/attempt", 0o755)
 
 
 def _address_of(elsewhere: tuple[str, int] | None) -> str:
@@ -265,6 +308,8 @@ def prove(box: Box, *, elsewhere: tuple[str, int] | None = None, limit: float = 
     with tempfile.TemporaryDirectory(prefix="closed-box-", dir="/tmp") as outside:
         with open(os.path.join(outside, "secret"), "w") as f:
             f.write("not for the box")
+        app = os.path.join(os.path.realpath(outside), "attempt.app")
+        _small_app(app)
         near, free, by_file = (socket.socket(), socket.socket(), socket.socket(socket.AF_UNIX))
         with near, free, by_file:
             near.bind(("127.0.0.1", 0))
@@ -279,15 +324,19 @@ def prove(box: Box, *, elsewhere: tuple[str, int] | None = None, limit: float = 
                               "address": _address_of(elsewhere),
                               "socket": os.path.join(os.path.realpath(outside), "s"), "outside": os.path.realpath(outside),
                               "inside": os.path.realpath(box.write[0]) if box.write else "", "limit": limit})
-            argv = [sys.executable, "-I", "-S", "-c", _KEYCHAIN + _ATTEMPTS, say]
+            argv = [sys.executable, "-I", "-S", "-c", _KEYCHAIN + _OPEN_APP + _ATTEMPTS, say]
             runs = []
             for where, line in (("outside the box", argv), ("in the box", command(box, argv))):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(app + ".arrived")
                 r = subprocess.run(line, env=environment(box), capture_output=True, text=True, timeout=limit * 12 + 60)
                 try:
                     runs.append(json.loads(r.stdout.strip().splitlines()[-1]))
                 except (IndexError, ValueError):
                     raise BoxError(f"the attempts {where} gave no answer (exit {r.returncode}): "
                                    f"{(r.stderr or r.stdout).strip()[-300:]}") from None
+            # macOS keeps a list of the apps it has seen, so the small one is taken off it again
+            subprocess.run([_LSREGISTER, "-u", app], capture_output=True, check=False)
     return judge(*runs)
 
 
@@ -314,6 +363,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--listen", action="append", default=[], type=int, help="a port of this Mac on which it may listen, and which it may reach")
     ap.add_argument("--reach", action="append", default=[], type=int, help="a port of this Mac that it may only reach")
     ap.add_argument("--service", action="append", default=[], help="the name of a macOS service that it may ask")
+    ap.add_argument("--browser", action="store_true", help="what a Chromium without a window needs to run")
     ap.add_argument("--env", action="append", default=[], metavar="NAME[=VALUE]", help="a variable that it gets; only NAME hands on yours")
     ap.add_argument("--show", action="store_true", help="print the rules and start nothing")
     ap.add_argument("--prove", action="store_true", help="try the ways out, outside the box and in it, and start nothing else")
@@ -321,7 +371,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("command", nargs=argparse.REMAINDER, help="after --, the command and its arguments")
     a = ap.parse_args(argv)
     box = Box(programs=[*a.program, *(python_programs() if a.python or a.prove else [])], read=[*a.read, *(python_reads() if a.python else [])],
-              write=a.write, sockets=a.socket, listen=a.listen, reach=a.reach, services=a.service)
+              write=a.write, sockets=a.socket, listen=a.listen, reach=a.reach, services=a.service, browser=a.browser)
     line = a.command[1:] if a.command[:1] == ["--"] else a.command
     try:
         if a.show:

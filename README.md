@@ -845,8 +845,12 @@ name, for the command and for every program that one starts, and macOS enforces 
 write and reach only what the options name. It does not get your environment either, because that often holds keys.
 
 `--prove` makes the same harmless attempts outside the box and in it, for example a connection to a port that the
-box does not name, a shell, a file outside its folders and the keychain. An attempt that fails outside as well proves
+box does not name, a shell, a file outside its folders, the keychain, and opening another app (a small one without a window
+that the proof makes itself). An attempt that fails outside as well proves
 nothing, and is reported as "not proved" (exit 2) and never as closed. A way that is open and must not be is exit 1.
+
+With `--browser` a Chromium without a window runs in the box too, started with `--no-sandbox`. It opens the pages that
+`--reach` names, and no link in them can reach another address or open another app.
 
 A server that the box may reach stands outside it and acts with its own rights. Sign in to a database there with an
 account that may not start programs. The box uses `sandbox-exec`, which Apple calls deprecated without a date, so run
