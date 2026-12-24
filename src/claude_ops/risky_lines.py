@@ -12,7 +12,8 @@ It reads the lines a change adds, in the files as they are after it, and answers
 
 - `loses`. The line deletes a thing for good: files (`rm`, `shutil.rmtree`, `Path.unlink`), rows, columns,
   tables or databases (`DELETE FROM`, `TRUNCATE`, `DROP TABLE`, `dropdb`), work in git (`push --force`,
-  `reset --hard`, `branch -D`, `worktree remove`), and things on GitHub, a phone or a disk.
+  `reset --hard`, `branch -D`, `worktree remove`), files in a container (`docker exec db rm`), files that a copy
+  removes (`rsync --delete`), and things on GitHub, a phone or a disk.
   A line that removes what the program made for itself is left out. For that each target is followed back
   through the names in the same file, to a temporary folder, a lock, a temporary table or a test database,
   and every target of the line has to be one. A target that cannot be followed counts, because the reader
@@ -75,7 +76,7 @@ DEPTH = 4
 _QUICK = re.compile(
     r"rmtree|unlink|rmdir|os\.remove|removedirs|\brm\b|dropdb|\bDROP\b|DELETE FROM|TRUNCATE|worktree|branch"
     r"|--mirror|--force|\bpush\b|\breset\b|\bclean\b|\bstash\b|prune|update-ref|reflog|-delete\b|DELETE\b|\buninstall\b"
-    r"|rmSync|deleteAsync|erase|tmutil|delete-\w", re.I)
+    r"|rsync|rmSync|deleteAsync|erase|tmutil|delete-\w", re.I)
 #: a value that shows a target is the program's own for a while: a real path or a call, never only a name
 _OWN = re.compile(
     r"\bmktemp\b|(?<![\w}.])(?:/private)?/tmp/|\$\{?TMPDIR|\.lock\b|\.pid\b|\.tmp\b|\.part\b")
@@ -109,6 +110,7 @@ _COMMANDS = [(name, re.compile(rule) if rule else None) for name, rule in (
     ("dropdb", ""),
     ("rm", ""),
     ("find", r"\s-delete\b"),
+    ("rsync", r"\s--(?:del|delete(?:-\w+)*|remove-source-files)(?=\s|$)"),
     ("gh", r"\b(?:repo|release|issue|secret|variable)\b.*\bdelete\b"),
     ("gh", r"\s(?:-X|--method)[ =]?DELETE\b"),
     ("curl", r"-X\s*DELETE\b"),
@@ -166,7 +168,7 @@ class CannotRead(ValueError):
 def _program(words: str) -> tuple[str, str] | None:
     """The program in one command that makes it lose something, with the words after it, or None."""
     for name, rule in _COMMANDS:
-        if name == "rm" and re.search(r"(?:^|[\s/;&|(`{\"'])(?:docker|podman|git)(?=\s)(?:(?!-exec\b)[^;&|])*?\srm\s", words):  # a container, or a file git keeps
+        if name == "rm" and re.search(r"(?:^|[\s/;&|(`{\"'])(?:docker|podman|git)(?=\s)(?:(?!-exec\b|\s(?:exec|run)\s)[^;&|])*?\srm\s", words):  # a container, or a file git keeps. `docker exec x rm` is a file again
             continue
         m = re.search(rf"(?:^|[\s/;&|(`{{\"'])({name})(?=\s|$)", words)
         if m and (rule is None or rule.search(words if name == "gh" else words[m.end():])):
@@ -216,6 +218,9 @@ def _targets(name: str, rest: str) -> list[str] | None:
         return [w for w in words if not w.startswith("-")]
     if name == "find":
         return [w for w in words[:next((i for i, w in enumerate(words) if w[0] in "-(!\\"), len(words))]]
+    if name == "rsync":                                 # --delete empties where it writes to, the other one what it reads from
+        given = [w for w in words if not w.startswith("-")]
+        return given if "--remove-source-files" in words else given[1:]
     if name == "dropdb":
         rest = re.sub(r"(?<!\S)(?:-[hpU]\s*|--(?:host|port|username|maintenance-db)[ =])\S+", " ", " ".join(words))
         return [w for w in _split(rest) if not w.startswith("-")]

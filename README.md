@@ -736,7 +736,7 @@ claude-ops read-change origin/main                                      # a fres
   `removed_work.removed_work(base, head, repo=...)` returns it, with `env` for the git processes.
 - `risky-lines BASE [HEAD]` names the lines of a change that a reviewer should see first, because
   taking the change back does not take back what they did. `loses` is a line that deletes something
-  for good (files, rows, a table, a database, work in git, a release on GitHub). A line that removes
+  for good (files, also inside a container or through `rsync --delete`, rows, a table, a database, work in git, a release on GitHub). A line that removes
   what the program made for itself is left out, and for that every target is followed back through the
   names in the same file to a temporary folder, a lock or a test database. A target that cannot be
   followed counts, and so does a push with force from any folder. A file written anew is not named. `publishes` is a line that decides who may publish a package or write to a
@@ -748,7 +748,8 @@ claude-ops read-change origin/main                                      # a fres
   pattern of your own to a kind.
 - `read-change BASE [HEAD]` starts a new, headless Claude Code that did not write the change and gives it
   only the change. It works in a closed folder that holds the program before and after, `CHANGE.diff` and the
-  author's commit messages. Claude Code's sandbox keeps its commands inside, without a network, and it loads
+  author's commit messages. Claude Code's sandbox keeps its commands inside, without a network. They can also read the
+  machine's programs and those programs' settings (`/etc`, `/usr/local/etc`, Homebrew's `etc`). It loads
   no instructions, memory, MCP server or hook of yours. It answers `approve` or `hold` with the faults that
   are a reason to hold, each with its case and how it was proved. Exit 0 is approve, 1 is hold and 3 is no
   answer, which is never an approval. One reading costs from about 0.20 to 3 dollars at list price, and
