@@ -443,3 +443,70 @@ def made_by(transcript: Path | str, *, worktrees: Path = WORKTREES,
         except OSError:
             pass  # the next call reads the whole file again
     return [root / name for name in sorted(found)]
+
+
+#: how much of a transcript `used_since` reads when it is given no place to begin from. A long session's transcript
+#: grows to gigabytes, and what it holds beyond its end is old work
+FIRST_READ = 32 * 1024 * 1024
+
+
+def _used_in(line: bytes, named: re.Pattern, root: Path) -> set[Path]:
+    """The folders one transcript line's own tool calls worked in (used_since)."""
+    try:
+        record = json.loads(line)
+    except ValueError:
+        return set()
+    message = record.get("message") if isinstance(record, dict) else None
+    content = message.get("content") if isinstance(message, dict) else None
+    calls = [p for p in content if isinstance(p, dict) and p.get("type") == "tool_use"] if isinstance(content, list) else []
+    if not calls:
+        return set()
+    places = [str(record["cwd"])] if record.get("cwd") else []
+    out: set[Path] = set()
+    for part in calls:
+        given = part.get("input") if isinstance(part.get("input"), dict) else {}
+        if part.get("name") == "Bash":
+            out.update(root / n for n in named.findall(str(given.get("command") or "")) if n not in (".", ".."))
+        elif part.get("name") in WRITE_TOOLS and given.get(WRITE_TOOLS[part["name"]]):
+            places.append(os.path.dirname(str(given[WRITE_TOOLS[part["name"]]])))
+    for place in places:
+        name = _child(place + "/", [str(root)])
+        out.add(root / name if name else Path(place))
+    return out
+
+
+def used_since(transcript: Path | str, at: int | None = None, *,
+               worktrees: Path = WORKTREES) -> tuple[list[Path], int]:
+    """(the folders the session's tool calls worked in after byte `at` of its transcript, the byte to ask from next).
+
+    For a caller that looks at a session's folders again and again and wants only those that can have changed.
+    A folder counts when a tool call ran in it, wrote a file in it, or named it in a shell command: a command
+    can write in many ways that no reader of its text can tell from a look, so naming a folder is enough. A folder
+    under `worktrees` is given whole (its own name there), and any other as the folder of the call. Each is one that
+    may hold new work, never a promise that it does, and `made_by` says which ones the session made or edited.
+    A folder a command reaches only through a variable it did not set, or by a relative path, is not seen.
+
+    Nothing is kept here: the caller stores the answered byte once its own work on the folders is done, so a pass that
+    fails is asked again. With no `at` it reads the last FIRST_READ bytes, and with one past the end (the
+    transcript was written anew) it does the same. ([], 0) when the transcript cannot be read."""
+    root = Path(worktrees)
+    named = re.compile("(?:" + "|".join(re.escape(s) for s in _spellings(root)) + r")/([A-Za-z0-9._-]+)")
+    found: set[Path] = set()
+    try:
+        with open(transcript, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            if at is None or at > size:
+                at = max(0, size - FIRST_READ)
+                if at:
+                    f.seek(at - 1)
+                    at += len(f.readline()) - 1  # from the next whole line on
+            f.seek(at)
+            for line in f:
+                if not line.endswith(b"\n"):
+                    break  # half written: the next call reads it whole
+                at += len(line)
+                if b'"tool_use"' in line:
+                    found |= _used_in(line, named, root)
+    except OSError:
+        return [], 0
+    return sorted(found), at
