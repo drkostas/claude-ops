@@ -152,7 +152,7 @@ class Config:
         self.tools = {str(k): [str(a) for a in (v or [])] for k, v in (d.get("tools") or {}).items()
                       if isinstance(v, list)}
         self.commands = [(str(c["program"]), [str(f) for f in c.get("flags") or []])
-                         for c in d.get("commands") or [] if isinstance(c, dict) and c.get("program")]
+                         for c in d.get("commands") or [] if isinstance(c, dict) and str(c.get("program") or "").strip()]
         self.messages = bool(d.get("messages"))
         self.files = [os.path.abspath(os.path.expanduser(str(f))) for f in d.get("files") or []]
         self.zones = [str(z) for z in (d.get("zones") or DEFAULT_ZONES)]
@@ -311,9 +311,11 @@ def _command_texts(command: str, cwd: str, cfg: Config) -> list[tuple[str, list[
         words = cmd.get("words") or []
         for i, w in enumerate(words):
             for program, flags in cfg.commands:
-                if os.path.basename(w) != program:
+                # "send.sh" is every call of it, and "send.sh tell" only the calls whose next word is tell
+                name, *sub = program.split()
+                if os.path.basename(w) != name or words[i + 1:i + 1 + len(sub)] != sub:
                     continue
-                rest = words[i + 1:]
+                rest = words[i + 1 + len(sub):]
                 for j, a in enumerate(rest):
                     if a in flags and j + 1 < len(rest):
                         texts.append(commandline.filled(rest[j + 1], cmd["names"], here, written))
