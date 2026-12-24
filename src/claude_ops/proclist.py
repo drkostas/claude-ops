@@ -10,8 +10,10 @@ milliseconds and the names and arguments of every process in 30 of processor tim
 - `arguments(pid)`: the words a process was started with, for a process of the same user.
 - `snapshot()`: `listing()` with those words beside each row.
 - `program(pid, row, words)`: what `ps -o comm=` prints for it.
+- `path(pid)`: the file of the program it runs, for a process of any user.
 - `processor_seconds(pid)`: the processor time it has used, for a process of the same user.
 - `alive(pid)`: whether it runs. One that has ended and was not collected by its parent does not.
+- `starts()`: how many of the kernel's numbers for processes are used since the Mac started, of `STARTS_LIMIT`.
 
 Each returns None when there is no answer, and never an empty one for "could not look". Off macOS every answer is
 None, so a caller keeps its `ps` for there. `alive` answers there too.
@@ -32,6 +34,7 @@ _STARTED, _STAT, _PID, _NAME, _OWNER, _PARENT = 0, 36, 40, 243, 420, 560
 _ENDED = 5              # SZOMB: it has ended, and its parent has not collected it
 ARG_MAX = 1 << 20       # the most a command line and its environment take
 DEFUNCT = "<defunct>"   # what ps prints for one that has ended
+STARTS_LIMIT = 1 << 31  # the kernel counts them in a signed 32-bit number (p_idversion)
 
 
 class Process(NamedTuple):
@@ -191,9 +194,38 @@ def program(pid: int, row: Process, words: list[str] | None) -> str:
         return words[0].strip()
     if row.uid == os.getuid():
         return f"({row.name})"
-    path = ctypes.create_string_buffer(4096)
-    got = _libraries()[1].proc_pidpath(pid, path, len(path))
-    return path.raw[:got].decode(errors="replace") if got > 0 else row.name
+    return path(pid) or row.name
+
+
+def path(pid: int) -> str | None:
+    """The file of the program `pid` runs, for a process of any user, or None when it has ended or is not known."""
+    libs = _libraries()
+    if libs is None:
+        return None
+    room = ctypes.create_string_buffer(4096)
+    got = libs[1].proc_pidpath(pid, room, len(room))
+    return room.raw[:got].decode(errors="replace") if got > 0 else None
+
+
+def starts() -> int | None:
+    """How many of the kernel's numbers for processes are used since the Mac started, or None when it does not say.
+
+    macOS gives every new process the next number (its pid version), and another one when that process then runs a
+    program, so the start of one command takes more than one. Nothing but a restart sets the count back, and it has
+    room for STARTS_LIMIT. Users of Macs that reached it have reported that programs which check who is calling, the
+    unlock screen among them, stopped working until a restart. A Mac that runs tests all day can use hundreds a second.
+
+    This is the highest number of a process that runs now, so it is behind the kernel's own count by what started and
+    ended since that process began."""
+    libs, rows = _libraries(), listing()
+    if libs is None or rows is None:
+        return None
+    room, seen = ctypes.create_string_buffer(56), {}        # struct proc_uniqidentifierinfo, the version is at 32
+    for pid in rows:
+        if libs[1].proc_pidinfo(pid, 17, ctypes.c_uint64(0), room, len(room)) == len(room):
+            seen[pid] = struct.unpack_from("<i", room.raw, 32)[0]
+    # this process was given a number, so a reading without it is not one to believe
+    return max(seen.values()) if seen.get(os.getpid(), 0) > 0 else None
 
 
 def processor_seconds(pid: int) -> float | None:

@@ -997,6 +997,18 @@ for line in due(lines, ["/path/to/job.log", "/path/to/job.log.1"]):
 
 `due` returns every other line as it is. `over("sync a: the server answers again", "sync a: ", was="the server is busy")` is returned only while the log still says the server is busy.
 
+## See what a Mac does not say about itself
+
+```python
+from claude_ops import footprint, proclist, spotlight
+proclist.starts(), proclist.STARTS_LIMIT              # (389012770, 2147483648)
+spotlight.known(["/System/Applications", "~/Documents"])   # {'/System/Applications': 65, '~/Documents': 0}
+sizes = footprint.every_gb()                          # {pid: GB} for every user's processes, the largest first
+footprint.largest_of_macos(sizes)                     # (263, '/System/Library/.../WindowServer', 1.47)
+```
+
+Three things that go wrong on a Mac that runs for weeks, each without a message. The kernel numbers processes in a signed 32-bit number that only a restart sets back, and a Mac that runs tests all day can use it up within weeks. `starts()` reads how far it is, in about 2 milliseconds and with no program started. Spotlight can lose a folder and still say that indexing is enabled, so `known()` counts what it finds. And a background program of macOS can grow by gigabytes, which `footprint_gb` cannot read because it belongs to another user. `every_gb()` asks `top` once for all of them, and `largest_of_macos()` finds that program behind a browser that is larger still. Each answers None when it could not look.
+
 ## The adb server's log under a size
 
 ```bash

@@ -231,3 +231,32 @@ def test_no_module_asks_by_the_signal_alone():
     asks = {str(f.relative_to(src)): n for f in sorted(src.rglob("*.py"))
             if (n := len(re.findall(r"os\.kill\([^\n]*,\s*0\)", f.read_text(encoding="utf-8"))))}
     assert asks == {"proclist.py": 1}, asks
+
+
+@mac
+def test_the_file_of_a_program_is_read_for_any_user(children):
+    runs, ended = children
+    assert proclist.path(1) == "/sbin/launchd", "it belongs to root"
+    assert os.path.basename(proclist.path(runs.pid)).lower().startswith("python")
+    assert proclist.path(2 ** 30) is None, "no such process"
+
+
+@mac
+def test_the_count_of_starts_rises_with_what_this_test_starts(monkeypatch):
+    before = proclist.starts()
+    for _ in range(20):
+        subprocess.run(["/usr/bin/true"], check=True)
+    with subprocess.Popen(["/bin/cat"], stdin=subprocess.PIPE):       # the newest one still runs when it is read
+        after = proclist.starts()
+    assert 0 < before and before + 20 < after < proclist.STARTS_LIMIT == 2 ** 31
+    monkeypatch.setattr(subprocess, "Popen", _no_program)
+    assert proclist.starts() > 0, "no program is started to read it"
+
+
+def test_the_count_is_unknown_when_the_kernel_does_not_say(monkeypatch):
+    monkeypatch.setattr(proclist, "listing", lambda: None)
+    assert proclist.starts() is None
+    monkeypatch.setattr(proclist, "listing", lambda: {2 ** 30: None})      # a list that does not hold this process
+    assert proclist.starts() is None
+    monkeypatch.setattr(proclist, "_libraries", lambda: None)
+    assert proclist.starts() is None and proclist.path(1) is None
