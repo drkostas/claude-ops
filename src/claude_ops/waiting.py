@@ -34,6 +34,7 @@ does not cost more than waiting.
 
 from __future__ import annotations
 
+import argparse
 import time
 from typing import Callable, TypeVar
 
@@ -93,3 +94,31 @@ def checks_for(most: float = MOST_S, *, first: float = FIRST_S, step_max: float 
         gap = min(gap * growth, step_max)
         n += 1
     return n
+
+
+#: the seconds in each unit a wait's length may be written in
+UNITS = {"s": 1.0, "m": 60.0, "h": 3600.0}
+
+
+def span(bare: str) -> Callable[[str], float]:
+    """The argparse type of a wait's length: `90s`, `40m` or `2h` in seconds, and a number with no unit in the unit
+    `bare`. Commands that grew apart keep what a bare number means to each of them, and a unit says it for all."""
+    def read(text: str) -> float:
+        number, unit = (text[:-1], text[-1]) if text[-1:].lower() in UNITS else (text, bare)
+        try:
+            value = float(number) * UNITS[unit.lower()]
+        except ValueError:
+            value = -1.0
+        if not 0 <= value < float("inf"):
+            raise argparse.ArgumentTypeError(f"{text!r} is not a length of time such as 90s, 40m or 2h")
+        return value
+    return read
+
+
+def span_words(seconds: float) -> str:
+    """A length of time as a person says it, `40 minutes` or `90 seconds`."""
+    for size, word in ((3600, "hour"), (60, "minute"), (1, "second")):
+        if seconds >= size and seconds % size == 0:
+            n = int(seconds // size)
+            return f"{n} {word}{'' if n == 1 else 's'}"
+    return f"{seconds:g} seconds"

@@ -1,10 +1,11 @@
 """claude-ops checks: wait for a pull request's checks over REST, and say in the exit status how they ended."""
+import argparse
 import json
 import subprocess
 
 import pytest
 
-from claude_ops import checks, cli, merge
+from claude_ops import checks, cli, merge, waiting
 
 HEAD = "1234567890abcdef"
 
@@ -34,7 +35,11 @@ class Rest:
     `statuses` are the head's commit statuses and `in_flight` its unfinished workflow runs. A
     read of the checks of any commit but the head fails the test."""
 
-    def __init__(self, looks, statuses=(), in_flight=()):
+    def __init__(self, looks, statuses=(), in_flight=(), mergeable=True, ran=(), workflows=("active",)):
+        #: `mergeable` is what GitHub says of merging it, one entry a look, the last one stays; `ran` the ended
+        #: workflow runs of the head, and `workflows` the state of each workflow the repository has
+        self.mergeable = list(mergeable) if isinstance(mergeable, (list, tuple)) else [mergeable]
+        self.ran, self.workflows = list(ran), list(workflows)
         self.looks, self.statuses, self.in_flight = list(looks), list(statuses), list(in_flight)
         self.now, self.head, self.calls = [], HEAD, []
 
@@ -46,7 +51,8 @@ class Rest:
             if isinstance(look, subprocess.CompletedProcess):
                 return look
             self.head, self.now = look if isinstance(look, tuple) else (HEAD, look)
-            return run(out=json.dumps({"state": "open", "merged": False, "head": {"sha": self.head},
+            able = self.mergeable.pop(0) if len(self.mergeable) > 1 else self.mergeable[0]
+            return run(out=json.dumps({"state": "open", "merged": False, "head": {"sha": self.head}, "mergeable": able,
                                        "base": {"ref": "main"}, "merge_commit_sha": "feedface0000"}))
         if "check-runs" in path:
             assert f"/commits/{self.head}/" in path, path
@@ -56,7 +62,9 @@ class Rest:
             return run(out=json.dumps({"state": "pending", "statuses": self.statuses,
                                        "total_count": len(self.statuses)}))
         if "actions/runs" in path:
-            return run(out=json.dumps({"workflow_runs": self.in_flight}))
+            return run(out=json.dumps({"workflow_runs": self.in_flight + self.ran}))
+        if "actions/workflows" in path:
+            return run(out=json.dumps({"workflows": [{"state": s} for s in self.workflows]}))
         if "required_status_checks" in path:
             return run(1, out='{"message":"Branch not protected","status":"404"}',
                        err="gh: Branch not protected (HTTP 404)")
@@ -128,6 +136,58 @@ def test_a_refusal_no_later_read_can_change_ends_at_once():
     for refusal in (NOT_FOUND, NO_ACCESS):
         code, said, sleeps = judge(Rest([refusal]))
         assert code == 4 and sleeps == [], said
+
+
+def test_one_404_in_the_middle_of_a_wait_does_not_end_it():
+    """GitHub answered 404 once for the statuses of a commit it had named for a quarter of an hour."""
+    going = [ran("tests", status="in_progress", conclusion=None)]
+    code, said, _ = judge(Rest([going, NOT_FOUND, NOT_FOUND, going, NOT_FOUND, [ran("tests")]]))
+    assert code == 0, said
+    code, said, sleeps = judge(Rest([going, NOT_FOUND]))
+    assert code == 4 and "404" in said and len(sleeps) == merge.REFUSED_LOOKS, f"three in a row are believed: {said}"
+
+
+def test_green_checks_of_other_apps_on_a_conflict_are_no_pass():
+    """GitHub starts no pull request workflow for a conflict, so a secret scanner alone can be green."""
+    code, said, sleeps = judge(Rest([[ran("secret scan")]], mergeable=False))
+    assert code == 9 and "conflicts with main" in said and "1 check(s) of other apps" in said, said
+    assert sleeps == [checks.INTERVAL_S], "two looks, and no waiting for tests that cannot start"
+    code, said, _ = judge(Rest([[]], mergeable=False))
+    assert code == 9 and "nothing ran on it" in said, said
+    code, said, sleeps = judge(Rest([[ran("secret scan")]], mergeable=False), wait=False)
+    assert code == 9 and sleeps == [], said
+
+
+@pytest.mark.parametrize("more", [
+    {"ran": [{"name": "Tests", "status": "completed"}]},           # its tests ran before the conflict came
+    {"workflows": []}, {"workflows": ["disabled_manually"]},       # it has none that could start
+    {"mergeable": [False, True]}, {"mergeable": None},             # one look before GitHub worked it out again
+])
+def test_a_conflict_that_hides_no_test_is_a_pass(more):
+    code, said, _ = judge(Rest([[ran("tests")]], **{"mergeable": False, **more}))
+    assert code == 0, said
+
+
+def test_a_failure_on_a_conflict_is_still_a_failure():
+    code, said, _ = judge(Rest([[ran("tests", conclusion="failure")]], mergeable=False))
+    assert code == 3 and "tests: failure" in said, said
+
+
+@pytest.mark.parametrize("text, bare, seconds", [("40", "s", 40), ("40", "m", 2400), ("40m", "s", 2400), ("2h", "m", 7200),
+                                                 ("90S", "m", 90), ("0", "s", 0), ("1.5m", "s", 90)])
+def test_a_length_of_time_may_carry_its_unit(text, bare, seconds):
+    assert waiting.span(bare)(text) == seconds
+
+
+@pytest.mark.parametrize("text", ["", "m", "-5", "5d", "nan", "inf", "4 0"])
+def test_what_is_no_length_of_time_is_refused(text):
+    with pytest.raises(argparse.ArgumentTypeError):
+        waiting.span("s")(text)
+
+
+def test_a_length_of_time_in_words():
+    assert [waiting.span_words(n) for n in (40, 2400, 7200, 3600, 90, 0.5, 0)] == [
+        "40 seconds", "40 minutes", "2 hours", "1 hour", "90 seconds", "0.5 seconds", "0 seconds"]
 
 
 def test_a_rate_limit_is_told_from_a_refusal_by_its_words():
