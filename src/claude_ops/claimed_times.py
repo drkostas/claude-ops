@@ -8,7 +8,7 @@ is meant, so it can look further ahead. It is meant for the program that stores 
 whatever way it was written.
 
     from claude_ops import claimed_times
-    claimed_times.claims("I measured it at 14:40.", now)    # [Claim(time='14:40', minutes=45.0)]
+    claimed_times.claims("I measured it at 14:40.", now)    # [Claim('14:40', 45.0, 'I measured it at 14:40.')]
     claimed_times.claims("I read it at 14:40.", now)        # [], since this is as often a plan
 
 A time counts as claimed when it lies more than one minute and at most `max_minutes` (90) ahead of `now`, and
@@ -41,6 +41,8 @@ from .hooks import clock_ahead
 MIN_MINUTES, MAX_MINUTES = 1.0, 90.0
 #: "about 14:40" is a rounded clock when the clock is at most this many minutes before it, half of five
 ROUNDED_MINUTES = 2.5
+#: how much of a long sentence a claim shows before its time, in characters
+SHOWN = 140
 #: how far before a time its own sentence is read, in characters
 BACK = 220
 
@@ -67,7 +69,8 @@ _SOMEBODY_DID = re.compile(rf"\b{_DID}\b(?P<gap>[^,;:]{{0,60}}?)\sat (?:about )?
 #: release starts at 14:40", "I approved it, and the release starts at 14:40", "I changed it to start at 14:40")
 _CLAUSE = re.compile(r"\b(?:that|and|but|or|so|because|since|which|who|whose|what|when|where|whether|if|how|why|as|while|"
                      r"to|for|than|until|till|before|after|next|is|are|be|has|will|would|can|could|must|may|might|shall|"
-                     r"should)\b", re.I)
+                     r"should)\b|,\s(?:it|this|they|he|she|we|you|there|the|its|their)\s\w+"
+                     r"|\b(?:start|end|time|date|hour|day)\sof\b", re.I)
 #: a clause with no word to mark it ends in its verb ("I checked the release starts at 14:40"), and only these acts
 #: take one
 _TAKES_CLAUSE = re.compile(r"\b(?:checked|rechecked|verified|tested|answered|replied|wrote|judged|read)\b[^;:]*\b\w+[^\Ws]s$", re.I)
@@ -88,6 +91,8 @@ _SENTENCE_END = re.compile(r"[.!?;]\s|\n")
 class Claim(NamedTuple):
     time: str
     minutes: float
+    #: the sentence that holds it, as it was written, cut to SHOWN characters before the time
+    sentence: str = ""
 
 
 def _told(pattern: re.Pattern, sentence: str) -> bool:
@@ -122,13 +127,23 @@ def _rounded(before: str, time: str, minutes: float) -> bool:
     return minutes <= ROUNDED_MINUTES and before.endswith("about ") and bool(re.fullmatch(r"\d{1,2}[:.]\d[05]", time))
 
 
+def _sentence(text: str, clean: str, time: re.Match) -> str:
+    """The sentence around a time on one line. `clean` marks where it begins and ends, so a full stop inside a quote or
+    code ends nothing, and `text` gives the words as they were written while both have the same length."""
+    start = max([0] + [m.end() for m in _SENTENCE_END.finditer(clean, 0, time.start())])
+    end = _SENTENCE_END.search(clean, time.end())
+    shown = text if len(text) == len(clean) else clean
+    first = max(start, time.start() - SHOWN)
+    return ("..." if first > start else "") + " ".join(shown[first:end.start() + 1 if end else time.end() + SHOWN].split())
+
+
 def claims(text: str, now: dt.datetime, cfg: clock_ahead.Config | None = None,
            max_minutes: float = MAX_MINUTES) -> list[Claim]:
     """Each time in `text` that the text says is past and that `now` (the writer's local clock, with no zone)
     has not reached, in the order they stand."""
     cfg = cfg or clock_ahead.Config()
     clean = clock_ahead.prose(text, cfg)
-    return [Claim(m.group(0), minutes)
+    return [Claim(m.group(0), minutes, _sentence(text, clean, m))
             for m, minutes in clock_ahead.ahead_in(clean, now, cfg, MIN_MINUTES, max_minutes)
             if not _rounded(clean[:m.start()], m.group(0), minutes)
             and _claimed(clean[max(0, m.start() - BACK):m.start()], clean[m.end():m.end() + clock_ahead.LOOKBACK],

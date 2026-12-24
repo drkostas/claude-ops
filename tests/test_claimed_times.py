@@ -68,7 +68,23 @@ def test_the_window_ends_where_times_of_the_day_before_begin():
 
 def test_each_claim_says_how_far_ahead_it_is():
     [claim] = ct.claims("I stopped it at 13:47.", NOW)
-    assert claim == ("13:47", 29.5)
+    assert (claim.time, claim.minutes) == ("13:47", 29.5)
+
+
+@pytest.mark.parametrize("text, sentence", [
+    ("The queue was full. I stopped it at 13:47. It is empty now.", "I stopped it at 13:47."),
+    ("- a list\n- I stopped `the. worker` at 13:47\n- more", "- I stopped `the. worker` at 13:47"),
+    ("I stopped it at 13:47", "I stopped it at 13:47"),
+])
+def test_a_claim_carries_its_sentence_as_it_was_written(text, sentence):
+    [claim] = ct.claims(text, NOW)
+    assert claim.sentence == sentence
+
+
+def test_a_very_long_sentence_is_cut_before_its_time():
+    [claim] = ct.claims("word " * 200 + "and I stopped it at 13:47 " + "word " * 200, NOW)
+    assert claim.sentence.startswith("...") and "I stopped it at 13:47" in claim.sentence
+    assert len(claim.sentence) < 2 * ct.SHOWN + 20
 
 
 def test_a_time_written_twice_is_judged_in_each_place():
@@ -107,6 +123,10 @@ def test_a_clock_rounded_to_its_nearest_five_minutes_is_left_alone():
     "I found that the usage resets at 14:02.",
     "I changed the job to start at 14:02.",
     "I restarted the job, which ends at 14:02.",
+    "I fixed the clock, it ends at 14:02.",
+    "I restarted the worker, the backup starts at 14:02.",
+    "I changed the start of the job at 14:02.",
+    "I copied the time of the train, at 14:02.",
     "Checked that the release starts at 14:02.",
     "Sent them the link for the call at 14:02.",
     # the verb makes a plan
