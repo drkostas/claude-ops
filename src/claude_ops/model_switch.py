@@ -1,4 +1,5 @@
-"""Switch the model of a running Claude Code session, by typing Claude Code's own /model command into it.
+"""Switch the model or the effort level of a running Claude Code session, by typing Claude Code's own /model or
+/effort command into it.
 
 Claude Code takes a new model for a session that runs from its input line alone, so a supervisor that wants
 one (a model's own limit is nearly used up, a session's work needs a smaller model) types what a person would
@@ -17,6 +18,11 @@ type. Three things make that more than one line sent to tmux.
 seen is "unanswered", never a guess that it worked. Call it between turns: a command typed while Claude works
 waits for the turn to end. Hold the session's own messages back while it runs when others write to it,
 because the next one can arrive before the box does.
+
+`switch_effort` does the same with /effort, which is a smaller matter. Claude Code takes that command in the middle
+of a turn too, and the level counts from the next turn on. On its newer models (Opus and Sonnet from 5.5, Fable from
+5.1, Haiku 5.5) it asks nothing back and the cached conversation stays, so nothing is read again. The level is saved
+as the default for new sessions on that model, `max` excepted, and that is put back as well.
 """
 from __future__ import annotations
 
@@ -40,6 +46,12 @@ from . import update as _update
 SETTINGS = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "settings.json"
 #: the settings a typed /model changes
 DEFAULTS = ("model", "modelSettings")
+#: the settings a typed /effort changes: the level of the session's model, and in older versions one level for all of them
+EFFORT_DEFAULTS = ("modelSettings", "effortLevel")
+#: the levels /effort takes, the least first
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+#: how long the answer to /effort is waited for. No box comes before it
+EFFORT_ANSWER_S = 20.0
 #: the name of the hold one switch has on those settings, so two at once do not each keep the other's value
 DEFAULTS_LOCK = "the default model in the settings file"
 #: how long the settings are waited for, which is two whole switches
@@ -61,6 +73,12 @@ BOX_YES = re.compile(r"^(?:\d+\.\s*)?Yes, switch to (.+)$")
 #: what the answer under a typed /model says, and the model it names
 SET = re.compile(r"\bSet model to (.+)")
 KEPT = re.compile(r"\bKept model as (.+)")
+#: what /effort says when it took the level
+EFFORT_SET = re.compile(r"^Set effort level to (\w+)")
+#: the hint Claude Code draws at the right for a moment after a change, which joins the answer above it
+EFFORT_HINT = re.compile(r"\s+\S \w+ · /effort$")
+#: how many lines above the input line's rule the answer can stand in during a turn
+BESIDE_THE_TURN = 3
 #: words of a question or an answer about paying
 CREDITS = re.compile(r"usage credits|extra usage", re.I)
 
@@ -71,7 +89,7 @@ BUSY, UNSENT, UNANSWERED, OWN = "busy", "unsent", "unanswered", "own_session"
 
 
 class Switch(NamedTuple):
-    """What came of one switch. `outcome` is one of
+    """What came of one switch, of a model or of an effort level. `outcome` is one of
 
     - "switched", and "already" for a session that said it was on that model: the session runs on it now,
     - "kept": Claude Code said it stays on another model,
@@ -176,13 +194,14 @@ class DefaultLost(Exception):
         self.before = before
 
 
-def put_defaults(before: dict, settings: Path = SETTINGS, *, only: str | None = None) -> bool:
+def put_defaults(before: dict, settings: Path = SETTINGS, *, only: str | None = None,
+                 keys: tuple[str, ...] = DEFAULTS) -> bool:
     """Write the settings a typed /model changes (DEFAULTS) back as they are in `before`, and say whether anything had to
-    be written. `only` is as in `kept_defaults`, which calls this. Raises ValueError or OSError when the file cannot
-    be read or written."""
+    be written. `only` and `keys` are as in `kept_defaults`, which calls this. Raises ValueError or OSError when the file
+    cannot be read or written."""
     settings = Path(settings)
     now = _read_settings(settings)
-    changed = [k for k in DEFAULTS if now.get(k) != before.get(k) or (k in now) != (k in before)]
+    changed = [k for k in keys if now.get(k) != before.get(k) or (k in now) != (k in before)]
     theirs = (only and now.get("model") != before.get("model")
               and not _accounts.same_model(str(now.get("model") or ""), only))
     if not changed or theirs:
@@ -197,14 +216,15 @@ def put_defaults(before: dict, settings: Path = SETTINGS, *, only: str | None = 
 
 
 @contextmanager
-def kept_defaults(settings: Path = SETTINGS, *, only: str | None = None,
+def kept_defaults(settings: Path = SETTINGS, *, only: str | None = None, keys: tuple[str, ...] = DEFAULTS,
                   wait: float = DEFAULTS_WAIT_S, sleep: Callable[[float], None] = time.sleep) -> Iterator[bool]:
     """Keep the default model of new sessions as it is while sessions are switched: on the way out the settings a typed
     /model changes (DEFAULTS) are written back as they were on the way in. Yields True, or False when another
     process still held them after `wait` seconds, and then nothing is kept.
 
     `only` names the model being switched to. A default that became another model than that was chosen by somebody
-    else in the meantime, and it is left alone. Every other setting is left as it is found at the end, so a change made while
+    else in the meantime, and it is left alone. `keys` are the settings kept, EFFORT_DEFAULTS around `switch_effort`, so a
+    model somebody chose for new sessions while an effort level was typed stays. Every other setting is left as it is found at the end, so a change made while
     this ran is never undone. The file is replaced in one step and keeps its mode, and a link to it stays a link.
 
     Raises ValueError or OSError on the way in when the file cannot be read, because what cannot be read
@@ -222,11 +242,11 @@ def kept_defaults(settings: Path = SETTINGS, *, only: str | None = None,
         finally:
             for left in reversed(range(PUT_TRIES)):
                 try:
-                    put_defaults(before, settings, only=only)
+                    put_defaults(before, settings, only=only, keys=keys)
                     break
                 except (ValueError, OSError) as e:
                     if not left:
-                        raise DefaultLost(f"the default model of new sessions could not be put back ({e})", before) from e
+                        raise DefaultLost(f"the defaults of new sessions could not be put back ({e})", before) from e
                     sleep(PUT_EVERY_S)
 
 
@@ -277,14 +297,20 @@ def switch_model(session: str, model: str, *, settings: Path | None = SETTINGS,
     own = own or (lambda: _chat.pane_owner(os.getpid(), env=env))
     if own() == session:
         return Switch(OWN, "this process runs inside that session, whose turn cannot end while it waits here")
-    go = lambda: _switch(session, model, ready, close_other, answer_s, screen, press, send, sleep, clock)
+    go = lambda: _guarded(lambda press, send: _type_and_read(  # noqa: E731
+        session, model, ready, close_other, answer_s, screen, press, send, sleep, clock), press, send)
+    return _with_defaults(go, settings, model, DEFAULTS, sleep)
+
+
+def _with_defaults(go: Callable[[], Switch], settings: Path | None, only: str | None, keys: tuple[str, ...], sleep) -> Switch:
+    """`go`, one switch, with the defaults of new sessions kept around it (`kept_defaults`), or as it is without a file."""
     if settings is None:
         return go()
     read, got = False, None
     try:
-        with kept_defaults(settings, only=model, sleep=sleep) as kept:
+        with kept_defaults(settings, only=only, keys=keys, sleep=sleep) as kept:
             read = True
-            got = go() if kept else Switch(BUSY, "another switch still holds the default model in the settings file")
+            got = go() if kept else Switch(BUSY, "another switch still holds the defaults in the settings file")
     except DefaultLost as e:
         if got is None:
             raise
@@ -292,13 +318,13 @@ def switch_model(session: str, model: str, *, settings: Path | None = SETTINGS,
     except (ValueError, OSError) as e:
         if read:
             raise
-        return Switch(BUSY, f"the settings file could not be read, so its default model could not be kept ({e})")
+        return Switch(BUSY, f"the settings file could not be read, so its defaults could not be kept ({e})")
     return got
 
 
-def _switch(session, model, ready, close_other, answer_s, screen, press, send, sleep, clock) -> Switch:
-    """`_type_and_read`, with an error of tmux said as what it leaves unknown: nothing was typed when no key and no
-    command had gone out, and from the first one on the session's model is not known."""
+def _guarded(work: Callable[..., Switch], press, send) -> Switch:
+    """`work(press, send)`, with an error of tmux said as what it leaves unknown: nothing was typed when no key and no
+    command had gone out, and from the first one on what the session runs on is not known."""
     gone: list[str] = []
 
     def out(act):
@@ -308,7 +334,7 @@ def _switch(session, model, ready, close_other, answer_s, screen, press, send, s
         return run
 
     try:
-        return _type_and_read(session, model, ready, close_other, answer_s, screen, out(press), out(send), sleep, clock)
+        return work(out(press), out(send))
     except (OSError, subprocess.SubprocessError) as e:
         if not gone:
             return Switch(UNSENT, f"it failed before anything was typed ({e})")
@@ -401,3 +427,91 @@ def _confirm(model, command, before, seconds, screen, press, sleep, clock) -> Sw
                           if box is None else "the box did not close after its Enter" if presses else
                           "the cursor in the box did not reach the choice that switches, so nothing was chosen")
         sleep(LOOK_S)
+
+
+def effort_answers(screen: str | None, command: str) -> list[str]:
+    """Claude Code's answers to an /effort `command` on a session's screen, oldest first. Between turns an answer stands
+    under the command, as /model's does. During a turn the command leaves no trace in the conversation, and the
+    answer stands for some seconds on a line of its own right above the input line (`_beside_the_turn`)."""
+    return [EFFORT_HINT.sub("", a) for a in model_answers(screen, command)] + _beside_the_turn(screen)
+
+
+def _beside_the_turn(screen: str | None) -> list[str]:
+    raw = _lines(screen)
+    at = _frame.input_line([ln.strip() for ln in raw])
+    return [ln.strip() for ln in raw[max(0, at - 1 - BESIDE_THE_TURN):at - 1] if EFFORT_SET.match(ln.strip())] if at else []
+
+
+def read_effort(said: str, level: str) -> Switch:
+    """What one answer means for a session that was to run at `level`."""
+    now = EFFORT_SET.match(said)
+    return Switch(SWITCHED if now and now.group(1).lower() == level else REFUSED, said)
+
+
+def switch_effort(session: str, level: str, *, settings: Path | None = SETTINGS,
+                  ready: Callable[[], tuple[bool, str]] | None = None, answer_s: float = EFFORT_ANSWER_S,
+                  env: Mapping[str, str] | None = None, screen: Callable[[], str | None] | None = None,
+                  press: Callable[[str], tuple[bool, str]] | None = None,
+                  send: Callable[[str], tuple[bool, str]] | None = None,
+                  sleep: Callable[[float], None] = time.sleep,
+                  clock: Callable[[], float] = time.monotonic) -> Switch:
+    """Put the Claude Code session in tmux session `session` on the effort level `level` (one of EFFORTS), and say what the
+    session answered (`Switch`, whose outcomes are "switched", "already", "refused", "asked", "busy", "unsent" and
+    "unanswered" here).
+
+    It types `/effort <level>` onto an empty input line and reads the answer. The session may be in the middle of a
+    turn, its own turn included. Then "switched" means that the next turn runs at `level`, and the answers left in this
+    one stay on the old level. A question is closed with Escape and never answered: Claude Code asks one before a change
+    that would make a model read the whole conversation again. A command whose Enter never arrived is sent again.
+
+    `settings` is the file whose level for new sessions is kept (`kept_defaults` with EFFORT_DEFAULTS), or None when the
+    caller keeps it. `ready` and the other arguments are as in `switch_model`."""
+    if level not in EFFORTS:
+        raise ValueError(f"an effort level is one of {', '.join(EFFORTS)}, not {level!r}")
+    screen = screen or (lambda: _update.screen_of("tmux", session, env=env))
+    press = press or (lambda key: _inject.press(session, key, env=env))
+    send = send or (lambda text: _inject.send_tmux(session, text, True, env=env))
+    go = lambda: _guarded(lambda press, send: _type_effort(  # noqa: E731
+        session, level, ready, answer_s, screen, press, send, sleep, clock), press, send)
+    return _with_defaults(go, settings, None, EFFORT_DEFAULTS, sleep)
+
+
+def _type_effort(session, level, ready, answer_s, screen, press, send, sleep, clock) -> Switch:
+    command = f"/effort {level}"
+    with _inject.input_lock(session, wait=5) as held:
+        if not held:
+            return Switch(BUSY, _inject.HELD)
+        seen = screen()
+        before = len(effort_answers(seen, command))
+        just = [a for a in _beside_the_turn(seen) if read_effort(a, level).done]
+        if just:
+            return Switch(ALREADY, just[-1])            # said a moment ago, and the same answer again could not be told from it
+        if typed_line(seen, command):
+            press("Enter")
+        else:
+            ok, why = _update.empty_prompt(seen)
+            if ok and ready is not None:
+                ok, why = ready()
+            if not ok:
+                return Switch(BUSY, why)
+            ok, why = send(command)
+            if not ok:
+                return Switch(UNSENT, why)
+        for again in (True, False):
+            end, asked = clock() + answer_s, 0
+            while clock() < end:
+                seen = screen()
+                answers = effort_answers(seen, command)
+                if len(answers) > before:
+                    return read_effort(answers[-1], level)
+                before = len(answers)               # an older answer beside the turn has gone, so the next one is new
+                asked = asked + 1 if _update.empty_prompt(seen)[1] == _update.ASKING else 0
+                if asked >= 2:
+                    press("Escape")
+                    words = " / ".join(ln.strip() for ln in _lines(seen)[-6:])[:300]
+                    return Switch(ASKED, f"it asked something, and that was closed: {words}")
+                sleep(LOOK_S)
+            if not (again and typed_line(screen(), command)):
+                break
+            press("Enter")
+        return Switch(UNANSWERED, f"no answer to {command} was seen in {answer_s:.0f} s")

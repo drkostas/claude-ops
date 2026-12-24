@@ -898,6 +898,35 @@ def test_model_now_leaves_out_what_is_older_than_the_session(tmp_path):
     assert cu.model_now(t, since) == (None, None, None)
 
 
+def test_effort_now_is_the_newest_of_an_answer_and_a_typed_level(tmp_path):
+    t = tmp_path / "c.jsonl"
+
+    def now(*records, **kw):
+        t.write_text("\n".join(_stamped(at, r) for at, r in records) + "\n")
+        return cu.effort_now(t, **kw)
+
+    old, new = _assistant("claude-opus-5-6", "xhigh"), _assistant("claude-opus-5-6", "high")
+    typed = _said("Set effort level to high (saved as your default for new sessions): Comprehensive")
+    at = dt.datetime(2026, 1, 2, 10, 5, tzinfo=dt.timezone.utc)
+    assert now(("10:00", old)) == ("xhigh", None, None, None)
+    assert now(("10:00", old), ("10:05", typed)) == ("high", None, "high", at)
+    assert now(("10:00", old), ("10:05", typed), ("10:06", new)) == ("high", None, "high", at)
+    # a level typed during a turn leaves no line, and two answers show it
+    assert now(("10:00", old), ("10:05", new), ("10:06", new)) == ("high", "xhigh", None, None)
+    for other in (_said("Current effort level: high (Comprehensive)"), _said("Unknown option: high"),
+                  {"type": "user", "message": {"content": "Set effort level to high please"}},
+                  {"type": "user", "message": {"content": [{"type": "tool_result", "content": "Set effort level to high"}]}},
+                  _said("Set effort level to high (this session only)", isSidechain=True),
+                  _assistant("claude-haiku-5-5", "low", sidechain=True), _assistant("<synthetic>", None)):
+        assert now(("10:00", old), ("10:05", other)) == ("xhigh", None, None, None), other
+    since = dt.datetime(2026, 1, 2, 10, 4, tzinfo=dt.timezone.utc)
+    assert now(("10:00", old), ("10:05", new), since=since) == ("high", None, None, None)
+    assert now(("10:06", typed), *[("10:00", old)] * 200, since=since) == (None, None, None, None)
+    assert now(("10:06", typed), *[("10:00", old)] * 199, since=since).typed == "high"
+    assert now(("10:06", typed), *([*[("10:00", old)] * 150, ("10:07", new)] * 2), since=since).typed == "high"
+    assert cu.effort_now(None) == cu.effort_now(tmp_path / "missing.jsonl") == (None, None, None, None)
+
+
 def test_ultracode_of_reads_the_newest_record_of_it(tmp_path):
     t = tmp_path / "c.jsonl"
 

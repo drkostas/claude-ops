@@ -673,6 +673,68 @@ def model_now(path: Path | None, since: dt.datetime | None = None) -> ModelNow:
     return ModelNow(model)
 
 
+#: what /effort prints when it set a level, as the first words of a command's own output
+_EFFORT_SAID = re.compile(r"^<local-command-stdout>\s*Set effort level to (\w+)")
+
+
+class EffortNow(NamedTuple):
+    """`effort_now`'s answer. `effort` is the level the session is on, from its newest answer or an `/effort` after it.
+    `was` is the level of the answers before those that share it. `typed` is what the newest `/effort` between two turns
+    set, and `typed_at` when. Each is None when the transcript does not say, and of `was` and `typed` only the nearer
+    one is read."""
+    effort: str | None = None
+    was: str | None = None
+    typed: str | None = None
+    typed_at: dt.datetime | None = None
+
+
+def effort_now(path: Path | None, since: dt.datetime | None = None) -> EffortNow:
+    """The effort level a session is on now, and the last change of it.
+
+    An `/effort` typed in the middle of a turn leaves no line in the transcript and counts from the next turn on, so
+    there only a change between two answers (`was`) shows it. Reading stops at the first change it finds going back, or
+    at `since`. A subagent's records are skipped, since it can run at a level of its own."""
+    if path is None:
+        return EffortNow()
+    effort, older = None, 0
+    try:
+        for line in _lines_from_end(Path(path)):
+            if '"assistant"' not in line and "Set effort level to" not in line:
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(d, dict) or d.get("isSidechain"):
+                continue
+            try:
+                at = dt.datetime.fromisoformat(str(d.get("timestamp")).replace("Z", "+00:00"))
+            except ValueError:
+                at = None
+            if since is not None:
+                if at is None:
+                    continue
+                if at < since:
+                    older += 1
+                    if older >= _OLDER_IN_A_ROW:
+                        break
+                    continue
+                older = 0
+            content = (d.get("message") or {}).get("content")
+            if d.get("type") == "assistant" and d.get("effort"):
+                if effort is None:
+                    effort = d["effort"]
+                elif d["effort"] != effort:
+                    return EffortNow(effort, d["effort"])
+            elif d.get("type") == "user" and isinstance(content, str):
+                said = _EFFORT_SAID.match(_STYLED.sub("", content))
+                if said:
+                    return EffortNow(effort or said.group(1).lower(), None, said.group(1).lower(), at)
+    except OSError:
+        pass
+    return EffortNow(effort)
+
+
 #: what the /effort command prints when it turns ultracode on or off
 _ULTRACODE_SAID = re.compile(r"\bUltracode (on|off)\b")
 
