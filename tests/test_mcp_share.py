@@ -203,7 +203,7 @@ def test_a_paused_server_has_not_ended(fake):
     time.sleep(0.2)
     try:
         assert fake.pid == pid and not fake.stop_if_idle()
-        said = waiting(fake, say="after") if fake.pid else None
+        said = waiting(fake, reads=False, say="after") if fake.pid else None
     finally:
         os.kill(pid, signal.SIGCONT)
     assert text(said()[0]) == "after" and fake.starts() == 1
@@ -307,12 +307,14 @@ def test_no_answer_in_time_is_said(fake, tmp_path):
     (tmp_path / "never").write_text("")
 
 
-def waiting(shared, n=1, **args):
+def waiting(shared, n=1, reads=True, **args):
     """`n` calls under way, each in a thread. What they were answered is in the list this gives back.
 
     It waits until all of them are sent and the server has read one of THESE, not one made before them. With an earlier
     call's line in the log it came back before any was sent. The server was not stuck yet, so it answered the question
-    whether it is there, that answer was read after the test had moved the clock on, and the silence counted from then."""
+    whether it is there, that answer was read after the test had moved the clock on, and the silence counted from then.
+
+    `reads` is False for a server that is paused, which reads nothing, so there the calls are only sent."""
     def read():
         return sum("tools/call" in line for line in shared.log())
 
@@ -321,7 +323,7 @@ def waiting(shared, n=1, **args):
     threads = [threading.Thread(target=lambda: said.append(call(shared, **args))) for _ in range(n)]
     for t in threads:
         t.start()
-    until(lambda: len(shared._waiting) == n == sent.count("tools/call") and read() > before)
+    until(lambda: len(shared._waiting) == n == sent.count("tools/call") and (read() > before or not reads))
     shared._send = send
 
     def answers():
