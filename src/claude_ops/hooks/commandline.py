@@ -2340,7 +2340,8 @@ def _says(cmd: dict, here: str, names: dict, errors: bool) -> str:
     if prog in CONTENT:
         kind = "grep" if prog.endswith("grep") else prog
         given, named, none = " ".join(args), _NAMES_ITS_FILES.get(kind), _NAMES_NONE.get(kind)
-        files = [a for a in args if _A_FILE.fullmatch(a)]
+        # what stands for a `<(...)` is no name: its own command's output is what is printed
+        files = [a for a in args if _A_FILE.fullmatch(a) and not _AS_A_FILE_MARK.search(a)]
         several = len(files) > 1 or any(c in f for f in files for c in "*?[{")
         heads = kind in ("grep", "head", "tail") and several and not (none and none.search(given))
         opened = [os.path.join(here, expand(f, names)) for f in files]
