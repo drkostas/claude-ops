@@ -70,7 +70,7 @@ TEMPORARY = "import os, shutil, subprocess, tempfile\nDATA = '/srv/app/data'\nt 
     ("for p in (t, DATA):\n    shutil.rmtree(p)", "deletes a file"),
     ("shutil.rmtree(t if quick else DATA)", "deletes a file"),
     ("os.remove(self.lock)", "deletes a file"),
-    ("shutil.rmtree(DATA + '/tmp/x')", None),
+    ("shutil.rmtree(DATA + '/tmp/x')", "deletes a file"),
     ("shutil.rmtree(f'{DATA}/tmp/x')", "deletes a file"),
     ("subprocess.run(['gh', 'api', '-X', 'DELETE', 'repos/a/b', '--input', '/tmp/x.json'])", "runs gh"),
     ("subprocess.run(['dropdb', '-h', '/tmp', 'app'])", "runs dropdb"),
@@ -80,7 +80,41 @@ TEMPORARY = "import os, shutil, subprocess, tempfile\nDATA = '/srv/app/data'\nt 
     ("c.execute('ALTER TABLE message DROP COLUMN body')", "deletes rows"),
     ("psql('app', f'DROP SCHEMA IF EXISTS {gone} CASCADE;')", "deletes rows"),
     ("run_sql('DELETE FROM message')", "deletes rows"),
+    # a temporary name decides nothing behind another folder
+    ("for n in os.listdir(t):\n    shutil.rmtree(os.path.join(DATA, n))", "deletes a file"),
+    ("new = Path(t)\nshutil.rmtree(DATA / new.name)", "deletes a file"),
+    ("shutil.rmtree(os.environ.get('DATA', '/srv/app'))", "deletes a file"),
+    ("shutil.rmtree(moved(DATA, t))", "deletes a file"),
+    ("os.remove(DATA.removesuffix('.part'))", "deletes a file"),
+    ("shutil.rmtree('/tmp/../srv/data')", "deletes a file"),
+    # the program, the command or the statement stands in a name
+    ("subprocess.run([GIT, '-C', DATA, 'push', '--force', 'origin', 'main'])", "runs git"),
+    ("subprocess.run([self.git, 'reset', '--hard'])", "runs git"),
+    ("subprocess.run([str(BIN / 'dropdb'), 'app'])", "runs dropdb"),
+    ("cmd = 'rm -rf /srv/app/data'\nsubprocess.run(cmd, shell=True)", "runs rm"),
+    ("Q = 'DELETE FROM message'\nc.execute(Q)", "deletes rows"),
+    ("c.execute(text('DELETE FROM message'))", "deletes rows"),
+    ("c.execute('-- old ones\\nDELETE FROM message')", "deletes rows"),
+    ("asyncio.to_thread(shutil.rmtree, DATA)", "deletes a file"),
+    ("pool.submit(os.remove, DATA)", "deletes a file"),
+    ("pool.submit(Path(DATA).unlink)", "deletes a file"),
+    ("Thread(target=shutil.rmtree, args=(DATA,)).start()", "deletes a file"),
+    ("subprocess.run(['git', 'push', 'origin', '+main'])", "runs git"),
     # near ones that lose only what the program made
+    ("for n in os.listdir(DATA):\n    shutil.rmtree(os.path.join(t, n))", None),
+    ("new = Path(t) / 'x'\nshutil.rmtree(new.resolve())", None),
+    ("shutil.rmtree(Path(os.environ.get('WORK', '/tmp/x')) / 'slot')", None),
+    ("from pathlib import Path as P\nd = P(t).resolve()\nshutil.rmtree(d)", None),
+    ("shutil.rmtree(prepared(Path(t)))", None),
+    ("p = Path(DATA)\nos.remove(p.with_suffix('.tmp'))", None),
+    ("os.remove(f'{DATA}/x.{pid}.tmp')", None),
+    ("for p in sorted(Path(t).glob('*')):\n    p.unlink()", None),
+    ("subprocess.run([GIT, 'push', 'origin', 'main'])", None),
+    ("subprocess.run([DIGIT, 'push', '--force'])", None),
+    ("CASES = [(rm, 'x', True), (git, 'push --force', 3)]", None),
+    ("Q = 'SELECT 1'\nc.execute(Q)", None),
+    ("asyncio.to_thread(shutil.rmtree, t)", None),
+    ("atexit.register(shutil.rmtree, t, ignore_errors=True)", None),
     ("subprocess.run(['rm', '-rf', t])", None),
     ("subprocess.run(['rm', '-rf', t, os.path.join(t, 'x')])", None),
     ("subprocess.run(f'rm -rf {t}', shell=True)", None),
@@ -104,6 +138,13 @@ def test_a_name_with_one_value_from_the_caller_counts():
     text = "import shutil, tempfile\ndef f(d=None):\n    d = d or tempfile.mkdtemp()\n    shutil.rmtree({})\n"
     assert loses("app.py", text.format("d")) == [(4, "deletes a file")]
     assert loses("app.py", text.format("tempfile.mkdtemp()")) == []
+
+
+def test_a_changed_text_counts_where_it_is_run():
+    """The line that runs the statement did not change, and the statement it runs did."""
+    text = "Q = 'DELETE FROM message'\n" + "\n" * 20 + "def clear(c):\n    c.execute(Q)\n"
+    assert loses("app.py", text, [1]) == loses("app.py", text, [23]) == [(23, "deletes rows")]
+    assert loses("app.py", text, [22]) == []
 
 
 def test_only_the_changed_lines_count():
@@ -143,6 +184,13 @@ def test_a_call_over_several_lines_is_found_from_any_of_them():
     ('psql app -c "DELETE FROM message WHERE name = \'a_test b\'"', "deletes rows"),
     ('psql -c "DELETE FROM message"', "deletes rows"),
     ('trap \'rm -rf "$KEEP"\' EXIT', "runs rm"),
+    ('for f in "$T"/*; do rm -rf "$KEEP/${f##*/}"; done', "runs rm"),
+    ('rm -rf "${1:-/srv/x}"', "runs rm"),
+    ('rm -rf "$KEEP/${1:-/tmp/x}"', "runs rm"),
+    ("rm -rf /tmp/../srv/data", "runs rm"),
+    ("printf '%s\\n' \"${old[@]}\" | xargs rm -rf", "runs rm"),
+    ("find /srv -name .git -type d -exec rm -rf {} +", "runs rm"),
+    ("git push origin +main", "runs git"),
 ])
 def test_shell_that_loses_something_is_found(line, found):
     text = f"#!/bin/bash\nKEEP=/srv/app/data BLOCK=/srv/data T=$(mktemp -d)\n{line}\n"
@@ -154,6 +202,7 @@ def test_shell_that_loses_something_is_found(line, found):
     "L=/run/x.lock; rm -rf \"$L\"", "find \"$T\" -name x -delete", 'git worktree remove --force "$T/wt"', 'git -C "$T" clean -fdx',
     'for d in "$T/a" "$T/b"; do rm -rf "$d"; done', "dropdb -h /srv -p 5433 app_test", "D=app_test; dropdb \"$D\"", "mv -f a b",
     'psql app_test -c "DROP TABLE message"',
+    'for f in "$KEEP"/*; do rm -rf "$T/${f##*/}"; done', "echo 'a | rm -rf /srv'", 'rm -f "${KEEP}/x.tmp"', 'W=${WORK:-/tmp/w}; rm -f "$W/ready"',
     "echo rm -rf /srv", "# rm -rf /srv", "docker rm -f web", "git rm -r old", "git push origin main", "git branch --list", "find . -name x",
     'psql app_test -c "DELETE FROM message"', "dropdb app_test", "git commit -m x",
 ])
@@ -327,3 +376,14 @@ def test_the_command(repo, capsys):
     assert cli.main(["risky-lines", "topic", "topic", "--repo", str(repo)]) == 0
     assert capsys.readouterr().out == ("No line of this change deletes something for good, publishes or decides who signs in "
                                        "(0 files read).\n")
+
+
+def test_a_removed_option_is_no_comment():
+    assert [f.kind for f in rl.doors("x.sh", "#!/bin/bash\n", [], ["  --visibility private \\"])] == [f.kind for f in rl.doors(
+        "x.sh", "#!/bin/bash\n", [], ["gh repo edit --visibility private"])] == ["publishes"]
+    assert rl.doors("x.sql", "", [], ["-- gh repo edit --visibility private"]) == []
+
+
+def test_a_path_in_quotes_is_the_same_path():
+    diff = '--- "a \\"b\\"\\t.py"\n+++ "a \\"b\\"\\t.py"\n@@ -0,0 +1 @@\n+x\n'
+    assert rl.added_and_removed(diff) == {'a "b"\t.py': ([1], [])}
