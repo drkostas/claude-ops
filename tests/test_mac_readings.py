@@ -4,7 +4,6 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-import time
 
 import pytest
 
@@ -75,11 +74,16 @@ def test_a_folder_the_search_knows_nothing_of_is_zero_and_a_silent_search_is_unk
     assert spotlight.count("/", program=str(tmp_path / "not-there")) is None
 
 
-def test_the_folders_are_asked_at_the_same_time_and_a_hanging_search_is_left(tmp_path):
-    hangs = _program(tmp_path / "hangs", "exec sleep 30")
-    began = time.monotonic()
-    assert set(spotlight.known([str(n) for n in range(6)], program=hangs, timeout=2).values()) == {None}
-    assert time.monotonic() - began < 12, "one after another they take 12 seconds at least"
+def test_the_folders_are_asked_at_the_same_time(tmp_path):
+    """Each search answers only once all six have started, so a reader that asks one after another gets no answer."""
+    here = tmp_path / "started"
+    here.mkdir()
+    waits = _program(tmp_path / "waits", f'touch "{here}/$3"; while [ "$(ls "{here}" | wc -l)" -lt 6 ]; do sleep 0.1; done; echo 7')
+    assert set(spotlight.known([f"folder{n}" for n in range(6)], program=waits, timeout=120).values()) == {7}
+
+
+def test_a_search_that_hangs_is_left_and_is_unknown(tmp_path):
+    assert spotlight.count("/", program=_program(tmp_path / "hangs", "exec sleep 600"), timeout=0.5) is None
 
 
 def test_the_question_names_the_folder_and_a_home_folder_is_written_out(tmp_path):
