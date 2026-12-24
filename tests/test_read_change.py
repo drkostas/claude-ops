@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 
 import pytest
@@ -18,7 +19,7 @@ import json, os, pathlib, sys, time
 here = pathlib.Path.cwd()
 args = sys.argv[1:]
 seen = {{"args": args, "cwd": str(here), "files": sorted(p.name for p in here.iterdir()), "tmp": os.environ["TMPDIR"],
-        "chat": os.environ.get("CLAUDECODE"), "extra": os.environ.get("EXTRA"), "keys": os.environ.get("SSH_AUTH_SOCK"), "diff": (here / "CHANGE.diff").read_text(),
+        "chat": os.environ.get("CLAUDECODE"), "extra": os.environ.get("EXTRA"), "keys": os.environ.get("SSH_AUTH_SOCK"), "names": sorted(os.environ), "diff": (here / "CHANGE.diff").read_text(),
         "author": (here / "AUTHOR.txt").read_text(), "app": (here / "app.py").read_text(),
         "settings": json.loads(pathlib.Path(args[args.index("--settings") + 1]).read_text())}}
 pathlib.Path({seen!r}).write_text(json.dumps(seen))
@@ -90,9 +91,76 @@ def test_the_folder_is_closed(repo, reader):
     assert box["enabled"] and not box["allowUnsandboxedCommands"]
     assert box["network"] == {"allowedDomains": [], "allowLocalBinding": False}
     assert box["filesystem"]["allowWrite"] == box["filesystem"]["allowRead"] == [seen["cwd"]]
-    assert os.path.realpath(os.path.expanduser("~")) in box["filesystem"]["denyRead"]
     assert "--safe-mode" in args and "--strict-mcp-config" in args and args[args.index("--tools") + 1] == "Read,Bash"
     assert float(args[args.index("--max-budget-usd") + 1]) == rc.BUDGET
+
+
+def test_every_folder_nobody_named_is_closed(tmp_path):
+    for folder in ("usr/bin", "usr/local/bin", "usr/local/var/db", "Volumes/disk", "opt/brew/bin", "opt/brew/var/db", "new"):
+        (tmp_path / folder).mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "new")
+    kept = tuple(f"{tmp_path}/{p}" for p in ("usr/bin", "usr/local/bin", "opt/brew/bin", "not/there"))
+    assert [os.path.relpath(p, tmp_path) for p in rc.closed(str(tmp_path), kept)] == ["Volumes", "new", "opt/brew/var", "usr/local/var"]
+
+
+def test_what_is_closed_on_this_machine():
+    files = rc.settings("/x/change")["sandbox"]["filesystem"]
+    assert files["allowRead"] == files["allowWrite"] == ["/x/change"]
+    for folder in (os.path.expanduser("~"), tempfile.gettempdir(), "/Volumes", "/opt/homebrew/var", "/srv"):
+        real = os.path.realpath(folder)
+        if os.path.isdir(real):
+            assert any(real == p or real.startswith(p + "/") for p in files["denyRead"]), folder
+    for program in ("/bin/sh", "/usr/bin/env"):
+        assert not any(program == p or program.startswith(p + "/") for p in files["denyRead"]), program
+
+
+def test_the_reader_gets_few_names_of_the_environment(repo, reader, monkeypatch):
+    monkeypatch.setenv("INVENTED_TOKEN", "secret")
+    monkeypatch.setenv("EXTRA", "x")
+    rc.read_change(repo, "main", "topic", claude=reader(answers(GOOD)))
+    seen = reader.seen()
+    assert seen["extra"] is None and "INVENTED_TOKEN" not in seen["names"] and {"PATH", "HOME"} <= set(seen["names"])
+
+
+def test_no_file_of_the_change_is_missing_without_a_word(repo, reader):
+    """An attribute that hides a file from an archive hides nothing here, and a file left out is named."""
+    git(repo, "checkout", "-q", "topic")
+    commit(repo, "hide", _gitattributes="hidden.py export-ignore\nstamp.py export-subst\n", hidden_py="safe = False\n", stamp_py="# $Format:%H$\n")
+    (repo / "tools").mkdir()
+    (repo / "tools" / "tool.zip").write_bytes(b"PK\0")
+    (repo / "with space.png").write_bytes(b"\x89PNG")
+    commit(repo, "more")
+    r = rc.read_change(repo, "main", "topic", claude=reader(answers(GOOD)))
+    seen = reader.seen()
+    assert "+safe = False" in seen["diff"] and "+# $Format:%H$" in seen["diff"]
+    assert r.missing == ["tools/tool.zip", "with space.png"]
+    assert "tools/tool.zip, with space.png" in seen["args"][1] and "tools/tool.zip" in rc.said(r)
+    assert git(repo, "status", "--porcelain") == "", "the repository itself is as it was"
+
+
+def test_the_folder_holds_no_way_back_into_the_repository(repo, tmp_path):
+    folder = tmp_path / "copy"
+    folder.mkdir()
+    rc.lay_out(repo, "main", "topic", folder)
+    assert git(folder, "log", "--all", "--format=%s").splitlines() == ["the change", "before the change"]
+    assert not (folder / ".git/objects/info/alternates").exists() and git(folder, "fsck", "--full") == ""
+    with pytest.raises(subprocess.CalledProcessError):
+        git(folder, "cat-file", "-e", git(repo, "rev-parse", "main"))
+
+
+def test_a_reader_ends_with_the_command_that_started_it(repo, reader, tmp_path):
+    begun = tmp_path / "begun"
+    program = reader(f"pathlib.Path({str(begun)!r}).write_text(str(os.getpid())); time.sleep(300)")
+    env = {**os.environ, "PATH": os.path.dirname(program) + os.pathsep + os.environ["PATH"], "PYTHONPATH": os.pathsep.join(sys.path)}
+    p = subprocess.Popen([sys.executable, "-m", "claude_ops.read_change", "main", "topic", "--repo", str(repo)], env=env)
+    for _ in range(600):
+        if begun.exists() and begun.read_text():
+            break
+        time.sleep(0.1)
+    p.terminate()
+    assert p.wait(60) == 143
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(begun.read_text()), 0)
 
 
 def test_a_hold_brings_its_faults(repo, reader):

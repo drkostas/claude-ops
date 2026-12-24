@@ -14,9 +14,14 @@ is an answer and not an error. Exit 0 for approve, 1 for hold, 2 for wrong usage
 counts as an approval.
 
 The folder is closed. The two commits are copied out of the repository, so the reader sees no other branch, no history and no
-remote. It has two tools, reading files and running commands, and Claude Code's sandbox keeps both inside the folder: no
-other file of the user, no network and no local port. No instructions of the user, no memory, no MCP server and no hook is
-loaded (`--safe-mode`). What it may spend and how long it may take both have a limit. The folder is removed at the end.
+remote. It has two tools, reading files and running commands, and Claude Code's sandbox keeps both inside the folder: no home
+folder, no other disk, no data of a service, no network and no local port. Its commands can also read the programs of the
+machine and what they need to start (PROGRAMS), and every other folder is closed. No instructions of the user, no memory, no
+MCP server and no hook is loaded (`--safe-mode`). Of the environment it gets the few names in KEPT, which hold how to run and
+how Claude Code signs in. What it may spend and how long it may take both have a limit. The folder is removed at the end.
+
+Pictures, fonts and archives are left out of the folder. When the change has such a file, the reader is told its name and the
+answer names it too (`missing`), because nobody has read it then.
 
 What it cannot do: run the program against a database or a service, and know a rule that is written nowhere in the
 repository. Give it such a rule in `--about`.
@@ -26,7 +31,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -41,6 +45,19 @@ BUDGET = 8.0            # dollars, at list price
 LIMIT = 1800.0          # seconds
 #: what a reader cannot read as text, and what makes the copy large
 LEFT_OUT = ("*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.ico", "*.ttf", "*.otf", "*.woff", "*.woff2", "*.mp4", "*.pdf", "*.zip")
+
+#: all a command of the reader can see beside its own folder: the programs of the machine and what they need to start
+PROGRAMS = ("/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib64", "/usr/libexec", "/usr/share", "/usr/include", "/usr/standalone",
+            *(f"/usr/local/{part}" for part in ("bin", "sbin", "lib", "libexec", "share", "include", "opt", "Cellar", "go", "etc")),
+            "/lib", "/lib64", "/etc", "/private/etc", "/dev", "/proc", "/sys/devices/system/cpu", "/System",
+            "/Library/Developer", "/Library/Frameworks", "/Library/Apple", "/nix/store",
+            "/private/var/select", "/private/var/db/xcode_select_link", "/private/var/db/dyld", "/private/var/db/timezone",
+            *(f"{top}/{part}" for top in ("/opt/homebrew", "/home/linuxbrew/.linuxbrew")
+              for part in ("bin", "sbin", "Cellar", "opt", "lib", "libexec", "share", "Frameworks", "etc")))
+#: the names of this process's environment a reader gets: how to run, and how Claude Code signs in and reaches its service
+KEPT = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ",
+        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR",
+        "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS")
 
 PROMPT = """You are the reader of one finished change before it goes live. You did not write it and you do not know who did. Your work is to find what would go wrong if it went live as it is. Try to break it.
 
@@ -88,22 +105,38 @@ class Reading:
     dollars: float = 0.0        # at list price, as Claude Code reports it
     seconds: float = 0.0        # from the start of the reader to its end, the copying left out
     turns: int = 0
+    missing: list[str] = field(default_factory=list)    # files of the change the reader did not get (LEFT_OUT)
 
     @property
     def faults(self) -> list[dict[str, str]]:
         return self.said.get("faults") or []
 
 
+def closed(top: str = "/", kept: tuple[str, ...] = PROGRAMS) -> list[str]:
+    """Every folder and file of the machine that holds none of `kept`, each named by the highest one that does not. A link
+    is left out, because what it points to stands in the list itself."""
+    found = []
+    for one in sorted(os.scandir(top), key=lambda x: x.path):
+        if one.is_symlink() or one.path in kept:
+            continue
+        if any(k.startswith(one.path + "/") for k in kept) and one.is_dir():
+            try:
+                found += closed(one.path, kept)
+            except OSError:                 # nobody may look into it, the reader included
+                found.append(one.path)
+        else:
+            found.append(one.path)
+    return found
+
+
 def settings(folder: str) -> dict[str, Any]:
-    """The reader's own Claude Code settings: read and run inside `folder`, and nothing outside it or on the network."""
-    outside = [str(Path(p).resolve()) for p in (Path.home(), tempfile.gettempdir(), "/tmp")]
-    deny = list(dict.fromkeys(outside))
+    """The reader's own Claude Code settings: read and run inside `folder`, and nothing outside it or on the network. Its
+    commands see PROGRAMS too, and every other folder this machine has at that moment is closed."""
     return {
-        "permissions": {"defaultMode": "dontAsk", "allow": ["Bash", "Read(./**)"],
-                        "deny": ["WebFetch", "WebSearch"] + [f"Read(/{p}/**)" for p in deny if not folder.startswith(p + "/")]},
+        "permissions": {"defaultMode": "dontAsk", "allow": ["Bash", "Read(./**)"], "deny": ["WebFetch", "WebSearch"]},
         "sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False,
                     "network": {"allowedDomains": [], "allowLocalBinding": False},
-                    "filesystem": {"denyRead": deny, "allowRead": [folder], "allowWrite": [folder]}},
+                    "filesystem": {"denyRead": closed(), "allowRead": [folder], "allowWrite": [folder]}},
     }
 
 
@@ -121,32 +154,38 @@ def _clean_git() -> dict[str, str]:
             **{f"GIT_{who}_{what}": v for who in ("AUTHOR", "COMMITTER") for what, v in (("NAME", "author"), ("EMAIL", "author@example.org"))}}
 
 
-def lay_out(repo: str | Path, base: str, head: str, folder: str | Path, left_out: tuple[str, ...] = LEFT_OUT) -> tuple[str, str]:
+def lay_out(repo: str | Path, base: str, head: str, folder: str | Path,
+            left_out: tuple[str, ...] = LEFT_OUT) -> tuple[str, str, list[str]]:
     """Put the program before and after the change into `folder` as two commits of a new repository, with CHANGE.diff and
-    AUTHOR.txt beside it. (The commit before, the commit after.) The one before is where the change left `base`, so what
-    `base` gained since then is not shown as something the change takes away."""
+    AUTHOR.txt beside it. (The commit before, the commit after, the files of the change that `left_out` keeps back.) The
+    one before is where the change left `base`, so what `base` gained since then is not shown as something the change takes
+    away. The files are taken from git's own store as they are, so no attribute of the repository hides or changes one."""
     head = _git(repo, "rev-parse", "--verify", f"{head}^{{commit}}").stdout.strip()
     base = _git(repo, "merge-base", base, head).stdout.strip()
     if base == head:
         raise ValueError("there is no change between the two commits")
     folder, env = Path(folder), _clean_git()
-    paths = [".", *(f":(exclude){p}" for p in left_out)]
     _git(folder, "init", "-q", env=env)
+    store = Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-path", "objects").stdout.strip())
+    borrowed = folder / ".git" / "objects" / "info" / "alternates"
+    borrowed.parent.mkdir(parents=True, exist_ok=True)
+    borrowed.write_text(f"{store}\n")
+    kept_back = [f":(glob)**/{p}" for p in left_out]
+    whole, copied = [], []
     for commit, words in ((base, "before the change"), (head, "the change")):
-        for old in folder.iterdir():
-            if old.name != ".git":
-                shutil.rmtree(old) if old.is_dir() and not old.is_symlink() else old.unlink()
-        packed = subprocess.Popen(["git", "-C", str(repo), "archive", commit, "--", *paths], stdout=subprocess.PIPE)
-        unpacked = subprocess.run(["tar", "-x", "-C", str(folder)], stdin=packed.stdout, capture_output=True, text=True, check=False)
-        if packed.stdout:
-            packed.stdout.close()
-        if packed.wait() or unpacked.returncode:
-            raise ValueError(f"the files of {commit[:12]} could not be copied: {unpacked.stderr.strip()[-300:]}")
-        _git(folder, "add", "-A", "-f", env=env)
-        _git(folder, "commit", "-q", "--allow-empty", "--no-verify", "--no-gpg-sign", "-m", words, env=env)
+        _git(folder, "read-tree", commit, env=env)
+        whole.append(commit)
+        if kept_back:
+            _git(folder, "rm", "-r", "-q", "-f", "--cached", "--ignore-unmatch", "--", *kept_back, env=env)
+        tree = _git(folder, "write-tree", env=env).stdout.strip()
+        copied.append(_git(folder, "commit-tree", tree, *(["-p", copied[-1]] if copied else []), "-m", words, env=env).stdout.strip())
+    names = [set(_git(folder, "diff", "--name-only", "--no-renames", "-z", *pair, env=env).stdout.split("\0")) for pair in (whole, copied)]
+    _git(folder, "reset", "-q", "--hard", copied[-1], env=env)
+    _git(folder, "repack", "-a", "-d", "-q", env=env)       # the two commits become the folder's own, and nothing else does
+    borrowed.unlink()
     (folder / "CHANGE.diff").write_text(_git(folder, "diff", "HEAD~1", "HEAD", env=env).stdout)
     (folder / "AUTHOR.txt").write_text(_git(repo, "log", "--reverse", "--format=%B", f"{base}..{head}").stdout)
-    return base, head
+    return base, head, sorted(names[0] - names[1])
 
 
 def _run(command: list[str], folder: str, env: dict[str, str], limit: float) -> tuple[int | None, str, str]:
@@ -171,23 +210,24 @@ def read_change(repo: str | Path, base: str, head: str = "HEAD", *, about: str =
                 env: dict[str, str] | None = None) -> Reading:
     """One fresh reading of the change from `base` to `head`. Raises ValueError when there is no such change; everything that
     goes wrong after that is a Reading without an answer, which is no approval. `about` says in a sentence what the program
-    is and who uses it. `env` is the reader's environment (this process's own unless given)."""
+    is and who uses it. `env` is the reader's whole environment (the names in KEPT of this process's own unless given)."""
     with tempfile.TemporaryDirectory(prefix="read-change-") as top:
         folder = Path(top).resolve() / "change"
         folder.mkdir()
-        before, after = lay_out(repo, base, head, folder)
-        r = Reading(before, after, model)
+        before, after, missing = lay_out(repo, base, head, folder)
+        r = Reading(before, after, model, missing=missing)
         (folder / ".git" / "info").mkdir(exist_ok=True)
         (folder / ".git" / "info" / "exclude").write_text(".tmp\nCHANGE.diff\nAUTHOR.txt\n")
         (folder / ".tmp").mkdir()
         rules = Path(top) / "settings.json"
         rules.write_text(json.dumps(settings(str(folder))))
-        inside = {**(os.environ if env is None else env), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
+        inside = {**({k: os.environ[k] for k in KEPT if k in os.environ} if env is None else env), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
                   "TMPDIR": str(folder / ".tmp"), "CLAUDE_CODE_TMPDIR": str(folder / ".tmp"), "DISABLE_AUTOUPDATER": "1",
                   "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1"}
         for name in ("CLAUDECODE", "SSH_AUTH_SOCK"):      # it is no part of the chat that starts it, and it signs nothing
             inside.pop(name, None)
-        said = prompt.replace("{about}", about.strip() + "\n\n" if about.strip() else "")
+        first = "".join(t + "\n\n" for t in (about.strip(), _not_given(missing)) if t)
+        said = prompt.replace("{about}", first) if "{about}" in prompt else first + prompt
         started = time.monotonic()
         try:
             code, out, err = _run(
@@ -199,6 +239,14 @@ def read_change(repo: str | Path, base: str, head: str = "HEAD", *, about: str =
             return r
         r.seconds = round(time.monotonic() - started, 1)
         return _answer(r, code, out, err, limit)
+
+
+def _not_given(missing: list[str], shown: int = 40) -> str:
+    """The files of the change nobody reads, in a sentence, or nothing."""
+    if not missing:
+        return ""
+    more = f" and {len(missing) - shown} more" if len(missing) > shown else ""
+    return "These files belong to the change and are not in the folder, because they are no text: " + ", ".join(missing[:shown]) + more + "."
 
 
 def _answer(r: Reading, code: int | None, out: str, err: str, limit: float) -> Reading:
@@ -234,6 +282,8 @@ def said(r: Reading) -> str:
     lines += [f"- {f['title']} ({f['file']}, {f['proved']}). {f['case']}" for f in r.faults]
     if r.said["smaller"]:
         lines += ["Smaller things, no reason to hold it:"] + [f"- {s}" for s in r.said["smaller"]]
+    if r.missing:
+        lines.append("The reader did not get every file. " + _not_given(r.missing))
     lines.append(f"Can it be undone: {r.said['can_be_undone']}")
     lines.append(f"{r.model}, {r.seconds / 60:.1f} minutes, {r.dollars:.2f} dollars at list price.")
     return "\n".join(lines)
@@ -253,11 +303,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--limit", type=float, default=LIMIT, help=f"the most seconds it may take ({LIMIT:g} unless given)")
     ap.add_argument("--json", action="store_true", help="print the reading as JSON")
     a = ap.parse_args(argv)
+    # the reader has a session of its own, so ending this command has to end it too
+    before = {s: signal.signal(s, lambda number, _frame: sys.exit(128 + number)) for s in (signal.SIGTERM, signal.SIGHUP)}
     try:
         r = read_change(a.repo, a.base, a.head, about=a.about, model=a.model, effort=a.effort, budget=a.budget, limit=a.limit)
     except ValueError as e:
         print(f"read-change: {e}", file=sys.stderr)
         return 2
+    finally:
+        for s, was in before.items():
+            signal.signal(s, was)
     print(json.dumps(asdict(r), indent=2) if a.json else said(r))
     return {"approve": 0, "hold": 1}.get(r.answer, 3)
 
