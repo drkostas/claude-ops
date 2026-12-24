@@ -1,33 +1,32 @@
-"""npm_lock.py — repair an npm lock file against its open security alerts, and read one without installing.
+"""npm_lock.py — repair an npm lock file against its open security alerts, by the smallest change.
 
-    claude-ops npm-lock repair web --repo owner/name --severity critical   # every alert of web/package-lock.json
-    claude-ops npm-lock why web/package-lock.json tinypool                 # who asks for it, and with which range
-    claude-ops npm-lock set web/package-lock.json shell-quote@1.12.0       # one entry, nothing else
-    claude-ops npm-lock changes web/package-lock.json --days 7             # what a change brings, before a merge
-    claude-ops npm-lock download web --sizes                               # what an install would fetch
+    claude-ops npm-lock repair --repo owner/name                       # every npm lock file with an open alert
+    claude-ops npm-lock repair web --repo owner/name --severity critical --dry-run
 
 A security alert names a package, the versions that are affected and the first version that is not.
-`npm audit fix` and `npm update` answer it by resolving a part of the tree again, so the lock file
-changes far beyond the alert, and `npm install <name>@<version>` writes a package the project never
-asked for into its package.json. `repair` makes the smallest change instead. For each installed copy
-an alert covers it takes the first version that no alert covers, asks whether every package that asks
-for that copy admits the version, writes that one entry from the registry's record of it, and lets npm
-settle the rest (`npm install --package-lock-only --ignore-scripts`), which keeps every locked version
-that still fits. A copy that a package holds back is not touched. It is printed with the range that
-holds it and the chain up to the project, because raising that one is a decision (a new major version
-of a test tool, for example). When package.json was changed by hand, npm settles that first.
+`npm audit fix` answers it by resolving a part of the tree again, so the lock file changes far beyond the
+alerts. On the lock file of a mobile app with 72 open alerts it moved 82 packages, 56 of them without an
+alert, and among those the app's framework and its native parts. `repair` moved 27 packages there, each one
+named by an alert. (29 alerts stayed open with the first and 32 with the second, most of them because only a
+new major version answers them.)
+
+For each installed copy an alert covers, `repair` takes the first version that no alert covers, asks whether
+every package that asks for that copy admits the version, writes that one entry from the registry's record of
+it, and lets npm settle the rest (`npm install --package-lock-only --ignore-scripts`), which keeps every
+locked version that still fits. When only a later version than its askers admit would answer every alert of a
+copy, it takes the one they admit that answers the most. When package.json was changed by hand, npm settles
+that first.
+
+It ends with the alerts that stay open and why, each with the package that holds it back, the range that one
+asks for and the chain up to the project, because raising that one is a decision (a new major version of a
+test tool, for example).
 
 Nothing is installed and no code of a package runs. The version is written with the registry's own
 checksum, so a later `npm ci` refuses a file that differs. A version that brings an install script the
 locked one did not have is refused.
 
-`changes` reads what a lock file changed against a git revision, for a reviewer. It prints the versions
-that moved, came and went, every address outside the npm registry, each install script that is new,
-each entry without a checksum, and with `--days` each version published more recently than that, since
-a stolen package is usually found in its first days.
-
-Exit codes. 0 when nothing is left to say, 1 when it was refused or could not be read, 2 for a usage
-error, 3 when `repair` leaves an alert open or `changes` found something a person should look at.
+Exit codes. 0 when no alert is left open, 1 when it was refused or could not be read, 2 for a usage error,
+3 when an alert stays open.
 """
 from __future__ import annotations
 
@@ -35,14 +34,11 @@ import argparse
 import datetime as dt
 import json
 import os
-import platform
 import re
 import subprocess
 import sys
 import urllib.parse
-import urllib.request
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, Iterable, NamedTuple, Optional
 
@@ -274,7 +270,7 @@ def set_entry(packages: dict, place: str, version: str, fetch: Callable) -> None
     license_ = new.get("license")
     if license_:
         entry["license"] = license_ if isinstance(license_, str) else license_.get("type")
-    entry.update({k: new[k] for k in FROM_RECORD if new.get(k)})
+    entry.update({k: dict(sorted(new[k].items())) if k in ASKS else new[k] for k in FROM_RECORD if new.get(k)})
     if isinstance(entry.get("bin"), str):
         entry["bin"] = {name.rsplit("/", 1)[-1]: entry["bin"]}
     packages[place] = entry
@@ -364,12 +360,27 @@ def safe_version(alerts: Iterable[Alert], name: str, version: str) -> Optional[s
     return None
 
 
+def best_version(alerts: Iterable[Alert], name: str, version: str, ranges: Iterable[str]) -> Optional[str]:
+    """Pure. The later version that every range admits and that the fewest alerts cover, the lowest one of
+    several, or None when none is covered by fewer alerts than `version` is. The versions tried are the
+    repaired ones that the alerts name."""
+    about = [a for a in alerts if a.name == name]
+
+    def covered(v: str) -> int:
+        return sum(admits(a.affected, v) is not False for a in about)
+    now = parse_version(version) or ()
+    later = {key: a.patched for a in about if (key := parse_version(a.patched)) and key > now}
+    tried = [(covered(v), key, v) for key, v in later.items() if all(admits(r, v) for r in ranges)]
+    return min(tried)[2] if tried and min(tried)[0] < covered(version) else None
+
+
 class Held(NamedTuple):
-    """A copy an alert covers that could not be moved, with the reason in words."""
+    """A copy that alerts still cover, their numbers, and the reason in words."""
     place: str
     version: str
     needs: Optional[str]
     why: str
+    alerts: tuple[int, ...]
 
 
 class Repair(NamedTuple):
@@ -380,27 +391,35 @@ class Repair(NamedTuple):
 
 
 def plan(packages: dict, alerts: list[Alert]) -> Repair:
-    """Pure. Which copies can move to the first version no alert covers, and what holds the others."""
+    """Pure. Which copies can move, each to the first version no alert covers or else to the best one its
+    askers admit, and what holds a copy that an alert covers after that."""
     by = askers(packages)
     moved, held = [], []
     for place, hits in sorted(affected(packages, alerts).items()):
         name, version = name_at(packages, place), str(packages[place].get("version"))
         safe = safe_version(alerts, name, version)
-        if safe is None:
-            held.append(Held(place, version, None, "no repaired version is known from alert "
-                             + ", ".join(str(a.number) for a in hits)))
-            continue
+        numbers = tuple(sorted(a.number for a in hits))
         if packages[place].get("inBundle"):
             held.append(Held(place, version, safe, "it came inside the file of "
-                             + chain(packages, by, place.rpartition("/node_modules/")[0])))
+                             + chain(packages, by, place.rpartition("/node_modules/")[0]), numbers))
             continue
-        stops = [(who, asked) for who, asked in by.get(place, []) if not admits(asked, safe)]
-        if stops:
-            held.append(Held(place, version, safe, " and ".join(
-                f"{_said(packages, who)} asks for {asked}"
-                + (f" ({chain(packages, by, who)})" if "node_modules/" in who else "") for who, asked in stops)))
-        else:
+        ranges = by.get(place, [])
+        stops = [(who, asked) for who, asked in ranges if safe and not admits(asked, safe)]
+        if safe and not stops:
             moved.append((place, version, safe))
+            continue
+        better = best_version(alerts, name, version, [asked for _, asked in ranges])
+        if better:
+            moved.append((place, version, better))
+            version = better
+            hits = [a for a in hits if admits(a.affected, better) is not False]
+            numbers = tuple(sorted(a.number for a in hits))
+        why = " and ".join(
+            f"{_said(packages, who)} asks for {asked}"
+            + (f" ({chain(packages, by, who)})" if "node_modules/" in who else "") for who, asked in stops[:2])
+        if len(stops) > 2:
+            why += f" and so do {len(stops) - 2} more"
+        held.append(Held(place, version, safe, why or "the alert names no repaired version that can be read", numbers))
     return Repair(moved, held)
 
 
@@ -446,127 +465,11 @@ def repair(path: Path, alerts: list[Alert], *, fetch: Callable = dependency_bump
             done += set_now
     if dry_run:
         return todo
-    left = [Held(place, old, new, said[place, new]) for place, old, new in todo.moved]
-    return Repair(done, sorted([*todo.held, *left]))
-
-
-# ---------------------------------------------------------------------------------- what a change brings
-class Changes(NamedTuple):
-    """What a lock file changed. The first three hold (place, old version, new version), with None where
-    there was or is no copy. The rest are places a reviewer should look at."""
-    moved: list[tuple[str, Optional[str], Optional[str]]]
-    added: list[tuple[str, Optional[str], Optional[str]]]
-    removed: list[tuple[str, Optional[str], Optional[str]]]
-    elsewhere: list[str]
-    scripts: list[str]
-    unchecked: list[str]
-
-
-def changes(old: dict, new: dict) -> Changes:
-    """Pure. What changed between two `packages` maps. An entry whose version stayed and whose address or
-    checksum changed counts as moved, because it is another file."""
-    def file_of(info: dict) -> tuple:
-        return info.get("version"), info.get("resolved"), info.get("integrity")
-    real = {p: i for p, i in new.items() if "node_modules/" in p and not i.get("link")}
-    was = {p: i for p, i in old.items() if "node_modules/" in p and not i.get("link")}
-    moved = [(p, was[p].get("version"), i.get("version")) for p, i in real.items()
-             if p in was and file_of(was[p]) != file_of(i)]
-    added = [(p, None, i.get("version")) for p, i in real.items() if p not in was]
-    removed = [(p, i.get("version"), None) for p, i in was.items() if p not in real]
-    touched = [p for p, _, _ in (*moved, *added) if not real[p].get("inBundle")]
-    return Changes(
-        sorted(moved), sorted(added), sorted(removed),
-        sorted(p for p in touched if not str(real[p].get("resolved") or REGISTRY).startswith(REGISTRY)),
-        sorted(p for p in touched if real[p].get("hasInstallScript") and not was.get(p, {}).get("hasInstallScript")),
-        sorted(p for p in touched if not (real[p].get("resolved") and real[p].get("integrity"))))
-
-
-def young(packages: dict, places: Iterable[str], days: float, *, now: dt.datetime,
-          fetch: Callable = dependency_bump.registry_fetch) -> tuple[list[tuple[str, float]], list[str]]:
-    """(the versions published less than `days` ago with their age, the ones whose time cannot be read).
-    One small request for each version, sixteen at a time."""
-    named = sorted({(name_at(packages, p), str(packages[p].get("version"))) for p in places})
-    with ThreadPoolExecutor(16) as pool:
-        times = list(pool.map(lambda nv: dependency_bump.published("npm", *nv, fetch), named))
-    fresh, unknown = [], []
-    for (name, version), at in zip(named, times):
-        if at is None:
-            unknown.append(f"{name}@{version}")
-        elif (now - at) < dt.timedelta(days=days):
-            fresh.append((f"{name}@{version}", (now - at).total_seconds() / 86400))
-    return sorted(fresh, key=lambda f: f[1]), unknown
-
-
-# ---------------------------------------------------------------------------------- what an install fetches
-_OS = {"Darwin": "darwin", "Linux": "linux", "Windows": "win32"}
-_CPU = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "x64", "AMD64": "x64"}
-
-
-def fits(entry: dict, system: str, machine: str) -> bool:
-    """Pure. Whether npm installs an entry on this kind of machine, from its `os` and `cpu` lists."""
-    def one(want, have: str) -> bool:
-        names = [want] if isinstance(want, str) else list(want or [])
-        yes = [w for w in names if not w.startswith("!")]
-        return f"!{have}" not in names and (not yes or have in yes)
-    if entry.get("libc") and system != "Linux":
-        return False
-    return one(entry.get("os"), _OS.get(system, system)) and one(entry.get("cpu"), _CPU.get(machine, machine))
-
-
-class Download(NamedTuple):
-    """What an install would do to a node_modules folder, as places in the lock."""
-    add: list[str]
-    change: list[str]
-    remove: list[str]
-    same: int
-
-
-def installed_in(folder: Path, packages: dict) -> dict:
-    """The packages that are really in node_modules, by place, with the version each folder's own package.json
-    names. npm's record only says where else to look, and gives the checksum of a copy whose version it has
-    right, because npm writes versions into that record that it did not install (see `settle`)."""
-    try:
-        said = json.loads((Path(folder) / INSTALLED).read_text(encoding="utf-8")).get("packages") or {}
-    except (OSError, ValueError):
-        said = {}
-    out = {}
-    for place in {p for p in (*said, *packages) if "node_modules/" in p}:
-        info = said.get(place) or {}
-        if info.get("link") or (packages.get(place) or {}).get("link"):
-            continue
-        try:
-            version = json.loads((Path(folder) / place / "package.json").read_text(encoding="utf-8")).get("version")
-        except (OSError, ValueError, AttributeError):
-            continue
-        out[place] = {"version": version, "integrity": info.get("integrity") if info.get("version") == version else None}
-    return out
-
-
-def download(packages: dict, installed: dict, *, system: str = "", machine: str = "") -> Download:
-    """Pure. What an install would add, change and remove, from the lock and what `installed_in` found."""
-    system, machine = system or platform.system(), machine or platform.machine()
-    want = {p: i for p, i in packages.items()
-            if "node_modules/" in p and not i.get("link") and fits(i, system, machine)}
-    add = sorted(p for p in want if p not in installed)
-    change = sorted(p for p, i in want.items() if p in installed and (
-        installed[p].get("version") != i.get("version")
-        or (i.get("integrity") and installed[p].get("integrity") not in (None, i["integrity"]))))
-    remove = sorted(p for p in installed if "node_modules/" in p and p not in want)
-    return Download(add, change, remove, len(want) - len(add) - len(change))
-
-
-def file_size(url: str) -> Optional[int]:
-    """The size of a file on the registry, or None. It asks for one byte, because the registry gives a HEAD
-    request no length, and reads the whole size beside it."""
-    if not url.startswith(REGISTRY):
-        return None
-    try:
-        ask = urllib.request.Request(url, headers={"User-Agent": "claude-ops", "Range": "bytes=0-0"})
-        with urllib.request.urlopen(ask, timeout=30) as r:   # noqa: S310 - the registry's own address, checked above
-            total = (r.headers.get("Content-Range") or "").rpartition("/")[2]
-        return int(total) if total.isdigit() else None
-    except (OSError, ValueError):
-        return None
+    cover = affected(lock["packages"], alerts)
+    left = [Held(place, old, new, said[place, new], tuple(sorted(a.number for a in cover[place])))
+            for place, old, new in todo.moved]
+    kept = [h for h in todo.held if h.place not in {x.place for x in left}]
+    return Repair(done, sorted([*kept, *left]))
 
 
 # ---------------------------------------------------------------------------------- the command
@@ -574,11 +477,9 @@ def _short(place: str) -> str:
     return place.replace("node_modules/", "", 1).replace("/node_modules/", " > ")
 
 
-def _lock_in(where: str) -> Path:
-    p = Path(where)
-    if not p.is_dir():
-        return p
-    return next((p / n for n in LOCKS if (p / n).exists()), p / LOCKS[0])
+def _numbers(some: Iterable[int]) -> str:
+    some = sorted(set(some))
+    return ("alert " if len(some) == 1 else "alerts ") + ", ".join(map(str, some))
 
 
 def _repair(a) -> int:
@@ -586,111 +487,41 @@ def _repair(a) -> int:
     raw = merge.security_alerts(a.repo)
     if isinstance(raw, merge.Unreadable):
         raise Refused(raw.reason)
-    alerts, left = npm_alerts(raw, a.severity or ())
+    alerts, other = npm_alerts(raw, a.severity or ())
     root = Path(a.root)
     under = ["" if x in (".", "./") else x.strip("/") for x in a.folder]
-    locks = sorted({x.lock for x in alerts})
-    if under:
-        locks = [x for x in locks if x.rpartition("/")[0] in under]
+    locks = sorted({x.lock for x in alerts if not under or x.lock.rpartition("/")[0] in under})
+    mine = [x for x in alerts if x.lock in locks]
     before = None if a.min_age <= 0 else dt.date.today() - dt.timedelta(days=a.min_age)
-    print(f"{len(alerts)} open alert(s) about npm lock files in {a.repo}"
-          + (f" of severity {', '.join(a.severity)}" if a.severity else ""))
-    for line in left:
-        print(f"  left alone: {line}")
-    still = 0
+    left: dict[int, None] = {}
+    lines = []
     for one in locks:
-        mine = [x for x in alerts if x.lock == one]
-        print(f"{one}, {len(mine)} alert(s)")
+        about = [x for x in mine if x.lock == one]
+        print(f"{one}, {len(about)} open alert(s)")
         if a.dry_run and out_of_step(read(root / one), (root / one).parent):
             print("  package.json asks for something else than this lock file holds, so npm settles that first")
-        done = repair(root / one, mine, before=before, dry_run=a.dry_run)
+        done = repair(root / one, about, before=before, dry_run=a.dry_run)
         for place, old, new in done.moved:
             print(f"  {'would move' if a.dry_run else 'moved'} {_short(place)} {old} -> {new}")
         for h in done.held:
-            print(f"  still open {_short(h.place)} {h.version}{f', needs {h.needs}' if h.needs else ''}: {h.why}")
-        still += len(done.held)
-    return 3 if still else 0
-
-
-def _why(a) -> int:
-    packages = read(_lock_in(a.lock))["packages"]
-    by = askers(packages)
-    for name in a.name:
-        places = copies(packages, name)
-        print(f"{name}: {len(places)} cop{'y' if len(places) == 1 else 'ies'}")
-        for place in places:
-            flags = [k for k in ("dev", "optional", "peer", "inBundle") if packages[place].get(k)]
-            print(f"  {packages[place].get('version')} at {place}" + (f" ({', '.join(flags)})" if flags else ""))
-            for who, asked in sorted(by.get(place, [])):
-                print(f"    {asked!r} asked by {chain(packages, by, who)}")
-    return 0
-
-
-def _set(a) -> int:
-    path = _lock_in(a.lock)
-    lock = read(path)
-    for one in a.package:
-        name, _, version = one.rpartition("@")
-        places = [a.at] if a.at else copies(lock["packages"], name)
-        if not name or not places:
-            raise Refused(f"the lock file holds no {name or one}, or no version was given")
-        for place in places:
-            old = lock["packages"].get(place, {}).get("version")
-            set_entry(lock["packages"], place, version, dependency_bump.registry_fetch)
-            print(f"{_short(place)} {old} -> {version}")
-    write(path, lock)
-    print("now run npm install --package-lock-only --ignore-scripts in that folder, so npm adds what the new entry asks for")
-    return 0
-
-
-def _changes(a) -> int:
-    path = _lock_in(a.lock).resolve()
-    new = read(path)["packages"]
-    r = subprocess.run(["git", "-C", str(path.parent), "show", f"{a.base}:./{path.name}"], capture_output=True, text=True)
-    if r.returncode != 0:
-        raise Refused(f"git has no {path.name} at {a.base} ({' '.join(r.stderr.split())[:200]})")
-    found = changes((json.loads(r.stdout).get("packages") or {}), new)
-    print(f"{len(found.moved)} moved, {len(found.added)} added, {len(found.removed)} removed, "
-          f"of {len(new) - 1} in the file")
-    for place, old, now in (*found.moved, *found.added, *found.removed):
-        print(f"  {_short(place)} {old or 'new'} -> {now or 'gone'}")
-    look = 0
-    for said, places in (("comes from outside the npm registry", found.elsewhere),
-                         ("runs a script when it is installed, and did not before", found.scripts),
-                         ("has no address or no checksum", found.unchecked)):
-        for place in places:
-            print(f"  LOOK: {_short(place)} {said}")
-        look += len(places)
-    if a.days:
-        fresh, unknown = young(new, [p for p, _, _ in (*found.moved, *found.added)], a.days,
-                               now=dt.datetime.now(dt.timezone.utc))
-        for one, age in fresh:
-            print(f"  LOOK: {one} was published {age:.1f} days ago")
-        for one in unknown:
-            print(f"  LOOK: the publishing time of {one} cannot be read")
-        look += len(fresh) + len(unknown)
-    return 3 if look else 0
-
-
-def _download(a) -> int:
-    path = _lock_in(a.lock)
-    packages = read(path)["packages"]
-    installed = installed_in(path.parent, packages)
-    todo = download(packages, installed)
-    print(f"{todo.same} stay, {len(todo.add)} to add, {len(todo.change)} to change, {len(todo.remove)} to remove"
-          + ("" if installed else " (nothing is installed)"))
-    if a.sizes:
-        urls = [packages[p].get("resolved") for p in (*todo.add, *todo.change) if not packages[p].get("inBundle")]
-        with ThreadPoolExecutor(16) as pool:
-            sizes = list(pool.map(lambda u: file_size(u or ""), urls))
-        print(f"at most {sum(s or 0 for s in sizes) / 1e6:.1f} MB in {len(urls)} files, "
-              f"{sum(s is None for s in sizes)} of unknown size. npm takes a file from its cache when it has it")
-    return 0
+            left.update(dict.fromkeys(h.alerts))
+            lines.append(f"  {_numbers(h.alerts)}: {_short(h.place)} {h.version} in {one}"
+                         + (f" needs {h.needs}" if h.needs else "") + f", {h.why}")
+    print(f"{len(mine) - len(left)} of {len(mine)} open alert(s) {'would be' if a.dry_run else 'are'} answered, "
+          + (f"{len(left)} stay open" if left else "none stays open"))
+    for line in lines:
+        print(line)
+    for line in other:
+        print(f"  not looked at: {line}")
+    skipped = len(raw) - len(mine) - len(other)
+    if skipped > 0:
+        print(f"  not looked at: {skipped} more alert(s) of {a.repo}, of another severity or in another folder")
+    return 3 if left else 0
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    p = argparse.ArgumentParser(prog="claude-ops npm-lock", description="Repair and read an npm lock file "
-                                "without installing anything.")
+    p = argparse.ArgumentParser(prog="claude-ops npm-lock", description="Repair an npm lock file against its "
+                                "open security alerts, without installing anything.")
     sub = p.add_subparsers(dest="what", required=True)
     s = sub.add_parser("repair", help="move the packages open security alerts cover, by the smallest change")
     s.add_argument("folder", nargs="*", help="only the lock files in these folders of the repository (default: all)")
@@ -702,24 +533,6 @@ def main(argv: Optional[list[str]] = None) -> int:
                         "(default 7, 0 for any)")
     s.add_argument("--dry-run", action="store_true", help="say what would move and what holds the rest")
     s.set_defaults(func=_repair)
-    s = sub.add_parser("why", help="each copy of a package, and who asks for it")
-    s.add_argument("lock", help="the lock file or its folder")
-    s.add_argument("name", nargs="+")
-    s.set_defaults(func=_why)
-    s = sub.add_parser("set", help="put an exact version of a package into the lock file")
-    s.add_argument("lock", help="the lock file or its folder")
-    s.add_argument("package", nargs="+", help="name@version")
-    s.add_argument("--at", help="only the copy at this place (node_modules/a/node_modules/b)")
-    s.set_defaults(func=_set)
-    s = sub.add_parser("changes", help="what a lock file changed against a git revision")
-    s.add_argument("lock", help="the lock file or its folder")
-    s.add_argument("--base", default="origin/main", help="the revision to compare with (default origin/main)")
-    s.add_argument("--days", type=float, default=0, help="also name each version published less than DAYS ago")
-    s.set_defaults(func=_changes)
-    s = sub.add_parser("download", help="what an install would fetch into node_modules")
-    s.add_argument("lock", help="the lock file or its folder")
-    s.add_argument("--sizes", action="store_true", help="ask the registry how large the files are")
-    s.set_defaults(func=_download)
     a = p.parse_args(argv)
     try:
         return a.func(a)

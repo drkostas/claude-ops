@@ -1,9 +1,8 @@
-"""npm_lock: the ranges npm uses, who asks for a copy, the smallest repair, and what a change brings."""
+"""npm_lock: the ranges npm uses, who asks for a copy, the smallest repair, and what it says at the end."""
 from __future__ import annotations
 
 import datetime as dt
 import json
-import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -134,7 +133,29 @@ def test_the_first_version_no_alert_covers_can_be_past_the_first_repair():
 def test_an_alert_with_no_repaired_version_leaves_the_copy_where_it_is():
     alerts, _ = nl.npm_alerts([alert("pool", ">= 0", None)])
     got = nl.plan(lock({"dependencies": {"pool": "^1.0.0"}}, pool=entry("pool", "1.1.1"))["packages"], alerts)
-    assert got.moved == [] and got.held[0].needs is None and "alert 1" in got.held[0].why
+    assert got.moved == [] and got.held[0][2:] == (None, "the alert names no repaired version that can be read", (1,))
+
+
+def test_a_copy_moves_to_the_best_version_its_askers_admit_when_none_answers_every_alert():
+    raw = [alert("glob", "< 13.0.7", "13.0.7"), alert("glob", "< 13.2.0", "13.2.0", number=2),
+           alert("glob", "< 14.0.6", "14.0.6", number=3), alert("glob", "< 13.9.0", None, number=4)]
+    packages = lock({"dependencies": {"glob": "^13.0.0"}}, glob=entry("glob", "13.0.6"))["packages"]
+    alerts, _ = nl.npm_alerts(raw[:3])
+    got = nl.plan(packages, alerts)
+    assert got.moved == [("node_modules/glob", "13.0.6", "13.2.0")]
+    assert got.held == [nl.Held("node_modules/glob", "13.2.0", "14.0.6", "the project asks for ^13.0.0", (3,))]
+    packages["node_modules/glob"]["version"] = "13.2.0"          # and there it stays
+    assert nl.plan(packages, alerts) == nl.Repair([], got.held)
+    packages["node_modules/glob"]["version"] = "13.0.6"          # an alert without a repair does not stop the others
+    got = nl.plan(packages, nl.npm_alerts(raw)[0])
+    assert got.moved[0][2] == "13.2.0" and got.held[0].alerts == (3, 4)
+    for name in ("x", "y", "z"):
+        packages[f"node_modules/{name}"] = entry(name, "1.0.0", dependencies={"glob": "^13.0.0"})
+        packages[""]["dependencies"][name] = "*"
+    why = nl.plan(packages, alerts).held[0].why
+    assert why == "the project asks for ^13.0.0 and x@1.0.0 asks for ^13.0.0 (x@1.0.0 < the project) and so do 2 more"
+    pinned = lock({"dependencies": {"glob": "13.0.6"}}, glob=entry("glob", "13.0.6"))["packages"]
+    assert nl.plan(pinned, alerts).moved == []
 
 
 def test_alerts_are_read_by_severity_and_other_formats_are_named():
@@ -154,7 +175,7 @@ def test_a_repair_moves_what_its_askers_admit_and_names_what_holds_the_rest(proj
     got = nl.repair(path, alerts, fetch=fetch, run=run, before=dt.date(2026, 1, 2))
     assert got.moved == [("node_modules/shell", "1.6.0", "1.8.1")]
     assert [(h.place, h.needs) for h in got.held] == [("node_modules/pool", "2.1.2")]
-    assert got.held[0].why == "tester@2.1.9 asks for ^1.0.1 (tester@2.1.9 < the project)"
+    assert got.held[0].why == "tester@2.1.9 asks for ^1.0.1 (tester@2.1.9 < the project)" and got.held[0].alerts == (2,)
     now = nl.read(path)["packages"]
     assert now["node_modules/shell"] == {
         "version": "1.8.1", "resolved": f"{URL}shell/-/shell-1.8.1.tgz", "integrity": "sha512-new-shell-1.8.1",
@@ -181,7 +202,7 @@ def test_a_copy_npm_brings_back_is_still_open(project):
     def back(data):
         data["packages"]["node_modules/a"] = entry("a", "1.0.0")
     got = nl.repair(path, alerts, fetch=registry(a={}), run=npm(path.parent, back))
-    assert [h.why for h in got.held] == ["npm brought it back when it settled the lock file"]
+    assert [(h.why, h.alerts) for h in got.held] == [("npm brought it back when it settled the lock file", (1,))]
 
 
 def test_a_dry_run_and_a_refused_entry_write_nothing(project):
@@ -258,53 +279,11 @@ def test_an_older_format_is_refused(tmp_path):
         nl.read(tmp_path / "package-lock.json")
 
 
-def test_what_a_change_brings():
-    old = lock({}, a=entry("a", "1.0.0"), b=entry("b", "1.0.0"), c=entry("c", "1.0.0"), gone=entry("gone", "1.0.0"))
-    new = lock({}, a=entry("a", "1.1.0", hasInstallScript=True), b=entry("b", "1.0.0", resolved="https://example.org/b.tgz"),
-               c=entry("c", "1.0.0"), d={"version": "2.0.0", "resolved": f"{URL}d/-/d-2.0.0.tgz"},
-               e={"version": "1.0.0", "inBundle": True})
-    got = nl.changes(old["packages"], new["packages"])
-    assert got.moved == [("node_modules/a", "1.0.0", "1.1.0"), ("node_modules/b", "1.0.0", "1.0.0")]
-    assert [p for p, _, _ in got.added] == ["node_modules/d", "node_modules/e"]
-    assert [p for p, _, _ in got.removed] == ["node_modules/gone"]
-    assert (got.elsewhere, got.scripts, got.unchecked) == (["node_modules/b"], ["node_modules/a"], ["node_modules/d"])
-
-
-def test_young_versions_are_named_and_an_unread_time_is_not_old():
-    now = dt.datetime(2026, 1, 20, tzinfo=dt.timezone.utc)
-    times = {"a": "Mon, 19 Jan 2026 00:00:00 GMT", "b": "Thu, 01 Jan 2026 00:00:00 GMT"}
-
-    def fetch(url, method):
-        name = url[len(URL):].split("/")[0]
-        return ({"Last-Modified": times[name]}, "") if name in times else None
-    packages = lock({}, a=entry("a", "1.0.0"), b=entry("b", "1.0.0"), c=entry("c", "1.0.0"))["packages"]
-    fresh, unknown = nl.young(packages, list(packages)[1:], 7, now=now, fetch=fetch)
-    assert fresh == [("a@1.0.0", 1.0)] and unknown == ["c@1.0.0"]
-
-
-def test_what_an_install_would_fetch_on_this_kind_of_machine():
-    packages = lock({}, same=entry("same", "1.0.0"), new=entry("new", "1.0.0"), up=entry("up", "2.0.0"),
-                    win=entry("win", "1.0.0", os=["win32"]), nomac=entry("nomac", "1.0.0", os=["!darwin"]),
-                    musl=entry("musl", "1.0.0", libc=["musl"]), arm=entry("arm", "1.0.0", cpu=["arm64"]))["packages"]
-    installed = lock({}, same=entry("same", "1.0.0"), up=entry("up", "1.0.0"), old=entry("old", "1.0.0"))["packages"]
-    got = nl.download(packages, installed, system="Darwin", machine="arm64")
-    assert (got.add, got.change, got.remove, got.same) == (
-        ["node_modules/arm", "node_modules/new"], ["node_modules/up"], ["node_modules/old"], 1)
-    assert len(nl.download(packages, {}, system="Linux", machine="x86_64").add) == 5
-
-
-def put_installed(folder, record, **on_disk):
-    """A node_modules folder whose packages have the versions `on_disk`, and npm's record of it."""
-    for name, version in on_disk.items():
-        (folder / "node_modules" / name).mkdir(parents=True)
-        (folder / "node_modules" / name / "package.json").write_text(json.dumps({"name": name, "version": version}))
-    (folder / nl.INSTALLED).write_text(json.dumps({"packages": {f"node_modules/{k}": v for k, v in record.items()}}))
-
-
 def test_npms_record_of_the_installed_tree_is_put_back(project):
     path = project({"dependencies": {"a": "^1.0.0"}}, a=entry("a", "1.0.0"))
-    put_installed(path.parent, {"a": entry("a", "1.0.0")}, a="1.0.0")
     kept = path.parent / nl.INSTALLED
+    kept.parent.mkdir()
+    kept.write_text(json.dumps({"packages": {"node_modules/a": entry("a", "1.0.0")}}))
     was = (kept.read_text(), kept.stat().st_mtime_ns)
 
     def also_the_record(_):       # what npm 11 does with --package-lock-only
@@ -314,42 +293,28 @@ def test_npms_record_of_the_installed_tree_is_put_back(project):
     assert got.moved and (kept.read_text(), kept.stat().st_mtime_ns) == was
 
 
-def test_what_is_installed_is_read_from_the_folders_and_not_from_npms_record(tmp_path):
-    packages = lock({}, a=entry("a", "1.1.0"), b=entry("b", "1.0.0"), c=entry("c", "1.0.0"))["packages"]
-    put_installed(tmp_path, {"a": entry("a", "1.1.0"), "b": entry("b", "1.0.0"), "c": entry("c", "1.0.0"),
-                             "old": entry("old", "1.0.0")}, a="1.0.0", b="1.0.0", old="1.0.0")
-    got = nl.download(packages, nl.installed_in(tmp_path, packages), system="Linux", machine="x86_64")
-    assert (got.add, got.change, got.remove, got.same) == (["node_modules/c"], ["node_modules/a"], ["node_modules/old"], 1)
-
-
-def test_the_command_repairs_reads_and_compares(project, monkeypatch, capsys):
-    path = project({"dependencies": {"a": "^1.0.0"}, "devDependencies": {"t": "^2.0.0"}},
-                   a=entry("a", "1.0.0"), t=entry("t", "2.0.0", dev=True))
-    folder = path.parent
-    git = ["git", "-C", str(folder), "-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false"]
-    subprocess.run([*git, "init", "-q"], check=True)
-    subprocess.run([*git, "add", "package.json", "package-lock.json"], check=True)
-    subprocess.run([*git, "commit", "-q", "-m", "first"], check=True)
+def test_the_command_repairs_and_ends_with_what_stays_open_and_why(project, monkeypatch, capsys):
+    folder = project({"dependencies": {"a": "^1.0.0"}, "devDependencies": {"t": "^2.0.0"}},
+                     a=entry("a", "1.0.0"), t=entry("t", "2.0.0", dev=True)).parent
     from claude_ops import merge
-    asked = []
-    monkeypatch.setattr(merge, "security_alerts", lambda repo: asked.append(repo) or [
-        alert("a", "< 1.1.0", "1.1.0"), alert("t", "< 3.0.0", "3.0.0", number=2), alert("a", "< 9", "9.0.0", "low", number=3)])
-    monkeypatch.setattr(nl.dependency_bump, "registry_fetch", registry(a={}))
+    raw, asked = [alert("a", "< 1.1.0", "1.1.0"), alert("t", "< 3.0.0", "3.0.0", number=2),
+                  alert("t", "< 3.1.0", "3.1.0", number=5), alert("a", "< 9", "9.0.0", "low", number=3),
+                  alert("c", "< 2", "2.0.0", path="web/yarn.lock", number=7)], []
+    monkeypatch.setattr(merge, "security_alerts", lambda repo: asked.append(repo) or raw)
     argv = ["npm-lock", "repair", ".", "--repo", "owner/name", "--root", str(folder), "--severity", "critical"]
     assert cli.main([*argv, "--dry-run"]) == 3 and asked == ["owner/name"]
-    assert "would move a 1.0.0 -> 1.1.0" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "  would move a 1.0.0 -> 1.1.0\n1 of 3 open alert(s) would be answered, 2 stay open\n" in out
     real = nl.repair
     monkeypatch.setattr(nl, "repair", lambda *x, **k: real(*x, **{**k, "fetch": registry(a={}), "run": npm(folder)}))
     assert cli.main(argv) == 3
-    out = capsys.readouterr().out
-    assert "moved a 1.0.0 -> 1.1.0" in out and "still open t 2.0.0, needs 3.0.0: the project asks for ^2.0.0" in out
-    assert cli.main(["npm-lock", "changes", str(folder), "--base", "HEAD"]) == 0
-    assert "1 moved, 0 added, 0 removed, of 2 in the file" in capsys.readouterr().out
-    assert cli.main(["npm-lock", "why", str(folder), "t"]) == 0
-    assert "2.0.0 at node_modules/t (dev)\n    '^2.0.0' asked by the project" in capsys.readouterr().out
-    assert cli.main(["npm-lock", "download", str(folder)]) == 0
-    assert "0 stay, 2 to add, 0 to change, 0 to remove (nothing is installed)" in capsys.readouterr().out
-    assert cli.main(["npm-lock", "changes", str(folder), "--base", "no-such"]) == 1
+    assert capsys.readouterr().out.splitlines() == [
+        "package-lock.json, 3 open alert(s)", "  moved a 1.0.0 -> 1.1.0", "1 of 3 open alert(s) are answered, 2 stay open",
+        "  alerts 2, 5: t 2.0.0 in package-lock.json needs 3.1.0, the project asks for ^2.0.0",
+        "  not looked at: alert 7, c in web/yarn.lock, which is not an npm lock file",
+        "  not looked at: 1 more alert(s) of owner/name, of another severity or in another folder"]
+    raw[:] = raw[:1]
+    assert cli.main(argv) == 0 and capsys.readouterr().out.endswith("1 of 1 open alert(s) are answered, none stays open\n")
 
 
 def test_alerts_that_cannot_be_read_are_not_an_empty_list(monkeypatch, capsys):
