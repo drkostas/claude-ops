@@ -1,0 +1,1 @@
+`worktree.used_since(transcript, at)` names the folders a session's tool calls worked in since a place in its transcript, shell commands included, and answers the place to ask from next. A job that looks at every folder of every session each hour can now look only at those that may have changed.
