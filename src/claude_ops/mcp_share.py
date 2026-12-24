@@ -133,13 +133,14 @@ def _stuck(proc: subprocess.Popen) -> str | None:
 class Shared:
     """One stdio MCP server, run while it is used. `answer(message)` may be called from many threads."""
 
-    def __init__(self, command: list[str] | Callable[[], list[str]], *, idle_s: float = IDLE_S, call_s: float = CALL_S,
-                 env: dict | Callable[[], dict] | None = None, clock: Callable[[], float] = time.monotonic,
+    def __init__(self, command: list[str] | Callable[[], list[str] | tuple[list[str], dict]], *, idle_s: float = IDLE_S,
+                 call_s: float = CALL_S, env: dict | None = None, clock: Callable[[], float] = time.monotonic,
                  path_in: dict[str, str] | None = None, stuck_s: float = STUCK_S,
                  work: Callable[[int], object | None] = work_done):
         #: a tool argument that is a path, and the folder it has to be in
         self.path_in = {name: os.path.realpath(os.path.expanduser(folder)) for name, folder in (path_in or {}).items()}
-        #: the server's command and environment, or a function that says it at each start
+        #: the server's command, or a function that says it at each start, alone or with the environment (in one answer,
+        #: so a file that is written meanwhile never gives a new command and old keys)
         self.command, self.idle_s, self.call_s, self.env = command, idle_s, call_s, env
         #: how long it may show no sign of life, and what reads the work its processes did
         self.stuck_s, self._work = stuck_s, work
@@ -186,8 +187,8 @@ class Shared:
             if proc:
                 self._end(proc)                  # it ended by itself, and a wrapper may have left its server
             try:
-                command = self.command() if callable(self.command) else self.command
-                env = self.env() if callable(self.env) else self.env
+                said = self.command() if callable(self.command) else self.command
+                command, env = said if isinstance(said, tuple) else (said, self.env)
                 proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env,
                                         start_new_session=True)     # a group of its own, so _end ends all of it
             except (OSError, ValueError) as e:
@@ -490,8 +491,8 @@ def in_plugin(command: list[str], plugin: str, installed: Path = config.PLUGINS)
     """`command` with ${CLAUDE_PLUGIN_ROOT} replaced by the folder Claude Code installed `plugin` in."""
     try:
         root = json.loads(installed.read_text())["plugins"][plugin][0]["installPath"]
-    except (KeyError, IndexError, TypeError) as e:
-        raise ValueError(f"the plugin {plugin} is not in {installed}") from e
+    except (KeyError, IndexError, TypeError, FileNotFoundError) as e:       # no file: no plugin was ever installed here
+        raise ValueError(f"the plugin {plugin} is not installed: {installed} does not name it") from e
     return [part.replace("${CLAUDE_PLUGIN_ROOT}", root) for part in command]
 
 
@@ -534,8 +535,12 @@ def member(name: str, entry: object, parked: Path = mcp_park.PARKED) -> Shared:
         if key in ("idle", "call", "stuck") and value < 0:
             raise ValueError(f"{key} is a number of seconds, so it is not below 0")
     definition(name, entry, parked)              # so that what is wrong now is said now
-    return Shared(lambda: definition(name, entry, parked)[0], env=lambda: {**os.environ, **definition(name, entry, parked)[1]},
-                  idle_s=entry.get("idle", IDLE_S), call_s=entry.get("call", CALL_S), stuck_s=entry.get("stuck", STUCK_S),
+
+    def run() -> tuple[list[str], dict[str, str]]:
+        command, adds = definition(name, entry, parked)
+        return command, {**os.environ, **adds}
+
+    return Shared(run, idle_s=entry.get("idle", IDLE_S), call_s=entry.get("call", CALL_S), stuck_s=entry.get("stuck", STUCK_S),
                   path_in=folders(entry.get("path_in", {}), '"path_in": {"ARG": "FOLDER"}'))
 
 

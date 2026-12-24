@@ -784,7 +784,7 @@ def test_a_plugins_server_is_found_again_after_an_update(tmp_path):
         assert ask(shared, "initialize")["result"]["serverInfo"] == {"name": "version 2"}
         installed.write_text('{"plugins": {}}')
         shared.stop()
-        assert "docs@market is not in" in call(shared)["error"]["message"]
+        assert "docs@market is not installed" in call(shared)["error"]["message"]
     finally:
         shared.stop()
 
@@ -896,17 +896,34 @@ def test_a_changed_definition_is_used_at_the_next_start(tmp_path):
         shared.stop()
 
 
-def test_what_is_wrong_in_an_entry_is_named(tmp_path, monkeypatch):
-    plugins = tmp_path / "plugins.json"                  # never the list of the machine this runs on
-    plugins.write_text('{"plugins": {}}')
-    look = mcp_share.in_plugin
-    monkeypatch.setattr(mcp_share, "in_plugin", lambda command, plugin: look(command, plugin, plugins))
+def test_a_plugin_that_is_not_installed_is_named(tmp_path):
+    plugins = tmp_path / "installed_plugins.json"        # a machine where nobody ever installed one has no such file
+    for body in (None, "{}", '{"plugins": {}}', '{"plugins": {"docs@market": []}}'):
+        if body:
+            plugins.write_text(body)
+        with pytest.raises(ValueError, match="the plugin docs@market is not installed"):
+            mcp_share.in_plugin(["node"], "docs@market", plugins)
+
+
+def test_a_definition_is_read_once_for_each_start(tmp_path, monkeypatch):
+    """Read twice, a file written between the two gives the new command the old keys."""
+    f = parked(tmp_path, notes=stdio(tmp_path, "notes"))
+    shared = mcp_share.member("notes", {}, f)
+    read, look = [], mcp_share.mcp_park.parked
+    monkeypatch.setattr(mcp_share.mcp_park, "parked", lambda path: read.append(1) or look(path))
+    try:
+        assert text(call(shared, say="one")) == "one" and len(read) == 1
+    finally:
+        shared.stop()
+
+
+def test_what_is_wrong_in_an_entry_is_named(tmp_path):
     f = parked(tmp_path, far={"type": "http", "url": "http://192.0.2.1/mcp"}, near={"command": "true"})
     for entry, why in (({"definition": "far"}, "reached at an address"), ({"definition": "nobody"}, "holds no server called nobody"),
                        ({"idel": 5}, "idel is not a setting"), ({"idle": "5"}, "idle has a value of the wrong kind"),
                        ({"idle": True}, "idle has a value of the wrong kind"), ({"warm": 1}, "warm has a value of the wrong kind"),
                        ({"stuck": -1}, "stuck is a number of seconds"), ({"path_in": {"path": "some/folder"}}, "the whole path of the folder"),
-                       ({"plugin": "nobody@nowhere"}, "the plugin nobody@nowhere is not in"), ("near", "write an object")):
+                       ({"plugin": "nobody@nowhere"}, "the plugin nobody@nowhere is not installed"), ("near", "write an object")):
         with pytest.raises((OSError, ValueError)) as e:
             mcp_share.member("near", {"definition": "near", **entry} if isinstance(entry, dict) else entry, f)
         assert why in str(e.value), entry
