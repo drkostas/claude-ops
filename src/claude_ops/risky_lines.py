@@ -16,7 +16,8 @@ It reads the lines a change adds, in the files as they are after it, and answers
   A line that removes what the program made for itself is left out. For that each target is followed back
   through the names in the same file, to a temporary folder, a lock, a temporary table or a test database,
   and every target of the line has to be one. A target that cannot be followed counts, because the reader
-  cannot know either. Only files, folders and databases have such a target. A push with force from a
+  cannot know either. The beginning of a path decides, so a temporary name behind another folder clears nothing. A
+  folder that a setting can move counts by its default. Only files, folders and databases have such a target. A push with force from a
   temporary checkout still loses what was on the server, so it always counts, and so does a deleted branch.
 - `publishes`. The line, or the function around it, decides who may publish a package or who may write to
   a repository: npm and PyPI publishing, a trusted publisher, a token for them, a repository's secrets,
@@ -32,7 +33,7 @@ line, and settings files (JSON, TOML and the like) for the last two kinds. Text 
 reports and never refuses: the exit status is 0 whatever it finds and 2 for wrong usage only. A file that
 could not be read is printed as `unknown`, never as nothing found.
 
-It cannot see everything. A name is followed inside one file only, so a folder handed over by another
+It cannot see everything. A command or a statement is read where it is written, or through a name in the same file. A name is followed inside one file only, so a folder handed over by another
 program counts, also when it is a temporary one, and a deletion that another file does is not seen. A file
 that is written anew (`mv -f`, `os.replace`, `open(path, "w")`) is not named, because that is the ordinary
 way to save a file.
@@ -79,10 +80,23 @@ _QUICK = re.compile(
 _OWN = re.compile(
     r"\bmktemp\b|(?<![\w}.])(?:/private)?/tmp/|\$\{?TMPDIR|\.lock\b|\.pid\b|\.tmp\b|\.part\b")
 _OWN_CALL = re.compile(r"(?:^|\.)(?:mkdtemp|mkstemp|TemporaryDirectory|NamedTemporaryFile|gettempdir)$")
+#: a path that climbs out of the folder it begins in
+_UP = re.compile(r"/\.\.(?:/|$)")
+#: the same in one piece of a path that a program joins to another
+_UP_PIECE = re.compile(r"(?:^|/)\.\.(?:/|$)")
+#: `from os import remove as gone`, and `import os as system`: a remover under another name
+_IMPORTS = re.compile(r"^\s*from\s+(shutil|os)\s+import\s+(\([^)]*\)|[^\n]*)|^\s*import\s+(shutil|os)\s+as\s+(\w+)", re.M)
+#: the same in a text that is put behind another one (`path + ".tmp"`), where a folder says nothing
+_OWN_END = re.compile(r"\.(?:lock|pid|tmp|part)\b")
+#: calls whose first argument says where the answer lies. `os.listdir` is none of them, because it gives bare names
+_SAME_PLACE = frozenset({"join", "Path", "PurePath", "str", "fspath", "abspath", "realpath", "normpath", "expanduser", "expandvars",
+                         "dirname", "scandir", "sorted", "list", "tuple", "set", "reversed", "iter", "next", "glob", "iglob", "walk"})
+#: attributes and methods that give a bare name or a part of one, which lies wherever the program puts it next
+_BARE = frozenset({"name", "stem", "suffix", "suffixes", "parts", "basename", "relative_to", "listdir", "split", "splitext"})
 _TEST_DB = re.compile(r"_test\b|_test_|_test[\"'$]")
 #: (program, what makes it lose something; None when it always does)
 _COMMANDS = [(name, re.compile(rule) if rule else None) for name, rule in (
-    ("git", r"\bpush\b.*(?:--mirror|--force(?!-with-lease)\b|--delete\b|\s-f\b|\s:\S)"),
+    ("git", r"\bpush\b.*(?:--mirror|--force(?!-with-lease)\b|--delete\b|\s-f\b|\s:\S|\s\+\S)"),
     ("git", r"\breset\b.*--hard"),
     ("git", r"\bclean\b.*\s-\w*[fdx]"),
     ("git", r"\bbranch\b.*\s(?:-D|-d|--delete)\b"),
@@ -102,18 +116,22 @@ _COMMANDS = [(name, re.compile(rule) if rule else None) for name, rule in (
     ("tmutil", r"\bdelete\w*\b"),
     ("security", r"\bdelete-\w+"),
 )]
+_PROGRAMS = tuple(dict.fromkeys(name for name, _ in _COMMANDS))
 _SQL_LOSES = (r"DELETE\s+FROM\s+|TRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?|DROP\s+(?:TABLE|SCHEMA|DATABASE)\s+(?:IF\s+EXISTS\s+)?"
               r"|ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?=\S+\s.*\bDROP\s+COLUMN\b)")
-_SQL = re.compile(rf"^\s*(?:WITH\b.*)?\b(?:{_SQL_LOSES})(?P<of>[\w.\"{{}}$]+)", re.I | re.S)
+_SQL = re.compile(rf"^(?:\s*--[^\n]*\n)*\s*(?:WITH\b.*)?\b(?:{_SQL_LOSES})(?P<of>[\w.\"{{}}$]+)", re.I | re.S)
 #: the same inside a line that holds more than the statement
 _SQL_IN = re.compile(rf"\b(?:{_SQL_LOSES}|DROP\s+COLUMN\s+)(?P<of>[\w.\"{{}}$]+)", re.I)
 _TEMP_TABLE = re.compile(r"\bCREATE\s+(?:LOCAL\s+|GLOBAL\s+)?TEMP(?:ORARY)?\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([\w\"]+)", re.I)
+_HOLDS = re.compile(r"\s*(\w+)\s*(?::[^=]+)?=")
 _REMOVES_ARGUMENT = re.compile(r"(?:^|\.)(?:rmtree|removedirs)$|^os\.(?:remove|unlink|rmdir)$")
 _REMOVES_ITSELF = re.compile(r"\.(?:unlink|rmdir)$")
 #: a call with one of these last names runs a program, so one text is enough to read it as a command
 _RUNNERS = frozenset({"run", "git", "call", "Popen", "check_output", "check_call", "system", "sh", "_run"})
 #: and one that says by its name that it runs SQL, a database's own method or a helper around psql
 _RUNS_SQL = re.compile(r"execute|sql|query", re.I)
+#: calls that hand a text on as it is
+_WRAPS = frozenset({"text", "SQL", "sql", "dedent", "cleandoc"})
 _ONLY_SAYS = frozenset({"print", "log", "say"})
 _GIVEN = "<given by the caller>"
 
@@ -148,12 +166,26 @@ class CannotRead(ValueError):
 def _program(words: str) -> tuple[str, str] | None:
     """The program in one command that makes it lose something, with the words after it, or None."""
     for name, rule in _COMMANDS:
-        if name == "rm" and re.search(r"\b(?:docker|podman|git)\b.*\srm\s", words):     # a container, or a file git keeps
+        if name == "rm" and re.search(r"(?:^|[\s/;&|(`{\"'])(?:docker|podman|git)(?=\s)(?:(?!-exec\b)[^;&|])*?\srm\s", words):  # a container, or a file git keeps
             continue
         m = re.search(rf"(?:^|[\s/;&|(`{{\"'])({name})(?=\s|$)", words)
         if m and (rule is None or rule.search(words if name == "gh" else words[m.end():])):
             return name, words[m.end():]
     return None
+
+
+def _other_names(text: str) -> dict[str, str]:
+    """{the name in this file: what it is} of each remover of `shutil` and `os` that is imported by a name of its own."""
+    out = {}
+    for m in _IMPORTS.finditer(text):
+        if m[3]:
+            out[m[4]] = m[3]
+            continue
+        for one in re.sub(r"#[^\n]*|[()]", " ", m[2]).split(","):
+            what, _, name = one.strip().partition(" as ")
+            if _REMOVES_ARGUMENT.search(f"{m[1]}.{what.strip()}"):
+                out[(name or what).strip()] = f"{m[1]}.{what.strip()}"
+    return out
 
 
 def _split(words: str) -> list[str]:
@@ -215,13 +247,27 @@ def _loses_rows(statement: str, temporary: Collection[str], pattern: re.Pattern 
     return False
 
 
+def _is_text(node: ast.AST) -> bool:
+    """Whether a value is a text that is written here, whole or in pieces."""
+    if isinstance(node, ast.BinOp):
+        return isinstance(node.op, ast.Add) and (_is_text(node.left) or _is_text(node.right))
+    return isinstance(node, ast.JoinedStr) or (isinstance(node, ast.Constant) and isinstance(node.value, str))
+
+
 def _words(node: ast.AST) -> str:
     """A value of the program as a person would read it, with a name in braces where the text is not known."""
     if isinstance(node, ast.Constant):
         return str(node.value)
     if isinstance(node, ast.JoinedStr):
         return "".join(_words(v) if isinstance(v, ast.Constant) else "{" + ast.unparse(v.value) + "}" for v in node.values)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add) and _is_text(node):       # "rm -rf " + folder
+        return _words(node.left) + _words(node.right)
     return "{" + ast.unparse(node) + "}"
+
+
+class _Given(str):
+    """What a name was given, as text, with the line it was given on."""
+    at: int = 0
 
 
 class _Names:
@@ -229,15 +275,19 @@ class _Names:
 
     def __init__(self, tree: ast.AST):
         self.scopes: list[tuple[int, float, dict[str, list[str]]]] = []
+        #: what `import ... as` calls by another name here
+        self.really = {a.asname: a.name for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names if a.asname}
         self._collect(tree, 0, float("inf"))
 
     def _collect(self, node, first, last) -> None:
         given: dict[str, list[str]] = {}
 
         def add(target, value: str) -> None:
+            said = _Given(value)
+            said.at = target.lineno
             for x in ast.walk(target):
                 if isinstance(x, ast.Name):
-                    given.setdefault(x.id, []).append(value)
+                    given.setdefault(x.id, []).append(said)
 
         def walk(n) -> None:
             for c in ast.iter_child_nodes(n):
@@ -277,28 +327,136 @@ class _Names:
             each = (expression.elts if hasattr(expression, "elts") else expression.values
                     if isinstance(expression, ast.BoolOp) else [expression.body, expression.orelse])
             return bool(each) and all(self.own(e, line, shows, depth, seen) for e in each)
-        inside, called = set(), set()
-        for n in ast.walk(expression):
-            if isinstance(n, ast.Call):
-                called.add(n.func)
-                if shows is _OWN and _OWN_CALL.search(ast.unparse(n.func)):
-                    return True
-            elif isinstance(n, ast.JoinedStr):
-                inside.update(n.values)
-                if shows.search("".join(str(v.value) if isinstance(v, ast.Constant) else "}" for v in n.values)):
-                    return True
-            elif isinstance(n, ast.Constant) and n not in inside and isinstance(n.value, str) and shows.search(n.value):
-                return True
         if depth > DEPTH:
             return False
+        if shows is not _OWN:                           # the name of a database shows what it is anywhere in it
+            return self._shown_anywhere(expression, line, shows, depth, seen)
+        return self._place(expression, line, depth, seen)
+
+    def values(self, name: str, line: int) -> list[str]:
+        """All a name was given in the closest function around this line that gives it anything, or in the file."""
         around = sorted((s for s in self.scopes if s[0] <= line <= s[1]), key=lambda s: s[1] - s[0])
-        for name in {n.id: 0 for n in ast.walk(expression) if isinstance(n, ast.Name) and n not in called}:
-            if name in seen:
-                continue
-            values = next((s[2][name] for s in around if name in s[2]), None)
-            if values and all(self.own(v, line, shows, depth + 1, seen + (name,)) for v in values):
+        return next((s[2][name] for s in around if name in s[2]), [])
+
+    def texts(self, e: ast.AST, line: int, depth: int = 0) -> list[tuple[str, int]]:
+        """The texts a value can be, each with the line it stands on: written there, held by a name, or handed through a
+        call that only wraps it (`text("...")`, `"...".format()`)."""
+        if depth > DEPTH:
+            return []
+        if isinstance(e, ast.JoinedStr) or (isinstance(e, ast.Constant) and isinstance(e.value, str)):
+            return [(_words(e), e.lineno)]
+        if isinstance(e, ast.Name):
+            out = []
+            for v in self.values(e.id, line):
+                try:
+                    out += [(t, getattr(v, "at", line)) for t, _ in self.texts(ast.parse(v, mode="eval").body, line, depth + 1)]
+                except SyntaxError:                     # what a caller gives
+                    continue
+            return out
+        if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and e.func.attr in ("format", "strip"):
+            return self.texts(e.func.value, line, depth + 1)
+        if isinstance(e, ast.Call) and e.args and ast.unparse(e.func).rsplit(".", 1)[-1] in _WRAPS:
+            return self.texts(e.args[0], line, depth + 1)
+        if isinstance(e, ast.BinOp):
+            return self.texts(e.left, line, depth + 1)
+        return []
+
+    def _given(self, name: str, line: int, shows: re.Pattern, depth: int, seen: tuple) -> bool:
+        """Whether every value a name was given around this line is the program's own."""
+        if name in seen:
+            return False
+        values = self.values(name, line)
+        return bool(values) and all(self.own(v, line, shows, depth + 1, seen + (name,)) for v in values)
+
+    def _shown_anywhere(self, expression: ast.AST, line: int, shows: re.Pattern, depth: int, seen: tuple) -> bool:
+        called = {n.func for n in ast.walk(expression) if isinstance(n, ast.Call)}
+        return bool(shows.search(_words(expression) if isinstance(expression, ast.JoinedStr) else ast.unparse(expression))
+                    and any(isinstance(n, ast.Constant) and isinstance(n.value, str) and _TEST_DB.search(n.value + '"')
+                            for n in ast.walk(expression))) or any(
+            self._given(n.id, line, shows, depth, seen) for n in ast.walk(expression) if isinstance(n, ast.Name) and n not in called)
+
+    def _place(self, e: ast.AST, line: int, depth: int, seen: tuple) -> bool:
+        """Whether a path lies in what the program made for itself. Its beginning decides, because everything behind
+        it lies inside, and so does an ending such as `.tmp`. A temporary name put behind another folder decides nothing."""
+        def of(x: ast.AST) -> bool:
+            return self.own(x, line, _OWN, depth, seen)
+
+        def ends(x: ast.AST) -> bool:
+            return any(isinstance(n, ast.Constant) and isinstance(n.value, str) and _OWN_END.search(n.value) for n in ast.walk(x))
+
+        if isinstance(e, (ast.BinOp, ast.JoinedStr, ast.Call)) and any(
+                isinstance(n, ast.Constant) and isinstance(n.value, str) and _UP_PIECE.search(n.value) for n in ast.walk(e)):
+            return False
+        if isinstance(e, ast.Constant):
+            return isinstance(e.value, str) and bool(_OWN.search(e.value)) and not _UP.search(e.value)
+        if isinstance(e, ast.Name):
+            return self._given(e.id, line, _OWN, depth, seen)
+        if isinstance(e, ast.JoinedStr):
+            first = next((v for v in e.values if not (isinstance(v, ast.Constant) and v.value in ("", "'", '"'))), None)
+            return first is not None and (of(first.value if isinstance(first, ast.FormattedValue) else first)
+                                          or any(ends(v) for v in e.values if isinstance(v, ast.Constant)))
+        if isinstance(e, ast.BinOp):
+            return of(e.left) or (isinstance(e.right, (ast.Constant, ast.JoinedStr, ast.BinOp)) and ends(e.right))
+        if isinstance(e, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+            return of(e.elt)
+        if isinstance(e, (ast.Await, ast.Subscript, ast.FormattedValue)):
+            return of(e.value)
+        if isinstance(e, ast.Attribute) and e.attr == "name" and self._is_temporary(e.value, line):       # its whole path, and no bare name
+            return True
+        if isinstance(e, ast.Attribute):
+            return self._above(e.value, line, depth, seen) if e.attr in ("parent", "parents") else e.attr not in _BARE and of(e.value)
+        if isinstance(e, ast.Call):
+            called = ast.unparse(e.func)
+            last = self.really.get(called, called.rsplit(".", 1)[-1])
+            if _OWN_CALL.search(called) or _OWN_CALL.search(last):
                 return True
+            if last in ("get", "getenv") and "env" in called and len(e.args) == 2:     # where it lies unless somebody says otherwise
+                return of(e.args[1])
+            if last in _BARE:
+                return False
+            if last == "dirname" and e.args:
+                return self._above(e.args[0], line, depth, seen)
+            if last in ("with_suffix", "with_name") and e.args and ends(e.args[0]):
+                return True
+            if last in _SAME_PLACE and e.args and (len(e.args) > 1 or not isinstance(e.func, ast.Attribute)
+                                                   or isinstance(e.func.value, ast.Name) and e.func.value.id in ("os", "glob", "pathlib")
+                                                   or ast.unparse(e.func.value) == "os.path"):
+                return of(e.args[0])
+            if isinstance(e.func, ast.Attribute) and last != "get" and of(e.func.value):
+                return True
+            # a function of this program that was given nothing but such a path, as `start_repository(Path(folder))`
+            return bool(e.args) and last not in ("get", "getenv") and all(not isinstance(a, ast.Constant) and of(a) for a in e.args)
         return False
+
+    def _is_temporary(self, e: ast.AST, line: int) -> bool:
+        """Whether a value is the temporary file or folder itself, as `tempfile.NamedTemporaryFile()` gives it."""
+        some = [str(v) for v in self.values(e.id, line)] if isinstance(e, ast.Name) else [ast.unparse(e)]
+        return bool(some) and all(re.match(r"(?:\w+\.)?(?:TemporaryDirectory|NamedTemporaryFile)\(", v) for v in some)
+
+    def _above(self, e: ast.AST, line: int, depth: int, seen: tuple) -> bool:
+        """Whether the folder above a path still lies in what the program made for itself. Above the temporary folder it does not."""
+        if depth > DEPTH:
+            return False
+        if isinstance(e, ast.Constant):
+            return isinstance(e.value, str) and bool(_OWN.search(e.value.rstrip("/").rpartition("/")[0])) and not _UP.search(e.value)
+        if isinstance(e, ast.Name) and e.id not in seen:
+            some = self.values(e.id, line)
+            try:
+                return bool(some) and all(self._above(ast.parse(v, mode="eval").body, line, depth + 1, seen + (e.id,)) for v in some)
+            except SyntaxError:                         # what a caller gives
+                return False
+        if isinstance(e, ast.BinOp):
+            return self.own(e.left, line, _OWN, depth + 1, seen)
+        if isinstance(e, ast.JoinedStr):
+            return "/" in _words(e).partition("}")[2] and self.own(e, line, _OWN, depth + 1, seen)
+        if isinstance(e, ast.Call) and e.args:
+            last = ast.unparse(e.func).rsplit(".", 1)[-1]
+            if last in ("join", "Path", "joinpath") and (len(e.args) > 1 or last == "joinpath"):
+                return self.own(e, line, _OWN, depth + 1, seen)
+            if last in _SAME_PLACE:
+                return self._above(e.args[0], line, depth + 1, seen)
+        return isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and e.func.attr in ("resolve", "absolute", "with_suffix", "with_name") \
+            and self._above(e.func.value, line, depth + 1, seen)
 
     def own_word(self, word: str, line: int, shows: re.Pattern) -> bool:
         """The same for one word of a command, as _words shows it, with each name in braces."""
@@ -312,12 +470,49 @@ class _Names:
             elif c != "{":
                 plain += c
             depth += c == "{"
+        if shows is _OWN and _UP.search(plain):
+            return False
         return bool(shows.search(plain)) or any(self.own(n, line, shows) for n in names)
 
 
+def _handed_over(call: ast.Call) -> str | None:
+    """What a remover that is given to another call will delete (`to_thread(shutil.rmtree, folder)`), or None."""
+    for i, a in enumerate(call.args):
+        if isinstance(a, (ast.Attribute, ast.Name)):
+            name = ast.unparse(a)
+            if _REMOVES_ITSELF.search(name) and not _REMOVES_ARGUMENT.search(name) and name.rsplit(".", 1)[0].rsplit(".", 1)[-1] != "Path":
+                return name.rsplit(".", 1)[0]
+            if _REMOVES_ARGUMENT.search(name) or _REMOVES_ITSELF.search(name):
+                return ast.unparse(call.args[i + 1]) if len(call.args) > i + 1 else "?"
+    if any(k.arg == "target" and _REMOVES_ARGUMENT.search(ast.unparse(k.value)) for k in call.keywords):
+        with_what = next((k.value for k in call.keywords if k.arg == "args"), None)
+        return ast.unparse(with_what.elts[0]) if isinstance(with_what, (ast.Tuple, ast.List)) and with_what.elts else "?"
+    return None
+
+
+def _named_program(first: ast.AST) -> str:
+    """The program at the start of a list of words, also when a name holds it (`GIT`, `self.rm`, `BIN / "dropdb"`), or ""."""
+    if isinstance(first, (ast.Name, ast.Attribute)):
+        name = (first.id if isinstance(first, ast.Name) else first.attr).lower().strip("_")
+        return next((p for p in _PROGRAMS if name == p or name.startswith(p + "_") or name.endswith("_" + p)), "")
+    if isinstance(first, ast.BinOp):
+        return _named_program(first.right)
+    if isinstance(first, ast.Call) and first.args:              # str(BIN / "git"), shutil.which("git")
+        return _named_program(first.args[0])
+    if isinstance(first, ast.JoinedStr) or (isinstance(first, ast.Constant) and isinstance(first.value, str)):
+        return _words(first)
+    return ""
+
+
 def _python_losses(text: str, at: Collection[int]) -> list[tuple[int, str, str]]:
-    near = {i for i, line in enumerate(text.splitlines(), 1) if _QUICK.search(line)}
-    if not any(j in near for i in at for j in range(i - 6, i + 7)):
+    other = _other_names(text)
+    by_another = re.compile(rf"(?<![\w.])(?:{'|'.join(map(re.escape, other))})\b[\w.]*\(") if other else None
+    near = {i for i, line in enumerate(text.splitlines(), 1) if _QUICK.search(line) or (by_another and by_another.search(line))}
+    # the names a dangerous text was given to, because the line that runs it need not hold the text
+    held = {m[1] for i, line in enumerate(text.splitlines(), 1) if i in near and (m := _HOLDS.match(line))}
+    changed = "\n".join(line for i, line in enumerate(text.splitlines(), 1) if i in at)
+    if not any(j in near for i in at for j in range(i - 6, i + 7)) and not (
+            held and re.search(rf"\b(?:{'|'.join(map(re.escape, held))})\b", changed)):
         return []
     tree = ast.parse(text)
     names: list[_Names] = []
@@ -344,36 +539,49 @@ def _python_losses(text: str, at: Collection[int]) -> list[tuple[int, str, str]]
         if not isinstance(n, (ast.Call, ast.List, ast.Tuple)) or n.end_lineno - n.lineno > BLOCK_LINES:
             continue
         lines = range(n.lineno, n.end_lineno + 1)
-        if not any(i in near for i in lines) or not any(i in at for i in lines):
+        by_name = isinstance(n, ast.Call) and [
+            t for a in n.args if any(isinstance(x, ast.Name) and x.id in held for x in ast.walk(a)) and not isinstance(a, (ast.List, ast.Tuple, ast.JoinedStr))
+            for t in known().texts(a, n.lineno)]
+        if not (any(i in near for i in lines) or by_name) \
+                or not (any(i in at for i in lines) or any(i in at for _, i in by_name or ())):
             continue
         if isinstance(n, ast.Call):
             called = ast.unparse(n.func)
+            begins, dot, behind = called.partition(".")
+            called = other.get(begins, begins) + dot + behind
             last = called.rsplit(".", 1)[-1]
             target = None
             if _REMOVES_ARGUMENT.search(called):
                 target = ast.unparse(n.args[0]) if n.args else "?"
             elif _REMOVES_ITSELF.search(called):
                 target = called.rsplit(".", 1)[0]
+            else:
+                target = _handed_over(n)
             if target is not None:
                 if not known().own(target, n.lineno):
                     out.append((n.lineno, "deletes a file", ast.unparse(n)))
                 continue
             if last == "add_argument" or called in _ONLY_SAYS:
                 continue
-            texts = [a for a in n.args if isinstance(a, ast.JoinedStr)
-                     or (isinstance(a, ast.Constant) and isinstance(a.value, str))]
+            texts = [a for a in n.args if _is_text(a)]
+            for words in {t for t, _ in by_name} if last in _RUNNERS else ():
+                name = command(words, n.lineno)
+                if name:
+                    out.append((n.lineno, f"runs {name}", words))
             if len(texts) >= 2 or (texts and last in _RUNNERS):
                 words = ("git " if last in ("git", "_git") else "") + " ".join(_words(a) for a in n.args)
                 name = command(words, n.lineno)
                 if name:
                     out.append((n.lineno, f"runs {name}", words))
             if _RUNS_SQL.search(last) and not any(_TEST_DB.search(w) for w in map(_words, n.args) if not re.search(r"\s", w)):
-                out += [(n.lineno, "deletes rows", w.strip()) for w in map(_words, texts) if _loses_rows(w, temporary)]
+                said = dict.fromkeys([*map(_words, texts), *(t for a in n.args for t, _ in known().texts(a, n.lineno))])
+                out += [(n.lineno, "deletes rows", w.strip()) for w in said if _loses_rows(w, temporary)
+                        and not any(w != other and other.startswith(w) for other in said)]      # a piece of one said whole
             if any(k.arg == "method" and isinstance(k.value, ast.Constant) and k.value.value == "DELETE" for k in n.keywords):
                 out.append((n.lineno, "sends DELETE", ast.unparse(n)))
-        elif n.elts and (isinstance(n.elts[0], ast.JoinedStr)
-                         or (isinstance(n.elts[0], ast.Constant) and isinstance(n.elts[0].value, str))):
-            words = " ".join(_words(e) for e in n.elts)
+        elif n.elts and not any(isinstance(e, ast.Constant) and not isinstance(e.value, str) for e in n.elts) \
+                and (first := _named_program(n.elts[0])):
+            words = " ".join([first, *(_words(e) for e in n.elts[1:])])
             name = command(words, n.lineno)
             if name and re.match(rf"(?:\S*/)?{name}\b", words):
                 out.append((n.lineno, f"runs {name}", words))
@@ -404,6 +612,19 @@ def _shell_word(text: str) -> str:
     return text
 
 
+def _after_the_pipe(part: str) -> str:
+    """What stands behind the first `|` of a command that is in no quotes, or nothing."""
+    quote = ""
+    for i, c in enumerate(part):
+        if quote:
+            quote = "" if c == quote and part[i - 1] != "\\" else quote
+        elif c in "\"'":
+            quote = c
+        elif c == "|":
+            return part[i + 1:]
+    return ""
+
+
 def _shell_losses(text: str, at: Iterable[int]) -> list[tuple[int, str, str]]:
     lines = text.splitlines()
     given: dict[str, list[tuple[int, tuple[str, ...]]]] = {}
@@ -419,14 +640,21 @@ def _shell_losses(text: str, at: Iterable[int]) -> list[tuple[int, str, str]]:
         """What the name was last given before this line, or everything it is given when that is only below."""
         some = [x for x in given.get(name, []) if x[1] not in (('""',), ("''",))]
         before = [x for x in some if x[0] <= line]
-        return list(max(before)[1]) if before else [w for x in some for w in x[1]]
+        return list(before[-1][1]) if before else [w for x in some for w in x[1]]
 
     def own(word: str, line: int, shows: re.Pattern = _OWN, depth: int = 0, seen: tuple = ()) -> bool:
-        if shows.search(re.sub(r"\$\{?(?!TMPDIR)\w+", "}", word)):       # its text, and never the name of a variable
+        if shows is _OWN and (m := re.match(r"[\"']*\$\{(?!TMPDIR)\w+:?[-=]([^}]*)\}", word)):    # where it lies unless somebody says otherwise
+            return depth <= DEPTH and own(m[1], line, shows, depth + 1, seen)
+        plain = re.sub(r"\$\{(?!TMPDIR)\w+:?[-=][^}]*\}|\$\{?(?!TMPDIR)\w+", "}", word)       # its text, and never the name of a variable
+        if shows.search(plain) and not (shows is _OWN and _UP.search(plain)):
             return True
         if depth > DEPTH:
             return False
-        for name in re.findall(r"\$\{?([A-Za-z_]\w*)", word):
+        names = re.findall(r"\$\{?([A-Za-z_]\w*)", word)
+        if shows is _OWN and not re.match(r"[\"']*\$\(", word):        # a path lies where it begins, and a bare name nowhere
+            begins = re.match(r"[\"']*\$(?:\{([A-Za-z_]\w*)(?!\w|#)|([A-Za-z_]\w*))", word)
+            names = [begins[1] or begins[2]] if begins else []
+        for name in names:
             if name in seen:
                 continue
             v = values(name, line)
@@ -441,7 +669,9 @@ def _shell_losses(text: str, at: Iterable[int]) -> list[tuple[int, str, str]]:
         line = re.sub(r"(^|\s)#.*", "", lines[i - 1])
         line = re.sub(r"\btrap\s+(['\"])(.*)\1[\sA-Z0-9]*$", r"trap ; \2", line)
         for part in re.split(r"&&|\|\||;|\bdo\b|\bthen\b|\{\s|\btrap\b", line):
-            if not part.strip() or re.match(r"\s*(?:echo|printf|say|log|enable)\b", part):
+            if re.match(r"\s*(?:echo|printf|say|log|enable)\b", part):
+                part = _after_the_pipe(part)            # what is said deletes nothing, and what reads it can
+            if not part.strip():
                 continue
             found = _program(part)
             if found:
@@ -506,6 +736,8 @@ def losses(path: str, text: str, at: Iterable[int]) -> list[Line]:
         return []
     try:
         found = read(text, frozenset(at) if read is _python_losses else at)
+    except RecursionError:                              # one file must not end the reading of all the others
+        raise CannotRead(f"{path} holds names that lead back to each other") from None
     except (SyntaxError, ValueError) as e:
         raise CannotRead(f"{path} is no Python this version can read ({e})") from None
     return [Line(LOSES, path, i, why, " ".join(shown.split())[:SHOWN]) for i, why, shown in sorted(set(found))]
@@ -584,7 +816,8 @@ def doors(path: str, text: str, at: Iterable[int], removed: Iterable[str] = (),
                 add(i, "the line", hit, line)
     if language:
         for line in removed:
-            hit = None if line.strip().startswith(("#", "--", "//", "*")) else first(line)
+            says = ("#", "--", "//", "*") if language == "sql" else ("#", "//", "*")      # `--` opens an option elsewhere
+            hit = None if line.strip().startswith(says) else first(line)
             if hit:
                 add(0, "a removed line", hit, line)
     return out
@@ -596,6 +829,15 @@ def doors(path: str, text: str, at: Iterable[int], removed: Iterable[str] = (),
 _HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
+def _path(shown: str) -> str:
+    """A path as a header of the diff shows it. git puts one with a quote, a backslash or a tab in quotes, with escapes."""
+    shown = shown.split("\t")[0]
+    if not (shown.startswith('"') and shown.endswith('"') and len(shown) > 1):
+        return shown
+    escapes = {"n": "\n", "t": "\t", "a": "\a", "b": "\b", "f": "\f", "r": "\r", "v": "\v"}
+    return re.sub(r"\\([0-7]{3}|.)", lambda m: chr(int(m[1], 8)) if len(m[1]) == 3 else escapes.get(m[1], m[1]), shown[1:-1])
+
+
 def added_and_removed(diff: str) -> dict[str, tuple[list[int], list[str]]]:
     """`git diff -U0 --no-renames --no-prefix` as {path: (the numbers of the added lines, the removed texts)}.
     A hunk's lines are taken by the counts in its header, so a line that itself reads `--- x` is never a header."""
@@ -605,9 +847,9 @@ def added_and_removed(diff: str) -> dict[str, tuple[list[int], list[str]]]:
         line = lines[i]
         i += 1
         if line.startswith("--- "):
-            old_path = line[4:].split("\t")[0]
+            old_path = _path(line[4:])
         elif line.startswith("+++ "):
-            path = line[4:].split("\t")[0]
+            path = _path(line[4:])
             path = old_path if path == "/dev/null" else path
             out.setdefault(path, ([], []))
         elif (m := _HUNK.match(line)):
