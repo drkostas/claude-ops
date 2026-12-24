@@ -29,6 +29,7 @@ import re
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 PROJECTS = Path.home() / ".claude/projects"
@@ -251,9 +252,16 @@ KEEP_BYTES = 20_000
 PART_BYTES = 40_000
 BLOCK = re.compile(r"(?m)^(?=## )")
 MONTHS = {m: i for i, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split(), 1)}
-SPOKEN_DATE = re.compile(r"\b(\d{1,2}) (jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b", re.I)
-ISO_DATE = re.compile(r"\b\d{4}-(\d{2})-(\d{2})\b")
-CLOCK = re.compile(r"\b(\d{1,2}):(\d{2})\b")
+#: whole month names only, so "6 decisions" and "3 marked files" are no dates, and a small "may" is the verb
+_MONTH = (r"(?i:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?"
+          r"|nov(?:ember)?|dec(?:ember)?)|May|MAY")
+ISO_DATE = re.compile(r"\b(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})\b")
+SPOKEN_DATE = re.compile(rf"\b(?P<day>\d{{1,2}}) (?P<month>{_MONTH})\b(?:,? (?P<year>20\d\d)\b)?")
+MONTH_FIRST = re.compile(rf"\b(?P<month>{_MONTH}) (?P<day>\d{{1,2}})\b(?![:.]\d)(?:,? (?P<year>20\d\d)\b)?")
+#: 22:31, or 22.31 where no colon clock stands, and 22:3x for a time read to ten minutes. A longer number such as
+#: 2.1.337 is no clock
+CLOCKS = (re.compile(r"(?<![\d:.])([01]?\d|2[0-3]):([0-5][\dx])(?!\w)"),
+          re.compile(r"(?<![\w.#])([01]?\d|2[0-3])\.([0-5][\dx])(?![\w%]|\.\d)"))
 
 
 @dataclass(frozen=True)
@@ -261,82 +269,120 @@ class Split:
     path: Path               # the note, now short
     parts: list[Path]        # the new files that hold the moved blocks, oldest first
     before: int              # the note's bytes before
-    after: int               # and after
-    moved: list[str]         # the headings of the moved blocks, in the note's order
+    after: int               # and after. It can still be long, because undated blocks and the first lines stay
+    moved: list[str]         # the headings of the moved blocks, oldest first
 
 
-def heading_time(block: str) -> tuple[int, int, int, int] | None:
-    """(month, day, hour, minute) from a block's heading line, None when it names no day. A heading without a
-    clock counts as the start of its day."""
+def heading_time(block: str, today: date) -> tuple[datetime, datetime] | None:
+    """The earliest and the latest moment a block's heading can mean, None when it names no day. The two are the same
+    when it names a clock, ten minutes wide for 22:3x, and the two ends of the day when it names none. The first day and the first clock count. A
+    day without a year is the last such day that is not after `today` (one day on is let through)."""
     line = block.split("\n", 1)[0]
-    if iso := ISO_DATE.search(line):
-        month, day = int(iso.group(1)), int(iso.group(2))
-    elif spoken := SPOKEN_DATE.search(line):
-        month, day = MONTHS[spoken.group(2).lower()], int(spoken.group(1))
-    else:
+    found = min((m for rx in (ISO_DATE, SPOKEN_DATE, MONTH_FIRST) if (m := rx.search(line))),
+                key=lambda m: m.start(), default=None)
+    if found is None:
         return None
-    clock = CLOCK.search(line)
-    return (month, day, int(clock.group(1)), int(clock.group(2))) if clock else (month, day, 0, 0)
+    month = found["month"]
+    month = int(month) if month.isdigit() else MONTHS[month[:3].lower()]
+    # five years back reach a 29 February
+    years = [int(found["year"])] if found["year"] else range(today.year + 1, today.year - 5, -1)
+    for year in years:
+        try:
+            day = datetime(year, month, int(found["day"]))
+        except ValueError:
+            continue
+        if not found["year"] and day.date() > today + timedelta(days=1):
+            continue
+        clock = next((m for rx in CLOCKS if (m := rx.search(line[:found.start()] + " " * len(found[0]) + line[found.end():]))),
+                     None)
+        if clock:
+            return tuple(day.replace(hour=int(clock[1]), minute=int(clock[2].replace("x", d))) for d in "09")
+        return day, day.replace(hour=23, minute=59)
+    return None
 
 
-def newest_first(blocks: Sequence[str]) -> bool:
-    """Whether a note puts its newest block at the top. The headings' own dates decide, step by step, and a note
-    whose headings carry no dates is taken as one that is added to at its end."""
-    times = [t for t in map(heading_time, blocks) if t is not None]
-    # a step of more than half a year is a new year, not a step back
-    steps = [(b > a) != (abs(b[0] - a[0]) > 6) for a, b in zip(times, times[1:]) if a != b]
-    return steps.count(False) > steps.count(True)
+def _size(text: str) -> int:
+    return len(text.encode("utf-8", "surrogateescape"))
+
+
+def older_blocks(blocks: Sequence[str], today: date, keep_bytes: int = KEEP_BYTES) -> list[int]:
+    """Which blocks a split moves, as their places in `blocks`, oldest first. Each block goes by the day and clock in
+    its own heading, wherever it stands. The newest stay up to `keep_bytes`, and every block that can be the newest one
+    always does, since headings without a clock can leave more than one. A block whose heading names no day never moves."""
+    times = {i: at for i, block in enumerate(blocks) if (at := heading_time(block, today))}
+    if not times:
+        return []
+    # of two with the same time the one further down was written later
+    order = sorted(times, key=lambda i: (times[i][1], i), reverse=True)
+    latest = max(start for start, _end in times.values())
+    always = {i for i, (_start, end) in times.items() if end >= latest}
+    room = keep_bytes - sum(_size(blocks[i]) for i in always)
+    old: list[int] = []
+    for i in order:
+        if i in always:
+            continue
+        room -= _size(blocks[i])
+        if room < 0:
+            old.append(i)
+    return old[::-1]
+
+
+def _read(path: Path) -> tuple[bytes, str, list[str], date]:
+    """A note's bytes, the text before its first block, its blocks, and the day it was last written."""
+    written = datetime.fromtimestamp(path.stat().st_mtime).date()
+    raw = path.read_bytes()
+    head, *blocks = BLOCK.split(raw.decode("utf-8", "surrogateescape"))
+    return raw, head, blocks, written
+
+
+def movable_bytes(path: Path, *, keep_bytes: int = KEEP_BYTES) -> int:
+    """How many bytes split_note would move out of a note, 0 when it would leave it as it is."""
+    _raw, _head, blocks, written = _read(Path(path))
+    return sum(_size(blocks[i]) for i in older_blocks(blocks, written, keep_bytes))
 
 
 def split_note(path: Path, *, keep_bytes: int = KEEP_BYTES, part_bytes: int = PART_BYTES) -> Split | None:
     """Move the older `## ` blocks of a note into new files beside it, and link them from the note.
 
-    The text before the first block stays, and so do the newest blocks up to `keep_bytes`, always at least one.
-    Every moved byte is in a part file, written and read back before the note itself is replaced, and the note is
-    replaced in one step. Parts are new files each time (`<note>-part-1.md`, `-part-2.md`, ...), so an old part is
-    never written again. None when nothing can be moved: a note without blocks, one with a single block, or one
-    that is short already. Raises OSError when a file cannot be written, and RuntimeError when the note changed
+    older_blocks says which ones. The text before the first block, every block without a day in its heading and the
+    newest blocks stay, in their order. Every moved byte is in a part file, written and read back before the note
+    itself is replaced, and the note is replaced in one step. Parts are new files each time (`<note>-part-1.md`,
+    `-part-2.md`, ...), so an old part is never written again. A link is followed, and the file it leads to is split.
+    None when no block can move. Raises OSError when a file cannot be written, and RuntimeError when the note changed
     while it was read. Either leaves the note as it was."""
-    path = Path(path)
+    path = Path(path).resolve(strict=True)
     stamp = path.stat().st_mtime_ns
-    raw = path.read_bytes()
-    head, *blocks = BLOCK.split(raw.decode("utf-8", "surrogateescape"))
-    size = lambda s: len(s.encode("utf-8", "surrogateescape"))   # noqa: E731
-    top = newest_first(blocks)
-    order = blocks if top else blocks[::-1]                       # newest first
-    kept, room = 0, keep_bytes
-    for block in order:
-        if kept and size(block) > room:
-            break
-        kept, room = kept + 1, room - size(block)
-    old = order[kept:][::-1]                                      # oldest first
+    raw, head, blocks, written = _read(path)
+    old = older_blocks(blocks, written, keep_bytes)
     if not old:
         return None
     groups: list[list[str]] = [[]]
-    for block in old:
-        if groups[-1] and sum(map(size, groups[-1])) + size(block) > part_bytes:
+    for i in old:
+        if groups[-1] and sum(map(_size, groups[-1])) + _size(blocks[i]) > part_bytes:
             groups.append([])
-        groups[-1].append(block)
+        groups[-1].append(blocks[i])
     parts: list[Path] = []
-    number = 1
-    for group in groups:
-        while (part := path.with_name(f"{path.stem}-part-{number}.md")).exists():
-            number += 1
-        title = f"---\nname: {part.stem}\ndescription: \"older blocks of {path.stem}, opened only to look something up\"\n---\n\n"
-        data = (title + "".join(b if b.endswith("\n") else b + "\n" for b in group)).encode("utf-8", "surrogateescape")
-        with open(part, "xb") as fh:                              # never over a file that is there
-            fh.write(data)
-        parts.append(part)
-        if part.read_bytes() != data:
-            raise OSError(f"{part} does not hold what was written to it")
-    links = ", ".join(f"[{p.stem}]({p.name})" for p in parts)
-    line = f"Older blocks of this note are in {links}. Open them only to look something up.\n\n"
-    if not head.endswith("\n\n"):
-        head = head.rstrip("\n") + "\n\n" if head.strip() else ""
-    stay = blocks[:kept] if top else blocks[-kept:]
-    new = (head + line + "".join(stay)).encode("utf-8", "surrogateescape")
     fresh = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    number = 1
     try:
+        for group in groups:
+            while (part := path.with_name(f"{path.stem}-part-{number}.md")).exists():
+                number += 1
+            title = (f"---\nname: {part.stem}\ndescription: \"older blocks of {path.stem}, opened only to look something "
+                     f"up\"\n---\n\n")
+            data = (title + "".join(b if b.endswith("\n") else b + "\n" for b in group)).encode("utf-8", "surrogateescape")
+            with open(part, "xb") as fh:                          # never over a file that is there
+                parts.append(part)
+                fh.write(data)
+            if part.read_bytes() != data:
+                raise OSError(f"{part} does not hold what was written to it")
+        links = ", ".join(f"[{p.stem}]({p.name})" for p in parts)
+        line = f"Older blocks of this note are in {links}. Open them only to look something up.\n\n"
+        if head.strip() and not head.endswith("\n\n"):
+            head = head.rstrip("\n") + "\n\n"
+        gone = set(old)
+        stay = [b if b.endswith("\n") else b + "\n" for i, b in enumerate(blocks) if i not in gone]
+        new = (head + line + "".join(stay)).encode("utf-8", "surrogateescape")
         fresh.write_bytes(new)
         os.chmod(fresh, path.stat().st_mode & 0o777)
         if path.stat().st_mtime_ns != stamp:
@@ -347,4 +393,4 @@ def split_note(path: Path, *, keep_bytes: int = KEEP_BYTES, part_bytes: int = PA
         for part in parts:
             part.unlink(missing_ok=True)                          # the note still holds everything
         raise
-    return Split(path, parts, len(raw), len(new), [b.split("\n", 1)[0].lstrip("# ").strip() for b in blocks if b in old])
+    return Split(path, parts, len(raw), len(new), [blocks[i].split("\n", 1)[0].removeprefix("##").strip() for i in old])

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from datetime import date, datetime
 
 import pytest
 
@@ -337,19 +338,87 @@ def test_a_split_moves_the_older_blocks_and_loses_nothing(tmp_path):
     assert got.moved == [f"State at 0{i}:00 on 23 December 2026" for i in range(len(got.moved))]
 
 
-def test_a_note_with_its_newest_block_on_top_keeps_the_top(tmp_path):
+TODAY = date(2026, 12, 25)
+
+
+def headings(p):
+    return [ln[3:] for ln in p.read_text().splitlines() if ln.startswith("## ")]
+
+
+def on(p, *when):
+    """Give the note the day it was last written, which decides the year of a heading without one."""
+    at = datetime(*when).timestamp()
+    os.utime(p, (at, at))
+    return p
+
+
+def test_each_block_goes_by_its_own_date_and_not_by_the_end_it_stands_at(tmp_path):
     p = tmp_path / "n.md"
-    p.write_text("".join(block(f"{d} Dec, 10:00", 9) for d in (24, 23, 22, 21)))
-    got = mn.split_note(p)
-    assert "## 24 Dec, 10:00" in p.read_text() and "## 21 Dec" not in p.read_text()
-    assert got.moved[-1] == "21 Dec, 10:00"
+    titles = ["24 Dec 19:42, the ovens", "24 Dec 18:10, flour", "24 Dec 16:00, yeast", "24 Dec 15:20, salt",
+              "24 Dec 14:05, water", "24 Dec 13:00, trays", "24 Dec 12:13, the shop", "What to keep in mind",
+              "24 Dec 22:53, the van", "25 Dec 00:02, the order"]
+    p.write_text("".join(block(t, 6) for t in titles))
+    got = mn.split_note(on(p, 2026, 12, 25, 0, 3))
+    assert headings(p) == ["24 Dec 19:42, the ovens", "What to keep in mind", "24 Dec 22:53, the van",
+                           "25 Dec 00:02, the order"]
+    assert got.moved == titles[6:0:-1]
 
 
-def test_the_direction_is_read_from_the_dates_and_a_new_year_is_a_step_forward():
-    assert not mn.newest_first(["## 30 Dec 2026\n", "## 2 Jan 2027\n"])
-    assert mn.newest_first(["## 2027-01-02 09:00\n", "## 2026-12-30\n"])
-    assert not mn.newest_first(["## one\n", "## two\n"])
-    assert not mn.newest_first(["## 23 Dec, 09:10\n", "## 23 Dec, 11:00\n", "## 22 Dec\n", "## 24 Dec\n"])
+def test_blocks_without_a_date_never_move(tmp_path):
+    p = tmp_path / "n.md"
+    titles = ["Mistakes to keep in mind", "My open items", "State on 23 December 2026 at 22.31", "23 December 2026, 9:05",
+              "6 decisions I made", "How 3 marked files may move"]
+    p.write_text("".join(block(t, 15) for t in titles))
+    got = mn.split_note(on(p, 2026, 12, 24))
+    assert got.moved == ["23 December 2026, 9:05"]
+    assert headings(p) == [t for t in titles if t not in got.moved]
+    assert got.after > mn.PART_BYTES                              # still long, and the caller is told so
+    assert mn.movable_bytes(p) == 0 and mn.split_note(p) is None
+
+
+@pytest.mark.parametrize("heading, at", [
+    ("State at 20:46 on 23 December 2026 (after 20:02)", (2026, 12, 23, 20, 46)),
+    ("24 Dec, 22.31", (2026, 12, 24, 22, 31)),
+    ("Written 2026-12-24 at 07:18", (2026, 12, 24, 7, 18)),
+    ("STATE AT 23:45, 23 NOV", (2026, 11, 23, 23, 45)),
+    ("Dec 24, 2026, 6:05", (2026, 12, 24, 6, 5)),
+    ("30 Dec, 10:00", (2025, 12, 30, 10, 0)),
+])
+def test_a_heading_says_when(heading, at):
+    assert mn.heading_time(f"## {heading}\ntext 1 Jan 2020 at 01:01\n", TODAY) == (datetime(*at),) * 2
+
+
+@pytest.mark.parametrize("heading", ["6 decisions", "3 marked files", "3 may stay", "31 February", "written at 14:06",
+                                     "What to keep"])
+def test_a_heading_without_a_day_says_nothing(heading):
+    assert mn.heading_time(f"## {heading}\n", TODAY) is None
+
+
+@pytest.mark.parametrize("heading", ["24 Dec, version 2.1.337", "24 Dec, 12.50% done", "24 Dec 2026"])
+def test_a_number_that_is_no_clock_leaves_the_whole_day(heading):
+    assert mn.heading_time(f"## {heading}\n", TODAY) == (datetime(2026, 12, 24), datetime(2026, 12, 24, 23, 59))
+
+
+def test_a_day_without_a_clock_keeps_both_blocks_that_can_be_the_newest():
+    blocks = [block(t, 20) for t in ("24 Dec", "24 Dec 23:50", "24 Dec 08:00", "23 Dec")]
+    assert mn.older_blocks(blocks, TODAY) == [3, 2]
+
+
+def test_of_blocks_that_can_all_be_the_newest_none_moves():
+    assert mn.older_blocks([block(t, 20) for t in ("24 Dec, ovens", "24 Dec, flour", "23 Dec")], TODAY) == [2]
+    assert mn.older_blocks([block(t, 20) for t in ("24 Dec 23:5x", "24 Dec 23:52", "24 Dec 23:4x", "24 Dec 23:41")],
+                           TODAY) == [3, 2]
+
+
+def test_a_link_is_followed_and_stays_a_link(tmp_path):
+    real = tmp_path / "real" / "n.md"
+    real.parent.mkdir()
+    real.write_text("".join(block(f"{d} Dec 2026", 9) for d in (1, 2, 3, 4)))
+    link = tmp_path / "n.md"
+    link.symlink_to(real)
+    got = mn.split_note(link)
+    assert link.is_symlink() and link.read_text() == real.read_text()
+    assert got.path == real.resolve() and all(q.parent == real.parent.resolve() for q in got.parts)
 
 
 def test_a_second_split_makes_new_parts_and_leaves_the_first_alone(tmp_path):
