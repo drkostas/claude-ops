@@ -64,7 +64,7 @@ def test_success_with_no_words_is_no_token(env):
 
 def test_a_failed_call_never_gives_what_it_printed(env):
     token, why = gh_token.read(env=env, run=gh((1, "gho_half", "broken")), tries=1)
-    assert token is None and "gho_half" not in why
+    assert token is None and "gho_half" not in why and "in 1 try (" in why
 
 
 @pytest.mark.parametrize("fault,words", [(subprocess.TimeoutExpired("gh", 20), "within 20 s"),

@@ -171,6 +171,7 @@ def test_a_table_nobody_could_read_says_so(monkeypatch):
 
     monkeypatch.setattr(proclist, "one", refuses)
     assert 8 not in few and cc.unread(few) and bool(few), "and here the kernel refused and no list came either"
+    assert few[me]["ppid"] == os.getppid() and list(few) == [me], "what was read before still holds, and only that"
     counted = cc._Asked(None)
     assert len(counted) == 0 and cc.unread(counted)
 

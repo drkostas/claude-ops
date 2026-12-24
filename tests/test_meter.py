@@ -980,6 +980,7 @@ def test_carrying_prices_each_part_by_the_calls_of_its_folders(tmp_path):
         ("b1", "s-b", 1000.0, fable, 1, 10, 0, 80000, 0, str(other)),
         ("c1", "s-c", 1000.0, opus, 1, 10, 900, 100, 0, str(gone)),
         ("o1", "s-old", -2000000.0, opus, 1, 10, 900, 100, 0, str(app)),
+        ("e1", "s-end", 2000.0, opus, 1, 10, 0, 70000, 0, str(app)),  # at the end of the window, which is no part of it
     ]
     conn.executemany("INSERT INTO responses(message_id, session_id, at, model, input, output, cache_read, cache_write, subagent, cwd) "
                      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)

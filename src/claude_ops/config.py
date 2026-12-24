@@ -403,7 +403,9 @@ class _Asked(Mapping):
     def _all(self) -> dict:
         if not self._whole:
             table = processes_read(env=self._env)
-            self._rows, self._whole, self.unread = table or {}, True, table is None
+            # when nobody could read the whole, what was read one by one still holds, such as a caller's own process
+            self._rows = {p: r for p, r in self._rows.items() if r} if table is None else table
+            self._whole, self.unread = True, table is None
         return self._rows
 
     def __iter__(self):
