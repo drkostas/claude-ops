@@ -42,7 +42,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import github_remote
+from . import github_remote, secret_lines
 
 DEFAULTS = {"leave_out": [], "any_size": [".md"],
             "text": [".txt", ".tex", ".bib", ".svg", ".py", ".sh", ".sql", ".yaml", ".yml", ".toml", ".json",
@@ -53,18 +53,9 @@ DEFAULTS = {"leave_out": [], "any_size": [".md"],
 SECRET_NAMES = ("*.pem", "*.key", "*.p12", "*.pfx", ".env", ".env.*", "id_rsa*", "id_ed25519*", "*.keychain*",
                 "*credentials*.json", "*client_secret*.json", ".netrc", ".pgpass")
 
-#: kind -> pattern. A value that is a placeholder or a variable does not count.
+#: kind -> pattern: the keys and passwords every reader of a text looks for (secret_lines), and numbers of a person's own
 SECRETS = {
-    "private key": r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
-    "AWS access key": r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
-    "GitHub token": r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,})",
-    "Google API key": r"\bAIza[0-9A-Za-z_\-]{35}",
-    "Slack token": r"\bxox[abposr]-[0-9A-Za-z\-]{20,}",
-    "API secret key": r"\bsk-(?=[A-Za-z0-9_\-]*\d)(?=[A-Za-z0-9_\-]*[A-Z])[A-Za-z0-9_\-]{24,}",
-    "signed token": r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}",
-    "password in a web address": r"\b[a-z][a-z0-9+.\-]*://[^/\s:@\"'<>{}$*]+:(?![<{$*])[^/\s@\"'<>{}$*]{6,}@",
-    "password or key value": r"(?i)(?:password|passwd|passphrase|secret|api[_\-]?key|token)[\"']?\s*[:=]\s*[\"']?"
-                             r"(?=[^\s\"'`,;()]*\d)(?=[^\s\"'`,;()]*[A-Za-z])(?![<{$*\[./~%])[^\s\"'`,;()<>{}]{10,}",
+    **secret_lines.SECRETS,
     "labelled account or tax number": r"(?i)(?:\baccount (?:number|no\.?)|\brouting number|\bssn\b|\btax id\b|"
                                       r"\bamka\b|\bafm\b|ΑΦΜ|ΑΜΚΑ)[^\n\d]{0,20}\d[\d \-]{6,}\d",
 }

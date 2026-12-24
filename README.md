@@ -645,6 +645,7 @@ without raising. It cannot see a function the code under test calls that the tes
 ```bash
 claude-ops union <worktree> --ordered order.txt --journal CHANGES.md   # in a stopped diff3 rebase
 claude-ops secret-shapes <worktree> origin/main --shapes shapes.json   # or --pre-push in a git hook
+claude-ops secret-lines docs/setup.md                                  # which lines hold a password or key
 claude-ops mutate <worktree> --run "pytest -q {copy}/tests" --function src/pkg/mod.py:name
 claude-ops plan-apply PLAN.md 'Step 1' 'Step 2'                       # --steps lists them
 claude-ops pr-changes --repo owner/name --text "fix spawn_helpers"     # which open PR changes it
@@ -664,6 +665,12 @@ claude-ops read-change origin/main                                      # a fres
   rebase. Rebase with `-c merge.conflictStyle=diff3`.
 - `secret-shapes` refuses commits whose added lines match a shape a secret scanner flagged before,
   from a JSON file the project keeps. It reads every commit, as a pull request scanner does.
+- `secret-lines` reads a text (files, or standard input) and names each line that shows a password or
+  key, with its kind and never with the value. It exits 3 when there is one, 0 when there is none and 2
+  when it could not read, so a program that publishes texts can ask it first. It knows the keys of about
+  thirty services by their shape, a value beside a name such as `password`, and a value written after it
+  in a sentence. A line that is only an example says "example only" on the page, on the line or before its
+  block of code, where a reader sees it too. A comment does not count.
 - `mutate` changes a function on purpose (negated tests, moved boundaries, removed calls, None
   returns) in a copy of the worktree, runs the command there, and lists every change the tests let
   through. `--run` is run with no shell, so a command that needs one (`cd`, `&&`, a redirect) is
