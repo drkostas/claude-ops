@@ -448,7 +448,11 @@ def shell_pid(ps_text: str) -> int | None:
 
 
 def cwd_of(pid: int, *, run=subprocess.run, env: Mapping[str, str] | None = None) -> str | None:
-    """The working folder of a process, read with lsof, or None when it cannot be read."""
+    """The working folder of a process, or None when it cannot be read. On macOS the kernel is asked, and lsof
+    when it does not say, or when the caller gives its own `run`."""
+    from . import proclist   # noqa: PLC0415
+    if run is subprocess.run and (known := proclist.folder(int(pid))) is not None:
+        return known
     try:
         r = run(["/usr/sbin/lsof", "-a", "-d", "cwd", "-p", str(int(pid)), "-Fn"],
                 capture_output=True, text=True, timeout=5, env=env)
@@ -532,6 +536,28 @@ def _under_iterm(pid: int, procs: Mapping[int, tuple[int, str]]) -> bool:
     return False
 
 
+def _parents(env: Mapping[str, str] | None, run=subprocess.run, commands: bool = True) -> dict[int, tuple[int, str]] | None:
+    """Every process as {pid: (its parent, its command)}, or None when they cannot be listed. On macOS they come from
+    the kernel with no program started (killguard.process_table). A caller that gives its own `run` gets one `ps`.
+    `commands=False` leaves the commands empty, which reads less."""
+    if run is subprocess.run:
+        from .killguard import process_table   # noqa: PLC0415
+        table = process_table(commands)
+        return None if table is None else {pid: (row[0], row[2]) for pid, row in table.items()}
+    try:
+        r = run(["ps", "-Ao", "pid=,ppid=,command="], capture_output=True, text=True, timeout=10, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    procs: dict[int, tuple[int, str]] = {}
+    for line in r.stdout.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            procs[int(parts[0])] = (int(parts[1]), parts[2] if len(parts) > 2 else "")
+    return procs
+
+
 def doubled_clients(*, prefix: str = "claude-", tmux: str = "tmux", env: Mapping[str, str] | None = None,
                     run=subprocess.run) -> dict[str, list[dict]] | None:
     """{tmux session: its plain iTerm2 clients after the first} for each session whose name starts
@@ -539,21 +565,16 @@ def doubled_clients(*, prefix: str = "claude-", tmux: str = "tmux", env: Mapping
     tabs (an iTerm2 that restores two saved tabs of one session when it starts does this). Each client
     is {tty, pid, created}, oldest first, and the oldest is left out, so what is returned is what to
     detach. A control-mode client is not counted, nor a client outside iTerm2 (an ssh login, another
-    terminal app), which a person may have opened on purpose. None when tmux or ps does not answer,
-    and TmuxNotFound when tmux cannot be started."""
+    terminal app), which a person may have opened on purpose. None when tmux does not answer or the
+    processes cannot be listed, and TmuxNotFound when tmux cannot be started."""
     try:
         r = _tmux(tmux, ["list-clients", "-F", "#{client_tty}\t#{client_pid}\t#{client_created}\t"
                          "#{client_control_mode}\t#{session_name}"], env=env, run=run)
-        ps = run(["ps", "-Ao", "pid=,ppid=,command="], capture_output=True, text=True, timeout=10, env=env)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if r.returncode != 0 or ps.returncode != 0:
+    procs = _parents(env, run) if r.returncode == 0 else None
+    if procs is None:
         return None
-    procs: dict[int, tuple[int, str]] = {}
-    for line in ps.stdout.splitlines():
-        parts = line.split(None, 2)
-        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
-            procs[int(parts[0])] = (int(parts[1]), parts[2] if len(parts) > 2 else "")
     by: dict[str, list[dict]] = {}
     for line in r.stdout.splitlines():
         p = line.split("\t")
@@ -585,18 +606,12 @@ def _pids(argv: Sequence[str], env: Mapping[str, str] | None) -> list[int]:
 
 
 def _children(pid: int, env: Mapping[str, str] | None, besides: Sequence[int] = (), run=subprocess.run) -> int:
-    """How many processes have `pid` as their parent, leaving out the pids in `besides`. -1 when ps
-    does not answer."""
-    try:
-        r = run(["/bin/ps", "-Ao", "pid=,ppid="], capture_output=True, text=True, timeout=10, env=env)
-    except (OSError, subprocess.TimeoutExpired):
+    """How many processes have `pid` as their parent, leaving out the pids in `besides`. -1 when the
+    processes cannot be listed."""
+    procs = _parents(env, run, commands=False)
+    if procs is None:
         return -1
-    n = 0
-    for line in r.stdout.splitlines():
-        parts = line.split()
-        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-            n += int(parts[1]) == pid and int(parts[0]) not in besides
-    return n
+    return sum(ppid == pid and child not in besides for child, (ppid, _command) in procs.items())
 
 
 class Processes:
@@ -623,8 +638,18 @@ class Processes:
         return proclist.alive(pid) is not False
 
     def table(self) -> list[tuple[int, str, float | None, str]]:
-        """Every process as (pid, ps state, seconds since it started, command line); [] when ps does
-        not answer."""
+        """Every process as (pid, ps state, seconds since it started, command line); [] when they
+        cannot be listed. On macOS they come from the kernel with no program started, and the state is T
+        for a stopped process, Z for one that ended and R for every other."""
+        import time   # noqa: PLC0415
+
+        from . import proclist   # noqa: PLC0415
+        rows = proclist.snapshot()
+        if rows is not None:
+            now = time.time()
+            return [(pid, "T" if row.stopped else "Z" if row.ended else "R", max(0.0, now - row.started),
+                     " ".join(words) if words else proclist.program(pid, row, words))
+                    for pid, (row, words) in rows.items()]
         try:
             r = subprocess.run(["/bin/ps", "-Ao", "pid=,stat=,etime=,command="], capture_output=True, text=True,
                                timeout=10, env=self.env)

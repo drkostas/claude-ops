@@ -2110,6 +2110,12 @@ def test_running_claude_lists_only_claude_programs(monkeypatch):
                "  11 node node /x/claude-thing.js\n"
                "  12 claude claude\n"
                "  13 /bin/zsh zsh -c claude -n fake\n")
+    row = cu.proclist.Process(1, 1, cu.os.getuid(), 0.0, False, "")
+    monkeypatch.setattr(cu.proclist, "snapshot", lambda: {
+        10: (row, ["/usr/local/bin/claude", "-n", "build"]), 11: (row, ["node", "/x/claude-thing.js"]),
+        12: (row, ["claude"]), 13: (row, ["zsh", "-c", "claude -n fake"]), 14: (row, None)})
+    assert cu.running_claude() == {10: "/usr/local/bin/claude -n build", 12: "claude"}
+    monkeypatch.setattr(cu.proclist, "snapshot", lambda: None)       # where the kernel gives no list, one ps
     monkeypatch.setattr(cu.subprocess, "run",
                         lambda *a, **k: subprocess.CompletedProcess(a[0], 0, listing, ""))
     assert cu.running_claude() == {10: "/usr/local/bin/claude -n build", 12: "claude"}

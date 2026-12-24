@@ -12,6 +12,7 @@ milliseconds and the names and arguments of every process in 30 of processor tim
 - `program(pid, row, words)`: what `ps -o comm=` prints for it.
 - `path(pid)`: the file of the program it runs, for a process of any user.
 - `processor_seconds(pid)`: the processor time it has used, for a process of the same user.
+- `folder(pid)`: the folder it runs in, for a process of the same user.
 - `alive(pid)`: whether it runs. One that has ended and was not collected by its parent does not.
 - `starts()`: how many of the kernel's numbers for processes are used since the Mac started, of `STARTS_LIMIT`.
 
@@ -31,7 +32,7 @@ from typing import NamedTuple
 #: on every read against the one row it knows, its own process.
 ROW = 648
 _STARTED, _STAT, _PID, _NAME, _OWNER, _PARENT = 0, 36, 40, 243, 420, 560
-_ENDED = 5              # SZOMB: it has ended, and its parent has not collected it
+_STOPPED, _ENDED = 4, 5  # SSTOP: a signal stopped it. SZOMB: it has ended, and its parent has not collected it
 ARG_MAX = 1 << 20       # the most a command line and its environment take
 DEFUNCT = "<defunct>"   # what ps prints for one that has ended
 STARTS_LIMIT = 1 << 31  # the kernel counts them in a signed 32-bit number (p_idversion)
@@ -44,6 +45,7 @@ class Process(NamedTuple):
     started: float      # seconds since the epoch
     ended: bool         # waits for its parent to collect it
     name: str           # at most 16 characters, and for some programs their version: `program` gives the full one
+    stopped: bool = False   # a signal stopped it, and it waits for another to go on (state T in ps)
 
 
 class _Timebase(ctypes.Structure):
@@ -72,7 +74,8 @@ def _parse(raw: bytes) -> dict[int, Process]:
         uid, = struct.unpack_from("<I", raw, at + _OWNER)
         ppid, pgid = struct.unpack_from("<ii", raw, at + _PARENT)
         name = raw[at + _NAME:at + _NAME + 17].partition(b"\0")[0].decode(errors="replace")
-        out[pid] = Process(ppid, pgid, uid, sec + usec / 1e6, raw[at + _STAT] == _ENDED, name)
+        out[pid] = Process(ppid, pgid, uid, sec + usec / 1e6, raw[at + _STAT] == _ENDED, name,
+                           raw[at + _STAT] == _STOPPED)
     return dict(sorted(out.items()))
 
 
@@ -237,6 +240,19 @@ def processor_seconds(pid: int) -> float | None:
     if libs[1].proc_pidinfo(pid, 4, ctypes.c_uint64(0), info, len(info)) != len(info):       # PROC_PIDTASKINFO
         return None
     return sum(struct.unpack_from("<QQ", info.raw, 16)) * libs[2] / 1e9
+
+
+def folder(pid: int) -> str | None:
+    """The folder `pid` runs in, as `lsof -d cwd` names it, so a folder removed since keeps its path. None when the
+    process has ended or belongs to another user."""
+    libs = _libraries()
+    if libs is None:
+        return None
+    # struct proc_vnodepathinfo: the working folder and the root, each a description of 152 bytes and a path of 1024
+    info = ctypes.create_string_buffer(2 * (152 + 1024))
+    if libs[1].proc_pidinfo(pid, 9, ctypes.c_uint64(0), info, len(info)) != len(info):       # PROC_PIDVNODEPATHINFO
+        return None
+    return info.raw[152:152 + 1024].partition(b"\0")[0].decode(errors="replace") or None
 
 
 def command_lines(pids) -> dict[int, str] | None:

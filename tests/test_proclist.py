@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -9,7 +10,7 @@ import time
 import pytest
 
 from claude_ops import config as cc
-from claude_ops import killguard, proclist, update
+from claude_ops import chat, iterm, killguard, proclist, update
 
 mac = pytest.mark.skipif(sys.platform != "darwin", reason="these readings are of the macOS kernel")
 
@@ -45,6 +46,73 @@ def test_every_reader_answers_with_no_program_started(children, monkeypatch):
     assert procs[ended.pid]["comm"] == table[ended.pid][2] == proclist.DEFUNCT
     assert procs[1]["ppid"] == 0 and procs[1]["comm"].endswith("launchd") and procs[1]["cpu"] is None
     assert update.command_lines([runs.pid, ended.pid]) == {runs.pid: table[runs.pid][2]}
+
+
+@mac
+def test_the_readings_of_iterm_and_of_a_chat_start_no_ps(children, monkeypatch, tmp_path):
+    runs, ended = children
+    tmux, real, me = tmp_path / "tmux", subprocess.Popen, os.getpid()
+    tmux.write_text(f"#!/bin/sh\ncase \"$*\" in *list-panes*) printf 'work\\t{os.getppid()}\\n';; "
+                    f"*) printf '/dev/ttys001\\t{runs.pid}\\t5\\t0\\tclaude-a\\n';; esac\n")
+    tmux.chmod(0o755)
+
+    # below subprocess.run, because these functions hold that one as a default from when they were defined
+    def only_tmux(argv, *a, **k):
+        assert argv[0] == str(tmux), f"a program was started: {argv}"
+        return real(argv, *a, **k)
+    monkeypatch.setattr(subprocess, "Popen", only_tmux)
+    monkeypatch.setattr(chat, "TMUX", str(tmux))
+    assert iterm._children(me, None) >= 2 and iterm._children(me, None, besides=(runs.pid,)) == iterm._children(me, None) - 1
+    assert iterm._children(runs.pid, None) == 0, "none is a number, and not an answer that is missing"
+    table = {pid: (stat, age, line) for pid, stat, age, line in iterm.Processes().table()}
+    assert table[runs.pid][0] == "R" and 0 <= table[runs.pid][1] < 120 and table[runs.pid][2].endswith("# proclist marker")
+    assert table[ended.pid][0] == "Z"
+    runs.send_signal(signal.SIGSTOP)
+    end = time.monotonic() + 20
+    while time.monotonic() < end and not proclist.one(runs.pid).stopped:
+        time.sleep(0.01)
+    assert {pid: stat for pid, stat, _age, _line in iterm.Processes().table()}[runs.pid] == "T", "a stopped one, as ps says it"
+    runs.send_signal(signal.SIGCONT)
+    assert chat.pane_owner(me) == "work" and chat.pane_owner(1) is None
+    assert chat.parent_of(runs.pid)[0] == str(me) and chat.parent_of(runs.pid)[1] == table[runs.pid][2].split(" -c ")[0]
+    assert iterm.doubled_clients(tmux=str(tmux)) == {} and isinstance(update.running_claude(), dict)
+
+
+@mac
+def test_the_folder_of_a_process_is_known_with_no_lsof(monkeypatch, tmp_path):
+    there = tmp_path / "a folder"
+    there.mkdir()
+    runs = subprocess.Popen(["/bin/sleep", "60"], cwd=there)
+    try:
+        monkeypatch.setattr(subprocess, "Popen", _no_program)
+        real = os.path.realpath(there)
+        assert proclist.folder(runs.pid) == update.process_folder(runs.pid) == iterm.cwd_of(runs.pid) == real
+        there.rmdir()
+        assert proclist.folder(runs.pid) == real, "a folder that was removed keeps its path"
+        assert proclist.folder(1) is None and proclist.folder(2 ** 22 + 7) is None
+    finally:
+        runs.kill()
+        runs.wait()
+
+
+def test_a_list_nobody_could_read_is_not_an_empty_one(monkeypatch, tmp_path):
+    tmux = tmp_path / "tmux"
+    tmux.write_text("#!/bin/sh\nexit 0\n")
+    tmux.chmod(0o755)
+    assert iterm.doubled_clients(tmux=str(tmux)) == {}, "tmux with no client, and the processes are read"
+    monkeypatch.setattr(killguard, "process_table", lambda commands=True: None)
+    assert iterm._children(1, None) == -1 and iterm.doubled_clients(tmux=str(tmux)) is None
+
+
+def test_every_process_is_listed_by_ps_only_where_the_kernel_gives_no_list():
+    """`ps` over every process waits on a loaded machine, so each such call stands behind a reading of `proclist`. A new
+    one belongs there too, or it is counted here with the reason."""
+    import re
+    from pathlib import Path
+    src = Path(proclist.__file__).parent
+    lists = {f.name: n for f in sorted(src.rglob("*.py"))
+             if (n := len(re.findall(r"""["'](?:/bin/)?ps["'],\s*["']-(?:A|ax|e)""", f.read_text(encoding="utf-8"))))}
+    assert lists == {"config.py": 1, "killguard.py": 1, "iterm.py": 2, "mcp_containers.py": 1, "update.py": 1}, lists
 
 
 @mac
