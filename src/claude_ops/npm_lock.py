@@ -620,7 +620,7 @@ def _why(a) -> int:
         print(f"{name}: {len(places)} cop{'y' if len(places) == 1 else 'ies'}")
         for place in places:
             flags = [k for k in ("dev", "optional", "peer", "inBundle") if packages[place].get(k)]
-            print(f"  {packages[place].get('version')} at {place}{f' ({', '.join(flags)})' if flags else ''}")
+            print(f"  {packages[place].get('version')} at {place}" + (f" ({', '.join(flags)})" if flags else ""))
             for who, asked in sorted(by.get(place, [])):
                 print(f"    {asked!r} asked by {chain(packages, by, who)}")
     return 0
