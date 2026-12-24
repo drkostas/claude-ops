@@ -1,7 +1,8 @@
 """The program launchd starts for `own_share`: fetch one command from a socket, run it, and say how it ended.
 
-launchd runs this file as `python -I <this file> SOCKET`. It imports only the standard library, for the reasons
-in detach_supervisor.py. Over the socket it gets three open files, the command's own standard input, output and
+launchd runs this file as `python -I <this file> SOCKET CALLER`. CALLER is the process id of the own_share that waits,
+and it is there for whoever reads the command line. The file imports only the standard library, for the reasons in
+detach_supervisor.py. Over the socket it gets three open files, the command's own standard input, output and
 error, and one JSON object with the command, its folder, its environment and its limits. It starts the command
 as the leader of a session, answers {"pid": n}, and {"exit": n} at the end. Every byte that comes afterwards is
 a signal for the command's process group. When the other side is gone, the group is stopped, first with SIGTERM and
@@ -103,8 +104,8 @@ def serve(conn):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.stderr.write("usage: own_share_job.py SOCKET\n")
+    if len(sys.argv) != 3:
+        sys.stderr.write("usage: own_share_job.py SOCKET CALLER\n")
         raise SystemExit(2)
     with socket.socket(socket.AF_UNIX) as c:
         c.connect(sys.argv[1])

@@ -126,7 +126,8 @@ def test_nothing_of_the_caller_is_written_to_disk(mac, tmp_path):
     job = plistlib.loads((mac.here / "job.plist").read_bytes())
     assert sorted(job) == ["Label", "ProcessType", "ProgramArguments", "RunAtLoad"]
     assert job["ProcessType"] == "Interactive"
-    assert job["ProgramArguments"][:3] == [sys.executable, "-I", own_share.JOB] and len(job["ProgramArguments"]) == 4
+    assert job["ProgramArguments"][:3] == [sys.executable, "-I", own_share.JOB]
+    assert job["ProgramArguments"][4:] == [str(p.pid)]
     assert not os.path.exists(os.path.dirname(job["ProgramArguments"][3]))
 
 
@@ -139,6 +140,15 @@ with open(sys.argv[1], "w") as f:
     f.write(f"{os.getpid()} {child.pid}\\n")
 time.sleep(60)
 """
+
+
+def test_a_reader_of_parents_finds_the_caller(mac):
+    up = "import os, subprocess; print(subprocess.run(['ps', '-ww', '-o', 'command=', '-p', str(os.getppid())], capture_output=True, text=True).stdout)"
+    p = mac("start", "--", sys.executable, "-c", up)
+    line = p.communicate(timeout=60)[0].strip()
+    assert own_share.caller(line) == p.pid
+    assert own_share.caller(f"vim {own_share.JOB} 12") is None
+    assert own_share.caller("/usr/bin/python3 -I /else/job.py /tmp/s 12") is None
 
 
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP])

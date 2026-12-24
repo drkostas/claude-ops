@@ -19,10 +19,12 @@ nothing of the environment is written to disk). own-share waits for it, passes S
 to it and to the programs of its process group, and ends with its exit code (128 and the number for a signal).
 When own-share itself is killed, the command is stopped too, so nothing runs on that nobody waits for.
 
-Three things differ. The command leads a session of its own, its parent is a small program of launchd and
-no longer the caller, so a reader that follows parents upwards does not arrive at the caller, and macOS asks
-for a permission (a folder, a camera) in the name of the Python that runs it. `--pid-file` names a file that
-gets the command's process id once it runs, for a caller that stops a tree of programs by itself.
+Three things differ. The command leads a session of its own. Its parent is a small program of launchd and no
+longer the caller. And macOS asks for a permission (a folder, a camera) in the name of the Python that runs it.
+So a reader that follows parents upwards has to step over the gap, and it can. The last word of that small
+program's command line (`ps -o command=`) is the process id of the own-share that asked for it, and `caller`
+reads it. `--pid-file` names a file that gets the command's process id once it runs, for a caller that stops a
+tree of programs downwards.
 
 ⛔ It is for work somebody waits for. A share of its own is taken from everything else on the machine, so a
 job that can wait belongs in the ordinary group, and only one or two at a time belong here.
@@ -57,6 +59,12 @@ PASSED = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 LAUNCHCTL = "/bin/launchctl"
 
 
+def caller(command: str) -> int | None:
+    """The process id of the own-share that asked for the job with this command line, or None when it is no such job."""
+    words = command.split()
+    return int(words[-1]) if len(words) > 3 and words[-3].endswith("/own_share_job.py") and words[-1].isdigit() else None
+
+
 def limits() -> dict[str, list[int]]:
     """This process's limits by name. A launchd job starts with others, 256 open files among them."""
     return {name: list(resource.getrlimit(getattr(resource, name))) for name in dir(resource)
@@ -83,7 +91,7 @@ def _start(folder: str, label: str) -> tuple[socket.socket, str]:
         plist = os.path.join(folder, "job.plist")
         with open(plist, "wb") as f:
             plistlib.dump({"Label": label, "ProcessType": "Interactive", "RunAtLoad": True,
-                           "ProgramArguments": [sys.executable, "-I", JOB, path]}, f)
+                           "ProgramArguments": [sys.executable, "-I", JOB, path, str(os.getpid())]}, f)
         why = ""
         for domain in (f"gui/{os.getuid()}", f"user/{os.getuid()}"):      # the second when nobody is logged in at the screen
             rc, why = _launchctl("bootstrap", domain, plist)
