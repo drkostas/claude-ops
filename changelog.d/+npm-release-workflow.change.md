@@ -1,0 +1,1 @@
+A shared workflow, `npm-release.yml`, releases an npm package on GitHub and npm together. It asks each one what it has of the version in package.json and adds only what is missing, so a version that reached only GitHub is published to npm by the next run.

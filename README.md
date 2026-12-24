@@ -290,6 +290,43 @@ SIGINT or SIGHUP, and a later run removes those of runs that were killed.
 Exit codes: 0 green, 1 the code is red, 2 no lock by its deadline, 3 the machine cannot carry it, 4 set-up
 failed, 5 the pull request is not open, 6 it comes from a fork, 8 its head moved while the gate ran.
 
+## Release an npm package on GitHub and npm together
+
+```yaml
+# .github/workflows/publish.yml in the package's repository
+on:
+  push:
+    branches: [main]
+    paths: [package.json]
+  workflow_dispatch:
+permissions:
+  contents: write
+  id-token: write
+jobs:
+  publish:
+    uses: drkostas/claude-ops/.github/workflows/npm-release.yml@main
+    with:
+      directory: packages/core      # where package.json is, "." when left out
+      tag-prefix: core-v            # the tag is this and the version, "v" when left out
+```
+
+A release workflow that skips a version it has already released on GitHub never repairs npm. When one
+publish fails, or publishing was switched off for a while, the two stay apart until somebody notices.
+`npm-release.yml` asks GitHub and npm separately what they have of the version in package.json, and
+adds only what is missing. A new version is built, tested, packed once, attached to a GitHub release
+and published. A version that is only on GitHub is published from the release's own tarball. A run
+with nothing to add changes nothing. When GitHub or npm cannot be read, the run fails, because no
+answer is not the same as "missing".
+
+It publishes through npm's trusted publishing, so no npm token is stored. Name the calling file
+(`publish.yml` above) as the package's trusted publisher on npmjs.com, then set the repository
+variable `NPM_PUBLISH` to `true`. npm drops a trusted publisher that has not published within two days
+of being saved, so start the first run on the same day. A tarball that this run packed carries
+provenance. One that an earlier release made does not, because provenance would name the wrong commit.
+
+`before-pack` is what runs before a new version is packed, `npm ci`, the build and the tests when left
+out, and an empty text runs nothing. `npm: false` keeps a package on GitHub only.
+
 ## Steps of a self-hosted runner's jobs that ran far too long
 
 ```bash
