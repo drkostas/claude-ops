@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -143,17 +144,30 @@ def orphans(containers: list[dict], clients: list[dict], now: float | None = Non
     one must not be read as the orphan while the right one is (a client claiming one container
     did exactly that). An orphan is a container nobody could have started; a real orphan made
     within seconds of a live client is left running, the safe side. A container younger than
-    `min_age_s` is left out: its client may still be starting."""
+    `min_age_s` is left out: its client may still be starting. So is one that `read` marked
+    `maybe_client`, because a program whose words it could not read may be its client."""
     now = time.time() if now is None else now
     out = []
     for c in sorted(containers, key=lambda c: c["created"]):
         age = now - c["created"]
-        if any(k["image"] == c["image"] and _gap(c["created"], k) <= slack for k in clients):
+        if c.get("maybe_client") or any(k["image"] == c["image"] and _gap(c["created"], k) <= slack for k in clients):
             continue
         if age < min_age_s:
             continue
         out.append({**c, "age_s": round(age)})
     return out
+
+
+def mark_unread(containers: list[dict], rows: Mapping[int, tuple[proclist.Process, list[str] | None]],
+                uid: int | None = None, slack: float = SLACK_S) -> list[dict]:
+    """The containers, each with `maybe_client` True when a live program of this user started within `slack` of
+    it and the kernel did not give that program's words. It can be the `docker run` client, and reading it as
+    none would make the container of a running session an orphan. A program that has ended is not one: it has
+    no words any more and holds no container, and a busy machine shows a few of those at every moment."""
+    uid = os.getuid() if uid is None else uid
+    starts = [row.started for row, words in rows.values() if not words and not row.ended and row.uid == uid]
+    return [{**c, "maybe_client": True} if any(abs(c["created"] - s) <= slack for s in starts) else c
+            for c in containers]
 
 
 def read(runner: Runner = subprocess.run, env: Mapping[str, str] | None = None) -> tuple[list[dict], list[dict]]:
@@ -173,7 +187,7 @@ def read(runner: Runner = subprocess.run, env: Mapping[str, str] | None = None) 
         containers = run_rm_only(containers, parse_inspect(i.stdout))
     rows = proclist.snapshot() if runner is subprocess.run else None
     if rows is not None:        # the macOS kernel's list, written as `ps` writes it, with no program started
-        return containers, parse_clients("\n".join(f"{time.ctime(row.started)} {' '.join(words).replace(chr(10), ' ')}"
+        return mark_unread(containers, rows), parse_clients("\n".join(f"{time.ctime(row.started)} {' '.join(words).replace(chr(10), ' ')}"
                                                    for row, words in rows.values() if words))
     p = runner(["ps", "-Ao", "lstart=,command="], timeout=10, **kw)
     # a process list that failed is not an empty one: read as "no live client", it would make every

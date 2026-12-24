@@ -8,6 +8,7 @@ import pytest
 from datetime import datetime, timedelta, timezone
 
 from claude_ops import mcp_containers as mc
+from claude_ops import proclist
 
 IMAGE = "ghcr.io/example/mcp-server"
 TZ = timezone(timedelta(hours=2))
@@ -184,3 +185,35 @@ def test_a_failed_process_list_raises_instead_of_reading_as_no_clients():
 def test_main_says_when_docker_does_not_answer(capsys):
     assert mc.main([], runner=FakeRun("", "", fail_docker=True)) == 2
     assert "docker ps failed" in capsys.readouterr().err
+
+
+def _program(started: float, *, uid: int = 501, ended: bool = False) -> proclist.Process:
+    return proclist.Process(1, 1, uid, started, ended, "docker")
+
+
+def test_a_live_program_whose_words_cannot_be_read_keeps_the_containers_of_its_start():
+    now = 1_800_000_000.0
+    old = now - 5 * 3600
+    mine = {"id": "a" * 12, "image": IMAGE, "created": old}
+    other = {"id": "b" * 12, "image": IMAGE, "created": old - 3600}
+    assert [c["id"] for c in mc.orphans([mine, other], [], now)] == ["b" * 12, "a" * 12]
+    marked = mc.mark_unread([mine, other], {10: (_program(old - 2), None), 11: (_program(old - 3600), ["vim"])}, uid=501)
+    assert [c["id"] for c in mc.orphans(marked, [], now)] == ["b" * 12]
+    assert "maybe_client" not in marked[1]
+
+
+def test_a_program_that_ended_or_is_another_users_keeps_nothing():
+    c = {"id": "a" * 12, "image": IMAGE, "created": 5.0}
+    rows = {10: (_program(5.0, ended=True), None), 11: (_program(5.0, uid=0), None), 12: (_program(5.0), ["ls"])}
+    assert mc.mark_unread([c], rows, uid=501) == [c]
+
+
+def test_read_marks_the_container_and_adds_no_client(monkeypatch):
+    """A caller that judges nothing while no client is seen must still see none."""
+    when = datetime.now(TZ).replace(microsecond=0) - timedelta(hours=5)
+    fake = FakeRun(docker_line("a" * 12, when) + "\n", "")
+    monkeypatch.setattr(mc.proclist, "snapshot", lambda: {10: (_program(when.timestamp(), uid=mc.os.getuid()), None)})
+    monkeypatch.setattr(mc.subprocess, "run", fake)
+    containers, clients = mc.read(mc.subprocess.run)
+    assert clients == [] and [c.get("maybe_client") for c in containers] == [True]
+    assert mc.orphans(containers, clients) == []
