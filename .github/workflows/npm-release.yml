@@ -1,0 +1,274 @@
+name: npm release
+
+# Releases one npm package of the repository that calls it, to GitHub and to npm, and keeps the two
+# equal. The version in package.json is the version to release. The release is the package's npm pack
+# tarball, attached to a GitHub release of the tag <tag-prefix><version>, so an app can install it by
+# URL and its lock file keeps the checksum. The same tarball then goes to npm.
+#
+# Each run asks GitHub and npm separately what they have, and adds only what is missing. So a version
+# that has a GitHub release and is not on npm (publishing was off, or failed) is published from the
+# release's own tarball by the next run, a version that is only on npm gets a GitHub release with npm's
+# own tarball, and a run with nothing to add changes nothing.
+#
+# It is two jobs, because a build runs the install scripts of every dependency. The first job builds
+# and may only read. The second may write and publish, and runs no code of the package or of anything
+# it depends on.
+#
+# npm takes the publish through trusted publishing: it checks the identity GitHub gives the run, so
+# there is no npm token to expire or leak. On npmjs.com the package names the CALLING workflow's file
+# as its trusted publisher, never this file. npm drops a trusted publisher that has not published
+# within two days of being saved. Nothing goes to npm until the calling repository's variable
+# NPM_PUBLISH is "true".
+#
+# A caller:
+#
+#   on:
+#     push:
+#       branches: [main]
+#       paths: [package.json]
+#     workflow_dispatch:
+#   permissions:
+#     contents: write
+#     id-token: write
+#   jobs:
+#     publish:
+#       uses: drkostas/claude-ops/.github/workflows/npm-release.yml@main
+on:
+  workflow_call:
+    inputs:
+      directory:
+        description: The folder that holds the package's package.json
+        type: string
+        default: "."
+      tag-prefix:
+        description: What stands before the version in the release's tag
+        type: string
+        default: v
+      before-pack:
+        description: What to run in the folder before a new version is packed (an empty text runs nothing)
+        type: string
+        default: npm ci && npm run build --if-present && npm test --if-present
+      npm:
+        description: Whether the package belongs on npm (false keeps it on GitHub only)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-release-${{ inputs.tag-prefix }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.directory }}
+    outputs:
+      name: ${{ steps.state.outputs.name }}
+      version: ${{ steps.state.outputs.version }}
+      tag: ${{ steps.state.outputs.tag }}
+      release: ${{ steps.state.outputs.release }}
+      released_tarball: ${{ steps.state.outputs.released_tarball }}
+      npm: ${{ steps.state.outputs.npm }}
+      changelog: ${{ steps.state.outputs.changelog }}
+      artifact: ${{ steps.state.outputs.artifact }}
+      file: ${{ steps.released.outputs.file || steps.published.outputs.file || steps.packed.outputs.file }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      # Pinned, so a new npm cannot change how a package is packed.
+      - run: npm install -g npm@11.11.0
+
+      - name: What GitHub and npm have of this version
+        id: state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: ${{ inputs.tag-prefix }}
+          DIRECTORY: ${{ inputs.directory }}
+          WANTED_ON_NPM: ${{ inputs.npm }}
+        run: |
+          set -euo pipefail
+          NAME=$(node -p "require('./package.json').name")
+          VERSION=$(node -p "require('./package.json').version")
+          TAG="$PREFIX$VERSION"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$TAG" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME and package.json makes it $TAG"
+            exit 1
+          fi
+          # an answer that is neither yes nor no stops the run, so an outage is never read as "missing"
+          if TARBALL=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+              --jq '[.assets[].name | select(endswith(".tgz"))] | first // ""' 2>"$RUNNER_TEMP/gh.err"); then
+            RELEASE=yes
+          elif grep -qi "release not found" "$RUNNER_TEMP/gh.err"; then
+            RELEASE=no TARBALL=""
+          else
+            cat "$RUNNER_TEMP/gh.err"; echo "::error::GitHub did not say whether $TAG is released"; exit 1
+          fi
+          if [ "$WANTED_ON_NPM" != true ]; then
+            NPM=unwanted
+          elif FOUND=$(npm view "$NAME@$VERSION" version 2>"$RUNNER_TEMP/npm.err"); then
+            NPM=$([ -n "$FOUND" ] && echo yes || echo no)
+          elif grep -q E404 "$RUNNER_TEMP/npm.err"; then
+            NPM=no
+          else
+            cat "$RUNNER_TEMP/npm.err"; echo "::error::npm did not say whether it has $NAME $VERSION"; exit 1
+          fi
+          CHANGELOG=""
+          if [ -f CHANGELOG.md ]; then
+            CHANGELOG=CHANGELOG.md
+            if [ "$DIRECTORY" != . ]; then CHANGELOG="$DIRECTORY/CHANGELOG.md"; fi
+          fi
+          mkdir -p "$RUNNER_TEMP/tarball"
+          echo "$NAME $VERSION: GitHub release $RELEASE, its tarball ${TARBALL:-none}, npm $NPM"
+          {
+            echo "name=$NAME"
+            echo "version=$VERSION"
+            echo "tag=$TAG"
+            echo "release=$RELEASE"
+            echo "released_tarball=$TARBALL"
+            echo "npm=$NPM"
+            echo "changelog=$CHANGELOG"
+            # one name for each package of a run, without the signs an artifact's name may not hold
+            echo "artifact=tarball-$(printf %s "$TAG" | tr -c 'A-Za-z0-9._-' '-')"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Take the tarball of the GitHub release
+        id: released
+        if: steps.state.outputs.released_tarball != '' && steps.state.outputs.npm == 'no'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.state.outputs.tag }}
+          TARBALL: ${{ steps.state.outputs.released_tarball }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$TARBALL" --dir "$RUNNER_TEMP/tarball"
+          echo "file=$TARBALL" >> "$GITHUB_OUTPUT"
+
+      - name: Take the tarball that npm has
+        id: published
+        if: steps.state.outputs.released_tarball == '' && steps.state.outputs.npm == 'yes'
+        env:
+          SPEC: ${{ steps.state.outputs.name }}@${{ steps.state.outputs.version }}
+        run: |
+          set -euo pipefail
+          FILE=$(npm pack "$SPEC" --json --pack-destination "$RUNNER_TEMP/tarball" \
+            | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8"))[0].filename')
+          echo "file=$FILE" >> "$GITHUB_OUTPUT"
+
+      # No token stands in this step's environment, and the job cannot write or ask for an identity.
+      - name: Build, test and pack the new version
+        id: packed
+        if: steps.state.outputs.released_tarball == '' && steps.state.outputs.npm != 'yes'
+        env:
+          BEFORE_PACK: ${{ inputs.before-pack }}
+        run: |
+          set -euo pipefail
+          if [ -n "$BEFORE_PACK" ]; then bash -euo pipefail -c "$BEFORE_PACK"; fi
+          FILE=$(npm pack --json --pack-destination "$RUNNER_TEMP/tarball" \
+            | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8"))[0].filename')
+          echo "file=$FILE" >> "$GITHUB_OUTPUT"
+
+      - name: Hand the tarball to the job that may publish
+        if: steps.released.outputs.file || steps.published.outputs.file || steps.packed.outputs.file
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.state.outputs.artifact }}
+          path: ${{ runner.temp }}/tarball
+          if-no-files-found: error
+
+  release:
+    needs: prepare
+    if: needs.prepare.outputs.file != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      NAME: ${{ needs.prepare.outputs.name }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      FILE: ${{ needs.prepare.outputs.file }}
+    steps:
+      # The repository is not checked out here, so none of its code can run.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      # Trusted publishing needs npm 11.5.1 or later. Pinned, so a new npm cannot change publishing.
+      - run: npm install -g npm@11.11.0
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.prepare.outputs.artifact }}
+          path: ${{ runner.temp }}/tarball
+
+      - name: The tarball holds this version
+        run: |
+          set -euo pipefail
+          INSIDE=$(tar -xzOf "$RUNNER_TEMP/tarball/$FILE" package/package.json \
+            | node -p 'const p = JSON.parse(require("fs").readFileSync(0, "utf8")); p.name + "@" + p.version')
+          if [ "$INSIDE" != "$NAME@$VERSION" ]; then
+            echo "::error::the tarball holds $INSIDE, not $NAME@$VERSION"
+            exit 1
+          fi
+
+      - name: Attach the tarball to a GitHub release of the tag
+        if: needs.prepare.outputs.released_tarball == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ needs.prepare.outputs.release }}
+          CHANGELOG: ${{ needs.prepare.outputs.changelog }}
+        run: |
+          set -euo pipefail
+          if [ "$RELEASE" = yes ]; then
+            gh release upload "$TAG" "$RUNNER_TEMP/tarball/$FILE" --repo "$GITHUB_REPOSITORY"
+            exit 0
+          fi
+          {
+            echo "$NAME $VERSION, packed with npm pack. Install it by URL:"
+            echo
+            echo "~~~bash"
+            echo "npm install https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$FILE"
+            echo "~~~"
+            if [ -n "$CHANGELOG" ]; then echo; echo "The changes are in $CHANGELOG."; fi
+          } > "$RUNNER_TEMP/notes.md"
+          # a tag that is not there yet is made at the commit of this run
+          gh release create "$TAG" "$RUNNER_TEMP/tarball/$FILE" --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "$NAME $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+
+      - name: Publish the same tarball to npm
+        if: needs.prepare.outputs.npm == 'no' && vars.NPM_PUBLISH == 'true'
+        env:
+          # Provenance names the commit of THIS run as the tarball's source. That is true for a tarball
+          # packed by this run, and not for one an earlier release made, so that one goes without it.
+          NPM_CONFIG_PROVENANCE: ${{ needs.prepare.outputs.released_tarball == '' }}
+        run: npm publish "$RUNNER_TEMP/tarball/$FILE" --access public --ignore-scripts
+
+      - name: npm has it
+        if: needs.prepare.outputs.npm == 'no' && vars.NPM_PUBLISH == 'true'
+        run: |
+          for _ in $(seq 1 18); do
+            if [ -n "$(npm view "$NAME@$VERSION" version --prefer-online 2>/dev/null)" ]; then echo "npm has $NAME $VERSION"; exit 0; fi
+            sleep 10
+          done
+          echo "::error::npm took $NAME $VERSION and does not show it after 3 minutes"
+          exit 1
+
+      - name: Say that npm was left alone
+        if: needs.prepare.outputs.npm == 'no' && vars.NPM_PUBLISH != 'true'
+        run: echo "::notice::npm does not have this version. Publishing is off until the repository variable NPM_PUBLISH is true."
