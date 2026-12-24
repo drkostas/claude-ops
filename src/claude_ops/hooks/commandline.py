@@ -502,10 +502,14 @@ def steps(command: str, cwd: str):
     or `$( ... )`, keeps its `cd` and its variables to itself: once it closes, what follows runs where
     the line was before it opened. `stdin` names the files whose text the command is given on its standard
     input, by a `<`, by an `exec <` before it or by what is piped into it, and `prints` those whose text it prints
-    itself (see `_passed_on`), each as an absolute path. A group, a loop and a subshell print what their steps print."""
+    itself (see `_passed_on`), each as an absolute path. A group, a loop and a subshell print what their steps print.
+    The word that closes a group, a loop or a condition is a step of its own when its output goes to a file. It is
+    given out with the folder and the names the line had where the group opened, since the shell opens that file before
+    it runs the group, and `said` holds the text the group's own steps print (see `_said`), or None when none is known."""
     here, stack, names = cwd, [], {"PWD": cwd}
     handed: list[str] = []                    # the files whose text the step before this one prints
     groups: list[list[str]] = [[]]            # the same for each open group, loop or subshell, the line itself first
+    texts: list[tuple] = [([], cwd, names)]   # beside each of them, the text it prints and where the line was then
     levels: list[int] = []                    # how many of them were open as each open subshell began
     standing: list[str] = []                  # what `exec < FILE` gives every step after it
     frames: tuple = ()
@@ -522,7 +526,7 @@ def steps(command: str, cwd: str):
             here, stack, names = saved.pop()
             within = levels.pop()
             handed = [f for g in groups[within:] for f in g] + handed
-            del groups[within:]
+            del groups[within:], texts[within:]
             name = assigned.pop(number, None)
             # `L=$(cd D && pwd)` prints the folder the subshell reached, so L names that folder
             if name and os.path.basename((last.get(number) or [""])[0]) == "pwd":
@@ -534,6 +538,7 @@ def steps(command: str, cwd: str):
             saved.append((here, list(stack), dict(names)))
             levels.append(len(groups))
             groups.append([])
+            texts.append(([], here, names))
         frames = inside
         opens = SUBSTITUTED.match(cmd["words"][0]) if cmd["words"] and len(inside) > same else None
         if opens:
@@ -546,11 +551,20 @@ def steps(command: str, cwd: str):
             continue
         words = unwrap(cmd["words"])
         front = cmd["words"][:len(cmd["words"]) - len(words)]
-        groups += [[] for w in [*front, *words[:1]] if w in _GROUP_OPENS]
+        for w in [*front, *words[:1]]:
+            if w in _GROUP_OPENS:
+                groups.append([])
+                texts.append(([], here, names))
+        closed = None
         reads = [os.path.join(here, expand(f, names)) for f in cmd["reads"]]
         if [*front, *words][0] in _GROUP_CLOSES and len(groups) > (levels[-1] + 1 if levels else 1):
             reads += groups.pop()
             handed = reads
+            closed = texts.pop()
+            if not words and cmd["writes"]:       # a `}` runs nothing, and its output file is written all the same
+                words, front = front[:1], []
+            elif not words and cmd["after"] != "|":
+                texts[-1][0].extend(closed[0])
         if not words:
             if front[-1:] == ["exec"] and reads:
                 standing = reads
@@ -568,8 +582,12 @@ def steps(command: str, cwd: str):
             env = dict(w.split("=", 1) for w in front if ASSIGNMENT.match(w))
             stdin = reads or (handed if cmd["piped"] else standing)
             handed = _passed_on(words, stdin, here, names)
-            yield dict(cmd, words=words, env=env, names=dict(names), at=at, stdin=stdin, prints=handed,
-                       negated=front.count("!") % 2 == 1), here
+            said = ("\n".join(closed[0]) or None) if closed else _said(words, cmd["heredoc"])
+            if said and not cmd["writes"] and cmd["after"] != "|":
+                texts[-1][0].append(said)         # it goes on to the group around this step
+            there, known = closed[1:] if closed else (here, names)
+            yield dict(cmd, words=words, env=env, names=dict(known), at=at, stdin=stdin, prints=handed,
+                       said=said, negated=front.count("!") % 2 == 1), there
 
 
 #: the words that open a group of steps whose output goes on as one, and those that close it
@@ -580,6 +598,15 @@ STDIN_NAMES = {"-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"}
 #: programs that print the text of the files they name and of what they are given, whole or a part of it
 PRINTS_ITS_FILES = {"cat", "head", "tail", "tac", "nl", "grep", "egrep", "fgrep", "rg", "sed", "awk", "sort", "uniq", "cut",
                     "tr", "jq", "paste", "join", "comm", "fold", "fmt", "column", "expand", "rev"}
+
+
+def _said(words: list[str], heredoc: str | None) -> str | None:
+    """The text a command prints, when the line itself holds it: a here-document given to `cat` or `tee`, or the words
+    of `echo` and `printf`. None for any other command."""
+    prog = os.path.basename(words[0])
+    if prog in ("cat", "tee") and heredoc is not None:
+        return heredoc
+    return " ".join(words[1:]) if prog in ("echo", "printf") else None
 
 
 def _passed_on(words: list[str], stdin: list[str], here: str, names: dict | None = None) -> list[str]:
@@ -606,9 +633,10 @@ def walk(command: str, cwd: str):
 def writes(command: str, cwd: str, edits: bool = True) -> list[tuple[str, str]]:
     """(file, text) for the text the line writes into files, as absolute paths: a here-document
     given to a command whose output goes to a file or to `tee`, the words of `echo` or `printf`
-    redirected to a file, and the new text of each substitution a `sed -i` or `perl -i -p` makes in
-    the files it edits (see `in_place`; without `edits` those are left out, for a caller that takes
-    a text as all the file will hold). Text a program makes itself is not known here and is not
+    redirected to a file, all of these from inside a group, a loop or a condition whose own output goes
+    there (`{ echo a; cat <<E ... } >> f`, while the text inside a subshell, `( ... ) > f`, is not read),
+    and the new text of each substitution a `sed -i` or `perl -i -p` makes in the files it edits (see
+    `in_place`; without `edits` those are left out, for a caller that takes a text as all the file will hold). Text a program makes itself is not known here and is not
     given out. A
     target's variables are expanded with those the line assigned (`D=/tmp/x && cat > $D/f`), so the
     file is judged where it really goes, not as a path under the current folder. A target that still
@@ -865,14 +893,9 @@ def write_targets(command: str, cwd: str, edits: bool = True):
         targets = list(cmd["writes"])
         if prog == "tee":
             targets += [w for w in words[1:] if not w.startswith("-")]
-        if prog in ("cat", "tee") and cmd["heredoc"] is not None:
-            text = cmd["heredoc"]
-        elif prog in ("echo", "printf"):
-            text = " ".join(words[1:])
-        elif prog == "tee" and cmd["piped"] and piped_text is not None:
+        text = cmd["said"]
+        if text is None and prog == "tee" and cmd["piped"]:
             text = piped_text
-        else:
-            text = None
         piped_text = text if not targets else None
         if text is None:
             continue

@@ -110,3 +110,38 @@ def test_output_and_errors_that_go_together_are_read_together():
     assert said == [(["a"], [], [], ["1"], False, "|"), (["b"], ["f"], [], ["1"], True, ";"), (["c"], ["g"], [], ["1"], False, ";"),
                     (["d"], [], [], [], False, ";"), (["e"], [], [], ["1"], False, "|"), (["h"], [], [], [], True, ";"),
                     (["i"], ["j"], ["j"], ["1"], False, ";"), (["k"], [], [], [], False, "")]
+
+
+BODY = "cat <<'E'\nline\nE\n"
+
+
+@pytest.mark.parametrize("line, wanted", [
+    ("{ echo first; " + BODY + "} >> a.md", [("/w/a.md", "first\nline\n")]),
+    ("for i in 1 2; do echo one; done > a.md", [("/w/a.md", "one")]),
+    ("if x; then echo one; else echo two; fi > a.md", [("/w/a.md", "one\ntwo")]),
+    ("{ echo A; { echo B > in.md; echo C; }; echo D; } > a.md", [("/w/in.md", "B"), ("/w/a.md", "A\nC\nD")]),
+    ("{ { echo A; }; } > a.md", [("/w/a.md", "A")]),
+    # the shell opens the file before it runs the group, so a cd or a name set inside does not move it
+    ("{ cd /usr; echo A; } > a.md", [("/w/a.md", "A")]),
+    ("M=/m; { M=/n; echo A; } > $M/a.md", [("/m/a.md", "A")]),
+    ("cd /m && { echo A; } > a.md", [("/m/a.md", "A")]),
+    ("{ echo A; } | tee a.md", [("/w/a.md", "A")]),
+])
+def test_what_a_group_prints_is_written_where_the_group_goes(line, wanted):
+    assert commandline.writes(line, "/w") == wanted
+
+
+@pytest.mark.parametrize("line, wanted", [
+    ("{ echo A; } 2> err", []),                                     # only its errors go there
+    ("{ echo A | grep B; } > a.md", []),                            # what grep prints is not known
+    ("{ date; } > a.md", []),
+    ("{ echo A; }; echo B > b.md", [("/w/b.md", "B")]),             # the group's text stays with the group
+    ("{ echo A; } | sort; echo B > b.md", [("/w/b.md", "B")]),
+    ("echo } > a.md", [("/w/a.md", "}")]),                          # a brace that closes nothing
+])
+def test_text_a_group_does_not_write_is_not_said_to_be_written(line, wanted):
+    assert commandline.writes(line, "/w") == wanted
+
+
+def test_the_file_a_group_writes_is_one_the_line_writes():
+    assert commandline.written_paths("{ date; } > a.md", "/w") == {"/w/a.md"}
