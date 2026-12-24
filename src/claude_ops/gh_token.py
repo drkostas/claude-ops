@@ -76,6 +76,7 @@ def read(host: str = HOST, *, env: dict | None = None, run=subprocess.run, tries
             return None, f"no account is signed in to {host} with gh ({said}). Sign in with gh auth login"
         if n < tries:
             sleep(wait_s)
-    return None, (f"gh gave no token for {host} in {max(1, tries)} tries ({said}), though its settings name a signed-in "
+    asked = f"{tries} tries" if tries > 1 else "1 try"
+    return None, (f"gh gave no token for {host} in {asked} ({said}), though its settings name a signed-in "
                   f"account. Its keychain did not answer in time, or no longer holds the token. Try again before you sign "
                   f"in again")
