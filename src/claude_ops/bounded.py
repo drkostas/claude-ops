@@ -39,7 +39,8 @@ block calls with the same connection. The limit is written again only once a ten
 passed since it was last written, so a quick block sends no statement more than a plain one, and a slow one
 ends at most a tenth late. When nothing is left, the next statement is ended by Postgres with the same
 error as any other cancelled read. Only statements are counted. Work in Python between two of them is seen
-when the next one starts.
+when the next one starts. A cursor made before the block keeps the limit of a plain block, each statement
+alone, so make the cursors of a whole block inside it.
 
 Only `statement_timeout` is read and written. `lock_timeout`, `idle_in_transaction_session_timeout`
 and every other setting are left alone. Blocks can be nested: the inner block runs at the smaller of
@@ -87,12 +88,15 @@ class _Left:
     def __init__(self, conn, plain, ms, clock):
         self.conn, self.plain, self.ms, self.clock = conn, plain, ms, clock
         self.start = self.written = clock()
+        self.over = False       # the block has ended, and a cursor kept from it is a plain one from then on
 
     def again(self):
         """The limit on the connection is no longer the one written here: write it before the next statement."""
         self.written = None
 
     def tighten(self):
+        if self.over:
+            return
         now = self.clock()
         if self.written is not None and (now - self.written) * 1000 < self.ms * SLACK:
             return
@@ -140,12 +144,13 @@ def bounded(conn, seconds, *, whole=False, clock=time.monotonic):
                 c.execute("SELECT set_config('statement_timeout', %s, true)",
                           (f"{held if held and held < ms else ms}ms",))
             if whole:
-                conn.cursor_factory = _Left(conn, plain, ms, clock).cursors()
+                left = _Left(conn, plain, ms, clock)
+                conn.cursor_factory = left.cursors()
             try:
                 yield
             finally:
                 if whole:
-                    conn.cursor_factory = plain
+                    conn.cursor_factory, left.over = plain, True
             with conn.cursor() as c:        # before the savepoint is released, which keeps a local setting
                 c.execute("SELECT set_config('statement_timeout', %s, true)", (f"{held}ms",))
     finally:

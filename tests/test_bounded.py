@@ -349,3 +349,22 @@ def test_after_an_inner_block_the_whole_block_writes_what_is_left_again(pg):
             now[0] += 3
             assert held_ms(pg) == 1000
         assert held_ms(pg) == 1000
+
+
+@needs_pg
+@pytest.mark.parametrize("in_a_transaction", [True, False], ids=["an open transaction", "autocommit"])
+def test_a_cursor_kept_after_a_whole_block_is_a_plain_one(pg, in_a_transaction):
+    """Nothing is left of the block's seconds by then, and the caller's next statements are not its own."""
+    now = [100.0]
+    if in_a_transaction:
+        pg.execute("BEGIN")
+    with bounded(pg, 0.5, whole=True, clock=lambda: now[0]):
+        kept = pg.cursor()
+        kept.execute("SELECT 1")
+    now[0] += 0.7
+    started = time.monotonic()
+    assert kept.execute("SELECT 7").fetchone() == (7,)
+    assert time.monotonic() - started < 0.9      # it did not wait for a statement that only waits
+    assert held_ms(pg) == 0
+    if in_a_transaction:
+        pg.execute("COMMIT")
