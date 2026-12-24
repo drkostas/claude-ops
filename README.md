@@ -752,6 +752,23 @@ to the log, such as `detach end: exit 0 at 2026-11-14T13:30:01+0200 (pid 4242)` 
 restarted, say) waits for that line instead. A signal sent to the session is passed on to the
 command, and the line is still written. Only a SIGKILL of the session's leader leaves no line.
 
+## A command that gets its own share of the processor
+
+```bash
+claude-ops own-share -- ./run_tests.sh          # waits for it, and ends with its exit code
+```
+
+macOS shares the processor between groups of programs first, and everything that was ever started from one
+terminal application is one group, every chat with its tool servers and test runs included. On a busy Mac a
+release that a chat starts therefore crawls whatever its priority says. `own-share` has launchd start the
+command as an Interactive job, which is a group of its own. With 800 programs in the terminal's group and a
+load of 310, a busy program got 4 percent of a core when a chat started it and 56 to 60 percent this way.
+
+The command keeps the folder, environment, limits, input and output of the caller, gets the caller's
+SIGTERM, SIGINT and SIGHUP, and is stopped when the caller is killed. Its share is taken from everything else,
+so it is for the one thing somebody waits for. Without launchd (on Linux, say) the command runs in the
+ordinary way, and a line on standard error says so.
+
 ## Telling a chat before acting on it
 
 ```python
