@@ -686,11 +686,11 @@ claude-ops risky-lines origin/main                                      # lines 
   `--min-lines`, `--min-share` and `--path` change the rule, `--json` prints the reading, and in Python
   `removed_work.removed_work(base, head, repo=...)` returns it, with `env` for the git processes.
 - `risky-lines BASE [HEAD]` names the lines of a change that a reviewer should see first, because
-  taking the change back does not take back what they did. `loses` is a line that deletes or overwrites
-  something for good (files, rows, a database, work in git, a release on GitHub). A line that removes
-  what the program made for itself is left out, and for that its target is followed back through the
+  taking the change back does not take back what they did. `loses` is a line that deletes something
+  for good (files, rows, a table, a database, work in git, a release on GitHub). A line that removes
+  what the program made for itself is left out, and for that every target is followed back through the
   names in the same file to a temporary folder, a lock or a test database. A target that cannot be
-  followed counts. `publishes` is a line that decides who may publish a package or write to a
+  followed counts, and so does a push with force from any folder. A file written anew is not named. `publishes` is a line that decides who may publish a package or write to a
   repository, and `signs_in` one that decides how a person signs in. For these two the whole function
   around a changed line counts (up to 60 lines), and the name of the file plays no part. It reports
   and never refuses, and a file it cannot read is `unknown`. `--json` prints the reading. In Python

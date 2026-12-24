@@ -57,6 +57,48 @@ def test_python_that_loses_nothing_stays_quiet(text):
     assert loses("app.py", text) == []
 
 
+TEMPORARY = "import os, shutil, subprocess, tempfile\nDATA = '/srv/app/data'\nt = tempfile.mkdtemp()\n"
+
+
+@pytest.mark.parametrize("line, found", [
+    ("subprocess.run(['git', '-C', t, 'push', '--force', 'origin', 'main'])", "runs git"),
+    ("subprocess.run(['git', '-C', t, 'branch', '-D', 'topic'])", "runs git"),
+    ("subprocess.run(['git', '-C', t, 'update-ref', '-d', 'refs/heads/topic'])", "runs git"),
+    ("subprocess.run(['rm', '-rf', t, DATA])", "runs rm"),
+    ("subprocess.run(f'rm -rf {t} {DATA}', shell=True)", "runs rm"),
+    ("subprocess.run(f'rm -rf {t} && rm -rf {DATA}', shell=True)", "runs rm"),
+    ("for p in (t, DATA):\n    shutil.rmtree(p)", "deletes a file"),
+    ("shutil.rmtree(t if quick else DATA)", "deletes a file"),
+    ("os.remove(self.lock)", "deletes a file"),
+    ("shutil.rmtree(DATA + '/tmp/x')", None),
+    ("shutil.rmtree(f'{DATA}/tmp/x')", "deletes a file"),
+    ("subprocess.run(['gh', 'api', '-X', 'DELETE', 'repos/a/b', '--input', '/tmp/x.json'])", "runs gh"),
+    ("subprocess.run(['dropdb', '-h', '/tmp', 'app'])", "runs dropdb"),
+    ("subprocess.run(['dropdb', '--maintenance-db=app_test', 'app'])", "runs dropdb"),
+    ("subprocess.run(['psql', 'app', '-c', 'DROP TABLE message'])", "deletes rows"),
+    ("c.execute('DROP TABLE IF EXISTS message')", "deletes rows"),
+    ("c.execute('ALTER TABLE message DROP COLUMN body')", "deletes rows"),
+    ("psql('app', f'DROP SCHEMA IF EXISTS {gone} CASCADE;')", "deletes rows"),
+    ("run_sql('DELETE FROM message')", "deletes rows"),
+    # near ones that lose only what the program made
+    ("subprocess.run(['rm', '-rf', t])", None),
+    ("subprocess.run(['rm', '-rf', t, os.path.join(t, 'x')])", None),
+    ("subprocess.run(f'rm -rf {t}', shell=True)", None),
+    ("for p in (t, t + '/x'):\n    shutil.rmtree(p)", None),
+    ("subprocess.run(['git', 'worktree', 'remove', '--force', t])", None),
+    ("subprocess.run(['git', '-C', t, 'reset', '--hard'])", None),
+    ("subprocess.run(['psql', 'app_test', '-c', 'DROP TABLE message'])", None),
+    ("c.execute('CREATE TEMP TABLE seen (id int)')\nc.execute('DROP TABLE seen')", None),
+    ("c.execute('ALTER TABLE message DROP CONSTRAINT short')", None),
+    ("t = DATA\nshutil.rmtree(t)", "deletes a file"),                  # t is a temporary folder too, in another line
+    ("psql('app_test', 'DROP TABLE message')", None),
+    ("text.find('DROP TABLE message')", None),
+    ("os.replace(t + '/new', DATA)", None),
+])
+def test_each_target_is_asked_whether_the_program_made_it(line, found):
+    assert [why for _, why in loses("app.py", TEMPORARY + line + "\n")] == ([found] if found else [])
+
+
 def test_a_name_with_one_value_from_the_caller_counts():
     """The folder is temporary on one way in and anything at all on the other, so it cannot be left out."""
     text = "import shutil, tempfile\ndef f(d=None):\n    d = d or tempfile.mkdtemp()\n    shutil.rmtree({})\n"
@@ -87,17 +129,32 @@ def test_a_call_over_several_lines_is_found_from_any_of_them():
     ("gh api -X DELETE repos/example/app/releases/1", "runs gh"),
     ("adb shell pm uninstall org.example.app", "runs adb"),
     ("security delete-generic-password -s example", "runs security"),
+    ('git -C "$T" push --force origin main', "runs git"),
+    ('git -C "$T" branch -D topic', "runs git"),
+    ('rm -rf "$T" "$KEEP"', "runs rm"),
+    ('for d in "$KEEP" "$T"; do rm -rf "$d"; done', "runs rm"),
+    ('rm -rf "$BLOCK"', "runs rm"),
+    ('rm -rf "$CLOCK_DIR"', "runs rm"),
+    ('rm -rf "$KEEP/tmp/x"', "runs rm"),
+    ("gh api -X DELETE repos/a/b --input /tmp/x.json", "runs gh"),
+    ("adb shell rm -r /data/local/tmp/x", "runs adb"),
+    ("dropdb -h /tmp app", "runs dropdb"),
+    ('psql app -c "DROP TABLE message"', "deletes rows"),
+    ('psql app -c "DELETE FROM message WHERE name = \'a_test b\'"', "deletes rows"),
     ('psql -c "DELETE FROM message"', "deletes rows"),
     ('trap \'rm -rf "$KEEP"\' EXIT', "runs rm"),
 ])
 def test_shell_that_loses_something_is_found(line, found):
-    text = f"#!/bin/bash\nKEEP=/srv/app/data\n{line}\n"
+    text = f"#!/bin/bash\nKEEP=/srv/app/data BLOCK=/srv/data T=$(mktemp -d)\n{line}\n"
     assert loses("tool", text) == [(3, found)]
 
 
 @pytest.mark.parametrize("line", [
-    'rm -rf "$T"', 'trap \'rm -rf "$T"\' EXIT', 'rm -f "$T/one" "$T/two" 2>/dev/null', "rm -f /tmp/example/x", "rm -rf \"$LOCK_DIR\"",
-    "echo rm -rf /srv", "# rm -rf /srv", "docker rm -f web", "git push origin main", "git branch --list", "find . -name x",
+    'rm -rf "$T"', 'trap \'rm -rf "$T"\' EXIT', 'rm -f "$T/one" "$T/two" 2>/dev/null', "rm -f /tmp/example/x",
+    "L=/run/x.lock; rm -rf \"$L\"", "find \"$T\" -name x -delete", 'git worktree remove --force "$T/wt"', 'git -C "$T" clean -fdx',
+    'for d in "$T/a" "$T/b"; do rm -rf "$d"; done', "dropdb -h /srv -p 5433 app_test", "D=app_test; dropdb \"$D\"", "mv -f a b",
+    'psql app_test -c "DROP TABLE message"',
+    "echo rm -rf /srv", "# rm -rf /srv", "docker rm -f web", "git rm -r old", "git push origin main", "git branch --list", "find . -name x",
     'psql app_test -c "DELETE FROM message"', "dropdb app_test", "git commit -m x",
 ])
 def test_shell_that_loses_nothing_stays_quiet(line):
@@ -113,6 +170,9 @@ def test_sql_and_scripts():
     assert loses("a.sql", "DELETE FROM message;\n-- DELETE FROM message;\nSELECT 'TRUNCATE me';\n") == [(1, "deletes rows")]
     assert loses("a.sql", "CREATE TRIGGER t BEFORE DELETE OR TRUNCATE ON message\nDELETE FROM pg_temp.seen;\n") == []
     assert loses("a.sql", "DELETE FROM after_hours;\n") == [(1, "deletes rows")]
+    assert loses("a.sql", "DROP TABLE IF EXISTS a;\nDROP SCHEMA b CASCADE;\nALTER TABLE c\n  DROP COLUMN d;\n") == [
+        (1, "deletes rows"), (2, "deletes rows"), (4, "deletes rows")]
+    assert loses("a.sql", "CREATE TEMP TABLE a (x int);\nDROP TABLE a;\nDROP VIEW b;\nALTER TABLE c DROP CONSTRAINT d;\n") == []
     assert loses("a.ts", "fs.rmSync(p)\n// fs.rmSync(p)\nfetch(u, { method: 'DELETE' })\nfetch(u, { method: 'GET' })\n") == [
         (1, "deletes"), (3, "deletes")]
 
@@ -260,7 +320,7 @@ def test_a_line_that_reads_like_a_header_is_a_line(repo):
 def test_the_command(repo, capsys):
     assert cli.main(["risky-lines", "main", "topic", "--repo", str(repo)]) == 0
     text = capsys.readouterr().out
-    assert "new file.sh:1 deletes or overwrites something for good. Runs rm." in text
+    assert "new file.sh:1 deletes something for good. Runs rm." in text
     assert "gone.sh:removed decides who may publish." in text
     assert cli.main(["risky-lines", "main", "topic", "--repo", str(repo), "--json"]) == 0
     assert {x["file"] for x in json.loads(capsys.readouterr().out)["found"]} == {"new file.sh", "gone.sh"}
