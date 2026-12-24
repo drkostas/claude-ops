@@ -451,7 +451,9 @@ def _room_at(u: dict, now: dt.datetime, floor: float, threshold: float,
 
 
 def _clock(at: dt.datetime | None) -> str:
-    return at.strftime("%H:%M") if at else "an unknown time"
+    """A time of day for a reason a person reads, in this machine's own time zone. The usage API gives its resets in
+    UTC, and a reason that named the hour as it came sent people away for the wrong hours."""
+    return at.astimezone().strftime("%H:%M") if at else "an unknown time"
 
 
 def _next_reset(u: dict, now: dt.datetime) -> dt.datetime | None:
@@ -873,8 +875,9 @@ def _stop_kind(d: dict, text: str) -> "str | None":
     reworded between versions ("monthly spend limit" for the weekly one). Older records have only the sentence. A
     limit this module has no name for is left to the sentence too, since it may be one model's and not the account's."""
     q = d.get("quotaLimits")
-    if isinstance(q, dict) and q.get("status") == "rejected" and q.get("rateLimitType") in _LIMIT_TYPES:
-        return _LIMIT_TYPES[q["rateLimitType"]]
+    kind = q.get("rateLimitType") if isinstance(q, dict) and q.get("status") == "rejected" else None
+    if isinstance(kind, str) and kind in _LIMIT_TYPES:      # a list or an object is no key to look up
+        return _LIMIT_TYPES[kind]
     m = _LIMIT.search(text)
     return (m.group(1) or "limit").lower() if m else None
 
