@@ -633,13 +633,14 @@ def decision_comment(merged: bool, reason: str) -> str:
     """Pure. One short, public line to leave on a dependency pull request once a program has decided
     it, so a reader sees the outcome and why on the pull request itself rather than nowhere. `merged`
     is True when it was merged on its own, False when it was held for a maintainer. `reason` is shown
-    as given, so a caller passes a reason written for the public (the ones `review` and `verdict`
-    return are); never an internal note. Only a name that starts with @ is changed: it goes into code
+    as given, as the rest of that one sentence, so a caller passes a reason written for the public (the
+    ones `review` and `verdict` return are); never an internal note. Only a name that starts with @ is changed: it goes into code
     marks, because GitHub reads the scope of `@types/node` as a person and notifies the account of that
     name."""
-    head = "Auto-merged." if merged else "Auto-merge held."
-    reason = _MENTION.sub(lambda m: m.group(0) if m.group(1) is None else f"`{m.group(1)}`", (reason or "").strip())
-    return f"{head} {reason}" if reason else head
+    head = "Auto-merged" if merged else "Auto-merge held"
+    reason = _MENTION.sub(lambda m: m.group(0) if m.group(1) is None else f"`{m.group(1)}`",
+                          (reason or "").strip().rstrip("."))
+    return f"{head}, {reason}." if reason else f"{head}."
 
 
 #: a stretch of code, left as it is, or a name GitHub would read as a mention (an address such as a@b is none)

@@ -640,10 +640,10 @@ def test_an_entry_without_a_run_id_falls_back_to_its_name():
 def test_decision_comment_says_the_outcome_and_the_reason():
     assert merge.decision_comment(
         True, "a bot's patch bump of ws, touching only lockfiles and manifests") == (
-        "Auto-merged. a bot's patch bump of ws, touching only lockfiles and manifests")
+        "Auto-merged, a bot's patch bump of ws, touching only lockfiles and manifests.")
     assert merge.decision_comment(
         False, "major move in web/package-lock.json: ws 7.5.13 to 8.23.1 (allowed up to minor)") == (
-        "Auto-merge held. major move in web/package-lock.json: ws 7.5.13 to 8.23.1 (allowed up to minor)")
+        "Auto-merge held, major move in web/package-lock.json: ws 7.5.13 to 8.23.1 (allowed up to minor).")
 
 
 def test_decision_comment_without_a_reason_is_just_the_outcome():
@@ -654,13 +654,13 @@ def test_decision_comment_without_a_reason_is_just_the_outcome():
 def test_decision_comment_never_mentions_an_account():
     """GitHub notifies the account named types for a bare @types/node."""
     assert merge.decision_comment(False, "it adds @types/node 24.1.0, and @scope/pkg.js (new)") == (
-        "Auto-merge held. it adds `@types/node` 24.1.0, and `@scope/pkg.js` (new)")
-    assert merge.decision_comment(True, "@octocat") == "Auto-merged. `@octocat`"
+        "Auto-merge held, it adds `@types/node` 24.1.0, and `@scope/pkg.js` (new).")
+    assert merge.decision_comment(True, "@octocat") == "Auto-merged, `@octocat`."
     # near misses: an address, a version after a name, and a name that stands in code already
     for reason in ("sent by bot@example.org", "ws@8.23.1 replaces ws@7.5.13", "run `npm i @types/node` first"):
-        assert merge.decision_comment(True, reason) == f"Auto-merged. {reason}"
+        assert merge.decision_comment(True, reason) == f"Auto-merged, {reason}."
     assert merge.decision_comment(True, "a sentence about @types/node.") == (
-        "Auto-merged. a sentence about `@types/node`.")
+        "Auto-merged, a sentence about `@types/node`.")
 
 
 def test_leave_decision_posts_one_comment_on_the_pull_request():
@@ -671,7 +671,7 @@ def test_leave_decision_posts_one_comment_on_the_pull_request():
         return run(out="https://github.com/owner/repo/pull/7#issuecomment-1\n")
     assert merge.leave_decision("7", "owner/repo", False, "a major bump", gh=gh) == (
         True, "https://github.com/owner/repo/pull/7#issuecomment-1")
-    assert asked == [["pr", "comment", "7", "--repo", "owner/repo", "--body", "Auto-merge held. a major bump"]]
+    assert asked == [["pr", "comment", "7", "--repo", "owner/repo", "--body", "Auto-merge held, a major bump."]]
 
 
 def test_leave_decision_says_why_it_could_not_post():
