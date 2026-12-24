@@ -499,6 +499,63 @@ def test_only_the_chat_tabs_get_the_keys_once_and_keep_their_own(monkeypatch):
     assert iterm.bind_chat_keys({"cmd+f": [0x0f, 0x2f]}) == [], "the second pass changes nothing"
 
 
+def test_the_tabs_go_to_the_window_that_shows_most_of_them():
+    plan = iterm.plan_tabs
+    assert plan(["a", "b", "c"], [["a", "b", "c", None]]) is None, "in order already, with another tab after them"
+    assert plan(["a", "b"], [[None, "a", "b"]]) == (0, [(0, 1), (0, 2)]), "another tab stands before them"
+    assert plan(["a", "b", "c"], [["c"], ["b", "x", "a"]]) == (1, [(1, 2), (1, 0), (0, 0)]), "x is not named, so it is left out"
+    assert plan(["a", "b"], [["b"], ["a"]]) == (0, [(1, 0), (0, 0)]), "as many in each, so the first window"
+    assert plan(["a", "b"], [["b", "a", "b"]]) == (0, [(0, 1), (0, 0), (0, 2)]), "a session shown twice keeps both tabs"
+    assert plan(["a", "gone", "b", "a"], [["a", "b"]]) is None, "a session with no tab, and one named twice, change nothing"
+    assert plan(["a"], []) is None and plan([], [["a"]]) is None and plan(["a"], [["x", None]]) is None
+
+
+def test_arranging_moves_tabs_and_says_which(monkeypatch):
+    import asyncio
+    import sys
+    import types
+
+    class Window:
+        def __init__(self, *ttys):
+            self.tabs = [types.SimpleNamespace(sessions=[types.SimpleNamespace(async_get_variable=self.reader(x)) for x in t.split("+")],
+                                               name=t) for t in ttys]
+            self.calls = []
+
+        @staticmethod
+        def reader(tty):
+            async def read(_name):
+                return tty
+            return read
+
+        async def async_set_tabs(self, tabs):
+            tabs = list(tabs)
+            self.calls.append([t.name for t in tabs])
+            for w in windows:
+                w.tabs = [t for t in w.tabs if t not in tabs]
+            self.tabs = tabs + self.tabs
+
+    windows = [Window("t3"), Window("t2", "shell", "shell2+t1")]
+
+    async def get_app(_connection):
+        return types.SimpleNamespace(terminal_windows=windows)
+
+    fake = types.SimpleNamespace(run_until_complete=lambda main, retry=False: asyncio.run(main(None)), async_get_app=get_app)
+    monkeypatch.setitem(sys.modules, "iterm2", fake)
+    monkeypatch.setattr(iterm, "tmux_by_tty", lambda **k: {"t1": "one", "t2": "two", "t3": "three", "shell": "another"})
+    names = ["one", "two", "three"]
+    assert iterm.arrange_tabs(names, apply=False) == names and not windows[1].calls, "asked without apply, it moves nothing"
+    assert iterm.arrange_tabs(names) == names
+    assert windows[1].calls == [["shell2+t1", "t2", "t3"]] and not windows[0].calls, "one call, on the window that has most of them"
+    assert [t.name for t in windows[1].tabs] == ["shell2+t1", "t2", "t3", "shell"], "the tab that was not named stays, after them"
+    assert iterm.arrange_tabs(names) == [] and len(windows[1].calls) == 1, "in order now, so nothing is asked"
+
+    def silent(main, retry=False):
+        raise SystemExit(1)   # what the iterm2 package does when it cannot connect
+
+    fake.run_until_complete = silent
+    assert iterm.arrange_tabs(names) is None, "iTerm2 did not answer, which is not the same as nothing to move"
+
+
 def test_selecting_a_terminals_tab_answers_its_window(monkeypatch):
     asked = []
     monkeypatch.setattr(iterm, "_osa", lambda script, timeout=5, env=None: asked.append(script) or "10275\n")

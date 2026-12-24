@@ -1,0 +1,1 @@
+`iterm.arrange_tabs(names)` makes the tabs that show the named tmux sessions the first tabs of one iTerm2 window, in the order given, and answers the sessions whose tab moved. Tabs come over from other windows without being detached, so what runs in them goes on, and every other tab stays. `apply=False` only says what would move.
