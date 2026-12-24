@@ -696,6 +696,7 @@ TOOLS = {"union": ("union", "settle a rebase conflict where both sides only adde
          "pr-list": ("pr_list", "every pull request gh lists, never only the newest page, or a reason"),
          "removed-work": ("removed_work", "recent commits whose lines a change would mostly remove, for a reviewer"),
          "risky-lines": ("risky_lines", "lines of a change that delete for good, publish or decide who signs in"),
+         "read-change": ("read_change", "a fresh Claude reads one change in a closed folder and says whether to hold it"),
          "fork-guard": ("fork_guard", "scheduled workflows that act on the repository without a fork guard"),
          "package-coverage": ("package_coverage", "whether a project uses what its packages export, and runs "
                                                   "their newest versions"),

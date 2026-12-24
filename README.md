@@ -652,6 +652,7 @@ claude-ops pr-changes --repo owner/name --same-as 12                   # the ope
 claude-ops pr-list --json number,headRefName --lines                    # every open PR, or exit 1 and why
 claude-ops removed-work origin/main                                     # recent commits this branch would mostly remove
 claude-ops risky-lines origin/main                                      # lines that delete for good, publish or decide who signs in
+claude-ops read-change origin/main                                      # a fresh Claude reads the branch and says approve or hold
 ```
 
 - `union` settles a rebase conflict where both sides only added lines, by keeping both, the
@@ -738,6 +739,15 @@ claude-ops risky-lines origin/main                                      # lines 
   `risky_lines.risky_lines(base, head, repo=...)` returns it, `risky_lines.losses(path, text, at)` and
   `risky_lines.doors(path, text, at, removed)` read one file and need no git, and `also` adds a
   pattern of your own to a kind.
+- `read-change BASE [HEAD]` starts a new, headless Claude Code that did not write the change and gives it
+  only the change. It works in a closed folder that holds the program before and after, `CHANGE.diff` and the
+  author's commit messages. Claude Code's sandbox keeps its commands inside, without a network, and it loads
+  no instructions, memory, MCP server or hook of yours. It answers `approve` or `hold` with the faults that
+  are a reason to hold, each with its case and how it was proved. Exit 0 is approve, 1 is hold and 3 is no
+  answer, which is never an approval. One reading costs from about 0.20 to 3 dollars at list price, and
+  `--budget` and `--limit` bound its money and its time. `--about` tells it what the program is, and `--model`
+  chooses the model. In Python `read_change.read_change(repo, base, head, ...)` returns the reading. It cannot
+  try the change against your database or services, so keep your tests.
 - `github_remote` (Python only) is the one reading of which GitHub repository an address names.
   `slug("git@github.com:owner/app.git")` gives `owner/app`, for every form git writes a remote
   in (https, ssh, `git://`, git's short ssh form, with a user name, a token or a port), with the
