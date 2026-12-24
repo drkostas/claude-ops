@@ -236,11 +236,17 @@ def _blobs(folder: Path, rev: str, names: list[str]) -> dict[str, str]:
     return found
 
 
-def _ancestor(root: Path, rev: str) -> bool:
-    """Whether the folder's current commit comes after `rev` (or is it)."""
-    r = subprocess.run([GIT, "-C", str(root), "merge-base", "--is-ancestor", rev, "HEAD"],
-                       capture_output=True, timeout=TIMEOUT)
-    return r.returncode == 0
+def _merge_base(root: Path, rev: str) -> str | None:
+    """The newest commit that both `rev` and the folder's current commit come from, or None."""
+    r = subprocess.run([GIT, "-C", str(root), "merge-base", rev, "HEAD"], capture_output=True, timeout=TIMEOUT)
+    return r.stdout.decode().strip() or None if r.returncode == 0 else None
+
+
+def _blob_id(data: bytes, like: str) -> str:
+    """The id git gives a file of these bytes, in the repository's hash (told by the length of `like`)."""
+    h = hashlib.sha1() if len(like) == 40 else hashlib.sha256()
+    h.update(b"blob %d\0" % len(data) + data)
+    return h.hexdigest()
 
 
 def restore(folder: str | os.PathLike, ref: str | None = None, *, into: str | os.PathLike | None = None,
@@ -264,9 +270,15 @@ def restore(folder: str | os.PathLike, ref: str | None = None, *, into: str | os
     base = Path(into) if into else root
     head = {} if into or not names else _blobs(root, "HEAD", names)
     newer: set[str] = set()
-    if not into and names and _ancestor(root, f"{ref}^"):
-        base_tree = _blobs(root, f"{ref}^", names)
-        newer = {n for n in names if head.get(n) != base_tree.get(n) and head.get(n) != theirs.get(n)}
+    if not into and names:
+        # measured from where the two histories part, so a rebase or another branch is seen as well as a plain new
+        # commit. After a reset to an older commit that point is HEAD itself, and nothing counts as newer.
+        base_rev = _merge_base(root, f"{ref}^")
+        base_tree = _blobs(root, base_rev, names) if base_rev else {}
+        # the branch's own commits from before the copy differ from that point too, so HEAD must also differ from the
+        # commit the copy was made on
+        parent = _blobs(root, f"{ref}^", names) if base_rev else {}
+        newer = {n for n in names if base_rev and head.get(n) not in (base_tree.get(n), theirs.get(n), parent.get(n))}
     written: list[str] = []
     kept: list[tuple[str, str]] = []
     for mode, name in wanted:
@@ -279,19 +291,20 @@ def restore(folder: str | os.PathLike, ref: str | None = None, *, into: str | os
         if name in newer:
             kept.append((name, "committed since the copy"))
             continue
-        content = _git(root, "cat-file", "blob", theirs[name])
         if os.path.lexists(target):
             now = os.fsencode(os.readlink(target)) if target.is_symlink() else (
                 target.read_bytes() if target.is_file() else None)
-            if now == content:
+            # compared by git's id of the bytes, so a dry run starts no git program for each file
+            blob = _blob_id(now, theirs[name]) if now is not None else ""
+            if blob == theirs[name]:
                 continue
-            blob = _text(root, "hash-object", "--stdin", data=now) if now is not None else ""
             if into or blob != head.get(name):
                 kept.append((name, "it holds other work now"))
                 continue
         written.append(name)
         if dry_run:
             continue
+        content = _git(root, "cat-file", "blob", theirs[name])
         target.parent.mkdir(parents=True, exist_ok=True)
         if mode == "120000" or target.is_symlink():
             target.unlink(missing_ok=True)
