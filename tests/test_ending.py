@@ -41,6 +41,7 @@ CASES = {
     "wide_kill": ({"protected": {"names": ["sshd"]}}, bash("pkill -f sshd")),
     "clock_ahead": ({"tools": {"mcp__notes__add": ["text"]}}, ("mcp__notes__add", {"text": "It was done at {soon}."})),
     "relative_time": ({"tools": {"mcp__notes__add": ["text"]}}, ("mcp__notes__add", {"text": "It broke this morning."})),
+    "unexplained_words": ({"tools": {"mcp__notes__add": ["text"]}, "glossary": {"quux": "a thing"}}, ("mcp__notes__add", {"text": "The quux broke."})),
     "stale_status": (None, bash("echo 'false; echo \"$(date) rc $?\"' > {tmp}/x.sh")),
     "quoted_globs": (None, bash("find . -name *.py")),
     "unwritten_reads": (None, bash("git fetch --no-write-fetch-head origin main && git rev-parse FETCH_HEAD")),

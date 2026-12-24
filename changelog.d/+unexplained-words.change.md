@@ -1,0 +1,1 @@
+`unexplained-words` (`claude_ops.hooks.unexplained_words`) is a PreToolUse hook for messages to a person. It refuses a message that uses a word of the project's own `glossary` without saying what it is, and gives its plain meaning. With `"mode": "count"` it refuses nothing and logs the time, the tool and the words, never the text.

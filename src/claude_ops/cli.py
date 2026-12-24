@@ -211,6 +211,9 @@ def cmd_hook(a) -> int:
     if a.name == "relative-time":
         from .hooks import relative_time
         return relative_time.main([])
+    if a.name == "unexplained-words":
+        from .hooks import unexplained_words
+        return unexplained_words.main([])
     if a.name == "mail-guard":
         from .hooks import mail_guard
         return mail_guard.main([])
@@ -640,7 +643,7 @@ def build_parser() -> argparse.ArgumentParser:
                                     "public-voice", "protected-checkouts", "plain-voice", "open-question",
                                     "merge-gate", "held-worktrees", "conflict-markers", "guarded-labels", "kept-out", "no-restore", "mail-guard", "wide-kill",
                                     "clock-ahead", "relative-time", "stale-status", "stray-refs", "raise-gate",
-                                    "rtk-rewrite", "chain", "zulu-time", "permission-request"))
+                                    "rtk-rewrite", "chain", "zulu-time", "permission-request", "unexplained-words"))
     s.set_defaults(func=cmd_hook)
 
     s = sub.add_parser("unwrap-github", help="join the broken paragraphs in what you posted on GitHub")
