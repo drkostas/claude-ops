@@ -22,9 +22,9 @@ What it promises:
   name and the kind of the match are reported, never the value. A version saved earlier stays.
 - A name in `leave_out` (without a slash, any folder or file of that name; with one, that path from
   the top) is never saved.
-- A file that matches a pattern in `hold` ({"label": "regex"}), or quotes the name of a file listed by
-  `hold_names_of` ({"label": "/path/*.ext"}), is held back under that label.
-- Nothing goes up unless GitHub answers, at that moment, that the repository is private.
+- A file that matches a pattern in `hold` ({"label": "regex"}) is held back under that label.
+- Nothing goes up unless the remote is on a machine named in `own_hosts` (an SSH address, such as
+  "nas:notes-history.git"), or GitHub answers, at that moment, that the repository is private.
 - It never forces a push, rewrites a commit or deletes a file in the folder.
 """
 from __future__ import annotations
@@ -32,7 +32,6 @@ from __future__ import annotations
 import argparse
 import fcntl
 import fnmatch
-import glob
 import hashlib
 import json
 import os
@@ -49,7 +48,7 @@ DEFAULTS = {"leave_out": [], "any_size": [".md"],
             "text": [".txt", ".tex", ".bib", ".svg", ".py", ".sh", ".sql", ".yaml", ".yml", ".toml", ".json",
                      ".csv", ".html", ".css", ".js", ".ts", ".mmd", ".dot"],
             "max_bytes": 1_000_000, "late_after_minutes": 30, "upload_late_after_minutes": 120,
-            "hold": {}, "hold_names_of": {}, "remote": "", "branch": "main"}
+            "hold": {}, "own_hosts": [], "remote": "", "branch": "main"}
 
 SECRET_NAMES = ("*.pem", "*.key", "*.p12", "*.pfx", ".env", ".env.*", "id_rsa*", "id_ed25519*", "*.keychain*",
                 "*credentials*.json", "*client_secret*.json", ".netrc", ".pgpass")
@@ -112,24 +111,6 @@ def kinds_in(name: str, text: str) -> list[str]:
     return found
 
 
-def names_of(globs: dict) -> dict[str, set[str]]:
-    """label -> the names (without suffix, 16 characters or more) of the files each pattern matches."""
-    return {label: {Path(p).stem for p in glob.glob(os.path.expanduser(g)) if len(Path(p).stem) >= 16}
-            for label, g in globs.items()}
-
-
-def held_by_config(text: str, hold: dict, names: dict[str, set[str]]) -> list[str]:
-    """The labels of the configured patterns the text matches, and of the listed names it quotes."""
-    found = [label for label, rx in hold.items() if re.search(rx, text)]
-    if any(names.values()):
-        words = re.findall(r"[A-Za-z0-9_\-]{16,}", text)
-        for label, known in names.items():
-            sizes = {len(n) for n in known}
-            if any(w[i:i + n] in known for w in words for n in sizes for i in range(len(w) - n + 1)):
-                found.append(label)
-    return found
-
-
 def left_out(rel: str, patterns: list[str]) -> bool:
     parts = rel.split("/")
     for p in patterns:
@@ -175,8 +156,7 @@ def files(cfg: dict) -> tuple[dict, dict]:
     """(files to save: path -> stat, files held back: path -> kinds). Unchanged files are not read
     again: each verdict is kept beside the history with the file's size and times."""
     memo_path = cfg["history"] / "folder-history-scan.json"
-    rules = f"{RULES} {json.dumps([cfg['hold'], cfg['hold_names_of']], sort_keys=True)}"
-    names = names_of(cfg["hold_names_of"])
+    rules = f"{RULES} {json.dumps(cfg['hold'], sort_keys=True)}"
     try:
         memo = json.loads(memo_path.read_text())
         memo = memo["files"] if memo.get("rules") == rules else {}
@@ -193,7 +173,7 @@ def files(cfg: dict) -> tuple[dict, dict]:
         else:
             text = _text_of(cfg["folder"] / rel)
             kinds = None if text is None else (kinds_in(os.path.basename(rel), text)
-                                              + held_by_config(text, cfg["hold"], names))
+                                              + [k for k, rx in cfg["hold"].items() if re.search(rx, text)])
         seen[rel] = [key, kinds]
         if kinds:
             held[rel] = kinds
@@ -220,6 +200,7 @@ def scan(cfg: dict) -> dict:
 def git(cfg: dict, *args: str, data: bytes | None = None, ok=(0,), timeout: int = 300) -> bytes:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes -o ConnectTimeout=15"
     r = subprocess.run(["git", "--git-dir", str(cfg["history"]), "--work-tree", str(cfg["folder"]),
                         "-c", "core.autocrlf=false", *args],
                        input=data, capture_output=True, env=env, cwd=cfg["folder"], timeout=timeout)
@@ -280,6 +261,12 @@ def is_private(remote: str, run=subprocess.run) -> bool:
     return r.returncode == 0 and r.stdout.strip() == "true"
 
 
+def on_own_host(remote: str, own_hosts: list[str]) -> bool:
+    """True when the remote is an SSH address on a machine the configuration names as the user's own."""
+    m = re.match(r"(?:ssh://(?:[^@/]+@)?|(?:[^@/:]+@)?(?=[^/:]+:(?!//)))([^/:]+)", remote)
+    return bool(m) and m.group(1) in own_hosts and not m.group(1).lower().endswith("github.com")
+
+
 def waiting(cfg: dict) -> list[int]:
     """The times of the saves GitHub does not have yet."""
     if not git(cfg, "rev-parse", "-q", "--verify", "HEAD", ok=(0, 1)).strip():
@@ -293,7 +280,7 @@ def upload(cfg: dict, private=is_private) -> str:
     """'nothing to upload', 'uploaded', or why it did not go."""
     if not cfg["remote"] or not waiting(cfg):
         return "nothing to upload"
-    if not private(cfg["remote"]):
+    if not on_own_host(cfg["remote"], cfg["own_hosts"]) and not private(cfg["remote"]):
         return "not uploaded: GitHub did not say that the repository is private"
     gh = shutil.which("gh") or "/opt/homebrew/bin/gh"
     try:

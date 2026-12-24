@@ -175,14 +175,19 @@ def test_scan_reads_left_out_files_too(made):
     assert fh.scan(cfg) == {"private/a.md": ["private key"]}
 
 
-def test_configured_patterns_and_listed_names_hold_a_file(made, tmp_path):
+def test_a_configured_pattern_holds_a_file(made):
     folder, _, cfg = made
-    (tmp_path / "ids").mkdir()
-    (tmp_path / "ids" / "0d0e0f10-1111-4222-8333-944455556666.log").write_text("")
-    cfg.update(hold={"draft": r"DO NOT SHARE"}, hold_names_of={"an id": f"{tmp_path}/ids/*.log"})
-    put(folder, "a.md", "see run-0d0e0f10-1111-4222-8333-944455556666 here\n")
-    put(folder, "b.md", "DO NOT SHARE\n")
-    put(folder, "c.md", "another 0d0e0f10-1111-4222-8333-000000000000\n")
-    out = fh.run(cfg, private=yes)
-    assert out["held"] == {"a.md": ["an id"], "b.md": ["draft"]}
-    assert in_history(cfg) == {"c.md"}
+    cfg.update(hold={"draft": r"DO NOT SHARE"})
+    put(folder, "a.md", "DO NOT SHARE\n")
+    put(folder, "b.md", "text\n")
+    assert fh.run(cfg, private=yes)["held"] == {"a.md": ["draft"]}
+    assert in_history(cfg) == {"b.md"}
+
+
+@pytest.mark.parametrize("remote,own", [
+    ("nas:notes.git", True), ("me@nas:notes.git", True), ("ssh://me@nas/srv/notes.git", True),
+    ("nas.example.org:notes.git", False), ("https://nas/notes.git", False), ("/a/nas/notes.git", False),
+    ("git@github.com:o/r.git", False),
+])
+def test_only_an_ssh_address_on_a_named_machine_is_ones_own(remote, own):
+    assert fh.on_own_host(remote, ["nas", "github.com"]) is own

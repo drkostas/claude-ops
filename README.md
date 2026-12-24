@@ -707,8 +707,8 @@ The folder, its index and its branches are not touched, and an ordinary push doe
 ## A history for a folder of notes
 
 A folder that many sessions write keeps only the newest version of each page. `folder-history` saves
-the text files into a git history that sits outside the folder, and uploads it to a private GitHub
-repository. Run it every few minutes from a scheduler.
+the text files into a git history that sits outside the folder, and uploads it over SSH to one of your
+own machines (name it in `own_hosts`) or to a private GitHub repository. Run it every few minutes from a scheduler.
 
     claude-ops folder-history run --config history.json
 
@@ -716,8 +716,8 @@ repository. Run it every few minutes from a scheduler.
      "remote": "https://github.com/you/notes-history.git", "leave_out": ["private-folder"]}
 
 It does not save a file that looks like it holds a password, a key or an account number, and it
-reports the file's name and the kind of match, never the value. It uploads only when GitHub says at
-that moment that the repository is private, and it never forces a push. `run` and `check` exit 1 when
+reports the file's name and the kind of match, never the value. To GitHub it uploads only when GitHub
+says at that moment that the repository is private, and it never forces a push. `run` and `check` exit 1 when
 a file changed more than half an hour ago is in no save, or saves have waited two hours to go up.
 `scan` lists every file that looks like it holds a secret.
 
