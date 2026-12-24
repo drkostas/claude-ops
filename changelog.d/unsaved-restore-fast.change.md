@@ -1,0 +1,1 @@
+`unsaved restore` compares each file by git's id of its bytes and starts no git program for each file, so a dry run over a large copy takes seconds where it took a minute. It also leaves a version committed since the copy when the branch was rebased or another history was checked out, where it wrote the older copy over it.
