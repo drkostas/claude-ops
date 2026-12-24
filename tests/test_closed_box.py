@@ -4,6 +4,7 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 
 import pytest
@@ -41,11 +42,33 @@ def test_a_port_it_may_reach_is_not_one_it_may_listen_on():
     assert '(local ip "localhost:9090")' not in text
 
 
-@pytest.mark.parametrize("wide", ["/", "/tmp", "/Users", "/usr/bin", os.path.expanduser("~"), os.path.dirname(os.path.expanduser("~"))])
+@pytest.mark.parametrize("wide", ["/", "/tmp", "/Users", "/usr/bin", os.path.expanduser("~"), os.path.dirname(os.path.expanduser("~")),
+                                  os.path.expanduser("~/Library"), os.path.expanduser("~/.ssh")])
 @pytest.mark.parametrize("field", ["programs", "read", "write"])
 def test_a_box_that_names_a_whole_disk_or_home_folder_is_refused(field, wide):
     with pytest.raises(cb.BoxError, match="holds so much"):
         cb.rules(cb.Box(**{"programs": [sys.executable], field: [wide]}))
+
+
+@on_a_mac
+def test_the_temporary_folder_that_all_programs_share_is_refused_and_one_inside_it_is_not():
+    shared = subprocess.run(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True, check=True).stdout.strip()
+    for wide in (shared, os.path.dirname(shared.rstrip("/"))):
+        with pytest.raises(cb.BoxError, match="holds so much"):
+            cb.rules(cb.Box(programs=[sys.executable], write=[wide]))
+    assert "one-run" in cb.rules(cb.Box(programs=[sys.executable], write=[os.path.join(shared, "one-run")]))
+
+
+def test_a_folder_inside_the_library_may_be_named():
+    assert "Library/Logs/one-app" in cb.rules(cb.Box(programs=[sys.executable], write=[os.path.expanduser("~/Library/Logs/one-app")]))
+
+
+def test_shared_memory_and_answering_on_a_socket_file_are_only_there_when_named(box):
+    assert "ipc-sysv" not in cb.rules(box) and "network-bind" not in cb.rules(box)
+    text = cb.rules(cb.Box(programs=[sys.executable], answer=["/opt/run/db.sock"], database=True))
+    assert '(allow network-bind network-inbound (literal "/opt/run/db.sock"))' in text and "(allow ipc-sysv-sem)" in text
+    with pytest.raises(cb.BoxError, match="answer wants a full path"):
+        cb.rules(cb.Box(programs=[sys.executable], answer=["db.sock"]))
 
 
 @pytest.mark.parametrize("bad", [0, 65536, -1, True, "8080"])
@@ -142,6 +165,52 @@ def test_every_way_that_must_close_has_a_hole_that_tests_it(box):
 def test_what_a_browser_needs_opens_none_of_the_ways(box):
     tried = cb.prove(cb.Box(**{**box.__dict__, "browser": True}))
     assert cb.report(tried)[0] == 0, cb.report(tried)[1]
+
+
+#: makes a semaphore, says its number, and sets it, which is the step that a database server ends at without the permission
+SEMAPHORE = """import ctypes, os
+lib = ctypes.CDLL(None, use_errno=True)
+one = lib.semget(0, 1, 0o1600)
+print(one, flush=True)
+raise SystemExit(0 if lib.semctl(one, 0, 8, 1) == 0 else os.strerror(ctypes.get_errno()))"""
+
+
+@on_a_mac
+@pytest.mark.parametrize("allowed", [False, True])
+def test_a_semaphore_works_only_in_a_box_for_a_database(box, allowed):
+    import ctypes
+    code, out, err = run(cb.Box(**{**box.__dict__, "database": allowed}), SEMAPHORE)
+    if out and int(out) >= 0:
+        ctypes.CDLL(None).semctl(int(out), 0, 0)   # 0 is IPC_RMID, so none stays behind
+    assert (code == 0) is allowed, err
+    assert allowed or "not permitted" in err
+
+
+@on_a_mac
+def test_what_a_database_needs_opens_none_of_the_ways(box):
+    tried = cb.prove(cb.Box(**{**box.__dict__, "database": True}))
+    assert cb.report(tried)[0] == 0, cb.report(tried)[1]
+
+
+@on_a_mac
+@pytest.mark.parametrize("named", [False, True])
+def test_a_program_answers_on_a_socket_file_only_when_the_box_names_it(box, named):
+    with tempfile.TemporaryDirectory(prefix="cb-", dir="/tmp") as d:   # the name of a socket file has to be short
+        path = os.path.join(os.path.realpath(d), "s")
+        both = cb.Box(**{**box.__dict__, "write": [d], "answer": [path] if named else []})
+        p = cb.start(both, [sys.executable, "-I", "-S", "-c", "import socket, sys\ns = socket.socket(socket.AF_UNIX)\ns.bind(sys.argv[1])\n"
+                            "s.listen()\nprint('up', flush=True)\ns.accept()[0].sendall(b'hello')", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            up = p.stdout.readline().strip()
+            assert (up == "up") is named, p.communicate(timeout=60)[1]
+            if named:
+                with socket.socket(socket.AF_UNIX) as c:
+                    c.settimeout(30)
+                    c.connect(path)
+                    assert c.recv(5) == b"hello"
+        finally:
+            p.kill()
+            p.communicate()
 
 
 @on_a_mac
