@@ -85,6 +85,55 @@ def test_restore_leaves_a_version_committed_since(repo):
     assert unsaved.restore(repo)["written"] == ["app.py"]
 
 
+def test_restore_leaves_a_commit_that_was_moved_onto_another_history(repo):
+    git(repo, "switch", "-qc", "topic")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "before the work")   # the rebase rewrites the copy's parent
+    (repo / "app.py").write_text("two\n")
+    unsaved.copy(repo)
+    git(repo, "checkout", "-q", "app.py")
+    git(repo, "switch", "-q", "main")
+    (repo / "old.py").write_text("older work on main\n")
+    git(repo, "commit", "-qam", "main moves")
+    git(repo, "switch", "-q", "topic")
+    (repo / "app.py").write_text("three\n")
+    git(repo, "commit", "-qam", "the work, finished")
+    git(repo, "rebase", "-q", "--keep-empty", "main")
+    assert unsaved.restore(repo, dry_run=True) == {"ref": unsaved.copies(repo)[0]["ref"], "written": [],
+                                                    "kept": [("app.py", "committed since the copy")]}
+    assert (repo / "app.py").read_text() == "three\n"
+
+
+def test_restore_after_a_reset_to_an_older_commit(repo):
+    (repo / "app.py").write_text("two\n")
+    git(repo, "commit", "-qam", "second")
+    (repo / "app.py").write_text("unfinished\n")
+    unsaved.copy(repo)
+    git(repo, "reset", "-q", "--hard", "HEAD~1")
+    assert unsaved.restore(repo)["written"] == ["app.py"]
+    assert (repo / "app.py").read_text() == "unfinished\n"
+
+
+def test_a_dry_run_starts_as_many_git_programs_for_twenty_files_as_for_one(repo, monkeypatch):
+    calls = []
+    run = subprocess.run
+
+    def counted(args, *a, **kw):
+        calls.append(args)
+        return run(args, *a, **kw)
+
+    def programs(count):
+        for n in range(count):
+            (repo / f"f{n}.txt").write_text(f"{n} {count}\n")
+        ref = unsaved.copy(repo)["ref"]
+        calls.clear()
+        monkeypatch.setattr(unsaved.subprocess, "run", counted)
+        unsaved.restore(repo, ref, dry_run=True)
+        monkeypatch.setattr(unsaved.subprocess, "run", run)
+        return len(calls)
+
+    assert programs(1) == programs(20)
+
+
 def test_nothing_new_makes_no_second_copy(repo):
     assert unsaved.copy(repo)["ref"] is None
     (repo / "app.py").write_text("two\n")
