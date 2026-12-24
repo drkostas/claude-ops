@@ -21,7 +21,8 @@ A time counts as claimed when it lies more than one minute and at most `max_minu
 It would rather miss a wrong time than refuse a good sentence. What `clock_ahead` leaves alone is left alone
 here (code, quotes, another date, a zone, a word such as after or until before the time), and so is a sentence
 that reports what somebody said or wrote, that calls a time wrong, that holds before, until, after or not, that
-tells the reader to do something, or whose time belongs to an earlier evening ("at 19:30 that evening"). Past 90
+tells the reader to do something, or whose time belongs to an earlier evening ("at 19:30 that evening"). A clock
+rounded to its nearest five minutes ("at about 14:40", written at 14:38) is left alone too. Past 90
 minutes a time with no date is mostly one of the day before. The words are English.
 
 `cfg` is a `clock_ahead.Config`, for its forward words, zones and `allow` patterns. Its window is not used.
@@ -35,6 +36,8 @@ from typing import NamedTuple
 from .hooks import clock_ahead
 
 MIN_MINUTES, MAX_MINUTES = 1.0, 90.0
+#: "about 14:40" is a rounded clock when the clock is at most this many minutes before it, half of five
+ROUNDED_MINUTES = 2.5
 #: how far before a time its own sentence is read, in characters
 BACK = 220
 
@@ -82,6 +85,11 @@ def _claimed(before: str, after: str, today: dt.date) -> bool:
                 and not _INSTRUCTION.search(sentence) and not _STILL_TO_COME.search(sentence))
 
 
+def _rounded(before: str, time: str, minutes: float) -> bool:
+    """Whether a time still to come is the clock rounded to its nearest five minutes, after the word about."""
+    return minutes <= ROUNDED_MINUTES and before.endswith("about ") and bool(re.fullmatch(r"\d{1,2}[:.]\d[05]", time))
+
+
 def claims(text: str, now: dt.datetime, cfg: clock_ahead.Config | None = None,
            max_minutes: float = MAX_MINUTES) -> list[Claim]:
     """Each time in `text` that the text says is past and that `now` (the writer's local clock, with no zone)
@@ -90,5 +98,6 @@ def claims(text: str, now: dt.datetime, cfg: clock_ahead.Config | None = None,
     clean = clock_ahead.prose(text, cfg)
     return [Claim(m.group(0), minutes)
             for m, minutes in clock_ahead.ahead_in(clean, now, cfg, MIN_MINUTES, max_minutes)
-            if _claimed(clean[max(0, m.start() - BACK):m.start()], clean[m.end():m.end() + clock_ahead.LOOKBACK],
-                        now.date())]
+            if not _rounded(clean[:m.start()], m.group(0), minutes)
+            and _claimed(clean[max(0, m.start() - BACK):m.start()], clean[m.end():m.end() + clock_ahead.LOOKBACK],
+                         now.date())]

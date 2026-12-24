@@ -86,3 +86,12 @@ def test_the_window_of_the_hook_stays_its_own():
     cfg = ca.Config()
     assert ca.ahead("I stopped it at 13:47.", NOW, cfg) == []
     assert ca.ahead("I stopped it at 13:27.", NOW, cfg) == [("13:27", 9.5)]
+
+
+def test_a_clock_rounded_to_its_nearest_five_minutes_is_left_alone():
+    # 13:20 is the nearest five minutes to 13:17:30, and "about" says that it is rounded
+    assert found("Read at about 13:20 on 9 Mar 2026.") == []
+    # the same time without the word, a time that is not rounded, and one that is not the nearest
+    assert found("Read at 13:20 on 9 Mar 2026.") == ["13:20"]
+    assert found("Read at about 13:19 on 9 Mar 2026.") == ["13:19"]
+    assert found("Read at about 13:20 on 9 Mar 2026.", now=dt.datetime(2026, 3, 9, 13, 17, 20)) == ["13:20"]
