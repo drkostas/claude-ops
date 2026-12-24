@@ -22,6 +22,8 @@ What it promises:
   name and the kind of the match are reported, never the value. A version saved earlier stays.
 - A name in `leave_out` (without a slash, any folder or file of that name; with one, that path from
   the top) is never saved.
+- A file that matches a pattern in `hold` ({"label": "regex"}), or quotes the name of a file listed by
+  `hold_names_of` ({"label": "/path/*.ext"}), is held back under that label.
 - Nothing goes up unless GitHub answers, at that moment, that the repository is private.
 - It never forces a push, rewrites a commit or deletes a file in the folder.
 """
@@ -30,6 +32,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import fnmatch
+import glob
 import hashlib
 import json
 import os
@@ -46,7 +49,7 @@ DEFAULTS = {"leave_out": [], "any_size": [".md"],
             "text": [".txt", ".tex", ".bib", ".svg", ".py", ".sh", ".sql", ".yaml", ".yml", ".toml", ".json",
                      ".csv", ".html", ".css", ".js", ".ts", ".mmd", ".dot"],
             "max_bytes": 1_000_000, "late_after_minutes": 30, "upload_late_after_minutes": 120,
-            "remote": "", "branch": "main"}
+            "hold": {}, "hold_names_of": {}, "remote": "", "branch": "main"}
 
 SECRET_NAMES = ("*.pem", "*.key", "*.p12", "*.pfx", ".env", ".env.*", "id_rsa*", "id_ed25519*", "*.keychain*",
                 "*credentials*.json", "*client_secret*.json", ".netrc", ".pgpass")
@@ -109,6 +112,24 @@ def kinds_in(name: str, text: str) -> list[str]:
     return found
 
 
+def names_of(globs: dict) -> dict[str, set[str]]:
+    """label -> the names (without suffix, 16 characters or more) of the files each pattern matches."""
+    return {label: {Path(p).stem for p in glob.glob(os.path.expanduser(g)) if len(Path(p).stem) >= 16}
+            for label, g in globs.items()}
+
+
+def held_by_config(text: str, hold: dict, names: dict[str, set[str]]) -> list[str]:
+    """The labels of the configured patterns the text matches, and of the listed names it quotes."""
+    found = [label for label, rx in hold.items() if re.search(rx, text)]
+    if any(names.values()):
+        words = re.findall(r"[A-Za-z0-9_\-]{16,}", text)
+        for label, known in names.items():
+            sizes = {len(n) for n in known}
+            if any(w[i:i + n] in known for w in words for n in sizes for i in range(len(w) - n + 1)):
+                found.append(label)
+    return found
+
+
 def left_out(rel: str, patterns: list[str]) -> bool:
     parts = rel.split("/")
     for p in patterns:
@@ -154,9 +175,11 @@ def files(cfg: dict) -> tuple[dict, dict]:
     """(files to save: path -> stat, files held back: path -> kinds). Unchanged files are not read
     again: each verdict is kept beside the history with the file's size and times."""
     memo_path = cfg["history"] / "folder-history-scan.json"
+    rules = f"{RULES} {json.dumps([cfg['hold'], cfg['hold_names_of']], sort_keys=True)}"
+    names = names_of(cfg["hold_names_of"])
     try:
         memo = json.loads(memo_path.read_text())
-        memo = memo["files"] if memo.get("rules") == RULES else {}
+        memo = memo["files"] if memo.get("rules") == rules else {}
     except (OSError, ValueError, KeyError):
         memo = {}
     save, held, seen = {}, {}, {}
@@ -169,7 +192,8 @@ def files(cfg: dict) -> tuple[dict, dict]:
             kinds = old[1]
         else:
             text = _text_of(cfg["folder"] / rel)
-            kinds = None if text is None else kinds_in(os.path.basename(rel), text)
+            kinds = None if text is None else (kinds_in(os.path.basename(rel), text)
+                                              + held_by_config(text, cfg["hold"], names))
         seen[rel] = [key, kinds]
         if kinds:
             held[rel] = kinds
@@ -177,7 +201,7 @@ def files(cfg: dict) -> tuple[dict, dict]:
             save[rel] = st
     if cfg["history"].is_dir() and seen != memo:
         tmp = memo_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"rules": RULES, "files": seen}))
+        tmp.write_text(json.dumps({"rules": rules, "files": seen}))
         tmp.replace(memo_path)
     return save, held
 

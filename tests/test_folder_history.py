@@ -173,3 +173,16 @@ def test_scan_reads_left_out_files_too(made):
     folder, _, cfg = made
     put(folder, "private/a.md", "-----BEGIN PRIVATE KEY-----\n")
     assert fh.scan(cfg) == {"private/a.md": ["private key"]}
+
+
+def test_configured_patterns_and_listed_names_hold_a_file(made, tmp_path):
+    folder, _, cfg = made
+    (tmp_path / "ids").mkdir()
+    (tmp_path / "ids" / "0d0e0f10-1111-4222-8333-944455556666.log").write_text("")
+    cfg.update(hold={"draft": r"DO NOT SHARE"}, hold_names_of={"an id": f"{tmp_path}/ids/*.log"})
+    put(folder, "a.md", "see run-0d0e0f10-1111-4222-8333-944455556666 here\n")
+    put(folder, "b.md", "DO NOT SHARE\n")
+    put(folder, "c.md", "another 0d0e0f10-1111-4222-8333-000000000000\n")
+    out = fh.run(cfg, private=yes)
+    assert out["held"] == {"a.md": ["an id"], "b.md": ["draft"]}
+    assert in_history(cfg) == {"c.md"}
