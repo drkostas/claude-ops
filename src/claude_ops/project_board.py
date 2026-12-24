@@ -99,8 +99,13 @@ def _try_again(stderr: str, write: bool) -> bool:
 
     ⛔ A WRITE KEEPS THE NARROW RULE. A timeout says nothing about whether the mutation reached
     GitHub, and a second createIssue is a second issue, so only "no server took it" (503) and a
-    refused stream are sent again. A read can always be asked twice."""
-    if REFUSED_STREAM in stderr:
+    refused stream are sent again. A read can always be asked twice.
+
+    A request that went out without a login (ANONYMOUS_LIMIT) is sent again too, a write included, because GitHub
+    refused it before it did anything. gh gives the keychain a few seconds to hand over the login and sends the
+    request without one after that, so a busy machine can lose a login for one call. When the login is really gone,
+    each try says so and the last one is raised as NotAuthenticated."""
+    if REFUSED_STREAM in stderr or ANONYMOUS_LIMIT in stderr:
         return True
     if write:
         return bool(UNAVAILABLE_WRITE.search(stderr))
