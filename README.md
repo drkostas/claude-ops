@@ -1230,6 +1230,11 @@ except psycopg.errors.QueryCanceled:
     rows = None                                 # the read was ended; the transaction goes on
 ```
 
+Postgres counts each statement alone, so twenty reads in a block of 4 seconds can take 80. With
+`bounded(conn, 4, whole=True)` all statements of the block together have those seconds, also the ones a
+called function sends on the same connection. Such a block ends at most a tenth of its seconds late, and a
+quick one sends no statement more than a plain block.
+
 Let the error leave the block, because one caught inside it leaves the savepoint failed. Only
 `statement_timeout` is touched, and blocks nest. The package imports nothing, so a connection only
 needs a `transaction()` method. The tests that use a real database run when `CLAUDE_OPS_TEST_PG` names a
