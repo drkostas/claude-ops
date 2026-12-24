@@ -261,12 +261,13 @@ jobs:
 
       - name: npm has it
         if: needs.prepare.outputs.npm == 'no' && vars.NPM_PUBLISH == 'true'
+        # npm takes a publish at once and processes it afterwards, "a few minutes" in its own words.
         run: |
-          for _ in $(seq 1 18); do
+          for _ in $(seq 1 120); do
             if [ -n "$(npm view "$NAME@$VERSION" version --prefer-online 2>/dev/null)" ]; then echo "npm has $NAME $VERSION"; exit 0; fi
             sleep 10
           done
-          echo "::error::npm took $NAME $VERSION and does not show it after 3 minutes"
+          echo "::error::npm took $NAME $VERSION and does not show it after 20 minutes"
           exit 1
 
       - name: Say that npm was left alone

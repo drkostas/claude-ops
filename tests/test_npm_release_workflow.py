@@ -49,7 +49,8 @@ with open(hub / "calls", "a") as f: f.write("npm " + " ".join(a) + "\n")
 have = hub / "npm.json"; known = json.loads(have.read_text())
 if a[0] == "view":
     if os.environ.get("NPM_DOWN"): sys.exit("npm error code ECONNRESET")
-    if a[1] in known: print(a[1].rsplit("@", 1)[1])
+    looks = (hub / "calls").read_text().count("--prefer-online")
+    if a[1] in known and looks >= int(os.environ.get("NPM_SHOWS_AFTER", 0)): print(a[1].rsplit("@", 1)[1])
     elif os.environ.get("NPM_EMPTY"): pass
     else: sys.exit("npm error code E404\nnpm error 404 No match found for version")
 elif a[0] == "pack":
@@ -80,7 +81,7 @@ class Run:
             d.mkdir(parents=True)
         (self.hub / "npm.json").write_text("{}")
         (self.hub / "calls").write_text("")
-        for tool, text in (("gh", GH), ("npm", NPM)):
+        for tool, text in (("gh", GH), ("npm", NPM), ("sleep", "#!/bin/sh\n")):   # no test waits for real
             (self.bin / tool).write_text(text)
             (self.bin / tool).chmod(0o755)
         self.folder = self.repo / self.inputs["directory"]
@@ -228,6 +229,11 @@ def test_a_scoped_package_in_a_folder_with_its_own_tag(tmp_path):
     r = Run(tmp_path, name="@me/tool", directory="packages/core", **{"tag-prefix": "core@v"}).go()
     assert r.failed is None, r.text
     assert r.releases == {"core@v1.2.0": ["me-tool-1.2.0.tgz"]} and "@me/tool@1.2.0" in r.npm
+
+
+def test_npm_may_take_minutes_to_show_what_it_took(tmp_path):
+    r = Run(tmp_path).released().go(NPM_SHOWS_AFTER="25")   # 25 looks, 10 seconds apart
+    assert r.failed is None and "npm has tool 1.2.0" in r.text, r.text
 
 
 def test_npm_answers_a_missing_version_with_nothing(tmp_path):
