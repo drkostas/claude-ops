@@ -4,11 +4,10 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
 
 import pytest
 
-from claude_ops import cli
+from claude_ops import cli, waiting
 from claude_ops import read_change as rc
 
 GOOD = {"what_it_does": "It adds a greeting.", "answer": "approve", "faults": [], "smaller": ["a name"], "can_be_undone": "yes, revert it"}
@@ -153,10 +152,7 @@ def test_a_reader_ends_with_the_command_that_started_it(repo, reader, tmp_path):
     program = reader(f"pathlib.Path({str(begun)!r}).write_text(str(os.getpid())); time.sleep(300)")
     env = {**os.environ, "PATH": os.path.dirname(program) + os.pathsep + os.environ["PATH"], "PYTHONPATH": os.pathsep.join(sys.path)}
     p = subprocess.Popen([sys.executable, "-m", "claude_ops.read_change", "main", "topic", "--repo", str(repo)], env=env)
-    for _ in range(600):
-        if begun.exists() and begun.read_text():
-            break
-        time.sleep(0.1)
+    assert waiting.until(lambda: begun.exists() and begun.read_text(), most=120)
     p.terminate()
     assert p.wait(60) == 143
     with pytest.raises(ProcessLookupError):
@@ -199,12 +195,8 @@ def test_a_reader_past_its_limit_is_ended_with_what_it_started(repo, reader, tmp
     r = rc.read_change(repo, "main", "topic", claude=reader(act), limit=8)
     assert r.answer == "" and "after 8 seconds" in r.error
     child = int(left.read_text())
-    for _ in range(100):
-        if subprocess.run(["ps", "-o", "stat=", "-p", str(child)], capture_output=True, text=True, check=False).stdout.strip()[:1] in ("", "Z"):
-            break
-        time.sleep(0.1)
-    else:
-        pytest.fail("the program the reader started still runs")
+    assert waiting.until(lambda: subprocess.run(["ps", "-o", "stat=", "-p", str(child)], capture_output=True, text=True, check=False)
+                         .stdout.strip()[:1] in ("", "Z"), most=20), "the program the reader started still runs"
 
 
 def test_no_claude_is_no_approval(repo, tmp_path):
