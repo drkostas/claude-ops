@@ -1,4 +1,4 @@
-"""folder_history — keep a git history of a folder of text files, and a private copy of it on GitHub.
+"""folder_history — keep a git history of a folder of text files, and a private copy of it.
 
 A folder that many programs write (notes, plans, reports) keeps only its newest state. This saves
 every changed text file into a git history whose own folder sits outside the saved one, so nothing
@@ -76,6 +76,10 @@ DRAWING = re.compile(r"\s(?:d|points)=(\"[^\"]*\"|'[^']*')")
 RULES = hashlib.sha1(repr((SECRETS, IBAN.pattern, CARD.pattern, DRAWING.pattern, SECRET_NAMES)).encode()).hexdigest()[:12]
 
 
+#: a longer file cannot be scanned in full, so it is not saved
+SCAN_LIMIT = 30_000_000
+
+
 def load(path: str | Path) -> dict:
     cfg = {**DEFAULTS, **json.loads(Path(path).read_text(encoding="utf-8"))}
     for key in ("folder", "history"):
@@ -112,12 +116,12 @@ def kinds_in(name: str, text: str) -> list[str]:
 
 
 def left_out(rel: str, patterns: list[str]) -> bool:
-    parts = rel.split("/")
-    for p in patterns:
+    parts = rel.casefold().split("/")
+    for p in (x.casefold() for x in patterns):
         if "/" in p:
-            if any(fnmatch.fnmatch("/".join(parts[:i]), p.strip("/")) for i in range(1, len(parts) + 1)):
+            if any(fnmatch.fnmatchcase("/".join(parts[:i]), p.strip("/")) for i in range(1, len(parts) + 1)):
                 return True
-        elif any(fnmatch.fnmatch(part, p) for part in parts):
+        elif any(fnmatch.fnmatchcase(part, p) for part in parts):
             return True
     return False
 
@@ -138,11 +142,25 @@ def walk(folder: Path):
                     yield rel, e.stat()
 
 
-def _text_of(p: Path, limit: int = 30_000_000) -> str | None:
-    """The file's text, or None for a file that is not text."""
+def blob_id(data: bytes) -> str:
+    """The name git gives these bytes."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def _read(p: Path) -> tuple[bytes | None, str | None]:
+    """(the bytes, their text) of a text file, (None, None) for one that is not text, and (None, text of the
+    start) for one longer than a scan reads."""
     with p.open("rb") as f:
-        data = f.read(limit)
-    return None if b"\0" in data[:65536] else data.decode("utf-8", "replace")
+        data = f.read(SCAN_LIMIT + 1)
+    if b"\0" in data[:65536]:
+        return None, None
+    return (data if len(data) <= SCAN_LIMIT else None), data[:SCAN_LIMIT].decode("utf-8", "replace")
+
+
+def _kinds(cfg: dict, rel: str, data: bytes | None, text: str) -> list[str]:
+    kinds = kinds_in(os.path.basename(rel), text)
+    kinds += [k for k, rx in cfg.get("hold", {}).items() if re.search(rx, text)]
+    return kinds + (["too long to scan"] if data is None else [])
 
 
 def wanted(cfg: dict, rel: str, size: int) -> bool:
@@ -153,10 +171,11 @@ def wanted(cfg: dict, rel: str, size: int) -> bool:
 
 
 def files(cfg: dict) -> tuple[dict, dict]:
-    """(files to save: path -> stat, files held back: path -> kinds). Unchanged files are not read
-    again: each verdict is kept beside the history with the file's size and times."""
+    """(files to save: path -> (stat, git's name of the scanned bytes), files held back: path -> kinds).
+    Unchanged files are not read again: each verdict is kept beside the history with the file's size and
+    times."""
     memo_path = cfg["history"] / "folder-history-scan.json"
-    rules = f"{RULES} {json.dumps(cfg['hold'], sort_keys=True)}"
+    rules = f"2 {RULES} {SCAN_LIMIT} {json.dumps(cfg['hold'], sort_keys=True)}"
     try:
         memo = json.loads(memo_path.read_text())
         memo = memo["files"] if memo.get("rules") == rules else {}
@@ -169,16 +188,16 @@ def files(cfg: dict) -> tuple[dict, dict]:
         key = [st.st_size, st.st_mtime_ns, st.st_ctime_ns]
         old = memo.get(rel)
         if old and old[0] == key:
-            kinds = old[1]
+            kinds, sha = old[1], old[2]
         else:
-            text = _text_of(cfg["folder"] / rel)
-            kinds = None if text is None else (kinds_in(os.path.basename(rel), text)
-                                              + [k for k, rx in cfg["hold"].items() if re.search(rx, text)])
-        seen[rel] = [key, kinds]
+            data, text = _read(cfg["folder"] / rel)
+            kinds = None if text is None else _kinds(cfg, rel, data, text)
+            sha = None if data is None else blob_id(data)
+        seen[rel] = [key, kinds, sha]
         if kinds:
             held[rel] = kinds
         elif kinds is not None:
-            save[rel] = st
+            save[rel] = (st, sha)
     if cfg["history"].is_dir() and seen != memo:
         tmp = memo_path.with_suffix(".tmp")
         tmp.write_text(json.dumps({"rules": rules, "files": seen}))
@@ -190,8 +209,10 @@ def scan(cfg: dict) -> dict:
     """Every text file of the folder, left out or not, that shows a kind of secret: path -> kinds."""
     out = {}
     for rel, _ in walk(cfg["folder"]):
-        text = _text_of(cfg["folder"] / rel)
-        kinds = kinds_in(os.path.basename(rel), text or "")
+        data, text = _read(cfg["folder"] / rel)
+        kinds = [] if text is None else _kinds(cfg, rel, data, text)
+        if text is None:
+            kinds = kinds_in(os.path.basename(rel), "")
         if kinds:
             out[rel] = kinds
     return out
@@ -236,8 +257,22 @@ def commit(cfg: dict) -> dict:
     older ones. A held file keeps the version saved before it was held."""
     ready(cfg)
     save, held = files(cfg)
-    if save:
-        git(cfg, "update-index", "--add", "-z", "--stdin", data=_nul(sorted(save)))
+    have = {}
+    for row in _names(git(cfg, "ls-files", "-s", "-z")):
+        meta, name = row.split("\t", 1)
+        have[name] = tuple(meta.split()[:2])
+    new = []
+    for rel, (st, sha) in sorted(save.items()):
+        mode = "100755" if st.st_mode & 0o100 else "100644"
+        if have.get(rel) == (mode, sha):
+            continue
+        data = (cfg["folder"] / rel).read_bytes()
+        if blob_id(data) != sha:
+            continue                                  # written since its scan: the next run takes it
+        git(cfg, "hash-object", "-w", "--stdin", data=data)
+        new.append(f"{mode} {sha}\t{rel}")
+    if new:
+        git(cfg, "update-index", "-z", "--index-info", data=_nul(new))
     gone = [n for n in _names(git(cfg, "ls-files", "-z")) if not os.path.lexists(cfg["folder"] / n)]
     if gone:
         git(cfg, "update-index", "--remove", "-z", "--stdin", data=_nul(gone))
@@ -268,7 +303,7 @@ def on_own_host(remote: str, own_hosts: list[str]) -> bool:
 
 
 def waiting(cfg: dict) -> list[int]:
-    """The times of the saves GitHub does not have yet."""
+    """The times of the saves the remote does not have yet."""
     if not git(cfg, "rev-parse", "-q", "--verify", "HEAD", ok=(0, 1)).strip():
         return []
     up = f"refs/remotes/origin/{cfg['branch']}"
@@ -280,8 +315,12 @@ def upload(cfg: dict, private=is_private) -> str:
     """'nothing to upload', 'uploaded', or why it did not go."""
     if not cfg["remote"] or not waiting(cfg):
         return "nothing to upload"
+    goes_to = git(cfg, "remote", "get-url", "--push", "--all", "origin").decode().split()
+    if goes_to != [cfg["remote"]]:
+        return "not uploaded: git would push to another address than the one in the configuration"
     if not on_own_host(cfg["remote"], cfg["own_hosts"]) and not private(cfg["remote"]):
-        return "not uploaded: GitHub did not say that the repository is private"
+        return ("not uploaded: the address is not on a machine named in own_hosts, and GitHub did not say "
+                "that it is a private repository")
     gh = shutil.which("gh") or "/opt/homebrew/bin/gh"
     try:
         git(cfg, "-c", "credential.helper=", "-c", f"credential.helper=!{gh} auth git-credential",
@@ -301,11 +340,11 @@ def check(cfg: dict, now: float | None = None) -> dict:
             meta, name = row.split("\t", 1)
             saved[name] = meta.split()[2]
     late = []
-    for rel, st in save.items():
+    for rel, (st, _) in save.items():
         if now - max(st.st_mtime, st.st_ctime) < cfg["late_after_minutes"] * 60:
             continue
         data = (cfg["folder"] / rel).read_bytes()
-        if hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() != saved.get(rel):
+        if blob_id(data) != saved.get(rel):
             late.append(rel)
     up = waiting(cfg) if cfg["remote"] and saved else []
     upload_late = bool(up) and now - min(up) > cfg["upload_late_after_minutes"] * 60
