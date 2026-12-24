@@ -314,9 +314,13 @@ A release workflow that skips a version it has already released on GitHub never 
 publish fails, or publishing was switched off for a while, the two stay apart until somebody notices.
 `npm-release.yml` asks GitHub and npm separately what they have of the version in package.json, and
 adds only what is missing. A new version is built, tested, packed once, attached to a GitHub release
-and published. A version that is only on GitHub is published from the release's own tarball. A run
-with nothing to add changes nothing. When GitHub or npm cannot be read, the run fails, because no
-answer is not the same as "missing".
+and published. A version that is only on GitHub is published from the release's own tarball, and one
+that is only on npm is released with npm's own tarball. A run with nothing to add changes nothing. When
+GitHub or npm cannot be read, the run fails, because no answer is not the same as "missing".
+
+It runs as two jobs. A build runs the install scripts of every dependency, so the job that builds may
+only read the repository and sees no token. The job that may write and publish gets the finished tarball,
+checks the name and version in it, and runs no code of the package or its dependencies.
 
 It publishes through npm's trusted publishing, so no npm token is stored. Name the calling file
 (`publish.yml` above) as the package's trusted publisher on npmjs.com, then set the repository
