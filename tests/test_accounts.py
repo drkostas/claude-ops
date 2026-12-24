@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -244,6 +245,9 @@ def test_limit_hit(tmp_path):
     ("API Error: Server is temporarily limiting requests (not your usage limit)", None, None),
     ("API Error: 529 Overloaded", {"status": "allowed", "rateLimitType": "five_hour"}, None),
     ("API Error: 529 Overloaded", "not a block", None),
+    # a field of another shape is left to the sentence, and never an error
+    ("You've hit your weekly limit", {"status": "rejected", "rateLimitType": ["five_hour"]}, "weekly"),
+    ("You've hit your weekly limit", {"status": "rejected", "rateLimitType": {"name": "five_hour"}}, "weekly"),
 ])
 def test_a_stop_is_read_from_its_fields_before_its_words(tmp_path, words, quota, kind):
     rec = {"type": "assistant", "isApiErrorMessage": True, "timestamp": "2026-10-18T10:00:00Z", "error": "rate_limit",
@@ -587,6 +591,20 @@ def test_decide_switches_to_room_and_prefers_the_most_weekly_room():
     assert (d.action, d.account) == ("switch", "east") and "has room" in d.reason
     assert ac.decide("north", {"north": north, "near": near, "south": south}, NOW).account == "south"
     assert ac.choose("north", {"north": north, "south": south}, NOW) == "south"
+
+
+def test_a_reason_names_the_hour_of_this_machine(monkeypatch):
+    """The usage API answers in UTC, and the person who reads the reason looks at their own clock."""
+    full = {"session": (30.0, NOW + 3 * H), "weekly": (99.0, NOW + 20 * H)}      # it resets at 08:00 UTC
+    try:
+        for zone, hour in (("UTC", "08:00"), ("Asia/Tokyo", "17:00"), ("America/New_York", "04:00")):
+            monkeypatch.setenv("TZ", zone)
+            time.tzset()
+            d = ac.decide("north", {"north": full}, NOW)
+            assert (d.action, d.until) == ("pause", NOW + 20 * H) and d.reason.endswith(f"at {hour}"), (zone, d.reason)
+    finally:
+        monkeypatch.undo()
+        time.tzset()
 
 
 def test_decide_waits_for_the_soonest_weekly_reset_when_every_account_is_near_it():
