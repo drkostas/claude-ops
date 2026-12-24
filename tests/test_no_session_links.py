@@ -8,6 +8,7 @@ import io
 import json
 import os
 import subprocess
+import threading
 
 import pytest
 
@@ -866,6 +867,36 @@ HANDED_OVER = [                             # how the text of a file may reach t
     'for f in $K/*.txt; do bash -c "gh pr comment 5 -R o/r -F $f"; done',
     "bash -c \"bash -c 'gh pr comment 5 -R o/r -F $K/m.txt'\"",
     "bash -s <<'END'\ngh pr comment 5 -R o/r -F $K/m.txt\nEND",
+    # a value joined to its option
+    "gh pr comment 5 -R o/r -F$K/m.txt",
+    "gh pr comment 5 -R o/r -F=$K/m.txt",
+    "gh pr merge 5 -R o/r -m -F$K/m.txt",
+    "gh api repos/o/r/issues/5/comments --input=$K/m.txt",
+    "gh api repos/o/r/issues/5/comments -Fbody=@- < $K/m.txt",
+    "gh api repos/o/r/issues/5/comments --field=body=@$K/m.txt",
+    # standard input by its other names, and given in other ways
+    "gh pr comment 5 -R o/r -F /dev/stdin < $K/m.txt",
+    "cat $K/m.txt | git commit --allow-empty -F /dev/fd/0",
+    "exec < $K/m.txt; gh pr comment 5 -R o/r -F -",
+    'gh pr comment 5 -R o/r -F - <<< "$(cat $K/m.txt)"',
+    "gh pr comment 5 -R o/r -F - <<END\n$(cat $K/m.txt)\nEND",
+    "gh pr comment 5 -R o/r -F <(cat $K/m.txt)",
+    "F=$K/m.txt; gh pr comment 5 -R o/r -F - < <(cat $F)",
+    # what a group prints, and the folder it prints from
+    "(cd $K && cat m.txt) | gh pr comment 5 -R o/r -F -",
+    "(cd $K && cat < m.txt) | gh pr comment 5 -R o/r -F -",
+    "(cat $K/m.txt; echo end) | gh pr comment 5 -R o/r -F -",
+    "{ cat $K/m.txt; echo end; } | gh pr comment 5 -R o/r -F -",
+    "for f in a; do (cat $K/m.txt); echo end; done | gh pr comment 5 -R o/r -F -",
+    "while read l; do echo $l; done < $K/m.txt | gh pr comment 5 -R o/r -F -",
+    # a program that prints its files
+    "cat - $K/ok.txt < $K/m.txt | gh pr comment 5 -R o/r -F -",
+    "cat $K/ok.txt | paste - $K/m.txt | gh pr comment 5 -R o/r -F -",
+    "cat $K/m.txt | awk -f p.awk | gh pr comment 5 -R o/r -F -",
+    "sed -n 1p $K/m.txt | sort | git commit --allow-empty -F -",
+    # a name that a loop reads
+    "while read f; do gh pr comment 5 -R o/r -F $f; done < <(ls $K/m.txt)",
+    "while read f; do gh pr comment 5 -R o/r -F - < $f; done <<< $K/m.txt",
 ]
 
 
@@ -883,6 +914,10 @@ def test_a_file_handed_over_or_sent_by_an_inner_shell_is_read(repo, tmp_path, li
     "cat $K/m.txt | wc -l; gh pr comment 5 -R o/r -F $K/ok.txt",
     "bash -c 'wc -l $K/m.txt'; git commit --allow-empty -m plain",
     "gh pr comment 5 -R o/r -F - <<'END' < $K/ok.txt\nplain\nEND",
+    "cat $K/m.txt; gh pr comment 5 -R o/r -F -; gh pr comment 6 -R o/r -F $K/ok.txt",
+    "(cat $K/m.txt; echo end); gh pr comment 5 -R o/r -F -; gh pr comment 6 -R o/r -F $K/ok.txt",
+    "exec < $K/m.txt; echo plain | gh pr comment 5 -R o/r -F -",
+    'gh pr comment 5 -R o/r --body "-F$K/m.txt"',
 ])
 def test_a_file_that_is_only_read_beside_what_is_sent_goes_through(repo, tmp_path, line):
     k = tmp_path / "k"
@@ -906,6 +941,51 @@ def test_only_the_values_that_name_a_sent_file_are_followed(repo, tmp_path, line
     for n in range(8):
         (k / f"{n}.txt").write_text("plain\n")
     assert len(commandline._with_each_value(line.replace("$K", str(k)), str(repo))) == times
+
+
+def test_a_loop_over_the_lines_of_a_file_names_the_files_it_sends(repo, tmp_path):
+    (tmp_path / "m.txt").write_text(f"see {FAKE_ID}\n")
+    (tmp_path / "names").write_text(f"{tmp_path}/m.txt\n")
+    for line in ("while read f; do gh pr comment 5 -R o/r -F $f; done < $K/names",
+                 "cat $K/names | while read f; do gh pr comment 5 -R o/r -F $f; done"):
+        assert nsl.check(bash(line.replace("$K", str(tmp_path)), repo)), line
+
+
+def test_an_inner_shell_whose_file_is_read_does_not_excuse_one_that_is_not(repo, named_by_the_id):
+    """The text an `ssh` runs is read by nobody, so a path in it may be text that is sent. A file that the shell beside
+    it sends was read, and that says nothing about the other."""
+    (repo / "n.txt").write_text("plain\n")
+    assert nsl.check(bash(f"bash -c 'gh pr comment 5 -F n.txt'; ssh h 'gh pr comment 5 -b {named_by_the_id}/a.txt'", repo))
+
+
+PRINTS_NO_TEXT = [
+    "wc -l $K/m.txt | gh pr comment 5 -R o/r -F -",
+    "(cat $K/m.txt | wc -l) | gh pr comment 5 -R o/r -F -",
+    "cat $K/m.txt; (cd /) | gh pr comment 5 -R o/r -F -",
+    "cat $K/m.txt | cat /dev/null | gh pr comment 5 -R o/r -F -",      # a cat that names a file reads nothing else
+]
+
+
+@pytest.mark.parametrize("line", PRINTS_NO_TEXT)
+def test_a_program_that_prints_none_of_a_files_text_hands_none_on(repo, tmp_path, line):
+    (tmp_path / "m.txt").write_text("the words of the file\n")
+    assert [t for _w, _t, t, _s in commandline.published_from(line.replace("$K", str(tmp_path)), str(repo))] == [""]
+
+
+def test_a_typed_text_keeps_what_looks_like_a_command_read_as_a_file(repo):
+    texts = commandline.published_from('gh pr comment 5 -R o/r -b "one <(two words) three"', str(repo))
+    assert [t for _w, _t, t, _s in texts] == ["one <(two words) three"]
+
+
+def test_a_named_pipe_is_not_opened(repo, tmp_path):
+    """Opening one waits until somebody writes into it, and the check would run out of its time."""
+    os.mkfifo(tmp_path / "pipe")
+    read = []
+    line = f"gh pr comment 5 -R o/r -F {tmp_path}/pipe"
+    asking = threading.Thread(target=lambda: read.append(nsl.check(bash(line, repo))), daemon=True)
+    asking.start()
+    asking.join(20)
+    assert read == [None]
 
 
 def test_a_name_the_line_does_not_show_stops_nothing(repo):
