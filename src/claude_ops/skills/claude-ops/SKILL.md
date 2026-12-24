@@ -548,6 +548,10 @@ whose environment name contains it.
   When the scanner flags a line that holds no secret, add its shape to the file with the fix that
   cleared it, so the next push is refused before the scanner sees it. Rewrite the commit that added
   the line; a later commit that removes it does not help.
+- **Before you publish a text, or when a check kept your file back**: `claude-ops secret-lines <file>`
+  names each line that shows a password or key, never the value. Take a real one out and write where it is
+  kept. For an example, write "example only" on the line, or on the line before its block of code. Never
+  print such a line to look at it, open the file in an editor or replace the value with a program.
 - **To prove a test can fail**: `claude-ops mutate <worktree> --run "<command with {copy}>"
   --function <file>:<name>`. Every mutation the command lets pass is a gap in the tests. `--list`
   shows the mutations without running anything; `--caught` names the exit codes that mean a test
