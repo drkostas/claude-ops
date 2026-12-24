@@ -33,7 +33,7 @@ def test_a_command_that_names_the_folder_is_told_the_newest_words(place, command
 
 
 @pytest.mark.parametrize("command", [
-    "ls {t}/work/gone-2", "ls {t}/work/here", "ls {t}/work", "echo gone", "ls {t}/work/here/new.py",
+    "ls {t}/work/gone-2", "ls {t}/work/gone*", "ls {t}/work/gone$n", "ls {t}/work/here", "ls {t}/work", "echo gone", "ls {t}/work/here/new.py",
     "git -C {t}/repo worktree add {t}/work/gone fix/a"])
 def test_a_neighbour_a_folder_that_is_there_and_the_way_back_are_left_alone(place, command):
     assert said(place, command=command.format(t=place)) == ""
@@ -55,6 +55,15 @@ def test_no_list_and_a_list_nobody_wrote_yet_say_nothing(place, monkeypatch):
     assert gf.check(call, []) == "" and gf.check(call, ["--list=" + str(place / "none.jsonl")]) == ""
     monkeypatch.setenv("CLAUDE_OPS_GONE_FOLDERS", f"{place / 'none.jsonl'}:{place / 'list.jsonl'}")
     assert gf.check(call, []) == "gone is away, bring it back"
+
+
+@pytest.mark.parametrize("more, found", [(0, ["b"]), (1, ["b"]), (-1, []), (10_000, ["a", "b"])])
+def test_only_the_newest_part_of_a_long_list_is_read(tmp_path, monkeypatch, more, found):
+    """A part that starts exactly at a line holds it, one that starts a byte later does not, and neither trips on the half line."""
+    rows = [json.dumps({"path": f"/w/{n}", "words": n}) + "\n" for n in "ab"]
+    (tmp_path / "long.jsonl").write_text("".join(rows))
+    monkeypatch.setattr(gf, "NEWEST", len(rows[1]) + more)
+    assert sorted(gf.told(["/w/a", "/w/b"], [str(tmp_path / "long.jsonl")])) == found
 
 
 def test_the_list_is_opened_only_when_a_path_is_missing(place, monkeypatch):

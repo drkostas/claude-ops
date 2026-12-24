@@ -18,10 +18,10 @@ too. A command with `worktree add` in it is left alone, because it is on its way
 The lists are `--list FILE`, as often as needed, else `CLAUDE_OPS_GONE_FOLDERS` with a `:` between two files. Without
 a list, or before the first line is written, the hook says nothing.
 
-What it costs. Each word costs one look at the disk. The list is opened and read whole when one of them is not there,
-and that is often, because a file to be made, a branch name with a slash and a pattern of sed look like a missing path
-too. A list of 1,000 lines then takes a few milliseconds, and it grows with the list, so the program that writes the
-list should drop what is old.
+What it costs. Each word costs one look at the disk. The list is opened when one of them is not there, and that is
+often, because a file to be made, a branch name with a slash and a pattern of sed look like a missing path too. Only the
+newest megabyte of it is read, some thousand folders, which takes a few milliseconds however long the list grows. So the
+program that writes the list may keep every line, and a folder further back than that is not mentioned any more.
 """
 from __future__ import annotations
 
@@ -36,6 +36,8 @@ from . import ending
 WORD = re.compile(r"[^\s'\"`;|&<>()=,]+")
 #: the most folders one call is told about, so a long list of paths stays short in the context
 MOST = 3
+#: how much of a list is read, from its end, where the newest lines are
+NEWEST = 1024 * 1024
 #: where the part of a word begins that only the shell can read, a wildcard or a variable
 OPEN = re.compile(r"[*?$\[{]")
 
@@ -73,13 +75,23 @@ def paths(payload: dict) -> list[str]:
     return list(dict.fromkeys([*out, os.path.normpath(cwd)]))
 
 
+def newest_lines(name: str) -> list[str]:
+    """The lines of the last NEWEST bytes of the file, without the one the cut goes through."""
+    with open(name, "rb") as f:
+        start = max(0, f.seek(0, os.SEEK_END) - NEWEST)
+        f.seek(max(0, start - 1))
+        data = f.read()
+    if start:
+        data = data.partition(b"\n")[2]        # the byte before the cut is read too, so a cut between two lines loses none
+    return data.decode("utf-8", "replace").splitlines()
+
+
 def told(gone: list[str], files: list[str]) -> list[str]:
     """The words of the newest line for each listed folder that is not on the disk and that one of `gone` is, or is in."""
     out: dict[str, str] = {}
     for name in files:
         try:
-            with open(name, encoding="utf-8") as f:
-                lines = f.read().splitlines()
+            lines = newest_lines(name)
         except FileNotFoundError:
             continue                          # nothing was removed yet
         for line in reversed(lines):
