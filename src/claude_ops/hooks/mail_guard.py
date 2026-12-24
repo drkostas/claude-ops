@@ -351,7 +351,7 @@ def decide(cfg: dict, payload: dict, now: datetime | None = None) -> tuple[str, 
         ok, said = ask_verify(cfg, tool, account, thread, to, body_hash(ti), now, files, spend=not observe)
         if ok:
             return "approval", said
-        why = (f"no rule allows a send from {account or 'this account'} to {', '.join(to) or 'nobody'}"
+        why = (f"no rule allows a send from {repr(account) if account else 'this account'} to {', '.join(to) or 'nobody'}"
                + (f" in thread {thread}" if thread else "") + f", and {said}")
         return ("would-refuse" if observe else "refused"), why
     used = use_approval(cfg, account, thread, to, body_hash(ti), now, mark=not observe, files=files)
@@ -370,7 +370,7 @@ def decide(cfg: dict, payload: dict, now: datetime | None = None) -> tuple[str, 
         why = ("an unused approval for this account, these recipients and this thread exists, but this body is not "
                "the approved one. Send the approved body exactly, character for character, or ask for a new approval")
         return ("would-refuse" if observe else "refused"), why
-    why = (f"no rule allows a send from {account or 'this account'} to {', '.join(to) or 'nobody'}"
+    why = (f"no rule allows a send from {repr(account) if account else 'this account'} to {', '.join(to) or 'nobody'}"
            + (f" in thread {thread}" if thread else "") + ", and no unused approval matches this exact message")
     return ("would-refuse" if observe else "refused"), why
 

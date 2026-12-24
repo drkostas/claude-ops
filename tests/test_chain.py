@@ -460,15 +460,19 @@ def test_a_deny_a_broken_guard_and_a_late_one_say_which_they_were(hooks, tmp_pat
     chain.chain(session_call("ls"), [{"module": "h_broken", "when_broken": guard}], state)              # skipped, not refused
     assert [(r["step"], r["kind"]) for r in chain.refusals(state)] == [
         ("h_deny", "judged"), ("h_broken", "broken"), ("h_slow", "no time")]
-    assert chain.refusals(state)[0]["why"] == "not [...] now"
+    assert chain.refusals(state)[0]["why"] == "not [...]"
 
 
 @pytest.mark.parametrize("reason, want", [
-    ('Blocked: "a b" and `c` are in\nthe text', "[...] and [...] are in the text"),
-    ("Blocked: 'secret' would go out", "[...] would go out"),
-    ("Blocked: it isn't the session's word", "it isn't the session's word"),            # no quote, a near miss
+    ('Blocked: "a b" and `c` are in\nthe text', "[...]"),
+    ('Blocked: the line "echo "secret" | sudo -S x" reads', "the line [...]"),           # the quote mark inside the quote
+    ("Blocked: runs `a `secret` b` in\na loop", "runs [...]"),
     ("Blocked: the text has a colon in 'secret that never ends", "the text has a colon in [...]"),
-    ("Blocked: \u201csecret\u201d and it's 'secret'.", "[...] and it's [...]."),
+    ("Blocked: \u201csecret\u201d and it's 'secret'.", "[...]"),
+    ("Blocked: a Write of /x/secret would go", "a Write of [...]"),
+    ("Blocked: the option --secret=1", "the option [...]"),
+    ("Blocked: it isn't the session's word, (read-only) and so on.", "it isn't the session's word, (read-only) and so on."),
+    ("Blocked:", ""),
 ])
 def test_what_a_reason_quotes_is_left_out(reason, want):
     assert chain.first_words(reason) == want

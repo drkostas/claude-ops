@@ -71,8 +71,8 @@ step has judged it makes that step judge it again.
 Each call the chain refused leaves one line in the file `refusals.jsonl` of the same folder, so that a refusal that
 happened can be told from the same words in a document or a test, and counted. A line is a JSON object with the time
 (`at`), the `step`, the `kind` ("judged" for a step that said no, "broken" and "no time" for a call that must not go
-on without a step), the `tool`, the `session`, the id of the `call` and the first words of the reason (`why`). What
-the reason quotes from the call is left out and the call itself is never written, because it can hold a password.
+on without a step), the `tool`, the `session`, the id of the `call` and the plain words the reason begins with (`why`). They
+stop at the first quote mark, path or number, and the call itself is never written, because it can hold a password.
 The session's transcript has it, under that id. A call without a session or an id was no tool call of a session.
 The folder keeps the newest two files of 1 MB. `--refusals` prints the lines, and `--since` leaves out what came
 before a time, in seconds since 1970. `refusals(folder, since)` returns them.
@@ -111,6 +111,8 @@ NOTE_KEEP_S = 7 * 86400              # how long a note stays once its step works
 REFUSED = "refusals.jsonl"           # one line for each refused call, never read by `broken`, which reads *.log
 REFUSED_MAX = 1024 * 1024            # a file this long becomes the older one, and the one before it goes
 WHY_MAX = 200                        # how much of a reason a line holds
+#: whole words of letters only (an apostrophe or a hyphen may stand inside one) with plain punctuation around them
+PLAIN_WORDS = re.compile(r"(?:\(?[^\W\d_]+(?:['\u2019-][^\W\d_]+)*[.,;:!?)]*(?:\s+|$))*")
 
 
 LIMIT_S = 24.0                       # how long the steps may take, some seconds below a hook timeout of 30
@@ -330,11 +332,15 @@ def broken(state: str, now: float | None = None) -> list[dict]:
 
 
 def first_words(reason: str) -> str:
-    """The start of a refusal's reason on one line, with what stands in quotes or backticks left out, because a hook
-    quotes the call there. An apostrophe inside a word opens no quote."""
+    """The plain words a refusal's reason begins with, on one line, and "[...]" for all the rest. It stops at the first
+    quote mark of any kind, and at the first word that holds anything but letters (a path, a number, an option), because
+    a hook puts parts of the call there and a command can hold a password. The end of a quote is never looked for: a
+    quoted line can hold the same quote mark itself."""
     text = " ".join(reason.split()).removeprefix("Blocked:").strip()
-    text = re.sub(r"`[^`]*(`|$)|\"[^\"]*(\"|$)|\u201c[^\u201d]*(\u201d|$)|(?<!\w)'.*?('(?!\w)|$)", "[...]", text)
-    return text if len(text) <= WHY_MAX else text[:WHY_MAX - 3].rstrip() + "..."
+    plain = PLAIN_WORDS.match(text)[0].rstrip()
+    if len(plain) > WHY_MAX:
+        return plain[:WHY_MAX - 3].rstrip() + "..."
+    return plain if plain == text else f"{plain} [...]".strip()
 
 
 def refused(state: str | None, payload: dict, step: str, kind: str, reason: str) -> None:
