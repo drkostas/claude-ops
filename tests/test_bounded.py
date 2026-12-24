@@ -5,6 +5,7 @@ second group runs against a real Postgres when CLAUDE_OPS_TEST_PG names a throwa
 connection string), and is skipped otherwise.
 """
 import os
+import time
 
 import pytest
 
@@ -232,3 +233,119 @@ def test_an_error_caught_inside_the_block_is_reported_when_the_block_ends(pg):
             except psycopg.errors.QueryCanceled:
                 pass
     assert held_ms(pg) == 0
+
+
+def test_a_whole_block_needs_a_cursor_class_and_says_so():
+    with pytest.raises(TypeError, match="cursor_factory"):
+        with bounded(FakeConn(), 4, whole=True):
+            pass
+
+
+LIMIT = "SELECT setting::bigint FROM pg_settings WHERE name = 'statement_timeout'"
+
+
+def copied(c):
+    with c.copy(f"COPY ({LIMIT}) TO STDOUT") as rows:
+        return int(b"".join(bytes(r) for r in rows))
+
+
+def asked(pg):
+    """The statements a connection sends from now on, by a cursor class that notes them."""
+    seen, plain = [], pg.cursor_factory
+
+    class Noted(plain):
+        def execute(self, query, *args, **kwargs):
+            seen.append(str(query))
+            return super().execute(query, *args, **kwargs)
+    pg.cursor_factory = Noted
+    return seen
+
+
+@needs_pg
+@pytest.mark.parametrize("whole, reads", [(False, 6), (True, 3)])
+def test_a_whole_block_ends_after_its_seconds_where_a_plain_one_goes_on(pg, whole, reads):
+    """Six reads of 0.3 seconds under 0.75 seconds: each alone is inside the limit, all of them are not."""
+    import psycopg
+    done, started = 0, time.monotonic()
+    try:
+        with bounded(pg, 0.75, whole=whole):
+            for _ in range(6):
+                pg.execute("SELECT pg_sleep(0.3)")
+                done += 1
+        ended = False
+    except psycopg.errors.QueryCanceled:
+        ended = True
+    took = time.monotonic() - started
+    assert ended is whole and done < reads if whole else done == reads, (done, took)
+    assert not whole or took < 1.5
+    assert held_ms(pg) == 0 and pg.execute("SELECT 1").fetchone() == (1,)
+
+
+@needs_pg
+def test_a_whole_block_with_nothing_left_ends_at_its_next_statement(pg):
+    """A clock of the test's own, so the time passes in Python alone and no statement is slow."""
+    import psycopg
+    now = [100.0]
+    with pytest.raises(psycopg.errors.QueryCanceled):
+        with bounded(pg, 4, whole=True, clock=lambda: now[0]):
+            assert pg.execute("SELECT 1").fetchone() == (1,)
+            now[0] += 4.1
+            pg.execute("SELECT 2")
+    assert held_ms(pg) == 0
+
+
+@needs_pg
+def test_a_quick_whole_block_sends_no_statement_more_and_a_slow_one_writes_what_is_left(pg):
+    now = [100.0]
+    plain_factory = pg.cursor_factory
+    seen = asked(pg)
+    noted = pg.cursor_factory
+    with bounded(pg, 4, whole=True, clock=lambda: now[0]):
+        for _ in range(5):
+            pg.execute("SELECT 1")
+        assert len(seen) == 2 + 5                # the read and the write of the limit, and the five
+        now[0] += 1.5
+        assert held_ms(pg) == 2500               # what is left of the four seconds
+    assert pg.cursor_factory is noted and held_ms(pg) == 0
+    pg.cursor_factory = plain_factory
+
+
+@needs_pg
+@pytest.mark.parametrize("send", [
+    lambda c: c.execute(LIMIT).fetchone()[0],
+    lambda c: c.executemany(LIMIT + " AND %s", [(True,)], returning=True) or c.fetchone()[0],
+    lambda c: list(c.stream(LIMIT))[0][0],
+    copied,
+], ids=["execute", "executemany", "stream", "copy"])
+def test_each_way_to_send_a_statement_runs_under_what_is_left(pg, send):
+    now = [100.0]
+    with bounded(pg, 4, whole=True, clock=lambda: now[0]):
+        now[0] += 1.5
+        with pg.cursor() as c:
+            assert send(c) == 2500
+
+
+@needs_pg
+def test_a_whole_block_never_loosens_a_limit_held_before_or_set_inside(pg):
+    now = [100.0]
+    pg.execute("SET statement_timeout = 1000")
+    with bounded(pg, 4, whole=True, clock=lambda: now[0]):
+        now[0] += 1
+        assert held_ms(pg) == 1000               # three seconds are left, and one statement still has one
+        with bounded(pg, 0.5):
+            now[0] += 1
+            assert held_ms(pg) == 500            # the inner block's own limit
+        now[0] += 1.5
+        assert held_ms(pg) == 500                # what is left of the four seconds
+    assert held_ms(pg) == 1000
+
+
+@needs_pg
+def test_after_an_inner_block_the_whole_block_writes_what_is_left_again(pg):
+    """The inner block writes back the limit it found, which can be older than what is left by then."""
+    now = [100.0]
+    with bounded(pg, 4, whole=True, clock=lambda: now[0]):
+        with bounded(pg, 40):
+            now[0] += 3
+            assert held_ms(pg) == 1000
+        assert held_ms(pg) == 1000
