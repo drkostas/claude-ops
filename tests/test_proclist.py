@@ -140,7 +140,7 @@ def test_a_few_processes_are_read_without_the_others(children, monkeypatch):
 @mac
 def test_a_caller_that_goes_through_them_gets_the_whole_table_once(monkeypatch):
     read, me = [], os.getpid()
-    monkeypatch.setattr(cc, "processes", lambda *, env=None: read.append(env) or {7: {"ppid": 1}, me: {"ppid": 7}})
+    monkeypatch.setattr(cc, "processes_read", lambda *, env=None: read.append(env) or {7: {"ppid": 1}, me: {"ppid": 7}})
     few = cc.processes_asked(env={"A": "b"})
     assert few[me]["ppid"] == os.getppid() and few and read == []
     assert sorted(few) == [7, me] and len(few) == 2 and few[me] == {"ppid": 7} and 1 not in few and read == [{"A": "b"}]
@@ -154,10 +154,29 @@ def test_a_process_the_kernel_says_nothing_about_is_looked_for_in_the_whole_tabl
         raise OSError(12, "no memory")
 
     monkeypatch.setattr(proclist, "one", refuses)
-    monkeypatch.setattr(cc, "processes", lambda *, env=None: {7: {"ppid": 1}})
-    assert few[7] == {"ppid": 1} and 8 not in few
+    monkeypatch.setattr(cc, "processes_read", lambda *, env=None: {7: {"ppid": 1}})
+    assert few[7] == {"ppid": 1} and 8 not in few and not cc.unread(few)
     assert cc.processes_asked() == {7: {"ppid": 1}}
     assert proclist.alive(os.getpid()) is True, "a state that cannot be read counts as running"
+
+
+@mac
+def test_a_table_nobody_could_read_says_so(monkeypatch):
+    few, me = cc.processes_asked(), os.getpid()
+    monkeypatch.setattr(cc, "processes_read", lambda *, env=None: None)
+    assert 2 ** 22 not in few and few[me] and not cc.unread(few), "a process the kernel knows nothing of does not run"
+
+    def refuses(pid):
+        raise OSError(12, "no memory")
+
+    monkeypatch.setattr(proclist, "one", refuses)
+    assert 8 not in few and cc.unread(few) and bool(few), "and here the kernel refused and no list came either"
+    counted = cc._Asked(None)
+    assert len(counted) == 0 and cc.unread(counted)
+
+
+def test_an_empty_table_is_one_nobody_could_read():
+    assert cc.unread({}) and not cc.unread({1: {"ppid": 0}})
 
 
 def test_a_kernel_that_refuses_is_not_a_process_that_does_not_run(monkeypatch):
