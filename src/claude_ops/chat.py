@@ -382,13 +382,13 @@ def pane_owner(pid: int, *, env: Mapping[str, str] | None = None) -> str | None:
         sname, _, ppid = ln.partition("\t")
         if ppid.isdigit():
             panes[int(ppid)] = sname
+    from .killguard import process_table   # noqa: PLC0415
+    table = process_table(commands=False) or {}     # one reading, not one `ps` for each parent on the way up
     seen, cur = 0, pid
     while cur and cur > 1 and seen < 30:
         if cur in panes:
             return panes[cur]
-        out = subprocess.run(["ps", "-o", "ppid=", "-p", str(cur)], capture_output=True,
-                             text=True, env=env).stdout.strip()
-        cur = int(out) if out.isdigit() else 0
+        cur = table[cur][0] if cur in table else 0
         seen += 1
     return None
 
@@ -524,7 +524,15 @@ def repo_name(path: str, *, env: Mapping[str, str] | None = None) -> str:
 
 
 def parent_of(pid: int, *, env: Mapping[str, str] | None = None) -> tuple[str, str] | None:
-    """(parent pid, command) of one process, read with ps; None when it cannot be read."""
+    """(parent pid, command) of one process; None when it cannot be read. On macOS the kernel is asked,
+    and elsewhere one ps."""
+    from . import proclist   # noqa: PLC0415
+    try:
+        row = proclist.one(pid)
+    except OSError:
+        row = None
+    if row is not None:
+        return str(row.ppid), proclist.program(pid, row, proclist.arguments(pid))
     try:
         out = subprocess.run(["/bin/ps", "-o", "ppid=,comm=", "-p", str(pid)], capture_output=True,
                              text=True, timeout=3, env=env).stdout.strip()

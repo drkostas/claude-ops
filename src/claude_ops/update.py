@@ -1225,7 +1225,13 @@ NOT_A_SESSION = ("--chrome-native-host",)
 
 def running_claude(*, env: Mapping[str, str] | None = None) -> dict[int, str] | None:
     """Every running process whose program is claude, as {pid: its command line}, or None when the
-    process list cannot be read. One `ps` for all of them."""
+    process list cannot be read. On macOS the list comes from the kernel (`proclist`), and elsewhere from
+    one `ps`."""
+    rows = proclist.snapshot()
+    if rows is not None:
+        named = {pid: (proclist.program(pid, row, words), words) for pid, (row, words) in rows.items()}
+        return {pid: " ".join(words or [program]) for pid, (program, words) in named.items()
+                if Path(program).name == "claude"}
     try:
         r = subprocess.run(["/bin/ps", "-axo", "pid=,comm=,args="], capture_output=True, text=True,
                            env=env, timeout=10, check=False)
@@ -2304,13 +2310,15 @@ def process_args(pid: int, *, env: Mapping[str, str] | None = None) -> str:
 def process_folder(pid: int, *, env: Mapping[str, str] | None = None) -> str | None:
     """The folder a process runs in, or None when it cannot be read.
 
-    Linux names it in /proc, with " (deleted)" after a folder that was removed; elsewhere lsof
-    names it, and keeps naming the path after the folder is removed. Both answer the path, so a
-    folder made again at that path is the one a `cd` reaches."""
+    Linux names it in /proc, with " (deleted)" after a folder that was removed; macOS's kernel names it
+    (`proclist.folder`), and elsewhere lsof, and both keep naming the path after the folder is removed. All
+    answer the path, so a folder made again at that path is the one a `cd` reaches."""
     try:
         return os.readlink(f"/proc/{int(pid)}/cwd").removesuffix(" (deleted)")
     except (OSError, ValueError):
         pass
+    if (known := proclist.folder(int(pid))) is not None:
+        return known
     lsof = shutil.which("lsof", path=(env or os.environ).get("PATH", "") + ":/usr/sbin:/usr/bin")
     if not lsof:
         return None

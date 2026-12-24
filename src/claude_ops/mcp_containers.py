@@ -32,6 +32,8 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 
+from . import proclist
+
 #: docker ps prints this (the zone name after the offset is ignored)
 PS_FORMAT = "{{.ID}}\t{{.CreatedAt}}\t{{.Image}}\t{{.Command}}"
 #: docker inspect prints this: whether docker removes the container when it exits (--rm), and the
@@ -169,6 +171,10 @@ def read(runner: Runner = subprocess.run, env: Mapping[str, str] | None = None) 
         if i.returncode != 0:
             raise RuntimeError(f"docker inspect failed: {(i.stderr or '').strip()[:200]}")
         containers = run_rm_only(containers, parse_inspect(i.stdout))
+    rows = proclist.snapshot() if runner is subprocess.run else None
+    if rows is not None:        # the macOS kernel's list, written as `ps` writes it, with no program started
+        return containers, parse_clients("\n".join(f"{time.ctime(row.started)} {' '.join(words).replace(chr(10), ' ')}"
+                                                   for row, words in rows.values() if words))
     p = runner(["ps", "-Ao", "lstart=,command="], timeout=10, **kw)
     # a process list that failed is not an empty one: read as "no live client", it would make every
     # container an orphan, the running sessions' included, and a caller that stops orphans would stop them
