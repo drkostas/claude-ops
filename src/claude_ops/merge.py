@@ -633,11 +633,31 @@ def decision_comment(merged: bool, reason: str) -> str:
     """Pure. One short, public line to leave on a dependency pull request once a program has decided
     it, so a reader sees the outcome and why on the pull request itself rather than nowhere. `merged`
     is True when it was merged on its own, False when it was held for a maintainer. `reason` is shown
-    as given, so a caller passes a reason written for the public (the ones `review` and `verdict`
-    return are); never an internal note."""
-    head = "Auto-merged." if merged else "Auto-merge held."
-    reason = (reason or "").strip()
-    return f"{head} {reason}" if reason else head
+    as given, as the rest of that one sentence, so a caller passes a reason written for the public (the
+    ones `review` and `verdict` return are); never an internal note. Only a name that starts with @ is changed: it goes into code
+    marks, because GitHub reads the scope of `@types/node` as a person and notifies the account of that
+    name."""
+    head = "Auto-merged" if merged else "Auto-merge held"
+    reason = _MENTION.sub(lambda m: m.group(0) if m.group(1) is None else f"`{m.group(1)}`",
+                          (reason or "").strip().rstrip("."))
+    return f"{head}, {reason}." if reason else f"{head}."
+
+
+#: a stretch of code, left as it is, or a name GitHub would read as a mention (an address such as a@b is none)
+_MENTION = re.compile(r"`[^`]*`|(?<![\w.@/-])(@[A-Za-z0-9][\w-]*(?:/[\w-]+(?:\.[\w-]+)*)?)")
+
+
+def leave_decision(number: str, repo: str | None, merged: bool, reason: str, *, gh=None,
+                   env: dict | None = None) -> tuple[bool, str]:
+    """Post decision_comment on the pull request. (True, the comment's address) or (False, why not).
+    It never raises for a refusal, because the decision it tells of has been made already. It does not
+    look for an earlier comment, so a caller calls it once for each decision."""
+    gh = gh or (lambda a: _gh(a, env))
+    r = gh(["pr", "comment", str(number), *(["--repo", repo] if repo else []),
+            "--body", decision_comment(merged, reason)])
+    if r.returncode != 0:
+        return False, (r.stderr or r.stdout or "gh said nothing").strip()[:300]
+    return True, (r.stdout or "").strip()
 
 
 # ---------------------------------------------------------------------------
