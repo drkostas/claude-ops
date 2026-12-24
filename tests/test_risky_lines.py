@@ -191,6 +191,7 @@ def test_a_call_over_several_lines_is_found_from_any_of_them():
     ("printf '%s\\n' \"${old[@]}\" | xargs rm -rf", "runs rm"),
     ("find /srv -name .git -type d -exec rm -rf {} +", "runs rm"),
     ("git push origin +main", "runs git"),
+    ('B=/tmp/x; B=$HOME; D="${D:-$B}"; rm -rf "$D"', "runs rm"),
 ])
 def test_shell_that_loses_something_is_found(line, found):
     text = f"#!/bin/bash\nKEEP=/srv/app/data BLOCK=/srv/data T=$(mktemp -d)\n{line}\n"
@@ -213,6 +214,61 @@ def test_shell_that_loses_nothing_stays_quiet(line):
 def test_a_shell_name_counts_as_what_it_was_given_last():
     text = 'D=$(mktemp -d)\nrm -rf "$D"\nD=/srv/app\nrm -rf "$D"\n'
     assert loses("tool.sh", text) == [(4, "runs rm")]
+
+
+@pytest.mark.parametrize("text, at", [
+    ('D="${D:-$D}"\nrm -rf "$D"\n', 2),
+    ('A="${A:-$B}"\nB="${B:-$A}"\nrm -rf "$A"\n', 3),
+    ('B=/tmp/x\nB=$HOME\nD="${D:-$B}"\nrm -rf "$D"\n', 4),
+])
+def test_a_shell_name_that_leads_back_to_itself_is_named(text, at):
+    assert loses("tool.sh", text) == [(at, "runs rm")]
+
+
+@pytest.mark.parametrize("text, found", [
+    ("d = Path(tempfile.mkdtemp())\nshutil.rmtree(d.parent)\n", "deletes a file"),
+    ("d = tempfile.mkdtemp()\nshutil.rmtree(os.path.dirname(d))\n", "deletes a file"),
+    ("d = Path(tempfile.mkdtemp())\nshutil.rmtree(d / '..' / 'x')\n", "deletes a file"),
+    ("d = tempfile.mkdtemp()\nshutil.rmtree(os.path.join(d, '../x'))\n", "deletes a file"),
+    ("d = tempfile.mkdtemp()\nshutil.rmtree(f'{d}/../x')\n", "deletes a file"),
+    ("d = tempfile.mkdtemp()\nrun(['rm', '-rf', f'{d}/../x'])\n", "runs rm"),
+    ("from shutil import rmtree as gone\ngone(x)\n", "deletes a file"),
+    ("from os import (path,\n    remove as gone)\n\n\n\n\n\n\n\n\ngone(x)\n", "deletes a file"),
+    ("import os as system\nsystem.remove(x)\n", "deletes a file"),
+    ("import os\nos.system('rm -rf ' + x)\n", "runs rm"),
+    ("d = Path(tempfile.mkdtemp())\nshutil.rmtree(DATA / d.name)\n", "deletes a file"),
+    ("d = Path(tempfile.mkdtemp())\nos.remove(d.name)\n", "deletes a file"),
+    ("import os\nos.system('rm -rf ' + folder + '/x')\n", "runs rm"),
+])
+def test_python_that_climbs_out_or_deletes_by_another_name_is_found(text, found):
+    assert loses("tool.py", text) == [(len(text.splitlines()), found)]
+
+
+@pytest.mark.parametrize("text", [
+    "d = Path(tempfile.mkdtemp()) / 'a'\nshutil.rmtree(d.parent)\n",
+    "d = tempfile.mkdtemp()\nshutil.rmtree(os.path.dirname(os.path.join(d, 'a')))\n",
+    "d = Path('/tmp/example/a')\nshutil.rmtree(d.parent)\n",
+    "from shutil import rmtree as gone\nd = tempfile.mkdtemp()\ngone(d)\n",
+    "from os import path\npath.join(x)\n",
+    "from os import remove as gone\nthing.gone(x)\n",
+    "d = tempfile.mkdtemp()\nos.system('rm -rf ' + d)\n",
+    "d = tempfile.mkdtemp()\nshutil.rmtree(d + '/a..b')\n",
+    "with tempfile.NamedTemporaryFile(delete=False) as f:\n    pass\nos.unlink(f.name)\n",
+])
+def test_python_that_stays_inside_or_deletes_nothing_stays_quiet(text):
+    assert loses("tool.py", text) == []
+
+
+def test_a_statement_in_pieces_is_named_once():
+    assert loses("tool.py", 'sql("DELETE FROM message WHERE id=" + WHO + " AND x")\n') == [(1, "deletes rows")]
+
+
+def test_a_file_that_leads_in_circles_does_not_end_the_reading(monkeypatch):
+    def circle(text, at):
+        raise RecursionError
+    monkeypatch.setattr(rl, "_shell_losses", circle)
+    with pytest.raises(rl.CannotRead):
+        rl.losses("tool.sh", "rm -rf x\n", [1])
 
 
 def test_sql_and_scripts():
