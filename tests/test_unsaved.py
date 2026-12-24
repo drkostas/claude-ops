@@ -183,6 +183,70 @@ NEAR_MISSES = {
 }
 
 
+def reads(monkeypatch):
+    """The names of the files whose text is looked at from here on."""
+    seen, real = [], unsaved._left_out
+    monkeypatch.setattr(unsaved, "_left_out", lambda p: seen.append(p.name) or real(p))
+    return seen
+
+
+def test_with_a_cache_only_a_changed_file_is_read_again(repo, tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    (repo / "a.txt").write_text("a\n")
+    (repo / "b.txt").write_text("b\n")
+    (repo / "c.txt").write_text("password = 'hunter2hunter2'\n")
+    seen = reads(monkeypatch)
+    first = unsaved.copy(repo, cache=cache)
+    assert first["ref"] and sorted(seen) == ["a.txt", "b.txt", "c.txt"]
+    seen.clear()
+    programs = []
+    real = unsaved._git
+    monkeypatch.setattr(unsaved, "_git", lambda folder, *a, **k: programs.append(a[0]) or real(folder, *a, **k))
+    again = unsaved.copy(repo, cache=cache)
+    assert again["ref"] is None and seen == [] and "write-tree" not in programs
+    assert again["left_out"] == first["left_out"] == [("c.txt", "holds what looks like a key or a password")]
+    (repo / "b.txt").write_text("B\n")
+    after = unsaved.copy(repo, cache=cache)
+    assert after["ref"] and seen == ["b.txt"]
+    assert git(repo, "show", f"{after['ref']}:b.txt") == "B"
+    assert "c.txt" not in [n for _, _, n in unsaved.files(repo, after["ref"])]
+
+
+def test_a_secret_written_with_the_old_size_and_time_is_still_seen(repo, tmp_path, monkeypatch):
+    cache, note = tmp_path / "cache", repo / "note.txt"
+    secret = "password = 'hunter2hunter2'\n"
+    note.write_text("x" * len(secret))
+    at = note.stat()
+    unsaved.copy(repo, cache=cache)
+    note.write_text(secret)
+    os.utime(note, ns=(at.st_atime_ns, at.st_mtime_ns))
+    assert unsaved.copy(repo, cache=cache)["left_out"] == [("note.txt", "holds what looks like a key or a password")]
+
+
+def test_a_cache_never_stands_in_for_a_copy_that_is_gone_or_for_a_new_commit(repo, tmp_path):
+    cache = tmp_path / "cache"
+    (repo / "a.txt").write_text("a\n")
+    first = unsaved.copy(repo, cache=cache)["ref"]
+    git(repo, "update-ref", "-d", first)
+    assert unsaved.copy(repo, cache=cache)["ref"], "the copy was deleted, so the unchanged files are copied again"
+    (repo / "app.py").write_text("two\n")
+    git(repo, "commit", "-qam", "second")
+    assert unsaved.copy(repo, cache=cache)["ref"], "the files are the same and the commit under them is not"
+
+
+def test_a_verdict_of_other_rules_and_a_broken_cache_are_not_used(repo, tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    (repo / "a.txt").write_text("a\n")
+    unsaved.copy(repo, cache=cache)
+    seen = reads(monkeypatch)
+    monkeypatch.setattr(unsaved, "MAX_FILE", unsaved.MAX_FILE - 1)
+    unsaved.copy(repo, cache=cache)
+    assert seen == ["a.txt"]
+    next(cache.glob("*.json")).write_text("{")
+    unsaved.copy(repo, cache=cache)
+    assert seen == ["a.txt", "a.txt"]
+
+
 def test_secrets_are_never_stored_and_near_misses_are(repo):
     for name, text in {**SECRETS, **NEAR_MISSES}.items():
         (repo / name).write_text(text)
