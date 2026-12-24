@@ -34,6 +34,12 @@ REAL = {
     f"client se" + f"ret {HEX} access token {HEX}": "password or key value",       # as somebody typed it in a hurry
     f"refresh token {HEX}": "password or key value",
     f"http://localhost/?state=&code={HEX}&scope=read": "password or key value",
+    f"mysql -h db --{PASS} {MADE} -e 'select 1'": "password or key value",
+    f"deploy --{KEY.replace('_', '-')} '{MADE}'": "password or key value",
+    f"curl -s -u ann:{MADE} https://example.org/x": "password or key value",
+    f'curl "https://example.org/x" --user "ann:{MADE}"': "password or key value",
+    f"  -H 'Authorization: Bearer {LONG}' \\": "password or key value",
+    f'"Authorization": "Basic {LONG[:14]}/{LONG[:9]}=="': "password or key value",
 }
 #: each one looks like one of the lines above and is none
 NEAR = [
@@ -50,6 +56,11 @@ NEAR = [
     "<script src='b.js' data-cf-beacon='{\"token\": \"" + HEX[:32] + "\"}'></script>",
     f"| Your portal {PASS.title()} | 19{HEX[:14]} | work | Jun 10 |", "SUPABASE_PUBLISHABLE_KEY=sb_" + "publishable_" + LONG,
     f"| {PASS.title()} | {KEY} |", "| Token | 2026-12-24 |",
+    f"mysql --{PASS} \"$DB_PASS1\" -e x", f"login --{PASS} <the {PASS}>", f"add --{PASS} --user ann1 to it", f"--{PASS} takes12 characters or fewer",
+    "tool --token-file ~/.config/t0ken", f"use --{PASS} stdin2", "git push --token expires-2026-12-31",
+    "curl -u ann:$PW1 https://example.org", "curl -u ann https://example.org:8443/a1b2c3d4", "docker run -u 1000:1000abc x", "curl -u ann:<value1>  x",
+    "Authorization: Bearer <token1>", "Authorization: Bearer $TOKEN1", "the header is Authorization: Bearer access_token2", "Authorization: Basic authentication",
+    "Authorization: Bearer YOUR_TOKEN_12345", "authorization, token github-actions-runner-2026-12",
 ]
 
 
@@ -78,7 +89,7 @@ def test_an_example_says_so_where_a_reader_sees_it():
 
 
 def test_no_line_takes_long():
-    for line in ("a" * 200_000, f"{PASS} " * 4000, "key=a1b2;" * 8000, "ab+c.d-" * 20_000, "A_" * 20_000 + "KEY",
+    for line in ("a" * 200_000, f"{PASS} " * 4000, "key=a1b2;" * 8000, "ab+c.d-" * 20_000, "A_" * 20_000 + "KEY", "curl " * 8000, "curl x -u a" * 4000, "--api-" * 8000, "authorization: bearer " * 2000,
                  "data:image/png;base64," + "Kq3+" * 50_000):
         t = time.process_time()
         assert sl.kind_of(line) is None

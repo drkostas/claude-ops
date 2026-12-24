@@ -13,6 +13,9 @@ A key whose issuer gives it a prefix (GitHub, Slack, Supabase and the rest) coun
 value (`API_KEY=...`, "the password is `...`") counts when the value looks like one a program made or a person uses:
 letters with digits, and no word that says it is a stand-in (example, your, xxx, changeme).
 
+⛔ NOTHING FOUND IS NO PROOF THAT NOTHING IS THERE. A password of letters only, or of digits only, stays silent, because
+it reads like any other word. So does one with no name beside it, and one behind a short flag (`mysql -p...`).
+
 ⭐ A LINE THAT IS ONLY AN EXAMPLE SAYS SO, WHERE A READER SEES IT. The words "example only" on the line let it through.
 Before a block of code they cover the whole block, because a block (JSON, say) may have no place for them. Inside an
 HTML comment they do not count: nobody who reads the page would see them.
@@ -79,7 +82,16 @@ NAMED = (
     # access token ..., client secret ..., code=... (long and with no sign, as people write them down for themselves)
     re.compile(r"(?i)\b(?:token|sec?ret|sec?ret[ _\-]key)s?\s+[`\"']?([A-Za-z0-9_\-]{20,})(?![\w./\-])"),
     re.compile(r"(?i)\bcode=([0-9a-f]{32,64})\b"),
+    # mysql --password ..., deploy --api-key ... (a flag, a space and the value; with a "=" the rows above have it)
+    re.compile(r"(?i)(?<![\w\-])--(?:[a-z0-9]{1,20}-){0,3}(?:password|passwd|passphrase|pass|secret|token|(?:api|access|secret)-?key)"
+               r"\s+[\"'`]?(?![\-<{$*\[(~%./|])([^\s\"'`,;()<>{}|]{6,})"),
+    # curl -u name:..., wget --user name:...
+    re.compile(r"(?i)\b(?:curl|wget)\b[^\n]{0,300}?\s(?:-u|--(?:proxy-)?user)[\s=]{0,3}[\"'`]?[^\s:\"'`<>{}$]{1,80}:"
+               r"(?![<{$*\[(~%./|])([^\s\"'`,;()<>{}|]{6,})"),
 )
+#: Authorization: Bearer ... (its value is often base64, so a slash in it does not make it a path)
+HEADER = re.compile(r"(?i)\bauthorization[\"'`]{0,2}\s{0,3}[:=,]\s{0,3}[\"'`]{0,2}(?:bearer|basic|token|bot|apikey)\s+"
+                    r"(?![<{$*\[(~%./|])([A-Za-z0-9+/_.=~\-]{12,})")
 #: a value that says of itself that it is a stand-in
 STAND_IN = re.compile(r"(?i)x{3,}|\.{3}|…|example|your[_\-]|changeme|change[_\-]me|placeholder|redacted|dummy|fake|sample|"
                       r"1234567|abc123|(.)\1{5}|^(?:test|my|some|the|not|old|new)[_\-]")
@@ -90,7 +102,7 @@ CODE = re.compile(r"://|^[\w.\-]*/|\.(?:py|js|ts|sh|md|json|toml|ya?ml|sql|env|c
 #: letters and digits as a name has them: words joined by a sign (sha-256, v2_token), a version, a date or a time
 WORDS = re.compile(r"(?i)(?:[a-z]+\d{0,3}|\d{1,3}[a-z]{0,3}|\d{4})(?:[_.\-:+/@#][a-z]*\d{0,4}[a-z]{0,3})*|v?\d+(?:[.\-:]\d+)+[a-z]*|\d{4}-\d\d-\d\dT.*")
 #: a line without one of these cannot match anything above, so only such lines are read closely
-MAYBE = re.compile("(?i)pass|sec?ret|code=|token|key|pw|akia|asia|gh[pousr]_|github_pat_|aiza|gocspx|xox|sk-|[sr]k_|sb[p_]|cf[a-z]{2}_|tvly|npm_|"
+MAYBE = re.compile("(?i)pass|authorization|curl|wget|sec?ret|code=|token|key|pw|akia|asia|gh[pousr]_|github_pat_|aiza|gocspx|xox|sk-|[sr]k_|sb[p_]|cf[a-z]{2}_|tvly|npm_|"
                    "pypi-|hf_|dckr|glpat|ntn_|lin_api|figd|ol_api|sg\\.|re_|do[opr]_v1|napi_|k1_|:aa|eyj|://[^/\\s]+@")
 #: a picture written as text, or one very long word: nothing anybody typed
 LONG = re.compile(r"data:[a-z]+/[a-z+.\-]+;base64,[A-Za-z0-9+/=]+|[A-Za-z0-9+/=]{400,}")
@@ -112,6 +124,12 @@ def looks_real(value: str) -> bool:
     return not (STAND_IN.search(v) or SHOWN.search(v) or CODE.search(v) or WORDS.fullmatch(v))
 
 
+def in_a_header(value: str) -> bool:
+    """Pure. Whether the value of an Authorization header is a real one."""
+    return bool(re.search(r"\d", value) and re.search(r"[A-Za-z]", value)) and not (
+        STAND_IN.search(value) or SHOWN.search(value) or WORDS.fullmatch(value))
+
+
 def kind_of(line: str) -> str | None:
     """Pure. The kind of secret a line shows, or None."""
     if not MAYBE.search(line):
@@ -128,7 +146,8 @@ def kind_of(line: str) -> str | None:
                     return kind
             elif kind not in BY_VALUE and not STAND_IN.search(value):
                 return kind
-    if any(looks_real(m.group(1)) for rx in NAMED for m in rx.finditer(line)):
+    if any(looks_real(m.group(1)) for rx in NAMED for m in rx.finditer(line)) or \
+            any(in_a_header(m.group(1)) for m in HEADER.finditer(line)):
         return "password or key value"
     return None
 
