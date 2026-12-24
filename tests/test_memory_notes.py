@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import os
 
+import pytest
+
 from claude_ops import memory_notes as mn
 
 NOW = 1_800_000_000.0
@@ -309,3 +311,85 @@ def test_a_folder_reached_through_a_link_is_read_once(tmp_path):
 
 def test_no_projects_folder_answers_nothing(tmp_path):
     assert mn.full_indexes(tmp_path / "missing") == []
+
+
+def block(title, kb):
+    return f"## {title}\n\n" + ("word " * 200 + "\n") * kb
+
+
+def moved_text(got):
+    """The blocks of every part, without each part's own heading lines."""
+    return "".join(p.read_text().split("---\n\n", 1)[1] for p in got.parts)
+
+
+def test_a_split_moves_the_older_blocks_and_loses_nothing(tmp_path):
+    blocks = [block(f"State at 0{i}:00 on 23 December 2026", 8) for i in range(9)]
+    p = tmp_path / "build-state.md"
+    p.write_text("---\nname: build-state\n---\n\nOnly what is open.\n\n" + "".join(blocks))
+    before = p.stat().st_size
+    got = mn.split_note(p)
+    text = p.read_text()
+    assert text.startswith("---\nname: build-state\n---\n\nOnly what is open.\n\nOlder blocks of this note are in [build-state-part-1]")
+    assert text.endswith(blocks[-1]) and got.before == before and got.after == p.stat().st_size < 21_000
+    kept = text.split("look something up.\n\n", 1)[1]
+    assert moved_text(got) + kept == "".join(blocks)
+    assert len(got.parts) > 1 and all(q.stat().st_size < mn.PART_BYTES + 500 for q in got.parts)
+    assert got.moved == [f"State at 0{i}:00 on 23 December 2026" for i in range(len(got.moved))]
+
+
+def test_a_note_with_its_newest_block_on_top_keeps_the_top(tmp_path):
+    p = tmp_path / "n.md"
+    p.write_text("".join(block(f"{d} Dec, 10:00", 9) for d in (24, 23, 22, 21)))
+    got = mn.split_note(p)
+    assert "## 24 Dec, 10:00" in p.read_text() and "## 21 Dec" not in p.read_text()
+    assert got.moved[-1] == "21 Dec, 10:00"
+
+
+def test_the_direction_is_read_from_the_dates_and_a_new_year_is_a_step_forward():
+    assert not mn.newest_first(["## 30 Dec 2026\n", "## 2 Jan 2027\n"])
+    assert mn.newest_first(["## 2027-01-02 09:00\n", "## 2026-12-30\n"])
+    assert not mn.newest_first(["## one\n", "## two\n"])
+    assert not mn.newest_first(["## 23 Dec, 09:10\n", "## 23 Dec, 11:00\n", "## 22 Dec\n", "## 24 Dec\n"])
+
+
+def test_a_second_split_makes_new_parts_and_leaves_the_first_alone(tmp_path):
+    p = tmp_path / "n.md"
+    p.write_text("".join(block(f"{d} Dec", 9) for d in (1, 2, 3)))
+    first = mn.split_note(p).parts
+    kept = first[0].read_bytes()
+    p.write_text(p.read_text() + "".join(block(f"{d} Dec", 9) for d in (4, 5, 6)))
+    second = mn.split_note(p).parts
+    assert not set(first) & set(second) and first[0].read_bytes() == kept
+    assert all(q.name in p.read_text() for q in first + second)
+
+
+def test_nothing_to_move_leaves_the_note(tmp_path):
+    for text in ("no blocks " * 9_000, block("only one", 60), "a\n" + block("x", 1) + block("y", 1)):
+        p = tmp_path / "n.md"
+        p.write_text(text)
+        assert mn.split_note(p) is None and p.read_text() == text
+    assert [q.name for q in tmp_path.iterdir()] == ["n.md"]
+
+
+def test_a_note_written_while_it_is_split_is_left_as_it_is(tmp_path, monkeypatch):
+    p = tmp_path / "n.md"
+    p.write_text("".join(block(f"{d} Dec", 9) for d in (1, 2, 3, 4)))
+    chmod = os.chmod
+
+    def written_meanwhile(path, mode):
+        chmod(path, mode)
+        p.write_text(p.read_text() + "a late line\n")
+        os.utime(p, ns=(1, 1))
+
+    monkeypatch.setattr(mn.os, "chmod", written_meanwhile)
+    with pytest.raises(RuntimeError, match="changed while it was split"):
+        mn.split_note(p)
+    assert p.read_text().endswith("a late line\n") and [q.name for q in tmp_path.iterdir()] == ["n.md"]
+
+
+def test_bytes_that_are_not_text_survive(tmp_path):
+    p = tmp_path / "n.md"
+    raw = (block("1 Dec", 9) + block("2 Dec", 9) + block("3 Dec", 9)).encode().replace(b"word", b"w\xffrd", 1)
+    p.write_bytes(raw)
+    got = mn.split_note(p)
+    assert b"w\xffrd" in got.parts[0].read_bytes()

@@ -243,3 +243,108 @@ def full_indexes(projects: Path = PROJECTS, *, index_name: str = INDEX_NAME,
         found.append(FullIndex(folder, path, size, lines, dimension, fraction,
                                size > max_bytes or lines > max_lines))
     return sorted(found, key=lambda i: -i.fraction)
+
+
+#: what a split leaves in the note, and the most one part file holds. A file above about 25,000 tokens is not
+#: read in one go by Claude Code, and 40 KB of English is about 10,000 tokens
+KEEP_BYTES = 20_000
+PART_BYTES = 40_000
+BLOCK = re.compile(r"(?m)^(?=## )")
+MONTHS = {m: i for i, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split(), 1)}
+SPOKEN_DATE = re.compile(r"\b(\d{1,2}) (jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b", re.I)
+ISO_DATE = re.compile(r"\b\d{4}-(\d{2})-(\d{2})\b")
+CLOCK = re.compile(r"\b(\d{1,2}):(\d{2})\b")
+
+
+@dataclass(frozen=True)
+class Split:
+    path: Path               # the note, now short
+    parts: list[Path]        # the new files that hold the moved blocks, oldest first
+    before: int              # the note's bytes before
+    after: int               # and after
+    moved: list[str]         # the headings of the moved blocks, in the note's order
+
+
+def heading_time(block: str) -> tuple[int, int, int, int] | None:
+    """(month, day, hour, minute) from a block's heading line, None when it names no day. A heading without a
+    clock counts as the start of its day."""
+    line = block.split("\n", 1)[0]
+    if iso := ISO_DATE.search(line):
+        month, day = int(iso.group(1)), int(iso.group(2))
+    elif spoken := SPOKEN_DATE.search(line):
+        month, day = MONTHS[spoken.group(2).lower()], int(spoken.group(1))
+    else:
+        return None
+    clock = CLOCK.search(line)
+    return (month, day, int(clock.group(1)), int(clock.group(2))) if clock else (month, day, 0, 0)
+
+
+def newest_first(blocks: Sequence[str]) -> bool:
+    """Whether a note puts its newest block at the top. The headings' own dates decide, step by step, and a note
+    whose headings carry no dates is taken as one that is added to at its end."""
+    times = [t for t in map(heading_time, blocks) if t is not None]
+    # a step of more than half a year is a new year, not a step back
+    steps = [(b > a) != (abs(b[0] - a[0]) > 6) for a, b in zip(times, times[1:]) if a != b]
+    return steps.count(False) > steps.count(True)
+
+
+def split_note(path: Path, *, keep_bytes: int = KEEP_BYTES, part_bytes: int = PART_BYTES) -> Split | None:
+    """Move the older `## ` blocks of a note into new files beside it, and link them from the note.
+
+    The text before the first block stays, and so do the newest blocks up to `keep_bytes`, always at least one.
+    Every moved byte is in a part file, written and read back before the note itself is replaced, and the note is
+    replaced in one step. Parts are new files each time (`<note>-part-1.md`, `-part-2.md`, ...), so an old part is
+    never written again. None when nothing can be moved: a note without blocks, one with a single block, or one
+    that is short already. Raises OSError when a file cannot be written, and RuntimeError when the note changed
+    while it was read. Either leaves the note as it was."""
+    path = Path(path)
+    stamp = path.stat().st_mtime_ns
+    raw = path.read_bytes()
+    head, *blocks = BLOCK.split(raw.decode("utf-8", "surrogateescape"))
+    size = lambda s: len(s.encode("utf-8", "surrogateescape"))   # noqa: E731
+    top = newest_first(blocks)
+    order = blocks if top else blocks[::-1]                       # newest first
+    kept, room = 0, keep_bytes
+    for block in order:
+        if kept and size(block) > room:
+            break
+        kept, room = kept + 1, room - size(block)
+    old = order[kept:][::-1]                                      # oldest first
+    if not old:
+        return None
+    groups: list[list[str]] = [[]]
+    for block in old:
+        if groups[-1] and sum(map(size, groups[-1])) + size(block) > part_bytes:
+            groups.append([])
+        groups[-1].append(block)
+    parts: list[Path] = []
+    number = 1
+    for group in groups:
+        while (part := path.with_name(f"{path.stem}-part-{number}.md")).exists():
+            number += 1
+        title = f"---\nname: {part.stem}\ndescription: \"older blocks of {path.stem}, opened only to look something up\"\n---\n\n"
+        data = (title + "".join(b if b.endswith("\n") else b + "\n" for b in group)).encode("utf-8", "surrogateescape")
+        with open(part, "xb") as fh:                              # never over a file that is there
+            fh.write(data)
+        parts.append(part)
+        if part.read_bytes() != data:
+            raise OSError(f"{part} does not hold what was written to it")
+    links = ", ".join(f"[{p.stem}]({p.name})" for p in parts)
+    line = f"Older blocks of this note are in {links}. Open them only to look something up.\n\n"
+    if not head.endswith("\n\n"):
+        head = head.rstrip("\n") + "\n\n" if head.strip() else ""
+    stay = blocks[:kept] if top else blocks[-kept:]
+    new = (head + line + "".join(stay)).encode("utf-8", "surrogateescape")
+    fresh = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        fresh.write_bytes(new)
+        os.chmod(fresh, path.stat().st_mode & 0o777)
+        if path.stat().st_mtime_ns != stamp:
+            raise RuntimeError(f"{path} changed while it was split, so it was left as it is")
+        os.replace(fresh, path)
+    except BaseException:
+        fresh.unlink(missing_ok=True)
+        for part in parts:
+            part.unlink(missing_ok=True)                          # the note still holds everything
+        raise
+    return Split(path, parts, len(raw), len(new), [b.split("\n", 1)[0].lstrip("# ").strip() for b in blocks if b in old])
