@@ -33,6 +33,20 @@ def test_continuous_variable_goes_to_highs():
     assert a.objective == pytest.approx(3.5)
 
 
+def test_a_thread_limit_reaches_each_solver_in_the_form_it_takes(monkeypatch):
+    """HiGHS refuses a thread count for one solve, so it is told to run on one thread. CP-SAT gets the number."""
+    from ortools.math_opt.python import mathopt
+    m = mathopt.Model()
+    x = m.add_variable(lb=0, ub=3.5, name="x")
+    m.maximize(x)
+    seen, real = [], mathopt.solve
+    monkeypatch.setattr(mathopt, "solve", lambda model, kind, params: seen.append(params) or real(model, kind, params=params))
+    a = solve.solve(m, allow=("highs",), threads=4)
+    assert (a.solver, a.objective, a.skipped) == ("highs", pytest.approx(3.5), [])
+    assert (seen[0].threads, seen[0].highs.string_options["parallel"]) == (None, "off")
+    assert solve.solve(knapsack(), allow=("cpsat",), threads=2).status == "optimal" and seen[1].threads == 2
+
+
 def test_fractional_coefficients_fall_back_when_cpsat_refuses():
     m = mathopt.Model()
     x = m.add_integer_variable(lb=0, ub=10, name="x")
