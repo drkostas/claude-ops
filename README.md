@@ -761,6 +761,10 @@ claude-ops read-change origin/main                                      # a fres
   case kept, and None for another host, a local path or a page inside a repository.
   `read(folder)` asks git for the folder's `origin` and gives the name or the reason there is
   none, and `of_folder(folder)` gives the name alone. Both take `env` for the git process.
+- `gh_token` (Python only) gives the token the GitHub CLI holds, or why it gave none. gh says "no oauth token
+  found" both when nobody is signed in and when the system's keychain did not answer within three seconds, as
+  happens on a busy machine. `read()` asks again when gh's own settings name an account, and advises
+  `gh auth login` only when they name none. The token is returned and never printed.
 
 ## Keep a copy of uncommitted work
 
