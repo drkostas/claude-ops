@@ -1,0 +1,1 @@
+`protected-checkouts` can read the shell script a command starts, with `"scripts": {"mode": "count"}` or `"refuse"` in its settings file. Until now a git command that is refused when typed went through when a script file ran it. Counting writes the time and the path of each script that would be refused, and never a line out of it.

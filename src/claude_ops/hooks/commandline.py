@@ -1564,6 +1564,66 @@ def shell_string(words: list[str]) -> str | None:
     return None
 
 
+#: the shells that run a script file they are given, and their options that take a value
+_SCRIPT_SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
+_SHELL_WITH_VALUE = {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}
+_SHELL_SHEBANG = re.compile(rb"#!\s*\S*?(?:/env\s+(?:-\S+\s+)*)?(?:[^\s/]*/)*(?:bash|sh|zsh|dash|ksh)\b")
+
+
+def script_file(words: list[str]) -> str | None:
+    """The file a step runs as a shell script, as written: `bash FILE`, `source FILE`, `. FILE` or the file's own path.
+    A path alone may be any program, so `shell_scripts` looks at its first line."""
+    prog = os.path.basename(words[0]) if words else ""
+    if prog in ("source", "."):
+        return words[1] if len(words) > 1 else None
+    if prog in _SCRIPT_SHELLS:
+        i = 1
+        while i < len(words) and words[i][:1] in ("-", "+") and words[i] not in ("-", "--"):
+            if words[i][:1] == "-" and words[i][1:2] != "-" and ("c" in words[i][1:] or "s" in words[i][1:]):
+                return None                          # a string, or the standard input
+            i += 2 if words[i] in _SHELL_WITH_VALUE else 1
+        i += words[i:i + 1] == ["--"]
+        return words[i] if i < len(words) and words[i] != "-" else None
+    return words[0] if words and "/" in words[0] else None
+
+
+def shell_scripts(command: str, cwd: str, limit: int) -> list[dict]:
+    """The shell script files the line starts, one level deep, each as {path, dir, text, unread}. `text` is what the
+    shell will run, with the values the line hands it in front, and None with the reason in `unread` when the file
+    cannot be read or holds more than `limit` bytes. A file the same line writes whole before it runs it is read from
+    the line. The script's own arguments (`$1`) are not filled in, and a program that is no shell script is left out."""
+    out: list[dict] = []
+    written = None
+    for cmd, here in steps(command, cwd):
+        words = cmd["words"]
+        name = script_file(words)
+        if not name:
+            continue
+        path = os.path.normpath(os.path.join(here, expand(name, cmd["names"])))
+        if written is None:
+            written = {}
+            for f, text in writes(command, cwd, edits=False):
+                written[f] = None if f in written else text       # written twice on the line: what stands in it is not known
+        text, unread = written.get(path), None
+        if text is None:
+            try:
+                with open(path, "rb") as f:
+                    raw = f.read(limit + 1)
+            except OSError as e:
+                raw, unread = b"", type(e).__name__
+            by_path = words[0] == name
+            if by_path and (unread or not (_SHELL_SHEBANG.match(raw) or path.endswith((".sh", ".bash", ".zsh")))):
+                continue                                           # another program, or one that is not there
+            if len(raw) > limit:
+                unread = f"over {limit} bytes"
+            text = raw.decode(errors="replace")
+        if unread is None:
+            sourced = os.path.basename(words[0]) in ("source", ".")
+            text = _with_names(text, cmd["names"] if sourced else cmd["env"])
+        out.append({"path": path, "dir": here, "text": None if unread else text, "unread": unread})
+    return out
+
+
 _POSITION = re.compile(r"\$(?:\{([0-9])\}|([0-9]))")
 
 

@@ -33,6 +33,17 @@ The protected folders are regular expressions matched against absolute paths, fr
       "message": "Build in your own worktree: git worktree add ~/worktrees/<topic> origin/main."
     }
 
+A command that starts a shell script from a file (`bash FILE`, `source FILE`, or the file's own path) runs what
+stands in the file, and by itself the hook reads the line alone. With `scripts` in the file it reads that script too,
+as if its lines had been typed, up to 64 KB and one level deep:
+
+    "scripts": {"mode": "count", "log": "~/.local/state/claude-ops/scripts.jsonl"}
+
+`"count"` refuses nothing and writes one line for each script that would be refused (the time, this check's name and
+the script's path, never a line out of it, since a script can hold a key). `"refuse"` refuses it. In both, a script
+that cannot be read lets the call go through and leaves a line that says so. A script that lies in a protected folder
+itself is not read, because the deploy step is one. A Python file is not read either.
+
 The file is `--config`, else `CLAUDE_OPS_PROTECTED_CHECKOUTS_CONFIG`, else
 `~/.config/claude-ops/protected-checkouts.json`. With no patterns nothing is refused. On anything
 unexpected the call goes through: a broken hook must never stop work.
@@ -42,6 +53,7 @@ It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import re
@@ -57,12 +69,15 @@ CHANGES = {"checkout", "switch", "reset", "pull", "merge", "rebase", "restore", 
 STASH_READS = {"list", "show"}
 #: `git symbolic-ref` options that only shape a read's output
 SYMBOLIC_REF_READ_FLAGS = {"-q", "--quiet", "--short", "--no-short", "--recurse", "--no-recurse"}
+#: the most of a script that is read, and the log its lines go to when the settings name none
+SCRIPT_BYTES = 64 * 1024
+SCRIPT_LOG = "~/.local/state/claude-ops/protected-checkouts-scripts.jsonl"
 EDITS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
 DEFAULT_CONFIG = "~/.config/claude-ops/protected-checkouts.json"
 
 
-def config(argv: list[str]) -> tuple[list[re.Pattern], str]:
-    """(the protected folder patterns, the extra message) from the command line or the file."""
+def config(argv: list[str]) -> tuple[list[re.Pattern], str, dict]:
+    """(the protected folder patterns, the extra message, the settings for scripts) from the command line or the file."""
     patterns, path, i = [], None, 0
     while i < len(argv):
         if argv[i] == "--pattern" and i + 1 < len(argv):
@@ -73,17 +88,18 @@ def config(argv: list[str]) -> tuple[list[re.Pattern], str]:
             i += 2
         else:
             i += 1
-    message = ""
+    message, scripts = "", {}
     if not patterns:
         path = path or os.environ.get("CLAUDE_OPS_PROTECTED_CHECKOUTS_CONFIG") or DEFAULT_CONFIG
         try:
             with open(os.path.expanduser(path)) as f:
                 data = ending.mapping(json.load(f))
             patterns, message = list(data.get("patterns") or []), str(data.get("message") or "")
+            scripts = ending.mapping(data.get("scripts") or {})
         except (OSError, ValueError) as e:
             ending.unread(e, path, DEFAULT_CONFIG)
-            return [], ""
-    return [re.compile(p) for p in patterns], message
+            return [], "", {}
+    return [re.compile(p) for p in patterns], message, scripts
 
 
 def protected(path: str, patterns: list[re.Pattern]) -> bool:
@@ -147,6 +163,32 @@ def check_bash(command: str, cwd: str, patterns: list[re.Pattern]) -> str | None
     return None
 
 
+def check_scripts(command: str, cwd: str, patterns: list[re.Pattern], settings: dict) -> str | None:
+    """Why a script the line starts is refused, or None. Counting, it writes the line and answers None."""
+    mode = settings.get("mode")
+    if mode not in ("count", "refuse"):
+        return None
+    refused = None
+    for script in commandline.shell_scripts(command, cwd, SCRIPT_BYTES):
+        if protected(script["path"], patterns):
+            continue
+        why = None if script["unread"] else check_bash(script["text"], script["dir"], patterns)
+        if script["unread"] or (why and mode == "count"):
+            log_script(settings, script["path"], script["unread"])
+        elif why:
+            refused = refused or f"{why}, in the script {script['path']}"
+    return refused
+
+
+def log_script(settings: dict, path: str, unread: str | None) -> None:
+    line = {"at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "check": "protected_checkouts",
+            "script": path, **({"unread": unread} if unread else {"would_refuse": True})}
+    log = os.path.expanduser(str(settings.get("log") or SCRIPT_LOG))
+    os.makedirs(os.path.dirname(log) or ".", exist_ok=True)
+    with open(log, "a") as f:
+        f.write(json.dumps(line) + "\n")
+
+
 def check(payload: dict, patterns: list[re.Pattern]) -> str | None:
     if not patterns:
         return None
@@ -164,9 +206,12 @@ def check(payload: dict, patterns: list[re.Pattern]) -> str | None:
 
 @ending.ends
 def main(argv: list[str] | None = None) -> int:
-    patterns, message = config(list(sys.argv[1:] if argv is None else argv))
+    patterns, message, scripts = config(list(sys.argv[1:] if argv is None else argv))
     payload = json.load(sys.stdin)
     why = check(payload, patterns)
+    if not why and patterns and scripts and payload.get("tool_name") == "Bash":
+        command = str((payload.get("tool_input") or {}).get("command", ""))
+        why = check_scripts(command, payload.get("cwd") or os.getcwd(), patterns, scripts)
     if why:
         print(f"Blocked: {why}. This folder is a production checkout that only its deploy step moves, "
               "after the new commit's tests passed, and the deploy then restarts what changed. Read it "
