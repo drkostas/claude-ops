@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import os
+from datetime import date, datetime
+
+import pytest
 
 from claude_ops import memory_notes as mn
 
@@ -309,3 +312,153 @@ def test_a_folder_reached_through_a_link_is_read_once(tmp_path):
 
 def test_no_projects_folder_answers_nothing(tmp_path):
     assert mn.full_indexes(tmp_path / "missing") == []
+
+
+def block(title, kb):
+    return f"## {title}\n\n" + ("word " * 200 + "\n") * kb
+
+
+def moved_text(got):
+    """The blocks of every part, without each part's own heading lines."""
+    return "".join(p.read_text().split("---\n\n", 1)[1] for p in got.parts)
+
+
+def test_a_split_moves_the_older_blocks_and_loses_nothing(tmp_path):
+    blocks = [block(f"State at 0{i}:00 on 23 December 2026", 8) for i in range(9)]
+    p = tmp_path / "build-state.md"
+    p.write_text("---\nname: build-state\n---\n\nOnly what is open.\n\n" + "".join(blocks))
+    before = p.stat().st_size
+    got = mn.split_note(p)
+    text = p.read_text()
+    assert text.startswith("---\nname: build-state\n---\n\nOnly what is open.\n\nOlder blocks of this note are in [build-state-part-1]")
+    assert text.endswith(blocks[-1]) and got.before == before and got.after == p.stat().st_size < 21_000
+    kept = text.split("look something up.\n\n", 1)[1]
+    assert moved_text(got) + kept == "".join(blocks)
+    assert len(got.parts) > 1 and all(q.stat().st_size < mn.PART_BYTES + 500 for q in got.parts)
+    assert got.moved == [f"State at 0{i}:00 on 23 December 2026" for i in range(len(got.moved))]
+
+
+TODAY = date(2026, 12, 25)
+
+
+def headings(p):
+    return [ln[3:] for ln in p.read_text().splitlines() if ln.startswith("## ")]
+
+
+def on(p, *when):
+    """Give the note the day it was last written, which decides the year of a heading without one."""
+    at = datetime(*when).timestamp()
+    os.utime(p, (at, at))
+    return p
+
+
+def test_each_block_goes_by_its_own_date_and_not_by_the_end_it_stands_at(tmp_path):
+    p = tmp_path / "n.md"
+    titles = ["24 Dec 19:42, the ovens", "24 Dec 18:10, flour", "24 Dec 16:00, yeast", "24 Dec 15:20, salt",
+              "24 Dec 14:05, water", "24 Dec 13:00, trays", "24 Dec 12:13, the shop", "What to keep in mind",
+              "24 Dec 22:53, the van", "25 Dec 00:02, the order"]
+    p.write_text("".join(block(t, 6) for t in titles))
+    got = mn.split_note(on(p, 2026, 12, 25, 0, 3))
+    assert headings(p) == ["24 Dec 19:42, the ovens", "What to keep in mind", "24 Dec 22:53, the van",
+                           "25 Dec 00:02, the order"]
+    assert got.moved == titles[6:0:-1]
+
+
+def test_blocks_without_a_date_never_move(tmp_path):
+    p = tmp_path / "n.md"
+    titles = ["Mistakes to keep in mind", "My open items", "State on 23 December 2026 at 22.31", "23 December 2026, 9:05",
+              "6 decisions I made", "How 3 marked files may move"]
+    p.write_text("".join(block(t, 15) for t in titles))
+    got = mn.split_note(on(p, 2026, 12, 24))
+    assert got.moved == ["23 December 2026, 9:05"]
+    assert headings(p) == [t for t in titles if t not in got.moved]
+    assert got.after > mn.PART_BYTES                              # still long, and the caller is told so
+    assert mn.movable_bytes(p) == 0 and mn.split_note(p) is None
+
+
+@pytest.mark.parametrize("heading, at", [
+    ("State at 20:46 on 23 December 2026 (after 20:02)", (2026, 12, 23, 20, 46)),
+    ("24 Dec, 22.31", (2026, 12, 24, 22, 31)),
+    ("Written 2026-12-24 at 07:18", (2026, 12, 24, 7, 18)),
+    ("STATE AT 23:45, 23 NOV", (2026, 11, 23, 23, 45)),
+    ("Dec 24, 2026, 6:05", (2026, 12, 24, 6, 5)),
+    ("30 Dec, 10:00", (2025, 12, 30, 10, 0)),
+])
+def test_a_heading_says_when(heading, at):
+    assert mn.heading_time(f"## {heading}\ntext 1 Jan 2020 at 01:01\n", TODAY) == (datetime(*at),) * 2
+
+
+@pytest.mark.parametrize("heading", ["6 decisions", "3 marked files", "3 may stay", "31 February", "written at 14:06",
+                                     "What to keep"])
+def test_a_heading_without_a_day_says_nothing(heading):
+    assert mn.heading_time(f"## {heading}\n", TODAY) is None
+
+
+@pytest.mark.parametrize("heading", ["24 Dec, version 2.1.337", "24 Dec, 12.50% done", "24 Dec 2026"])
+def test_a_number_that_is_no_clock_leaves_the_whole_day(heading):
+    assert mn.heading_time(f"## {heading}\n", TODAY) == (datetime(2026, 12, 24), datetime(2026, 12, 24, 23, 59))
+
+
+def test_a_day_without_a_clock_keeps_both_blocks_that_can_be_the_newest():
+    blocks = [block(t, 20) for t in ("24 Dec", "24 Dec 23:50", "24 Dec 08:00", "23 Dec")]
+    assert mn.older_blocks(blocks, TODAY) == [3, 2]
+
+
+def test_of_blocks_that_can_all_be_the_newest_none_moves():
+    assert mn.older_blocks([block(t, 20) for t in ("24 Dec, ovens", "24 Dec, flour", "23 Dec")], TODAY) == [2]
+    assert mn.older_blocks([block(t, 20) for t in ("24 Dec 23:5x", "24 Dec 23:52", "24 Dec 23:4x", "24 Dec 23:41")],
+                           TODAY) == [3, 2]
+
+
+def test_a_link_is_followed_and_stays_a_link(tmp_path):
+    real = tmp_path / "real" / "n.md"
+    real.parent.mkdir()
+    real.write_text("".join(block(f"{d} Dec 2026", 9) for d in (1, 2, 3, 4)))
+    link = tmp_path / "n.md"
+    link.symlink_to(real)
+    got = mn.split_note(link)
+    assert link.is_symlink() and link.read_text() == real.read_text()
+    assert got.path == real.resolve() and all(q.parent == real.parent.resolve() for q in got.parts)
+
+
+def test_a_second_split_makes_new_parts_and_leaves_the_first_alone(tmp_path):
+    p = tmp_path / "n.md"
+    p.write_text("".join(block(f"{d} Dec", 9) for d in (1, 2, 3)))
+    first = mn.split_note(p).parts
+    kept = first[0].read_bytes()
+    p.write_text(p.read_text() + "".join(block(f"{d} Dec", 9) for d in (4, 5, 6)))
+    second = mn.split_note(p).parts
+    assert not set(first) & set(second) and first[0].read_bytes() == kept
+    assert all(q.name in p.read_text() for q in first + second)
+
+
+def test_nothing_to_move_leaves_the_note(tmp_path):
+    for text in ("no blocks " * 9_000, block("only one", 60), "a\n" + block("x", 1) + block("y", 1)):
+        p = tmp_path / "n.md"
+        p.write_text(text)
+        assert mn.split_note(p) is None and p.read_text() == text
+    assert [q.name for q in tmp_path.iterdir()] == ["n.md"]
+
+
+def test_a_note_written_while_it_is_split_is_left_as_it_is(tmp_path, monkeypatch):
+    p = tmp_path / "n.md"
+    p.write_text("".join(block(f"{d} Dec", 9) for d in (1, 2, 3, 4)))
+    chmod = os.chmod
+
+    def written_meanwhile(path, mode):
+        chmod(path, mode)
+        p.write_text(p.read_text() + "a late line\n")
+        os.utime(p, ns=(1, 1))
+
+    monkeypatch.setattr(mn.os, "chmod", written_meanwhile)
+    with pytest.raises(RuntimeError, match="changed while it was split"):
+        mn.split_note(p)
+    assert p.read_text().endswith("a late line\n") and [q.name for q in tmp_path.iterdir()] == ["n.md"]
+
+
+def test_bytes_that_are_not_text_survive(tmp_path):
+    p = tmp_path / "n.md"
+    raw = (block("1 Dec", 9) + block("2 Dec", 9) + block("3 Dec", 9)).encode().replace(b"word", b"w\xffrd", 1)
+    p.write_bytes(raw)
+    got = mn.split_note(p)
+    assert b"w\xffrd" in got.parts[0].read_bytes()

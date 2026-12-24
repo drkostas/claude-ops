@@ -306,7 +306,7 @@ def upload(cfg: dict, private=is_private) -> str:
     """'nothing to upload', 'uploaded', or why it did not go."""
     if not cfg["remote"] or not waiting(cfg):
         return "nothing to upload"
-    goes_to = git(cfg, "remote", "get-url", "--push", "--all", "origin").decode().split()
+    goes_to = git(cfg, "remote", "get-url", "--push", "--all", "origin").decode().splitlines()
     if goes_to != [cfg["remote"]]:
         return "not uploaded: git would push to another address than the one in the configuration"
     if not on_own_host(cfg["remote"], cfg["own_hosts"]) and not private(cfg["remote"]):
