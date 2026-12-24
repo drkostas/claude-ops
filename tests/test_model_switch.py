@@ -1,4 +1,4 @@
-"""A session's model switched by typing /model into it: the box, the answers, and what must never be pressed.
+"""A session's model or effort level switched by typing into it: the box, the answers, and what must never be pressed.
 
 The screens are the shapes Claude Code 2.1.355 draws.
 """
@@ -431,6 +431,117 @@ FAKE = textwrap.dedent('''
             prompt(line)
 ''')
 
+
+# ------------------------------------------------------------------ the effort level
+
+EFF = "/effort high"
+TOOK = "Set effort level to high (saved as your default for new sessions): Comprehensive implementation with testing"
+
+
+def turn(*beside: str) -> str:
+    """A session in the middle of a turn, its input line free. `beside` stands right above the input line's rule."""
+    return "\n".join(["❯ Build it", "✻ Whisking… (12s · thinking)", "  ⎿  Tip: Use /color", *(f"  {b}" for b in beside),
+                      RULE, "❯ ", RULE, STATUS + " · esc to interrupt"]) + "\n"
+
+
+def effort(s: Session, level: str = "high", **kw):
+    kw.setdefault("settings", None)
+    return ms.switch_effort("work", level, screen=s.screen, press=s.press, send=s.send, sleep=s.sleep, clock=lambda: s.t, **kw)
+
+
+def test_an_effort_level_between_turns():
+    hint = prompt(*said(TOOK, EFF), " " * 100 + "● high · /effort")
+    s = Session(prompt(), typed=[prompt(f"❯ {EFF}"), hint])
+    assert effort(s) == ("switched", TOOK, "") and s.typed == [EFF] and s.pressed == []
+
+
+def test_an_effort_level_in_the_middle_of_a_turn():
+    s = Session(turn(), typed=[turn(), turn(TOOK), turn()])
+    assert effort(s) == ("switched", TOOK, "") and s.typed == [EFF] and s.pressed == []
+
+
+def test_an_older_answer_is_not_this_one_s():
+    old = prompt(*said(TOOK, EFF))
+    s = Session(old, typed=[old, prompt(*said(TOOK, EFF), *said(TOOK, EFF))])
+    assert effort(s).done and s.t == ms.LOOK_S
+    assert effort(Session(old, typed=[old])).outcome == "unanswered"
+    # another level's answer still stands beside the turn, goes, and this one comes
+    low = TOOK.replace("high", "low")
+    s = Session(turn(low), typed=[turn(low), turn(), turn(TOOK)])
+    assert effort(s) == ("switched", TOOK, "")
+
+
+def test_a_level_it_took_a_moment_ago_is_not_typed_again():
+    s = Session(turn(TOOK))
+    assert effort(s) == ("already", TOOK, "") and effort(s).done and s.typed == []
+
+
+@pytest.mark.parametrize("words, outcome", [
+    (TOOK, "switched"),
+    ("Set effort level to low (saved as your default for new sessions): Quick", "refused"),
+    ("Unknown option: high. Options: low, medium", "refused"),
+    ("Not applied: Set effort level to high is overridden by CLAUDE_CODE_EFFORT_LEVEL", "refused"),
+])
+def test_what_an_answer_to_effort_means(words, outcome):
+    s = Session(prompt(), typed=[prompt(*said(words, EFF))])
+    assert effort(s) == (outcome, words, "")
+
+
+def test_the_words_of_an_answer_in_a_conversation_are_no_answer():
+    prose = turn().replace("❯ Build it", f"⏺ It printed\n  {TOOK}\n  and more\n❯ Build it")
+    assert ms.effort_answers(prose, EFF) == [] == ms.effort_answers(None, EFF)
+    assert effort(Session(turn(), typed=[prose])).outcome == "unanswered"
+
+
+def test_a_question_before_a_costly_change_is_closed():
+    asks = "\n".join(["▔" * 120, "  Change effort level?", "  The full history gets re-read", "  ❯ 1. Yes, use high", "    2. No, go back",
+                      "  enter to confirm · esc to cancel"])
+    s = Session(prompt(), typed=[prompt(), asks])
+    got = effort(s)
+    assert got.outcome == "asked" and "Change effort level?" in got.words and s.pressed == ["Escape"]
+
+
+def test_an_effort_s_lost_enter_is_sent_again_once():
+    s = Session(prompt(), typed=[prompt(line=f"❯ {EFF}")], Enter=[prompt(*said(TOOK, EFF))])
+    assert effort(s).done and s.pressed == ["Enter"]
+    s = Session(prompt(line=f"❯ {EFF}"), Enter=[prompt(line=f"❯ {EFF}")])
+    assert effort(s).outcome == "unanswered" and s.pressed == ["Enter", "Enter"] and s.typed == []
+
+
+def test_no_effort_is_typed_into_a_session_that_is_not_free():
+    assert effort(Session(prompt(line="❯ half a thought"))).outcome == "busy"
+    s = Session(prompt())
+    assert effort(s, ready=lambda: (False, "it ends")) == ("busy", "it ends", "") and s.typed == []
+    with pytest.raises(ValueError, match="low, medium, high, xhigh, max, not 'ultra'"):
+        effort(s, "ultra")
+    s.send = lambda text: (False, "no such session")
+    assert effort(s) == ("unsent", "no such session", "")
+
+    def fails(text):
+        raise FileNotFoundError("tmux")
+    s.send = fails
+    assert effort(s).outcome == "unanswered" and s.typed == []
+
+
+def test_the_saved_level_is_put_back_and_a_model_somebody_chose_stays(tmp_path):
+    f = tmp_path / "settings.json"
+    f.write_text(json.dumps({"model": "opus", "modelSettings": {"claude-opus-5-6": {"effortLevel": "xhigh"}}}))
+    s = Session(prompt(), typed=[prompt(*said(TOOK, EFF))])
+    send = s.send
+
+    def saves(text):
+        f.write_text(json.dumps({"model": "sonnet", "effortLevel": "high", "theme": "dark",
+                                 "modelSettings": {"claude-opus-5-6": {"effortLevel": "high"}}}))
+        return send(text)
+    s.send = saves
+    assert effort(s, settings=f).done
+    assert json.loads(f.read_text()) == {"model": "sonnet", "theme": "dark", "modelSettings": {"claude-opus-5-6": {"effortLevel": "xhigh"}}}
+    f.write_text("[")
+    s = Session(prompt())
+    assert effort(s, settings=f).outcome == "busy" and s.typed == []
+
+
+# ------------------------------------------------------------------ in tmux
 
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux is not installed")
 def test_a_session_in_tmux_is_switched(tmp_path):
