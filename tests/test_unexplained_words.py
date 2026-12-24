@@ -86,6 +86,16 @@ def test_only_the_named_tools_arguments_and_commands_are_read():
     assert [w.name for w in uw.unexplained(call(tool="Bash", command="send.sh --text 'The relay is down.'"), cfg)] == ["relay"]
 
 
+def test_a_program_with_a_subcommand_reads_only_those_calls():
+    cfg = uw.Config({**CONFIG, "commands": [{"program": "send.sh tell", "flags": ["--text"]}]})
+
+    def names_of(command):
+        return [w.name for w in uw.unexplained(call(tool="Bash", command=command), cfg)]
+    assert names_of("~/bin/send.sh tell --text 'The relay is down.'") == ["relay"]
+    assert names_of("~/bin/send.sh note --text 'The relay is down.'") == []
+    assert names_of("send.sh --text 'tell'; echo 'the relay'") == []
+
+
 def run(tmp_path, monkeypatch, capsys, payload, **more):
     (tmp_path / "words.json").write_text(json.dumps({**CONFIG, **more}))
     monkeypatch.setenv("CLAUDE_OPS_UNEXPLAINED_WORDS_CONFIG", str(tmp_path / "words.json"))

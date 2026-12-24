@@ -31,7 +31,8 @@ matches are left alone. Quotes are read, since a person reads them too.
       "allow": []
     }
 
-`tools`, `commands` and `allow` are read as `clock-ahead` reads them. With `"mode": "count"` nothing is
+`tools`, `commands` and `allow` are read as `clock-ahead` reads them. A `program` may name a subcommand
+(`send.sh tell`), and then only those calls are read. With `"mode": "count"` nothing is
 refused. Each message that would have been is one line in `log` (default
 `~/.local/state/claude-ops/unexplained-words.jsonl`): the time, the tool and the glossary words, never the
 text. Run it that way first, to see how often it would refuse.
