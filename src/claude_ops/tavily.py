@@ -37,6 +37,7 @@ import hashlib
 import json
 import os
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -74,6 +75,7 @@ class Keys:
 
     def __init__(self, keys: list[str], state: Path = STATE, clock: Callable[[], float] = time.time):
         self.keys, self.state, self.clock, self.at = list(keys), state, clock, 0
+        self._resting = threading.Lock()             # two calls may be refused in the same moment
 
     def _rests(self) -> dict[str, float]:
         try:
@@ -89,17 +91,18 @@ class Keys:
 
     def rest(self, key: str, status: int) -> None:
         """`key` was refused with `status`: it rests, and the next key is the one in use."""
-        rests = {k: v for k, v in self._rests().items() if v > self.clock()}
-        rests[fingerprint(key)] = self.clock() + REST_S.get(status, 3600)
-        try:
-            self.state.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.state.with_name(self.state.name + f".{os.getpid()}")
-            tmp.write_text(json.dumps(rests))
-            tmp.replace(self.state)
-        except OSError:
-            pass                                     # resting in this process only
-        if key in self.keys:
-            self.at = (self.keys.index(key) + 1) % len(self.keys)
+        with self._resting:
+            rests = {k: v for k, v in self._rests().items() if v > self.clock()}
+            rests[fingerprint(key)] = self.clock() + REST_S.get(status, 3600)
+            try:
+                self.state.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.state.with_name(self.state.name + f".{os.getpid()}")
+                tmp.write_text(json.dumps(rests))
+                tmp.replace(self.state)
+            except OSError:
+                pass                                 # resting in this process only
+            if key in self.keys:
+                self.at = (self.keys.index(key) + 1) % len(self.keys)
 
     def back_at(self) -> float | None:
         """When the first resting key may be used again."""
@@ -295,10 +298,21 @@ def serve_http(host: str = HOST, port: int = PORT, keys: "Keys | None" = None, s
 
 
 def serve(stdin=sys.stdin, stdout=sys.stdout, keys: Keys | None = None, send: Http = http) -> int:
+    """Answer the messages on `stdin` until it ends. Each tool call runs in a thread of its own, so a research task
+    that takes minutes holds up neither the next search nor a question whether this server is there."""
     keys = keys or Keys(keys_from_env())
     if not keys.keys:
         print("set TAVILY_API_KEYS (keys separated by commas) or TAVILY_API_KEY", file=sys.stderr)
         return 2
+    writing, running = threading.Lock(), []
+
+    def answer(msg: dict) -> None:
+        out = handle(msg, keys, send)
+        if out is not None:
+            with writing:
+                stdout.write(json.dumps(out) + "\n")
+                stdout.flush()
+
     for line in stdin:
         line = line.strip()
         if not line:
@@ -307,10 +321,16 @@ def serve(stdin=sys.stdin, stdout=sys.stdout, keys: Keys | None = None, send: Ht
             msg = json.loads(line)
         except ValueError:
             continue
-        out = handle(msg, keys, send) if isinstance(msg, dict) else None
-        if out is not None:
-            stdout.write(json.dumps(out) + "\n")
-            stdout.flush()
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("method") != "tools/call":
+            answer(msg)
+            continue
+        running = [each for each in running if each.is_alive()]
+        running.append(threading.Thread(target=answer, args=(msg,), daemon=True))
+        running[-1].start()
+    for each in running:                             # what was asked before the end is still answered
+        each.join()
     return 0
 
 

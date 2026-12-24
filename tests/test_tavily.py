@@ -120,13 +120,51 @@ def test_it_speaks_mcp_over_stdio(tmp_path):
              {"jsonrpc": "2.0", "id": 4, "method": "no/such"}]
     out = io.StringIO()
     assert tavily.serve(io.StringIO("\n".join(json.dumps(m) for m in lines) + "\n\nnot json\n"), out, ks, send) == 0
-    got = [json.loads(x) for x in out.getvalue().splitlines()]
+    got = sorted((json.loads(x) for x in out.getvalue().splitlines()), key=lambda g: g["id"])   # a call runs beside the rest
     assert [g["id"] for g in got] == [1, 2, 3, 4]
     assert got[0]["result"]["capabilities"] == {"tools": {}} and got[0]["result"]["protocolVersion"] == "2025-06-18"
     assert [t["name"] for t in got[1]["result"]["tools"]] == [
         "tavily_search", "tavily_extract", "tavily_crawl", "tavily_map", "tavily_research"]
     assert got[2]["result"]["isError"] is False and "example.org" in got[2]["result"]["content"][0]["text"]
     assert got[3]["error"]["code"] == -32601
+
+
+def test_a_long_call_over_stdio_holds_up_nobody_else(tmp_path):
+    """One copy may answer many sessions, so a research task of minutes must not make them all wait."""
+    import os
+    import threading
+    release, lines = threading.Event(), []
+
+    def send(method, url, key, body):
+        if body.get("query") == "slow":
+            assert release.wait(20)
+        return 200, {"results": [body["query"]]}
+
+    class Out(io.StringIO):
+        def write(self, s):
+            lines.append(json.loads(s)["id"])
+            if lines[-1] == 3:                           # the last that was asked is answered while the first still waits
+                release.set()
+
+    r, w = os.pipe()
+    with os.fdopen(w, "w") as ask:
+        for mid, method, query in ((1, "tools/call", "slow"), (2, "ping", None), (3, "tools/call", "quick")):
+            ask.write(json.dumps({"jsonrpc": "2.0", "id": mid, "method": method, "params": {
+                "name": "tavily_search", "arguments": {"query": query}}}) + "\n")
+    with os.fdopen(r) as stdin:
+        assert tavily.serve(stdin, Out(), keys(tmp_path), send) == 0
+    assert lines == [2, 3, 1]                            # and what was asked before the end is still answered
+
+
+def test_keys_refused_in_the_same_moment_all_rest(tmp_path):
+    import threading
+    ks = keys(tmp_path, n=8)
+    each = [threading.Thread(target=ks.rest, args=(k, 429)) for k in ks.keys]
+    for t in each:
+        t.start()
+    for t in each:
+        t.join()
+    assert ks.usable() == [] and len(json.loads((tmp_path / "rest.json").read_text())) == 8
 
 
 def test_without_a_key_it_says_so_and_stops():

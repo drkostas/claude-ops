@@ -30,6 +30,19 @@ command is then that plugin's folder, looked up at each start, since an update m
 when a tool opens any file it is given: in a session of its own it could read no more than the session, but
 behind an address it would read it for whoever reaches the address.
 
+`--config FILE` runs several servers behind one address, each started, stopped and ended by itself as above, so a
+fault in one leaves the others alone. The file is JSON:
+
+    {"listen": "127.0.0.1:8771", "token_file": "~/.config/shared-servers/token",
+     "servers": {"notes": {"command": "node", "args": ["/path/to/notes.js"], "idle": 900},
+                 "search": {"definition": "search-stdio"}}}
+
+Each is at `http://127.0.0.1:8771/<name>/mcp`. `definition` names one that `claude-ops mcp-park` keeps in its file,
+so its keys stay in that one place. It is read again at each start of the server, so a changed key needs no restart
+here. The other settings of an entry are the options of this command: `idle`, `call`, `stuck`, `warm`, `plugin`,
+`path_in` (an object) and `token_file`. An entry that is wrong answers each session with what is wrong, and the others
+run. `--check` says what is wrong in the file and starts nothing.
+
 One copy for all sessions also means that one copy can hold all of them up. A server that still runs and does
 nothing is ended after `--stuck` seconds (2 minutes by default, on macOS), each call that waits on it is answered with an
 error that says so, and the next call starts it again. A slow server is left alone: see `Shared.stop_if_stuck`.
@@ -50,9 +63,10 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from claude_ops import __version__, config, mcp_http, proclist
+from claude_ops import __version__, config, mcp_http, mcp_park, proclist
 
 PROTOCOL = "2025-06-18"
+LISTEN = "127.0.0.1:8770"
 IDLE_S = 15 * 60
 #: how long one call may take. A first call may load a model or wait on a busy disk
 CALL_S = 10 * 60
@@ -120,12 +134,12 @@ class Shared:
     """One stdio MCP server, run while it is used. `answer(message)` may be called from many threads."""
 
     def __init__(self, command: list[str] | Callable[[], list[str]], *, idle_s: float = IDLE_S, call_s: float = CALL_S,
-                 env: dict | None = None, clock: Callable[[], float] = time.monotonic,
+                 env: dict | Callable[[], dict] | None = None, clock: Callable[[], float] = time.monotonic,
                  path_in: dict[str, str] | None = None, stuck_s: float = STUCK_S,
                  work: Callable[[int], object | None] = work_done):
         #: a tool argument that is a path, and the folder it has to be in
         self.path_in = {name: os.path.realpath(os.path.expanduser(folder)) for name, folder in (path_in or {}).items()}
-        #: the server's command, or a function that says it at each start
+        #: the server's command and environment, or a function that says it at each start
         self.command, self.idle_s, self.call_s, self.env = command, idle_s, call_s, env
         #: how long it may show no sign of life, and what reads the work its processes did
         self.stuck_s, self._work = stuck_s, work
@@ -173,7 +187,8 @@ class Shared:
                 self._end(proc)                  # it ended by itself, and a wrapper may have left its server
             try:
                 command = self.command() if callable(self.command) else self.command
-                proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=self.env,
+                env = self.env() if callable(self.env) else self.env
+                proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env,
                                         start_new_session=True)     # a group of its own, so _end ends all of it
             except (OSError, ValueError) as e:
                 raise Ended(f"the server could not be started: {e}") from e
@@ -480,10 +495,92 @@ def in_plugin(command: list[str], plugin: str, installed: Path = config.PLUGINS)
     return [part.replace("${CLAUDE_PLUGIN_ROOT}", root) for part in command]
 
 
+def folders(given: dict, how: str) -> dict[str, str]:
+    """{argument: folder}, refused when a folder is not a whole path. `how` says how one is written."""
+    for name, folder in given.items():
+        if not name or not isinstance(folder, str) or not os.path.isabs(os.path.expanduser(folder)):
+            raise ValueError(f"{name}={folder}: write {how}, with the whole path of the folder")
+    return given
+
+
+#: what an entry of the file may say, and the kind of value it is
+SETTINGS = {"command": str, "args": list, "env": dict, "definition": str, "plugin": str, "idle": (int, float),
+            "call": (int, float), "stuck": (int, float), "warm": bool, "path_in": dict, "token_file": str}
+
+
+def definition(name: str, entry: dict, parked: Path) -> tuple[list[str], dict[str, str]]:
+    """The command of one entry and what it adds to the environment: its own, or that of a parked definition."""
+    wanted = entry.get("definition", name)
+    source = entry if "command" in entry else mcp_park.parked(parked).get(wanted)
+    if source is None:
+        raise ValueError(f"{name} has no command, and {parked} holds no server called {wanted}")
+    if not source.get("command"):
+        raise ValueError(f"{wanted} in {parked} is reached at an address, so there is no command to run")
+    command = [str(part) for part in (source["command"], *(source.get("args") or []))]
+    if entry.get("plugin"):
+        command = in_plugin(command, entry["plugin"])
+    return command, {**(source.get("env") or {}), **(entry.get("env") or {})}
+
+
+def member(name: str, entry: object, parked: Path = mcp_park.PARKED) -> Shared:
+    """The server one entry describes. ValueError says what is wrong with the entry."""
+    if not isinstance(entry, dict):
+        raise ValueError("write an object, {} when the parked definition says all")
+    for key, value in entry.items():
+        if key not in SETTINGS:
+            raise ValueError(f"{key} is not a setting. There are {', '.join(SETTINGS)}")
+        if not isinstance(value, SETTINGS[key]) or (isinstance(value, bool) and SETTINGS[key] is not bool):
+            raise ValueError(f"{key} has a value of the wrong kind")
+        if key in ("idle", "call", "stuck") and value < 0:
+            raise ValueError(f"{key} is a number of seconds, so it is not below 0")
+    definition(name, entry, parked)              # so that what is wrong now is said now
+    return Shared(lambda: definition(name, entry, parked)[0], env=lambda: {**os.environ, **definition(name, entry, parked)[1]},
+                  idle_s=entry.get("idle", IDLE_S), call_s=entry.get("call", CALL_S), stuck_s=entry.get("stuck", STUCK_S),
+                  path_in=folders(entry.get("path_in", {}), '"path_in": {"ARG": "FOLDER"}'))
+
+
+def refusing(why: str) -> mcp_http.Answer:
+    """Answers each request with what is wrong, for a session that would otherwise only see that nothing is there."""
+    return lambda msg: None if msg.get("id") is None or msg.get("method") is None else {
+        "jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": why}}
+
+
+class Shelf:
+    """The servers a file lists: `routes` for mcp_http, `shared` by name, and `wrong` with what each bad entry says."""
+
+    def __init__(self, path: str, parked: Path = mcp_park.PARKED):
+        said = json.loads(Path(path).expanduser().read_text())
+        if not isinstance(said, dict) or not isinstance(said.get("servers"), dict) or not said["servers"]:
+            raise ValueError(f'{path}: write {{"servers": {{"NAME": {{...}}}}}}')
+        extra = set(said) - {"listen", "token_file", "servers"}
+        if extra:
+            raise ValueError(f"{path}: {', '.join(sorted(extra))} is not a setting. There are listen, token_file, servers")
+        self.listen = said.get("listen")
+        self.routes: dict[str, mcp_http.Route] = {}
+        self.shared: dict[str, Shared] = {}
+        self.wrong: dict[str, str] = {}
+        self.warm = [name for name, entry in said["servers"].items() if isinstance(entry, dict) and entry.get("warm") is True]
+        for name, entry in said["servers"].items():
+            if not name or not all(c.isalnum() or c in "-_." for c in name):
+                raise ValueError(f"{path}: {name!r} is part of an address, so write letters, digits, - _ and . alone")
+            # ⛔ a token that cannot be read stops the whole program: without it the server would answer anybody
+            kept = (entry.get("token_file") if isinstance(entry, dict) else None) or said.get("token_file")
+            token = read_token(kept) if kept else None
+            try:
+                self.shared[name] = member(name, entry, parked)
+                answer = self.shared[name].answer
+            except (OSError, ValueError) as e:
+                self.wrong[name] = str(e)
+                answer = refusing(f"the shared server {name} is not set up: {e}")
+            self.routes[f"/{name}/mcp"] = mcp_http.Route(answer, token)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="claude-ops mcp-share", allow_abbrev=False,
                                  description="run one copy of a stdio MCP server for every session, while it is used")
-    ap.add_argument("--listen", default="127.0.0.1:8770", metavar="HOST:PORT", help="where to listen (%(default)s)")
+    ap.add_argument("--listen", metavar="HOST:PORT", help=f"where to listen ({LISTEN})")
+    ap.add_argument("--config", metavar="FILE", help="run the servers this JSON file lists, each at /NAME/mcp of one address")
+    ap.add_argument("--check", action="store_true", help="say what is wrong in the --config file, and start nothing")
     ap.add_argument("--idle", type=float, default=IDLE_S, metavar="S",
                     help="stop the server after this many seconds without a request (%(default)s)")
     ap.add_argument("--call", type=float, default=CALL_S, metavar="S", help="longest one call may take (%(default)s)")
@@ -499,59 +596,100 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     cut = argv.index("--") if "--" in argv else len(argv)
     a, command = ap.parse_args(argv[:cut]), argv[cut + 1:]
+    if a.config and command:
+        ap.error("a --config file names each server's command, so write none after --")
+    if a.config:
+        given = [f"--{o.replace('_', '-')}" for o in ("idle", "call", "stuck", "token_file", "plugin", "path_in", "warm")
+                 if getattr(a, o) != ap.get_default(o)]
+        if given:
+            ap.error(f"write {', '.join(given)} in the --config file, where each server has its own")
+        return _serve_shelf(a.config, a.listen, a.check)
+    if a.check:
+        ap.error("--check reads a --config file")
     if not command:
         ap.error("name the server's command after --")
     try:
-        host, port = mcp_http.listen_at(a.listen)
+        host, port = mcp_http.listen_at(a.listen or LISTEN)
         if not a.token_file and not mcp_http.loopback(host):
             raise ValueError(f"{host} can be reached from other machines, so name a --token-file")
         if a.stuck < 0:
             raise ValueError(f"--stuck {a.stuck:g}: write a number of seconds, or 0 to never end a server that hangs")
-        path_in = {}
-        for given in a.path_in:
-            name, _, folder = given.partition("=")
-            if not name or not os.path.isabs(os.path.expanduser(folder)):
-                raise ValueError(f"--path-in {given}: write ARG=FOLDER, with the whole path of the folder")
-            path_in[name] = folder
+        path_in = folders(dict(given.partition("=")[::2] for given in a.path_in), "--path-in ARG=FOLDER")
         token = read_token(a.token_file) if a.token_file else None
     except (OSError, ValueError) as e:
         print(f"refused: {e}", file=sys.stderr)
         return 2
     run = (lambda: in_plugin(command, a.plugin)) if a.plugin else command
-    shared, stop = Shared(run, idle_s=a.idle, call_s=a.call, path_in=path_in, stuck_s=a.stuck), threading.Event()
+    shared = Shared(run, idle_s=a.idle, call_s=a.call, path_in=path_in, stuck_s=a.stuck)
+    return _serve(shared.answer, {"": shared}, [""] if a.warm else [], host, port, token)
+
+
+def _serve_shelf(path: str, listen: str | None, check: bool) -> int:
+    """Run the servers of a file, or only say what is wrong in it."""
+    try:
+        shelf = Shelf(path)
+        host, port = mcp_http.listen_at(listen or shelf.listen or LISTEN)
+        open_ = [name for name in shelf.routes if not shelf.routes[name].token]
+        if open_ and not mcp_http.loopback(host):
+            raise ValueError(f"{host} can be reached from other machines, so name a token_file")
+    except (OSError, ValueError) as e:
+        print(f"refused: {e}", file=sys.stderr)
+        return 2
+    for name, why in shelf.wrong.items():
+        print(f"{name}: not set up: {why}", file=sys.stderr, flush=True)
+    if check:
+        return 1 if shelf.wrong else 0
+    return _serve(shelf.routes, shelf.shared, [name for name in shelf.warm if name in shelf.shared], host, port)
+
+
+def _tend(name: str, shared: Shared, stop: threading.Event, warm: bool) -> list[Callable[[], None]]:
+    """What runs beside one server: its stop when it is idle, its end when it hangs, and its first start."""
+    def say(what: str) -> None:
+        print(f"{name}: {what}" if name else what, file=sys.stderr, flush=True)
+
+    def watch() -> None:
+        while not stop.wait(max(1.0, min(60.0, shared.idle_s / 4))):
+            if shared.stop_if_idle():
+                say("stopped the server: nothing asked for it")
+
+    def look() -> None:                          # apart from watch, which waits for a server that is starting
+        while not stop.wait(max(0.1, shared.stuck_s / LOOKS)):
+            if shared.stop_if_stuck():
+                say("ended the server: a call waited and it showed no sign of life")
+
+    def first() -> None:
+        began, wrong = time.monotonic(), shared.warm()
+        if not stop.is_set():
+            say(f"not started yet: {wrong}" if wrong else f"started the server in {time.monotonic() - began:.1f} s")
+
+    return [watch, *([look] if shared.stuck_s else []), *([first] if warm else [])]
+
+
+def _serve(answer: mcp_http.Answer | dict[str, mcp_http.Route], servers: dict[str, Shared], warm: list[str],
+           host: str, port: int, token: str | None = None) -> int:
+    """Answer requests until a signal says to stop, and end every server then."""
+    stop = threading.Event()
     for s in (signal.SIGTERM, signal.SIGINT):
         signal.signal(s, lambda *_: stop.set())
 
-    def watch() -> None:
-        while not stop.wait(max(1.0, min(60.0, a.idle / 4))):
-            if shared.stop_if_idle():
-                print("stopped the server: nothing asked for it", file=sys.stderr, flush=True)
+    def ready(at: int) -> None:                  # only now, since an address in use needs no server
+        for path in answer if isinstance(answer, dict) else ("/mcp",):
+            print(f"listening on http://{host}:{at}{path} (pid {os.getpid()})", file=sys.stderr, flush=True)
+        for name, shared in servers.items():
+            for each in _tend(name, shared, stop, name in warm):
+                threading.Thread(target=each, daemon=True).start()
 
-    def look() -> None:                          # apart from watch, which waits for a server that is starting
-        while not stop.wait(max(0.1, a.stuck / LOOKS)):
-            if shared.stop_if_stuck():
-                print("ended the server: a call waited and it showed no sign of life", file=sys.stderr, flush=True)
-
-    def warm() -> None:
-        began, wrong = time.monotonic(), shared.warm()
-        if not stop.is_set():
-            print(f"not started yet: {wrong}" if wrong else f"started the server in {time.monotonic() - began:.1f} s",
-                  file=sys.stderr, flush=True)
-
-    def ready(at: int) -> None:
-        print(f"listening on http://{host}:{at}/mcp (pid {os.getpid()})", file=sys.stderr, flush=True)
-        if a.warm:                               # only now, since an address in use needs no server
-            threading.Thread(target=warm, daemon=True).start()
-
-    for each in (watch, look) if a.stuck else (watch,):
-        threading.Thread(target=each, daemon=True).start()
     try:
-        return mcp_http.serve(shared.answer, host, port, token=token, stop=stop, ready=ready)
+        return mcp_http.serve(answer, host, port, token=token, stop=stop, ready=ready)
     except OSError as e:
         print(f"refused: {host}:{port} cannot be used: {e}", file=sys.stderr)
         return 1
     finally:
-        shared.close()
+        ends = [threading.Thread(target=shared.close) for shared in servers.values()]
+        for each in ends:                        # together, since each may take STOP_S to end
+            each.start()
+        for each in ends:
+            each.join()
 
 
 if __name__ == "__main__":

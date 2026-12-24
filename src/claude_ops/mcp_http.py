@@ -4,7 +4,10 @@ One place for the transport and for who may use it, so each shared server does n
 
     mcp_http.serve(answer, "127.0.0.1", 8767, token="...")
 
-`answer` takes one JSON-RPC message and returns the answer, or None for a message that needs none.
+`answer` takes one JSON-RPC message and returns the answer, or None for a message that needs none. Several servers
+share one address when `answer` is a dict of them by path, each with a token of its own or none:
+
+    mcp_http.serve({"/notes/mcp": mcp_http.Route(notes, "..."), "/mail/mcp": mcp_http.Route(mail, "...")})
 
 It speaks the Streamable HTTP transport in its simplest conformant shape. A POST with a request answers
 200 with one JSON object, and a POST with a notification or a response answers 202 with no body. It offers
@@ -24,7 +27,7 @@ import ipaddress
 import json
 import socketserver
 import threading
-from typing import Callable, Optional
+from typing import Callable, NamedTuple, Optional
 
 HOST = "127.0.0.1"
 #: an Origin header is refused unless it is one of these. A browser sends Origin and a command-line
@@ -34,6 +37,12 @@ OK_ORIGINS = ("http://localhost", "http://127.0.0.1", "https://localhost", "http
 BODY_MAX = 32 * 1024 * 1024
 
 Answer = Callable[[dict], Optional[dict]]
+
+
+class Route(NamedTuple):
+    """One server behind an address that holds several."""
+    answer: Answer
+    token: Optional[str] = None
 
 
 def origin_ok(origin: str | None) -> bool:
@@ -58,8 +67,8 @@ def loopback(host: str) -> bool:
         return False
 
 
-def handler(answer: Answer, token: str | None = None) -> type:
-    """An http.server handler class that passes each message to `answer`."""
+def handler(answer: Answer | dict[str, Route], token: str | None = None) -> type:
+    """An http.server handler class that passes each message to `answer`, or to the one of its path."""
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -90,7 +99,11 @@ def handler(answer: Answer, token: str | None = None) -> type:
             if not origin_ok(self.headers.get("Origin")):
                 self._send(403)
                 return
-            if not token_ok(self.headers.get("Authorization"), token):
+            to = answer.get(self.path.partition("?")[0]) if isinstance(answer, dict) else Route(answer, token)
+            if to is None:
+                self._send(404)
+                return
+            if not token_ok(self.headers.get("Authorization"), to.token):
                 self._send(401)
                 return
             try:
@@ -105,7 +118,7 @@ def handler(answer: Answer, token: str | None = None) -> type:
             if not isinstance(msg, dict):
                 self._send(400)
                 return
-            out = answer(msg)
+            out = to.answer(msg)
             if out is None:
                 self._send(202)                  # a notification or a response: accepted, no body
                 return
@@ -121,7 +134,7 @@ class _Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     request_queue_size = 128
 
 
-def serve(answer: Answer, host: str = HOST, port: int = 0, *, token: str | None = None,
+def serve(answer: Answer | dict[str, Route], host: str = HOST, port: int = 0, *, token: str | None = None,
           ready: Callable[[int], None] | None = None, stop: threading.Event | None = None) -> int:
     """Answer requests until interrupted, or until `stop` is set. `ready` is called with the port that was
     bound, which matters when port is 0 and the operating system chooses one."""
