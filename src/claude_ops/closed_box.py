@@ -12,8 +12,10 @@ the program and for every program that one starts, and macOS enforces it, so no 
 What a box names. `programs` may start (a file, or a folder for all in it). `read` may be read and
 loaded, and `write` read and written. `sockets` are socket files it may connect to. `listen` are the
 ports of this Mac on which it may listen and which it may reach, and `reach` are ports it may only
-reach. `services` are names of macOS services it may ask. `browser` adds what a Chromium
-without a window needs to run (start it with --no-sandbox, since a box cannot hold the browser's own).
+reach. `answer` are socket files on which it may listen itself. `services` are names of macOS services
+it may ask. `browser` adds what a Chromium without a window needs to run (start it with --no-sandbox,
+since a box cannot hold the browser's own). `database` adds the shared memory and the semaphores that a
+database server such as PostgreSQL needs.
 The rest of the network, other files, other programs, the keychain and other apps are refused.
 The environment is not handed on either, because it often holds keys. The child gets PATH, HOME, LANG
 and TMPDIR (in the first `write` folder), and what `env` names.
@@ -23,8 +25,12 @@ An attempt that fails outside as well proves nothing, so it is reported as "not 
 closed. Nothing is sent to anybody: the attempts go to listeners and files that `prove` made itself.
 
 ⚠️ A server that the box may reach stands outside it and acts with its own rights. A database server
-on which the box signs in as an administrator can start programs for it, for example. Give the box an
-account there that may not.
+on which the box signs in as an administrator can start programs for it, for example. Start that server
+in a box of its own, or give the first box an account there that may not.
+
+⚠️ macOS cannot say whose shared memory and semaphores a program may touch, so a box with `database` can
+disturb another database server of the same user. Put the database server alone in such a box, and what
+talks to it in another one.
 
 It uses sandbox-exec, which is part of macOS. Apple calls that command deprecated and gives no date, so
 run `prove` before a run that relies on the box, not only once.
@@ -49,6 +55,9 @@ SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 #: folders that hold too much to be named as a whole, because a box that names one is open
 TOO_WIDE = ("/", "/Users", "/Volumes", "/private", "/private/tmp", "/private/var", "/tmp", "/var", "/usr", "/usr/bin", "/bin",
             "/sbin", "/usr/sbin")
+_USER_TEMP_DIR = 65537   # _CS_DARWIN_USER_TEMP_DIR of unistd.h, which Python does not know by its name
+#: What a database server needs beside its files (PostgreSQL 17 starts and works with these two and with neither alone).
+_DATABASE = ["(allow ipc-sysv-shm)", "(allow ipc-sysv-sem)"]
 #: What a Chromium needs beside its files: its processes find each other by names that they register, and its main process
 #: listens for the notices that the Mac goes to sleep. It draws without the services that show windows or open other apps.
 _CHROMIUM = ["(allow mach-register)", '(allow mach-lookup (global-name-regex #"MachPortRendezvousServer"))',
@@ -72,6 +81,8 @@ class Box:
     reach: Sequence[int] = field(default_factory=tuple)
     services: Sequence[str] = field(default_factory=tuple)
     browser: bool = False
+    answer: Sequence[str] = field(default_factory=tuple)
+    database: bool = False
 
 
 def python_programs() -> list[str]:
@@ -85,11 +96,22 @@ def python_reads() -> list[str]:
     out += [os.path.realpath(p) for p in sys.path if p and os.path.isdir(p)]
     out += [p for p in ("/opt/homebrew/lib", "/opt/homebrew/opt", "/opt/homebrew/Cellar", "/opt/homebrew/etc", "/usr/local/lib",
                         "/Library/Frameworks/Python.framework") if os.path.isdir(p)]
-    return [p for p in dict.fromkeys(out) if p not in TOO_WIDE and p != _home()]
+    return [p for p in dict.fromkeys(out) if p not in TOO_WIDE and p not in _whole()]
 
 
 def _home() -> str:
     return os.path.realpath(os.path.expanduser("~"))
+
+
+def _whole() -> list[str]:
+    """Folders of this user that hold too much to be named as a whole. A folder inside one may be named.
+
+    The Library holds the keychains, the programs that start by themselves and the settings of every app. The
+    temporary folder is the one that macOS gives each user, which all programs of the user share."""
+    out = [_home(), os.path.join(_home(), "Library"), os.path.join(_home(), ".ssh")]
+    if sys.platform == "darwin":
+        out.append(os.path.realpath(os.confstr(_USER_TEMP_DIR) or out[0]))
+    return out
 
 
 def _text(path: str) -> str:
@@ -101,11 +123,12 @@ def _text(path: str) -> str:
 def _places(paths: Iterable[str], what: str) -> list[str]:
     """Each path as the rules want it, by its real name, a folder with all in it and a file alone."""
     out: list[str] = []
+    whole = _whole()
     for given in paths:
         if not os.path.isabs(given):
             raise BoxError(f"{what} wants a full path, not {given!r}")
         real = os.path.realpath(given)
-        if real in TOO_WIDE or real == _home() or _home().startswith(real.rstrip("/") + "/"):
+        if real in TOO_WIDE or any(w == real or w.startswith(real.rstrip("/") + "/") for w in whole):
             raise BoxError(f"{what} names {given}, which holds so much that the box would be open")
         for p in dict.fromkeys((real, os.path.normpath(given))):
             out.append(f"({'subpath' if os.path.isdir(p) else 'literal'} {_text(p)})")
@@ -130,10 +153,11 @@ def rules(box: Box) -> str:
         out.append(f"(allow file-read* file-map-executable {' '.join(_places(box.read, 'read'))})")
     if box.write:
         out.append(f"(allow file-read* file-write* {' '.join(_places(box.write, 'write'))})")
-    for path in box.sockets:
-        if not os.path.isabs(path):
-            raise BoxError(f"sockets wants a full path, not {path!r}")
-        out.append(f"(allow network-outbound (literal {_text(os.path.realpath(path))}))")
+    for what, may, paths in (("sockets", "network-outbound", box.sockets), ("answer", "network-bind network-inbound", box.answer)):
+        for path in paths:
+            if not os.path.isabs(path):
+                raise BoxError(f"{what} wants a full path, not {path!r}")
+            out.append(f"(allow {may} (literal {_text(os.path.realpath(path))}))")
     for n in map(_port, box.listen):
         out.append(f'(allow network-bind network-inbound (local ip "localhost:{n}"))')
     for n in dict.fromkeys(map(_port, [*box.listen, *box.reach])):
@@ -142,6 +166,8 @@ def rules(box: Box) -> str:
         out.append("(allow mach-lookup " + " ".join(f"(global-name {_text(s)})" for s in box.services) + ")")
     if box.browser:
         out += _CHROMIUM
+    if box.database:
+        out += _DATABASE
     return "\n".join(out) + "\n"
 
 
@@ -360,10 +386,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--read", action="append", default=[], help="a file or a folder that it may read and load")
     ap.add_argument("--write", action="append", default=[], help="a folder that it may read and write; the first one also holds its temporary files")
     ap.add_argument("--socket", action="append", default=[], help="a socket file that it may connect to")
+    ap.add_argument("--answer", action="append", default=[], help="a socket file on which it may listen itself")
     ap.add_argument("--listen", action="append", default=[], type=int, help="a port of this Mac on which it may listen, and which it may reach")
     ap.add_argument("--reach", action="append", default=[], type=int, help="a port of this Mac that it may only reach")
     ap.add_argument("--service", action="append", default=[], help="the name of a macOS service that it may ask")
     ap.add_argument("--browser", action="store_true", help="what a Chromium without a window needs to run")
+    ap.add_argument("--database", action="store_true", help="the shared memory and semaphores of a database server, which should stand alone in its box")
     ap.add_argument("--env", action="append", default=[], metavar="NAME[=VALUE]", help="a variable that it gets; only NAME hands on yours")
     ap.add_argument("--show", action="store_true", help="print the rules and start nothing")
     ap.add_argument("--prove", action="store_true", help="try the ways out, outside the box and in it, and start nothing else")
@@ -371,7 +399,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("command", nargs=argparse.REMAINDER, help="after --, the command and its arguments")
     a = ap.parse_args(argv)
     box = Box(programs=[*a.program, *(python_programs() if a.python or a.prove else [])], read=[*a.read, *(python_reads() if a.python else [])],
-              write=a.write, sockets=a.socket, listen=a.listen, reach=a.reach, services=a.service, browser=a.browser)
+              write=a.write, sockets=a.socket, listen=a.listen, reach=a.reach, services=a.service, browser=a.browser, answer=a.answer, database=a.database)
     line = a.command[1:] if a.command[:1] == ["--"] else a.command
     try:
         if a.show:

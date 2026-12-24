@@ -853,8 +853,10 @@ nothing, and is reported as "not proved" (exit 2) and never as closed. A way tha
 With `--browser` a Chromium without a window runs in the box too, started with `--no-sandbox`. It opens the pages that
 `--reach` names, and no link in them can reach another address or open another app.
 
-A server that the box may reach stands outside it and acts with its own rights. Sign in to a database there with an
-account that may not start programs. The box uses `sandbox-exec`, which Apple calls deprecated without a date, so run
+A server that the box may reach stands outside it and acts with its own rights. A database administrator can start
+programs through it, for example. So start a database server in a box of its own, with `--database` for its shared
+memory and `--answer` for its socket file, and name that file with `--socket` in the box of the application. macOS
+cannot say whose shared memory a program may touch, so give `--database` to nothing else. The box uses `sandbox-exec`, which Apple calls deprecated without a date, so run
 the proof before each run that relies on it. From Python it is `closed_box.start(closed_box.Box(...), [...])`.
 
 ## Telling a chat before acting on it
