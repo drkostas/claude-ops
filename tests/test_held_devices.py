@@ -176,7 +176,11 @@ def test_what_the_person_allowed_goes_through_and_the_question_says_who_asks(tmp
     assert run(command, asker(tmp_path, "print('allow')"), session_id="s-1") is None
     asked = json.loads((tmp_path / "asked").read_text())
     assert (asked["session_id"], asked["device"], asked["act"]) == ("s-1", "the phone", "am start")
-    assert "org.example.app" in asked["apps"]
+    assert asked["apps"] == ["org.example.app"]
+    run(f"adb -s {PHONE} shell am start -a android.intent.action.VIEW -p org.example.two -d example://a.b", asker(tmp_path, "1"))
+    assert json.loads((tmp_path / "asked").read_text())["apps"] == ["org.example.two"]
+    run(f"adb -s {PHONE} shell input tap 1 2 > pic.png", asker(tmp_path, "1"))
+    assert json.loads((tmp_path / "asked").read_text())["apps"] == []
 
 
 @pytest.mark.parametrize("answer", ["print('no session is open'); sys.exit(1)", "print('perhaps')", "raise SystemExit(3)", "1/0"])

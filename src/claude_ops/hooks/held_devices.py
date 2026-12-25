@@ -25,7 +25,7 @@ What goes through:
 - **a program that git tracks**, since it was read before it was merged and is expected to ask the device
   itself (`claude-human android is-free`);
 - **whatever the person allowed.** With `verify` in the settings, that command is asked, with the call's
-  session, the device, the acts and the apps as JSON on its standard input, and exit 0 lets the call
+  session, the device, the act and the apps it names as JSON on its standard input, and exit 0 lets the call
   through. Nothing else does, so an approval is never read from a file a session could write.
 
 It judges what it can read. A program that puts its command together from parts while it runs is not seen,
@@ -79,7 +79,8 @@ HUMAN_ACTS = {"tap", "launch", "pinch", "type"}
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
 #: a word that must stand in a text before it is worth reading as a script
 WORTH = re.compile(r"\b(?:input|monkey|am|pm|svc|wm|statusbar|install|uninstall|reboot|tap|launch|pinch|type)\b")
-PACKAGE = re.compile(r"\b[A-Za-z]\w*(?:\.\w+){1,}\b")
+#: the app a command names: after `-p`, `-n`, `--package` or `force-stop`
+APP = re.compile(r"(?:(?<=\s)-[pn]|--package|\bforce-stop)[=\s]+['\"]?([A-Za-z]\w*(?:\.\w+)+)")
 MAX_DEPTH = 4
 MAX_SCRIPT = 400_000
 
@@ -376,7 +377,7 @@ def check(payload: dict, cfg: dict) -> str | None:
            "pressing or waking something there is not")
     if "verify" in cfg:
         ok, said = verified(cfg, {"session_id": str(payload.get("session_id") or ""), "cwd": cwd, "device": device["name"],
-                                  "act": act, "apps": sorted(set(PACKAGE.findall(command)))[:20]})
+                                  "act": act, "apps": sorted(set(APP.findall(command)))})
         if ok:
             return None
         why += f", and nothing allows it now ({said})" if said else ", and nothing allows it now"
