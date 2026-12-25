@@ -34,6 +34,7 @@ CASES = {
     "guarded_labels": ({"rules": [{"labels": ["queue:first"]}]}, bash("gh pr edit 5 -R o/r --add-label queue:first")),
     "plain_voice": ({"patterns": [{"regex": "quuxcorp"}]}, bash('gh pr comment 5 -R o/r --body "see quuxcorp"')),
     "held_worktrees": ({"holders": "{tmp}/holders"}, bash("git -C {tmp}/repo reset --hard")),
+    "held_devices": ({"devices": [{"serials": ["192.0.2.10:5555"]}]}, bash("adb -s 192.0.2.10:5555 shell input tap 1 2")),
     "conflict_markers": (None, bash("git -C {tmp}/repo add a.txt")),
     "stray_refs": (None, bash("git -C {tmp}/repo fetch origin +refs/pull/7/head:refs/pr/7")),
     "kept_out": ({"rules": [{"files": ["{tmp}/repo/*.md"], "text": "quuxcorp"}]}, bash("echo quuxcorp > {tmp}/repo/n.md")),
