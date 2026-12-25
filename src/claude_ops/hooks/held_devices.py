@@ -11,22 +11,25 @@ What is refused, for a named device only:
 - `adb ... shell` with `input`, `monkey`, `am start` and the other verbs that open, close, press, wake or
   change something on the screen, and `adb install`, `uninstall` and `reboot`;
 - `claude-human android tap`, `launch`, `pinch` and `type`, and its `install` without `--only-when-free`;
+- the same lines handed to `adb shell` on its standard input, by a here-document, a pipe or a file;
 - a script or a program with those in it, when the command starts it and it names the device: a file given
-  to a shell or to Python, one started by its own path, code given inline, and all of them behind
-  `bash -c`, `nohup` or `claude-ops detach`.
+  to a shell or to Python, one read with `source`, one started by its own path, code given inline, and all of
+  them behind `bash -c`, `nohup` or `claude-ops detach`.
 
 What goes through:
 
 - **reading**: the version of an app, the log, the state of the screen, a screenshot, an app's texts;
 - **another device**: an emulator, a television, a projector. Without `-s` a command reaches whatever is
-  attached, so an act with no device named is refused with the request to name one;
+  attached, so an act with no device named is refused with the request to name one, and a script that names
+  the held device anywhere (to connect to it, say) is judged as acting on it;
 - **a text**: a message, a commit or a file that only mentions such a command. What counts is the command
   that runs, so writing a script is allowed and starting it is judged;
-- **a program that git tracks**, since it was read before it was merged and is expected to ask the device
-  itself (`claude-human android is-free`);
+- **a program that the current commit holds**, since it is expected to have been read and to ask the device
+  itself (`claude-human android is-free`). A file that was only added with `git add` is judged like any other;
 - **whatever the person allowed.** With `verify` in the settings, that command is asked, with the call's
-  session, the device, the act and the apps it names as JSON on its standard input, and exit 0 lets the call
-  through. Nothing else does, so an approval is never read from a file a session could write.
+  session, the device, the act and the apps it names as JSON on its standard input. It lets the call through by
+  exit 0 with the word `allow` as its first line. Nothing else does, so an approval is never read from a file a
+  session could write.
 
 It judges what it can read. A program that puts its command together from parts while it runs is not seen,
 which is why a tool that drives a device should ask it first as well.
@@ -77,6 +80,10 @@ ADB_OPTIONS = {"-s": 1, "-t": 1, "-H": 1, "-P": 1, "-L": 1, "-d": 0, "-e": 0, "-
 #: `claude-human android` verbs that press or open something
 HUMAN_ACTS = {"tap", "launch", "pinch", "type"}
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
+#: the shell's words for running a file in the shell that is there
+SOURCES = {"source", "."}
+#: programs that hand their standard input on as it is
+PASS_ON = {"cat", "tee"}
 #: a word that must stand in a text before it is worth reading as a script
 WORTH = re.compile(r"\b(?:input|monkey|am|pm|svc|wm|statusbar|install|uninstall|reboot|tap|launch|pinch|type)\b")
 #: the app a command names: after `-p`, `-n`, `--package` or `force-stop`
@@ -183,8 +190,9 @@ def option(words: list[str], *names: str) -> str | None:
     return None
 
 
-def act_of(words: list[str]) -> tuple[str, str | None, bool] | None:
-    """(the act, the serial it names, whether it goes to another kind of device) when these words take a device over."""
+def act_of(words: list[str], given: str = "") -> tuple[str, str | None, bool] | None:
+    """(the act, the serial it names, whether it goes to another kind of device) when these words take a device over.
+    `given` is the text on their standard input, which `adb shell` runs line by line when it is told no command."""
     if not words:
         return None
     if os.path.basename(words[0]) == "adb":
@@ -194,7 +202,8 @@ def act_of(words: list[str]) -> tuple[str, str | None, bool] | None:
         if rest[0] in ADB_ACTS:
             return f"adb {rest[0]}", serial, other
         if rest[0] in ("shell", "exec-out"):
-            found = on_device(" ".join(w for w in rest[1:] if w not in ("-n", "-t", "-tt", "-T", "-x")))
+            line = " ".join(w for w in rest[1:] if w not in ("-n", "-t", "-tt", "-T", "-x"))
+            found = on_device(given if line.strip() in ("", "sh", "sh -", "su") else line)
             return (found, serial, other) if found else None
         return None
     rest = human_call(words)
@@ -205,10 +214,11 @@ def act_of(words: list[str]) -> tuple[str, str | None, bool] | None:
     return None
 
 
-def in_program(code: str) -> str | None:
+def in_program(code: str, held: list[dict]) -> str | None:
     """The first act in a program that is no shell script, from the texts it holds, or None. A text that stands by
     itself (a docstring) runs nothing. The values inside an f-string are read as one unknown word each, and a list
-    or a call whose items are texts is read as one command."""
+    or a call whose items are texts is read as one command. An act whose serial stands beside it and is another
+    device's is none."""
     def text(node) -> str | None:
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             return node.value
@@ -222,6 +232,8 @@ def in_program(code: str) -> str | None:
         except ValueError:
             words = line.split()
         found = act_of(words)
+        if found and (found[2] or (found[1] and not re.search(r"X|\$", found[1]) and not named(found[1], held))):
+            return None
         return found[0] if found else on_device(line)
 
     try:
@@ -247,11 +259,11 @@ def in_program(code: str) -> str | None:
     return None
 
 
-def tracked(path: str) -> bool:
-    """git tracks this file, so somebody read it before it was merged."""
+def committed(path: str) -> bool:
+    """The commit that is checked out holds this file. `git add` alone does not do it, since nobody has read it then."""
     try:
-        done = subprocess.run(["git", "-C", os.path.dirname(path) or ".", "ls-files", "--error-unmatch", "--",
-                               os.path.basename(path)], capture_output=True, timeout=10, check=False)
+        done = subprocess.run(["git", "-C", os.path.dirname(path) or ".", "cat-file", "-e",
+                               f"HEAD:./{os.path.basename(path)}"], capture_output=True, timeout=10, check=False)
     except subprocess.TimeoutExpired:
         ending.fault("git did not answer in time")
         return False
@@ -261,7 +273,7 @@ def tracked(path: str) -> bool:
 
 
 def script_of(words: list[str], here: str, names: dict) -> str | None:
-    """The file these words run as a program (`python3 x.py`, `bash x.sh`, `./x`), as a full path, or None."""
+    """The file these words run as a program (`python3 x.py`, `bash x.sh`, `. x.sh`, `./x`), as a full path, or None."""
     program = os.path.basename(words[0])
     if program in SHELLS or commandline.SCRIPT_PROGRAM.match(program):
         i = 1
@@ -270,6 +282,8 @@ def script_of(words: list[str], here: str, names: dict) -> str | None:
                 return None
             i += 2 if words[i] in ("-W", "-X", "-o", "-O") and program not in ("node", "ruby", "perl") else 1
         name = words[i] if i < len(words) else None
+    elif program in SOURCES:
+        name = words[1] if len(words) > 1 else None
     else:
         name = words[0] if "/" in words[0] else None
     if not name:
@@ -289,7 +303,7 @@ def read_script(path: str) -> str:
 
 def is_shell(path: str, text: str, program: str) -> bool:
     first = text.split("\n", 1)[0]
-    if program in SHELLS or path.endswith((".sh", ".bash", ".zsh")):
+    if program in SHELLS | SOURCES or path.endswith((".sh", ".bash", ".zsh")):
         return True
     return first.startswith("#!") and any(re.search(rf"\b{s}\b", first) for s in SHELLS)
 
@@ -302,7 +316,7 @@ def in_script(text: str, shell: bool, held: list[dict], cwd: str, given: str, de
         return None
     if shell:
         return first_act(text, held, cwd, depth + 1, whole=f"{text}\n{given}", script=True)
-    found = in_program(text)
+    found = in_program(text, held)
     return (device, found) if found else None
 
 
@@ -312,6 +326,7 @@ def first_act(command: str, held: list[dict], cwd: str, depth: int = 0, whole: s
     if depth > MAX_DEPTH:
         return None
     whole = whole or command
+    said_before = ""                                  # what the step in front of a pipe prints, when the line holds it
     for cmd, here in commandline.steps(command, cwd):
         names, said = cmd.get("names") or {}, cmd["words"]
         if "{" in said[1:3]:                          # `name() { first command` comes as one step, its name in front
@@ -319,7 +334,11 @@ def first_act(command: str, held: list[dict], cwd: str, depth: int = 0, whole: s
         words = [commandline.expand(w, names) if "$" in w or w.startswith("~") else w for w in said]
         if not words:
             continue
-        found = act_of(words)
+        given = cmd.get("heredoc") or (said_before if cmd.get("piped") else "") or "\n".join(map(read_script, cmd.get("stdin") or []))
+        passes = os.path.basename(words[0]) in PASS_ON and cmd.get("piped") and len(words) - 1 <= words.count("-") + (
+            os.path.basename(words[0]) == "tee") * len(words)
+        said_before = commandline.unescape(cmd["said"]) if cmd.get("said") else given if passes else ""
+        found = act_of(words, given)
         if found:
             act, serial, other = found
             if serial is None and not other:
@@ -329,10 +348,12 @@ def first_act(command: str, held: list[dict], cwd: str, depth: int = 0, whole: s
             elif serial:
                 device = named(serial, held)
             else:
-                device = None if other or script else {"name": "", "serials": []}
+                device = None if other else mentioned(whole, held) if script else {"name": "", "serials": []}
             if device is not None:
                 return device, act
         inner = commandline.inner_line(cmd)
+        if not inner and given and os.path.basename(words[0]) in SHELLS and all(w.startswith("-") for w in words[1:]):
+            inner = given                             # `echo '<line>' | bash` and `bash < x.sh`
         if inner:
             got = first_act(inner, held, here, depth + 1, whole, script)
             if got:
@@ -353,7 +374,7 @@ def first_act(command: str, held: list[dict], cwd: str, depth: int = 0, whole: s
         if path:
             text = read_script(path)
             got = in_script(text, is_shell(path, text, program), held, here, rest, depth) if text else None
-            if got and not tracked(path):
+            if got and not committed(path):
                 return got[0], f"{got[1]} (in {os.path.basename(path)})"
     return None
 
