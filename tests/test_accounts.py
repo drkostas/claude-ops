@@ -1125,6 +1125,18 @@ def test_next_switch_says_nothing_of_a_switch_that_is_due_now():
     assert ac.next_switch("north", usages, NOW, burn=4, settings=RULE) is None
 
 
+def test_next_switch_counts_the_session_reset_of_the_account_in_use():
+    # its session limit is full and opens in half an hour, so decide waits for that and switches there, past its hold
+    half, usages = NOW + 30 * MINUTE, {"north": week(88, LATER), "south": week(32, SOON)}
+    usages["north"]["session"] = (100.0, half)
+    assert ac.decide("north", usages, NOW, **RULE).action == "pause"
+    assert ac.decide("north", usages, half, **RULE).account == "south"
+    assert ac.next_switch("north", usages, NOW, settings=RULE) == ac.NextSwitch(half, "south")
+    # the near miss: under its hold it goes on by itself once the session opens
+    usages["north"]["weekly"] = (79.0, LATER)
+    assert ac.next_switch("north", usages, NOW, settings=RULE) is None
+
+
 def test_next_switch_counts_a_session_reset_and_an_account_not_to_be_used_yet():
     full = week(10, LATER, session=(100, NOW + 2 * H))
     usages = {"north": week(89, LATER), "south": full}

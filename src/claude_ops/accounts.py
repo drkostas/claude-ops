@@ -612,9 +612,9 @@ def next_switch(current: str, usages: dict[str, dict | None], now: dt.datetime, 
     before the weekly reset of the account in use. It is for a person or a program that wants to know when the sessions
     move, and it asks `decide` itself at each moment where the answer can change, so it holds no rule of its own.
 
-    Those moments are the resets of the other accounts, the times at which the account in use reaches its hold and its
-    stop at `burn` (points of its weekly limit an hour, as the function `burn` gives it), and any further `moments` the
-    caller knows of. Without `burn` the account in use counts as standing still.
+    Those moments are the resets of every account, the session reset of the account in use among them, the times at which
+    the account in use reaches its hold and its stop at `burn` (points of its weekly limit an hour, as the function `burn`
+    gives it), and any further `moments` the caller knows of. Without `burn` the account in use counts as standing still.
 
     `settings` holds the `threshold`, `floor`, `short_wait`, `limits` and `holds` that `decide` is called with. When they
     change at a known time, give a function that takes a moment and returns the settings of that moment, and name the
@@ -645,7 +645,8 @@ def next_switch(current: str, usages: dict[str, dict | None], now: dt.datetime, 
 
     if says(now, share).action == "switch":
         return None
-    ahead = {r for n, times in resets.items() if n != current for r in times} | {m for m in moments if m > now}
+    # its own too: with its session limit full, `decide` waits for that reset and switches there when it is near
+    ahead = {r for times in resets.values() for r in times} | {m for m in moments if m > now}
     if burn and burn > 0:
         for s in [rule(at) for at in {now, *ahead}]:
             for bar in ((s.get("holds") or {}).get(current),
