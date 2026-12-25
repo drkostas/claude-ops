@@ -297,6 +297,83 @@ def test_a_version_that_breaks_after_its_trial_holds_back_nobody_else(repo, sess
     assert other.close() == 0
 
 
+def test_one_server_with_a_fault_of_its_own_holds_the_others_only_for_a_while(repo, tmp_path, monkeypatch):
+    early = "from claude_ops import live_server as l\nl.AGAIN_S = 2.0\n"
+    publish(repo, "one", server=early + SERVER.format(version="one", tools=["a"]))
+    old = time.time() - 3600
+    os.utime(repo / ".git" / "HEAD", (old, old))
+    monkeypatch.setenv("MENDED", "/nowhere")
+    ill = Session(repo, tmp_path)
+    monkeypatch.setenv("MENDED", str(repo))
+    other = Session(repo, tmp_path)
+    ill.hello(), other.hello()
+    publish(repo, "two", server=early + BREAKS.replace("{mended!r}", "os.environ['MENDED']") + SERVER.format(version="two", tools=["a"]))
+    ill.send("call")
+    while not ls.refused(tmp_path / "state"):
+        time.sleep(0.05)
+    assert other.ask()["said"][0] == "one"
+    time.sleep(2.1)                                                   # it goes on failing all this time
+    assert other.ask()["said"] == ["two"] * 3
+    tries = words(tmp_path).count("loaded again")
+    while words(tmp_path).count("loaded again") < tries + 3:
+        time.sleep(0.05)
+    assert ls.refused(tmp_path / "state") == []                       # and it does not take the good word back
+    assert ill.close() == 0 and other.close() == 0
+
+
+def test_changes_can_be_switched_off_while_a_server_runs(repo, tmp_path):
+    off = tmp_path / "off"
+    allowed = lambda v: SERVER.format(version=v, tools=["a"]).replace(  # noqa: E731
+        "live_server.run(start,", f"live_server.run(start, allow=lambda: not Path({str(off)!r}).exists(),")
+    publish(repo, "one", server=allowed("one"))
+    old = time.time() - 3600
+    os.utime(repo / ".git" / "HEAD", (old, old))
+    s = Session(repo, tmp_path)
+    s.hello()
+    off.write_text("")
+    publish(repo, "two", server=allowed("two"))
+    assert s.ask()["said"][0] == "one" and ls.refused(tmp_path / "state") == []
+    off.unlink()
+    assert s.ask()["said"] == ["two"] * 3
+    assert s.close() == 0
+
+
+def test_a_failure_while_it_decides_never_ends_the_server(repo, tmp_path):
+    """`allow` reads a small file that people and programs write, so it can be half written or gone at that moment."""
+    said = tmp_path / "allow.json"
+    said.write_text("true")
+    allowed = lambda v: SERVER.format(version=v, tools=["a"]).replace(  # noqa: E731
+        "live_server.run(start,", f"live_server.run(start, allow=lambda: json.loads(Path({str(said)!r}).read_text()),")
+    publish(repo, "one", server=allowed("one"))
+    old = time.time() - 3600
+    os.utime(repo / ".git" / "HEAD", (old, old))
+    s = Session(repo, tmp_path)
+    s.hello()
+    said.write_text("{")
+    publish(repo, "two", server=allowed("two"))
+    assert s.ask()["said"][0] == "one" and s.ask()["said"][0] == "one"
+    said.unlink()
+    assert s.ask()["said"][0] == "one" and s.ask()["said"][0] == "one"
+    assert words(tmp_path).count("could not decide") == 2             # each failure once, not once a call
+    said.write_text("true")
+    assert s.ask()["said"] == ["two"] * 3
+    assert s.close() == 0
+
+
+def test_it_says_since_when_new_versions_are_refused(tmp_path):
+    path = ls._trials(tmp_path, ["x"])
+    ls._said(path, ["x"], "v1", "")
+    assert ls.refused(tmp_path) == []
+    ls._said(path, ["x"], "v2", "broken")
+    first, = ls.refused(tmp_path)
+    ls._said(path, ["x"], "v3", "still broken")
+    then, = ls.refused(tmp_path)
+    assert (then["since"], then["version"], then["why"]) == (first["since"], "v3", "still broken") and then["at"] > first["at"]
+    ls._said(path, ["x"], "v4", "")
+    ls._said(path, ["x"], "v5", "broken again")
+    assert ls.refused(tmp_path)[0]["since"] > first["since"]
+
+
 def test_a_server_that_loads_again_ends_with_its_session(repo, tmp_path):
     s = Session(repo, tmp_path)
     s.hello()
