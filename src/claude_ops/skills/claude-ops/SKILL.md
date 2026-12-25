@@ -606,6 +606,8 @@ A color the user set is kept. A supervisor that runs it on a schedule can pass `
   them over from other windows without detaching them. Ask with `apply=False` first to read what would move.
   A tab from another window brings its new window to the front, on whatever desktop it stands. Pass
   `other_windows=False` while a person is at the screen, and only the tabs inside that window are ordered.
+- `iterm.shorten_chat_titles()` takes "(tmux)" off the title of every tab that shows a chat, as that tab's own setting.
+  With many tabs iTerm2 cuts a title from the front, so that word was all that could be read. `apply=False` only asks.
 - A session object read through iTerm2's API belongs to that connection, and writing to it after
   the connection closed fails. `set_tab_color` finds the session by its id in a connection of its own.
 - iTerm2 reports colors as floats (234.4, 116.1, 103.6). Compare them rounded.

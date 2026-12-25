@@ -499,6 +499,58 @@ def test_only_the_chat_tabs_get_the_keys_once_and_keep_their_own(monkeypatch):
     assert iterm.bind_chat_keys({"cmd+f": [0x0f, 0x2f]}) == [], "the second pass changes nothing"
 
 
+def test_only_the_chat_tabs_lose_the_program_from_their_title(monkeypatch):
+    import asyncio
+    import sys
+    import types
+
+    class Session:
+        def __init__(self, tty, components):
+            self.tty, self.p, self.sets = tty, {"Title Components": components, "Other": 1}, 0
+
+        async def async_get_variable(self, name):
+            return self.tty
+
+        async def async_get_profile(self):
+            return types.SimpleNamespace(all_properties=dict(self.p))
+
+        async def async_set_profile_properties(self, lp):
+            self.sets += 1
+            self.p.update(lp.values)
+
+    class Local:
+        def __init__(self):
+            self.values = {}
+
+        def set_title_components(self, components):
+            self.values["Title Components"] = sum(c.value for c in components)
+
+    name, job = 1 << 11, 1 << 1
+    chat, shell, alone = Session("/dev/ttys1", name | job), Session("/dev/ttys2", name | job), Session("/dev/ttys3", job)
+    app = types.SimpleNamespace(terminal_windows=[types.SimpleNamespace(tabs=[
+        types.SimpleNamespace(sessions=[s]) for s in (chat, shell, alone)])])
+
+    async def get_app(connection):
+        return app
+
+    monkeypatch.setitem(sys.modules, "iterm2", types.SimpleNamespace(
+        LocalWriteOnlyProfile=Local, async_get_app=get_app,
+        run_until_complete=lambda main, retry=False: asyncio.run(main(None))))
+    monkeypatch.setattr(iterm, "tmux_by_tty", lambda **k: {"/dev/ttys1": "claude-a", "/dev/ttys3": "claude-c"})
+    assert iterm.shorten_chat_titles(apply=False) == ["claude-a"] and not chat.sets, "asked, nothing is changed"
+    assert iterm.shorten_chat_titles() == ["claude-a"]
+    assert chat.p == {"Title Components": name, "Other": 1}
+    assert not shell.sets, "a tab that is not a chat's keeps its title"
+    assert alone.p["Title Components"] == job, "a title that shows only the program would be left with nothing"
+    assert iterm.shorten_chat_titles() == [], "the second pass changes nothing"
+
+
+def test_a_title_without_a_known_shape_is_left():
+    assert iterm._short_title(1 << 0 | 1 << 1 | 1 << 2) == 1 << 0 | 1 << 2, "the folder stays"
+    for as_it_is in (None, "2050", 0, 1 << 1, 1 << 11, 1 << 4):
+        assert iterm._short_title(as_it_is) is None
+
+
 def test_the_tabs_go_to_the_window_that_shows_most_of_them():
     plan = iterm.plan_tabs
     assert plan(["a", "b", "c"], [["a", "b", "c", None]]) is None, "in order already, with another tab after them"
