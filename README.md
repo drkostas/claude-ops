@@ -1028,6 +1028,26 @@ session with what is wrong, and the other servers run. `--check` says what is wr
 Keep it running with a launch agent or any other service manager. From Python it is `claude_ops.mcp_share.Shared`, and
 `claude_ops.mcp_http.serve(answer, host, port)` is the HTTP side alone, for a server written in Python.
 
+## Give an MCP server its new version while the session goes on
+
+A session starts its MCP servers once and keeps them, so a server whose code changed goes on with the old code until the session is started again, and that restart reads the whole conversation again. A stdio server written in Python can take its new version itself, between two calls:
+
+```python
+from claude_ops import live_server
+
+if __name__ == "__main__":
+    live_server.run(lambda: build().run(), roots=["/path/to/the/checkout"])
+```
+
+`roots` are the git checkouts its code comes from, and the commits they stand on are its version. When a request arrives, no other one is open and a checkout stands on another commit, the new version is started once beside the old one and must answer the handshake and list its tools. Then the process replaces itself (`os.execv`), so it keeps its process id and its line to the session, starts with fresh memory, and never holds an old module beside a new one. The new version gets the session's handshake again and then the waiting request. The session hears `notifications/tools/list_changed` when the list of tools is another one.
+
+- A request that is already open ends on the version it began with.
+- A version that does not start is not taken. The old one goes on, `live_server.refused()` says why, and the trial is made once for all servers of the machine and again after ten minutes.
+- Nothing changes while git is still writing the checkout.
+- `live_server.running()` lists the servers with the commit each one runs, so a tool that restarts sessions for new code can leave these alone.
+
+The change costs the server's start twice for the first server that takes a version and once for every other one, and only when a call comes. It works on the lines of the transport, so it needs no MCP library and works with any. A session may keep the description of a tool it has loaded, so a new version should still accept the arguments of the old one, or say plainly what changed.
+
 ## One Tavily server for several keys
 
 Each Tavily API key has its own usage limit. One MCP server per key means one process per key in every chat, and moving to the next server by hand when one says its limit is reached. `claude_ops.tavily` is one MCP server that holds all the keys and moves to the next by itself when Tavily refuses a key for its limit (HTTP 429, 432 or 433) or as invalid (401). It answers several calls at once, so one copy can serve every session (see above). It offers the tools of the tavily-mcp package, with the same names and arguments (`tavily_search`, `tavily_extract`, `tavily_crawl`, `tavily_map`, `tavily_research`), and needs nothing beyond the standard library.
