@@ -487,18 +487,19 @@ def test_failed_names_and_still_running():
     assert merge.still_running(rollup) == ["slow"]
 
 
-def test_check_words_reads_what_each_check_said():
+def test_run_words_reads_what_each_check_said():
     gh = FakeGh([[]], check_runs=[said("scan", "1 secret uncovered!",
                                       "#### 1 secret was uncovered from the scan\n\nPlease look.\n"),
                                   said("other", "ignored, nobody asked for it")])
-    words = merge.check_words("owner/repo", "abc123", ["scan"], gh)
-    assert words == {"scan": "1 secret uncovered!. 1 secret was uncovered from the scan"}
+    words = merge.run_words("owner/repo", "abc123", [{"name": "scan"}, {"name": "silent"}], gh)
+    assert words == ["1 secret uncovered!. 1 secret was uncovered from the scan", ""]
 
 
-def test_check_words_is_empty_when_the_api_cannot_be_read():
+def test_run_words_are_empty_when_the_api_cannot_be_read():
     """The words only improve a message, so a failure to read them must not raise."""
-    assert merge.check_words("owner/repo", "abc123", ["scan"], NoApi([[]])) == {}
-    assert merge.check_words("owner/repo", "", ["scan"], FakeGh([[]], check_runs=[])) == {}
+    assert merge.run_words("owner/repo", "abc123", [{"name": "scan"}], NoApi([[]])) == [""]
+    assert merge.run_words("owner/repo", "abc123", [{"name": "scan"}], FakeGh([[]], check_runs=[])) == [""]
+    assert merge.run_words("owner/repo", "abc123", [], NoApi([[]])) == []
 
 
 def test_a_stop_carries_the_check_own_words_and_names_what_was_still_running():
@@ -613,7 +614,7 @@ def test_by_name_alone_the_newest_run_speaks():
     runs = [ran("scan", 5, "old words", "2026-01-01T09:00:00Z"),
             ran("scan", 6, "new words", "2026-01-01T11:00:00Z"),
             ran("scan", 4, "middle words", "2026-01-01T10:00:00Z")]
-    assert merge.check_words("owner/repo", "abc123", ["scan"], FakeGh([[]], check_runs=runs)) == {"scan": "new words"}
+    assert merge.run_words("owner/repo", "abc123", [{"name": "scan"}], FakeGh([[]], check_runs=runs)) == ["new words"]
 
 
 def test_every_page_of_check_runs_is_read():
@@ -626,7 +627,7 @@ def test_every_page_of_check_runs_is_read():
                          {"check_runs": [ran("b", 2, "second page", "x")]}]
                 return run(out="".join(json.dumps(p) for p in pages))
             return super().__call__(args)
-    assert merge.check_words("owner/repo", "abc123", ["b"], Paged([[]])) == {"b": "second page"}
+    assert merge.run_words("owner/repo", "abc123", [{"name": "b"}], Paged([[]])) == ["second page"]
 
 
 def test_an_entry_without_a_run_id_falls_back_to_its_name():
