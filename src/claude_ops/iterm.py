@@ -22,6 +22,7 @@ import os
 import re
 import subprocess
 from collections.abc import Mapping, Sequence
+from types import SimpleNamespace
 
 Color = tuple[int, int, int]
 
@@ -1031,6 +1032,37 @@ def hex_bindings(send_hex: Mapping[str, Sequence[int]]) -> dict[str, dict]:
     return out
 
 
+def _set_on_chat_tabs(setting, *, prefix: str, tmux: str, apply: bool, env: Mapping[str, str] | None) -> list[str] | None:
+    """Give every iTerm2 tab that shows a tmux session named with `prefix` one setting of its own. `setting(profile)`
+    answers the writer for a LocalWriteOnlyProfile, or None when the tab has it already. Answers the tmux sessions that
+    lacked it, None when iTerm2's API did not answer or the `iterm2` package is missing."""
+    try:
+        import iterm2   # noqa: PLC0415
+    except ImportError:
+        return None
+    names = tmux_by_tty(tmux=tmux, env=env)
+    lacked: list[str] = []
+
+    async def main(connection):
+        app = await iterm2.async_get_app(connection)
+        for w in app.terminal_windows:
+            for t in w.tabs:
+                for s in t.sessions:
+                    name = names.get(await s.async_get_variable("tty") or "")
+                    if not name or not name.startswith(prefix):
+                        continue
+                    write = setting(await s.async_get_profile())
+                    if write is None:
+                        continue
+                    if apply:
+                        lp = iterm2.LocalWriteOnlyProfile()
+                        write(lp)
+                        await s.async_set_profile_properties(lp)
+                    lacked.append(name)
+
+    return lacked if _run(iterm2, main) else None
+
+
 def bind_chat_keys(send_hex: Mapping[str, Sequence[int]], *, prefix: str = "claude-", tmux: str = "tmux",
                    apply: bool = True, env: Mapping[str, str] | None = None) -> list[str] | None:
     """Give every iTerm2 tab that shows a tmux session named with `prefix` these key bindings
@@ -1043,31 +1075,41 @@ def bind_chat_keys(send_hex: Mapping[str, Sequence[int]], *, prefix: str = "clau
     A program in fullscreen (the alternate screen) keeps its history to itself, so iTerm2's Cmd+F
     finds only what is on the screen; a binding that sends the program's own search keys instead is
     the use this was written for."""
-    try:
-        import iterm2   # noqa: PLC0415
-    except ImportError:
-        return None
     want = hex_bindings(send_hex)
-    names = tmux_by_tty(tmux=tmux, env=env)
-    changed: list[str] = []
 
-    async def main(connection):
-        app = await iterm2.async_get_app(connection)
-        for w in app.terminal_windows:
-            for t in w.tabs:
-                for s in t.sessions:
-                    name = names.get(await s.async_get_variable("tty") or "")
-                    if not name or not name.startswith(prefix):
-                        continue
-                    have = dict((await s.async_get_profile()).key_mappings or {})
-                    if all(have.get(k) == v for k, v in want.items()):
-                        continue
-                    if not apply:
-                        changed.append(name)
-                        continue
-                    lp = iterm2.LocalWriteOnlyProfile()
-                    lp.set_key_mappings({**have, **want})
-                    await s.async_set_profile_properties(lp)
-                    changed.append(name)
+    def setting(profile):
+        have = dict(profile.key_mappings or {})
+        if all(have.get(k) == v for k, v in want.items()):
+            return None
+        return lambda lp: lp.set_key_mappings({**have, **want})
 
-    return changed if _run(iterm2, main) else None
+    return _set_on_chat_tabs(setting, prefix=prefix, tmux=tmux, apply=apply, env=env)
+
+
+#: iTerm2's title components, a sum of bits: the program in the foreground, and the ones that show a name
+_TITLE_JOB, _TITLE_NAMES = 1 << 1, 1 << 0 | 1 << 6 | 1 << 11
+
+
+def _short_title(components) -> int | None:
+    """Pure. The components without the program's name, or None when there is nothing to take off: the title does not show
+    the program, or shows nothing but it."""
+    if not isinstance(components, int) or not components & _TITLE_JOB or not components & _TITLE_NAMES:
+        return None
+    return components & ~_TITLE_JOB
+
+
+def shorten_chat_titles(*, prefix: str = "claude-", tmux: str = "tmux", apply: bool = True,
+                        env: Mapping[str, str] | None = None) -> list[str] | None:
+    """Take the program's name off the title of every iTerm2 tab that shows a tmux session named with `prefix`, as that
+    tab's own setting, so the profile and every other tab stay. Answers the tmux sessions whose tab changed; with `apply`
+    False nothing is changed and the answer is the sessions whose title still shows it. None when iTerm2's API did not
+    answer or the `iterm2` package is missing, and TmuxNotFound when tmux cannot be started.
+
+    In such a tab the program is always tmux, so every title ends in "(tmux)". With many tabs in one window iTerm2 cuts a
+    title from the front, and that word was all that was left of each name."""
+    def setting(profile):
+        short = _short_title((profile.all_properties or {}).get("Title Components"))
+        # the sum goes in as one component: a bit that iTerm2 sets and its package does not name yet is kept that way
+        return None if short is None else lambda lp: lp.set_title_components([SimpleNamespace(value=short)])
+
+    return _set_on_chat_tabs(setting, prefix=prefix, tmux=tmux, apply=apply, env=env)
