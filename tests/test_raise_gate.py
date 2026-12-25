@@ -144,3 +144,18 @@ def test_a_sentence_that_names_nothing_holds():
 def test_no_opening_is_read_unless_it_is_configured():
     why = rg.check(turn(*FAULT, final="Done.\n\nI raised 5e186818 about the refusal."), CFG)
     assert why and "I raised" not in why
+
+
+def test_only_the_last_turn_of_the_file_counts_and_a_half_written_line_hides_nothing(tmp_path, monkeypatch, capsys):
+    earlier = [user("first"), *FAULT, says("Done.")]
+
+    def answer(records, tail=""):
+        cfg, t = tmp_path / "c.json", tmp_path / "t.jsonl"
+        cfg.write_text(json.dumps({"tool_prefixes": ["mcp__svc__"]}))
+        t.write_text("".join(json.dumps(r) + "\n" for r in records) + tail)
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"transcript_path": str(t)})))
+        assert rg.main(["--config", str(cfg)]) == 0
+        return capsys.readouterr().out
+    assert answer([*earlier, *turn(final="All done.")]) == ""
+    assert "mcp__svc__open" in answer([*earlier, *turn(*FAULT, final="All done.")])
+    assert "mcp__svc__open" in answer([*earlier, *turn(*FAULT, final="All done.")], tail='{"type": "assis')

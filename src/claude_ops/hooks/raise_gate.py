@@ -63,7 +63,8 @@ import re
 import sys
 
 from . import commandline
-from .ask_what_you_need import _is_tool_result, feedback
+from ..transcript import is_tool_result, last_turn
+from .ask_what_you_need import feedback
 
 DEFAULT_CONFIG = "~/.config/claude-ops/raise-gate.json"
 CONFIG_ENV = "CLAUDE_OPS_RAISE_GATE_CONFIG"
@@ -110,7 +111,7 @@ def _text(content) -> str:
 
 def _turn_start(records: list[dict]) -> int:
     for i in range(len(records) - 1, -1, -1):
-        if records[i].get("type") == "user" and not _is_tool_result(records[i]):
+        if records[i].get("type") == "user" and not is_tool_result(records[i]):
             return i
     return 0
 
@@ -230,9 +231,7 @@ def main(argv: list[str] | None = None) -> int:
         event = json.load(sys.stdin)
         if event.get("stop_hook_active") or not event.get("transcript_path"):
             return 0
-        with open(event["transcript_path"], encoding="utf-8") as fh:
-            records = [json.loads(line) for line in fh if line.strip()]
-        reason = check(records, cfg)
+        reason = check(last_turn(event["transcript_path"]), cfg)
     except Exception:  # noqa: BLE001 - fail open
         return 0
     if reason:

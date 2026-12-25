@@ -144,3 +144,51 @@ def test_a_cut_list_drops_the_ellipsis():
     text = f"{M} 7 of your messages to another session were refused (msg_id: a, b, c, d, e, …): that"
     parts = transcript.parse(text)
     assert parts["count"] == 7 and parts["msg_ids"] == ["a", "b", "c", "d", "e"]
+
+
+def _user(text="go"):
+    return {"type": "user", "message": {"content": text}}
+
+
+def _result(text="fine"):
+    return {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "a", "content": text}]}}
+
+
+def _says(text):
+    return {"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}
+
+
+def test_the_last_turn_starts_at_the_newest_message_of_the_user(tmp_path):
+    turn = [_user("second"), _says("I look"), _result(), {"type": "system"}, _says("Done é —")]
+    p = _write(tmp_path / "t.jsonl", [_user("first"), _says("one"), _result(), _says("two"), *turn])
+    assert transcript.last_turn(p) == turn
+
+
+def test_a_turn_longer_than_many_blocks_is_whole(tmp_path):
+    turn = [_user("go"), *(_result("x" * 700_000 + str(i)) for i in range(5)), _says("Done")]
+    p = _write(tmp_path / "t.jsonl", [_user("first"), _says("one"), *turn])
+    assert transcript.last_turn(p) == turn
+
+
+def test_a_transcript_with_no_message_of_the_user_is_given_whole(tmp_path):
+    records = [{"type": "summary"}, _result(), _says("Done")]
+    assert transcript.last_turn(_write(tmp_path / "t.jsonl", records)) == records
+    assert transcript.last_turn(_write(tmp_path / "e.jsonl", [])) == []
+
+
+def test_a_line_still_being_written_is_left_out(tmp_path):
+    turn = [_user("go"), _says("Done")]
+    p = _write(tmp_path / "t.jsonl", turn, tail=b'{"type": "assistant", "message": {"content": [{"type": "te')
+    assert transcript.last_turn(p) == turn
+
+
+def test_nothing_before_the_last_turn_is_kept_or_parsed(tmp_path, monkeypatch):
+    p, parsed, loads = tmp_path / "t.jsonl", [], json.loads
+    with open(p, "wb") as fh:
+        fh.truncate(3 << 30)  # three gigabytes before the turn, with no place on the disk
+        fh.seek(0, 2)
+        for r in (_user("first"), _user("go"), _says("Done")):
+            fh.write(b"\n" + json.dumps(r).encode())
+    monkeypatch.setattr(transcript.json, "loads", lambda s: parsed.append(len(s)) or loads(s))
+    assert transcript.last_turn(p) == [_user("go"), _says("Done")]
+    assert len(parsed) == 2

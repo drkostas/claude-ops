@@ -56,6 +56,7 @@ WORKFLOW_QUIET_S = 1800
 from . import paths as _paths
 from . import proclist
 from .paths import PROJECTS  # noqa: E402
+from .transcript import lines_from_end as _lines_from_end  # noqa: E402
 
 
 def shell_children(pid: int, procs: dict[int, dict]) -> list[int]:
@@ -462,26 +463,6 @@ def remote_control_of(path: Path | None) -> bool:
     except OSError:
         return False
     return False
-
-
-def _lines_from_end(path: Path, block: int = 1 << 20, limit: int | None = None, floor_at: int = 0):
-    """The file's lines, newest first, read backwards in blocks so a long transcript is not read
-    whole to find its last few records. With `limit`, only the last `limit` bytes are read, and with
-    `floor_at` nothing before that byte is. A line cut by either edge is not yielded."""
-    with open(path, "rb") as f:
-        f.seek(0, os.SEEK_END)
-        end, rest = f.tell(), b""
-        floor = max(floor_at, 0 if limit is None else end - limit, 0)
-        while end > floor:
-            start = max(floor, end - block)
-            f.seek(start)
-            chunk = f.read(end - start) + rest
-            lines = chunk.split(b"\n")
-            rest = lines.pop(0) if start > 0 else b""
-            for line in reversed(lines):
-                if line.strip():
-                    yield line.decode("utf-8", "replace")
-            end = start
 
 
 #: the states `remote_control_state` reads from a transcript's own system records
