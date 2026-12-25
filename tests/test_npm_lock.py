@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import datetime as dt
+import email.utils
 import json
 from types import SimpleNamespace
 
 import pytest
 
-from claude_ops import cli, npm_lock as nl
+from claude_ops import cli, dependency_bump, npm_lock as nl
 
 URL = "https://registry.npmjs.org/"
 
@@ -60,6 +61,17 @@ def npm(folder, change=None, code=0):
         return SimpleNamespace(returncode=code, stdout="", stderr="npm error code ERESOLVE" if code else "")
     run.ran = ran
     return run
+
+
+def stored(**days):
+    """A stand-in for the registry's answer about a tarball, `name=<days since it was stored>`."""
+    def fetch(url, method="GET"):
+        ago = days.get(url[len(URL):].partition("/-/")[0])
+        if method != "HEAD" or ago is None:
+            return None
+        at = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=ago)
+        return {"Last-Modified": email.utils.format_datetime(at, usegmt=True)}, ""
+    return fetch
 
 
 @pytest.fixture
@@ -301,6 +313,7 @@ def test_the_command_repairs_and_ends_with_what_stays_open_and_why(project, monk
                   alert("t", "< 3.1.0", "3.1.0", number=5), alert("a", "< 9", "9.0.0", "low", number=3),
                   alert("c", "< 2", "2.0.0", path="web/yarn.lock", number=7)], []
     monkeypatch.setattr(merge, "security_alerts", lambda repo: asked.append(repo) or raw)
+    monkeypatch.setattr(dependency_bump, "registry_fetch", stored(a=30))
     argv = ["npm-lock", "repair", ".", "--repo", "owner/name", "--root", str(folder), "--severity", "critical"]
     assert cli.main([*argv, "--dry-run"]) == 3 and asked == ["owner/name"]
     out = capsys.readouterr().out
@@ -315,6 +328,29 @@ def test_the_command_repairs_and_ends_with_what_stays_open_and_why(project, monk
         "  not looked at: 1 more alert(s) of owner/name, of another severity or in another folder"]
     raw[:] = raw[:1]
     assert cli.main(argv) == 0 and capsys.readouterr().out.endswith("1 of 1 open alert(s) are answered, none stays open\n")
+
+
+@pytest.mark.parametrize("ago, said", [
+    (30, ""), (7.01, ""), (6.9, "less than 7 days ago"), (None, ", and the registry did not say when it was published")])
+def test_a_repaired_version_that_is_young_is_named(project, monkeypatch, capsys, ago, said):
+    folder = project({"dependencies": {"a": "^1.0.0"}}, a=entry("a", "1.0.0")).parent
+    from claude_ops import merge
+    monkeypatch.setattr(merge, "security_alerts", lambda repo: [alert("a", "< 1.1.0", "1.1.0")])
+    monkeypatch.setattr(dependency_bump, "registry_fetch", stored(a=ago))
+    argv = ["npm-lock", "repair", "--repo", "owner/name", "--root", str(folder), "--dry-run"]
+    assert cli.main(argv) == 0
+    line = capsys.readouterr().out.splitlines()[1]
+    assert line.startswith("  would move a 1.0.0 -> 1.1.0") and line.endswith(said or "1.1.0")
+    assert cli.main([*argv, "--min-age", "0"]) == 0 and "  would move a 1.0.0 -> 1.1.0\n" in capsys.readouterr().out
+
+
+def test_an_alias_is_asked_for_by_the_name_of_its_real_package(project, monkeypatch, capsys):
+    folder = project({"dependencies": {"b": "npm:a@^1.0.0"}}, b=entry("a", "1.0.0", name="a")).parent
+    from claude_ops import merge
+    monkeypatch.setattr(merge, "security_alerts", lambda repo: [alert("a", "< 1.1.0", "1.1.0")])
+    monkeypatch.setattr(dependency_bump, "registry_fetch", stored(a=1))
+    assert cli.main(["npm-lock", "repair", "--repo", "owner/name", "--root", str(folder), "--dry-run"]) == 0
+    assert "would move b 1.0.0 -> 1.1.0, published on " in capsys.readouterr().out
 
 
 def test_alerts_that_cannot_be_read_are_not_an_empty_list(monkeypatch, capsys):
