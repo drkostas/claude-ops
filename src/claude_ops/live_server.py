@@ -41,6 +41,8 @@ import time
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
+from claude_ops import proclist
+
 #: names the inherited file that holds what the version before this one knew
 ENV_KEPT = "CLAUDE_OPS_LIVE_SERVER"
 #: set while a new version is only tried: run() then serves plainly and changes nothing
@@ -133,14 +135,10 @@ def running(state: Path | None = None) -> list[dict]:
     out = []
     for path in sorted(((state or STATE) / "servers").glob("*.json")):
         got = _read(path)
-        try:
-            os.kill(int(got["pid"]), 0)
-        except PermissionError:
-            pass
-        except (KeyError, TypeError, ValueError, OSError):
+        if proclist.alive(got.get("pid")):
+            out.append(got)
+        else:
             path.unlink(missing_ok=True)
-            continue
-        out.append(got)
     return out
 
 
