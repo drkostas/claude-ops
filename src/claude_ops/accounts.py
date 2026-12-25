@@ -31,7 +31,7 @@ import urllib.error
 import urllib.request
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Callable, Iterable, Mapping
 
 from . import __version__
 from .config import CLAUDE_JSON
@@ -594,6 +594,73 @@ def burn(readings: Mapping[str, Iterable[tuple[float, dt.datetime]]], now: dt.da
             steps = [before[-1], *steps]
         spent += sum(b - a for a, b in zip(steps, steps[1:]) if b > a)
     return spent / (window.total_seconds() / 3600) if covered else None
+
+
+@dataclass(frozen=True)
+class NextSwitch:
+    """`next_switch`'s answer: when `decide` first says "switch", and to which `account`. `estimated` is True when that
+    moment rests on the pace the account in use is spent at, and False when it follows from a reset alone."""
+    at: dt.datetime
+    account: str
+    estimated: bool = False
+
+
+def next_switch(current: str, usages: dict[str, dict | None], now: dt.datetime, *, burn: float | None = None,
+                not_yet: "Iterable[str]" = (), moments: "Iterable[dt.datetime]" = (),
+                settings: "Mapping | Callable[[dt.datetime], Mapping] | None" = None) -> NextSwitch | None:
+    """The first moment ahead at which `decide` says "switch", from the readings of now, or None when that does not come
+    before the weekly reset of the account in use. It is for a person or a program that wants to know when the sessions
+    move, and it asks `decide` itself at each moment where the answer can change, so it holds no rule of its own.
+
+    Those moments are the resets of every account, the session reset of the account in use among them, the times at which
+    the account in use reaches its hold and its stop at `burn` (points of its weekly limit an hour, as the function `burn`
+    gives it), and any further `moments` the caller knows of. Without `burn` the account in use counts as standing still.
+
+    `settings` holds the `threshold`, `floor`, `short_wait`, `limits` and `holds` that `decide` is called with. When they
+    change at a known time, give a function that takes a moment and returns the settings of that moment, and name the
+    time in `moments`. An account in `not_yet` is switched to only after a reset of its own.
+
+    None as well when the weekly limit or the weekly reset of the account in use is unknown or its reset has passed, and
+    when a switch is due now, since the next look makes it. An account whose usage is unknown, or whose weekly reset has
+    passed since it was read, is never the one that is named."""
+    def weekly(u: dict | None) -> tuple:
+        return wide_rows(u or {}).get("weekly") or (None, None)
+
+    share, ends = weekly(usages.get(current))
+    if share is None or ends is None or ends <= now:
+        return None
+    known = {n: u for n, u in usages.items() if u and not ((r := weekly(u)[1]) is not None and r <= now)}
+    resets = {n: [r for _pct, r in wide_rows(u).values() if r is not None and r > now] for n, u in known.items()}
+    rule = settings if callable(settings) else lambda _at: settings or {}
+
+    def says(at: dt.datetime, spent: float) -> Decision:
+        """`decide` at that moment, with the account in use at `spent` of its week."""
+        wait = [n for n in not_yet if not any(r <= at for r in resets.get(n, ()))]
+        mine = {**known[current], "weekly": (spent, ends)}
+        return decide(current, {**known, current: mine}, at, not_yet=wait, **rule(at))
+
+    def pace(at: dt.datetime) -> float:
+        # rounded, so that the time at which a share is reached reads as that share and not as a hair under it
+        return share if not burn or burn < 0 else round(share + burn * ((at - now).total_seconds() / 3600), 6)
+
+    if says(now, share).action == "switch":
+        return None
+    # its own too: with its session limit full, `decide` waits for that reset and switches there when it is near
+    ahead = {r for times in resets.values() for r in times} | {m for m in moments if m > now}
+    if burn and burn > 0:
+        for s in [rule(at) for at in {now, *ahead}]:
+            for bar in ((s.get("holds") or {}).get(current),
+                        stop_for(s.get("limits"), current, "weekly", s.get("threshold", THRESHOLD))):
+                if bar is not None and bar > share:
+                    ahead.add(now + dt.timedelta(hours=(bar - share) / burn))
+    for at in sorted(m for m in ahead if m < ends):
+        d = says(at, share)
+        if d.action == "switch":
+            return NextSwitch(at, d.account)
+        d = says(at, pace(at))
+        if d.action == "switch":
+            return NextSwitch(at, d.account, estimated=True)
+    return None
 
 
 @dataclass(frozen=True)

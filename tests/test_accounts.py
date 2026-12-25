@@ -1067,3 +1067,91 @@ def test_model_for_goes_back_to_a_model_only_with_room_to_spare_or_after_its_res
     assert ac.model_for(LADDER, _own(fable=95.0, opus=88.0), NOW, current=SONNET).model == SONNET
     # a margin of the caller's own
     assert ac.model_for(LADDER, _own(fable=89.0), NOW, current=OPUS, back=0.0).model == FABLE
+
+
+# when the sessions move next: `decide` asked at each moment where its answer can change
+RULE = {"limits": {"north": {"weekly": 90.0}}, "holds": {"north": 80.0, "south": 80.0}}
+SOON, LATER = NOW + 43 * H, NOW + 145 * H
+MINUTE = dt.timedelta(minutes=1)
+
+
+def week(share, resets, session=None):
+    return {"session": session or (None, None), "weekly": (share, resets)}
+
+
+def test_next_switch_is_the_reset_at_which_decide_says_switch_and_not_a_minute_before():
+    usages = {"north": week(89, LATER), "south": week(99, SOON)}
+    assert ac.decide("north", usages, SOON - MINUTE, **RULE).action == "stay"
+    assert ac.decide("north", usages, SOON, **RULE).account == "south"
+    for now in (NOW, SOON - MINUTE):
+        assert ac.next_switch("north", usages, now, settings=RULE) == ac.NextSwitch(SOON, "south")
+    # from its reset on the reading of the other account is from the week before, so it names nothing
+    assert ac.next_switch("north", usages, SOON, settings=RULE) is None
+
+
+def test_next_switch_names_nothing_when_the_account_in_use_resets_first():
+    assert ac.next_switch("north", {"north": week(89, SOON), "south": week(99, LATER)}, NOW, settings=RULE) is None
+    assert ac.next_switch("north", {"north": week(89, SOON), "south": week(99, SOON)}, NOW, settings=RULE) is None
+    just = {"north": week(89, SOON), "south": week(99, SOON - MINUTE)}
+    assert ac.next_switch("north", just, NOW, settings=RULE) == ac.NextSwitch(SOON - MINUTE, "south")
+
+
+def test_next_switch_with_room_on_both_waits_for_the_pace_and_says_that_it_is_an_estimate():
+    usages = {"north": week(40, LATER), "south": week(20, LATER)}
+    assert ac.next_switch("north", usages, NOW, settings=RULE) is None              # standing still, it stays
+    assert ac.next_switch("north", usages, NOW, burn=0, settings=RULE) is None
+    assert ac.next_switch("north", usages, NOW, burn=4, settings=RULE) == ac.NextSwitch(NOW + 10 * H, "south", True)
+    # 40 points at a quarter of a point an hour take longer than the week lasts
+    assert ac.next_switch("north", usages, NOW, burn=0.25, settings=RULE) is None
+    # the other account is full until its own reset, and by then the one in use is past its hold
+    usages["south"] = week(99, SOON)
+    assert ac.next_switch("north", usages, NOW, burn=4, settings=RULE) == ac.NextSwitch(SOON, "south", True)
+    # with no hold only the stop counts, and then an account over the hold still takes the sessions
+    assert ac.next_switch("north", {"north": week(80, LATER), "south": week(85, LATER)}, NOW, burn=2,
+                          settings={"limits": RULE["limits"]}) == ac.NextSwitch(NOW + 5 * H, "south", True)
+
+
+def test_next_switch_makes_no_time_from_what_is_unknown_or_from_a_week_that_has_passed():
+    held = week(89, LATER)
+    for other in (None, {}, week(99, NOW - MINUTE), week(99, None)):
+        assert ac.next_switch("north", {"north": held, "south": other}, NOW, burn=4, settings=RULE) is None
+    for mine in (None, week(None, LATER), week(89, None), week(89, NOW)):
+        assert ac.next_switch("north", {"north": mine, "south": week(99, SOON)}, NOW, burn=4, settings=RULE) is None
+
+
+def test_next_switch_says_nothing_of_a_switch_that_is_due_now():
+    usages = {"north": week(89, LATER), "south": week(10, SOON)}
+    assert ac.decide("north", usages, NOW, **RULE).action == "switch"
+    assert ac.next_switch("north", usages, NOW, burn=4, settings=RULE) is None
+
+
+def test_next_switch_counts_the_session_reset_of_the_account_in_use():
+    # its session limit is full and opens in half an hour, so decide waits for that and switches there, past its hold
+    half, usages = NOW + 30 * MINUTE, {"north": week(88, LATER), "south": week(32, SOON)}
+    usages["north"]["session"] = (100.0, half)
+    assert ac.decide("north", usages, NOW, **RULE).action == "pause"
+    assert ac.decide("north", usages, half, **RULE).account == "south"
+    assert ac.next_switch("north", usages, NOW, settings=RULE) == ac.NextSwitch(half, "south")
+    # the near miss: under its hold it goes on by itself once the session opens
+    usages["north"]["weekly"] = (79.0, LATER)
+    assert ac.next_switch("north", usages, NOW, settings=RULE) is None
+
+
+def test_next_switch_counts_a_session_reset_and_an_account_not_to_be_used_yet():
+    full = week(10, LATER, session=(100, NOW + 2 * H))
+    usages = {"north": week(89, LATER), "south": full}
+    assert ac.next_switch("north", usages, NOW, settings=RULE) == ac.NextSwitch(NOW + 2 * H, "south")
+    # one that refused the sessions is no target now, and its own reset ends that
+    usages["south"] = week(10, SOON)
+    assert ac.next_switch("north", usages, NOW, not_yet=["south"], settings=RULE) == ac.NextSwitch(SOON, "south")
+
+
+def test_next_switch_follows_settings_that_change_at_a_known_time():
+    usages = {"north": week(92, LATER), "south": week(95, LATER + 9 * H)}
+    ends = NOW + 6 * H
+    wide = {"limits": {"north": {"weekly": 98.0}}, "holds": {"north": 98.0, "south": 98.0}, "floor": 98.0}
+
+    def at(moment):
+        return wide if moment < ends else RULE | {"floor": 98.0, "holds": {"north": 80.0, "south": 98.0}}
+    assert ac.next_switch("north", usages, NOW, settings=at) is None                # nobody named the change
+    assert ac.next_switch("north", usages, NOW, settings=at, moments=[ends]) == ac.NextSwitch(ends, "south")
