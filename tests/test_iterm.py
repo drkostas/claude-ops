@@ -518,8 +518,15 @@ def test_arranging_moves_tabs_and_says_which(monkeypatch):
     class Window:
         def __init__(self, *ttys):
             self.tabs = [types.SimpleNamespace(sessions=[types.SimpleNamespace(async_get_variable=self.reader(x)) for x in t.split("+")],
-                                               name=t) for t in ttys]
-            self.calls = []
+                                               name=t, tab_id=t, async_activate=self.opener(t)) for t in ttys]
+            self.selected_tab_id = ttys[0]
+            self.calls, self.fronted = [], []
+
+        def opener(self, tab_id):
+            async def activate(order_window_front=True):
+                self.selected_tab_id = tab_id
+                self.fronted.append(order_window_front)
+            return activate
 
         @staticmethod
         def reader(tty):
@@ -533,6 +540,7 @@ def test_arranging_moves_tabs_and_says_which(monkeypatch):
             for w in windows:
                 w.tabs = [t for t in w.tabs if t not in tabs]
             self.tabs = tabs + self.tabs
+            self.selected_tab_id = tabs[1].tab_id      # as iTerm2 does: a tab that came in is the open one
 
     windows = [Window("t3"), Window("t2", "shell", "shell2+t1")]
 
@@ -544,7 +552,14 @@ def test_arranging_moves_tabs_and_says_which(monkeypatch):
     monkeypatch.setattr(iterm, "tmux_by_tty", lambda **k: {"t1": "one", "t2": "two", "t3": "three", "shell": "another"})
     names = ["one", "two", "three"]
     assert iterm.arrange_tabs(names, apply=False) == names and not windows[1].calls, "asked without apply, it moves nothing"
-    assert iterm.arrange_tabs(names) == names
+    assert iterm.arrange_tabs(names, other_windows=False) == ["one", "two"], "a tab of another window is left where it is"
+    assert windows[1].calls == [["shell2+t1", "t2"]] and [t.name for t in windows[0].tabs] == ["t3"]
+    assert iterm.arrange_tabs(names, other_windows=False) == [] and len(windows[1].calls) == 1
+    windows[1].calls.clear()
+    windows[1].fronted.clear()
+    windows[1].selected_tab_id = "shell"
+    assert iterm.arrange_tabs(names) == ["three"], "the two that stood right are not named"
+    assert windows[1].selected_tab_id == "shell" and windows[1].fronted == [False], "the open tab stays, and nothing comes to the front"
     assert windows[1].calls == [["shell2+t1", "t2", "t3"]] and not windows[0].calls, "one call, on the window that has most of them"
     assert [t.name for t in windows[1].tabs] == ["shell2+t1", "t2", "t3", "shell"], "the tab that was not named stays, after them"
     assert iterm.arrange_tabs(names) == [] and len(windows[1].calls) == 1, "in order now, so nothing is asked"

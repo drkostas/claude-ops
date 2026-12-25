@@ -604,6 +604,8 @@ A color the user set is kept. A supervisor that runs it on a schedule can pass `
 
 - `iterm.arrange_tabs(names)` puts the tabs of the named tmux sessions first in one window, in that order, and brings
   them over from other windows without detaching them. Ask with `apply=False` first to read what would move.
+  A tab from another window brings its new window to the front, on whatever desktop it stands. Pass
+  `other_windows=False` while a person is at the screen, and only the tabs inside that window are ordered.
 - A session object read through iTerm2's API belongs to that connection, and writing to it after
   the connection closed fails. `set_tab_color` finds the session by its id in a connection of its own.
 - iTerm2 reports colors as floats (234.4, 116.1, 103.6). Compare them rounded.
