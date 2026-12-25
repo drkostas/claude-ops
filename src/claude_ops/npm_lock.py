@@ -482,6 +482,22 @@ def _numbers(some: Iterable[int]) -> str:
     return ("alert " if len(some) == 1 else "alerts ") + ", ".join(map(str, some))
 
 
+def _age(name: str, version: str, days: int, fetch: Callable, now: dt.datetime) -> str:
+    """What to say about a version the repair picked itself, or nothing when it is at least `days` old.
+
+    npm's `--before` holds for what npm pulls in. A repaired version is set by hand, because waiting would
+    leave the alert open, so whoever approves the lock file is told that it is young, or that its age is
+    not known."""
+    if days <= 0:
+        return ""
+    at = dependency_bump.published("npm", name, version, fetch)
+    if at is None:
+        return ", and the registry did not say when it was published"
+    if now - at >= dt.timedelta(days=days):
+        return ""
+    return f", published on {at:%Y-%m-%d}, less than {days} day{'' if days == 1 else 's'} ago"
+
+
 def _repair(a) -> int:
     from . import merge   # noqa: PLC0415 - gh is asked only here
     raw = merge.security_alerts(a.repo)
@@ -493,6 +509,7 @@ def _repair(a) -> int:
     locks = sorted({x.lock for x in alerts if not under or x.lock.rpartition("/")[0] in under})
     mine = [x for x in alerts if x.lock in locks]
     before = None if a.min_age <= 0 else dt.date.today() - dt.timedelta(days=a.min_age)
+    now = dt.datetime.now(dt.timezone.utc)
     left: dict[int, None] = {}
     lines = []
     for one in locks:
@@ -501,8 +518,10 @@ def _repair(a) -> int:
         if a.dry_run and out_of_step(read(root / one), (root / one).parent):
             print("  package.json asks for something else than this lock file holds, so npm settles that first")
         done = repair(root / one, about, before=before, dry_run=a.dry_run)
+        packages = read(root / one)["packages"]
         for place, old, new in done.moved:
-            print(f"  {'would move' if a.dry_run else 'moved'} {_short(place)} {old} -> {new}")
+            young = _age(name_at(packages, place), new, a.min_age, dependency_bump.registry_fetch, now)
+            print(f"  {'would move' if a.dry_run else 'moved'} {_short(place)} {old} -> {new}{young}")
         for h in done.held:
             left.update(dict.fromkeys(h.alerts))
             lines.append(f"  {_numbers(h.alerts)}: {_short(h.place)} {h.version} in {one}"
@@ -529,8 +548,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     s.add_argument("--root", default=".", help="the repository's checkout (default: this folder)")
     s.add_argument("--severity", action="append", choices=dependency_bump.SEVERITIES, help="only these (repeatable, default: all)")
     s.add_argument("--min-age", type=int, default=7, metavar="DAYS",
-                   help="npm picks no version published more recently than this for what a repair pulls in "
-                        "(default 7, 0 for any)")
+                   help="npm picks no version published more recently than this for what a repair pulls in, and a "
+                        "repaired version that is younger is named (default 7, 0 for any)")
     s.add_argument("--dry-run", action="store_true", help="say what would move and what holds the rest")
     s.set_defaults(func=_repair)
     a = p.parse_args(argv)
