@@ -170,6 +170,70 @@ def color_chat_tabs(*, prefix: str = "claude-", remembered: Mapping[str, Color] 
     return {n: c for n, c in change.items() if set_tab_color(ids[n], c)}
 
 
+def plan_tabs(names: Sequence[str], windows: Sequence[Sequence[str | None]]) -> tuple[int, list[tuple[int, int]]] | None:
+    """Pure. Where the tabs of `names` go: (window, [(window, tab), ...]) for `arrange_tabs`, or None when nothing has
+    to move.
+
+    `windows` has one list for each window, with the tmux session each tab shows, or None for a tab that shows none. The
+    tabs go to the window that shows the most of `names` already, the first of them when two show as many, so the fewest
+    tabs change their window. A session shown twice keeps both tabs, side by side. A tab that is not in `names` is never
+    in the answer."""
+    place = {n: i for i, n in reversed(list(enumerate(names)))}
+    tabs = sorted((place[n], w, t) for w, row in enumerate(windows) for t, n in enumerate(row) if n in place)
+    if not tabs:
+        return None
+    home = max(range(len(windows)), key=lambda w: (sum(1 for _p, x, _t in tabs if x == w), -w))
+    want = [(w, t) for _place, w, t in tabs]
+    return None if want == [(home, t) for t in range(len(want))] else (home, want)
+
+
+def arrange_tabs(names: Sequence[str], *, apply: bool = True, other_windows: bool = True, tmux: str = "tmux",
+                 env: Mapping[str, str] | None = None) -> list[str] | None:
+    """Make the tabs that show the tmux sessions `names` the first tabs of one iTerm2 window, in the order given
+    (`plan_tabs`), and answer the sessions whose tab moved, [] when all stand right. Tabs in other windows are moved over
+    by iTerm2 itself, so nothing is detached, closed or started, and what runs in a tab goes on. A window that lost its
+    last tab this way is closed by iTerm2. Every other tab stays in its window, after these.
+    The tab that was open in that window stays the open one.
+
+    A tab that comes from another window brings the window it goes to to the front, and with it that window's desktop
+    (measured with iTerm2 3.6), so whoever works on another desktop is taken there. `other_windows` False leaves every
+    tab in its window and only orders the ones in the window that has most of them, which nobody at the screen notices.
+
+    With `apply` False nothing is changed and the answer is what would move. None when iTerm2's API did not answer or the
+    `iterm2` package is missing, and TmuxNotFound when tmux cannot be started."""
+    try:
+        import iterm2   # noqa: PLC0415
+    except ImportError:
+        return None
+    shown = tmux_by_tty(tmux=tmux, env=env)
+    moved: list[str] = []
+
+    async def main(connection):
+        app = await iterm2.async_get_app(connection)
+        rows: list[list[str | None]] = []
+        for w in app.terminal_windows:
+            row: list[str | None] = []
+            for t in w.tabs:
+                here = [shown.get(await s.async_get_variable("tty") or "") for s in t.sessions]
+                row.append(next((n for n in here if n in names), None))
+            rows.append(row)
+        plan = plan_tabs(names, rows)
+        if plan is not None and not other_windows:
+            plan = plan_tabs(names, [row if w == plan[0] else [None] * len(row) for w, row in enumerate(rows)])
+        if plan is None:
+            return
+        home, want = plan
+        if apply:
+            window = app.terminal_windows[home]
+            open_tab = next((t for t in window.tabs if t.tab_id == window.selected_tab_id), None)
+            await window.async_set_tabs([app.terminal_windows[w].tabs[t] for w, t in want])
+            if open_tab is not None:      # iTerm2 shows a tab that came in, so whoever reads this window loses their place
+                await open_tab.async_activate(order_window_front=False)
+        moved.extend(str(rows[w][t]) for i, (w, t) in enumerate(want) if (w, t) != (home, i))
+
+    return moved if _run(iterm2, main) else None
+
+
 # ----------------------------------------------------------------------------- windows
 
 OSASCRIPT = "/usr/bin/osascript"
