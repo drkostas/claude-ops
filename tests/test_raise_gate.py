@@ -159,3 +159,16 @@ def test_only_the_last_turn_of_the_file_counts_and_a_half_written_line_hides_not
     assert answer([*earlier, *turn(final="All done.")]) == ""
     assert "mcp__svc__open" in answer([*earlier, *turn(*FAULT, final="All done.")])
     assert "mcp__svc__open" in answer([*earlier, *turn(*FAULT, final="All done.")], tail='{"type": "assis')
+
+
+def test_a_final_text_that_is_not_in_the_file_yet_is_read_from_the_event(tmp_path, monkeypatch, capsys):
+    cfg, t = tmp_path / "c.json", tmp_path / "t.jsonl"
+    cfg.write_text(json.dumps({"tool_prefixes": ["mcp__svc__"]}))
+    t.write_text("".join(json.dumps(r) + "\n" for r in [user(), says("Raised upstream: none, an early note."), *FAULT]))
+
+    def answer(said):
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"transcript_path": str(t), "last_assistant_message": said})))
+        assert rg.main(["--config", str(cfg)]) == 0
+        return capsys.readouterr().out
+    assert "mcp__svc__open" in answer("All done.")
+    assert answer("All done.\n\nRaised upstream: 5e186818") == ""
