@@ -100,8 +100,12 @@ def place(tmp_path, monkeypatch):
 
 
 def fill(value, tmp):
-    soon = time.strftime("%H:%M", time.localtime(time.time() + 420))
-    text = json.dumps(value).replace("{tmp}", str(tmp)).replace("{soon}", soon)
+    text = json.dumps(value).replace("{tmp}", str(tmp))
+    if "{soon}" in text:
+        now, soon = time.localtime(), time.localtime(time.time() + 420)
+        if soon.tm_yday != now.tm_yday:   # past midnight it reads as long behind the clock, which nobody refuses
+            pytest.skip("the clock is too close to midnight")
+        text = text.replace("{soon}", time.strftime("%H:%M", soon))
     return json.loads(text)
 
 
