@@ -199,7 +199,8 @@ def test_a_call_of_another_tool_goes_through():
 
 def test_the_hook_as_the_chain_runs_it(tmp_path):
     (tmp_path / "c.json").write_text(json.dumps(CFG))
+    safe = ["-P"] if sys.version_info >= (3, 11) else []   # -P (no script folder on the path) is 3.11's
     for command, code in ((f"adb -s {PHONE} shell input tap 1 2", 2), (f"adb -s {PHONE} shell getprop", 0)):
-        got = subprocess.run([sys.executable, "-P", "-m", "claude_ops.hooks.held_devices", "--config", str(tmp_path / "c.json")],
+        got = subprocess.run([sys.executable, *safe, "-m", "claude_ops.hooks.held_devices", "--config", str(tmp_path / "c.json")],
                              input=json.dumps({"tool_name": "Bash", "tool_input": {"command": command}}), capture_output=True, text=True, check=False)
         assert got.returncode == code and got.stderr.startswith("Blocked: ") == (code == 2)
