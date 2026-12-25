@@ -1046,6 +1046,8 @@ if __name__ == "__main__":
 - While one server tries a version, the others go on with the old one, so a whole machine that calls at once after a release makes one trial.
 - A process that cannot be replaced (a full disk, an interpreter that is gone for a moment during an upgrade) goes on with the old version and tries again after a minute.
 - A version that answered its trial and then does not load is loaded again until it does. The other servers stay on their version meanwhile, `refused()` names it, a waiting call is answered with an error after a minute, and the server ends when its session does.
+- `run(..., allow=...)` takes a function that is asked before each change. While it answers False, a running server stays on its version, so changes can be switched off without a release.
+- `refused()` says since when new versions are refused (`since`), so a tool can stay quiet about a fault that the next version ends.
 - Nothing changes while git is still writing the checkout.
 - A program that uses this for some sessions only calls `run` when `live_server.begun()` says that it took over or is tried for that, whatever its list says by then.
 - `live_server.running()` lists the servers with the commit each one runs, so a tool that restarts sessions for new code can leave these alone.

@@ -154,14 +154,22 @@ def running(state: Path | None = None) -> list[dict]:
 
 
 def refused(state: Path | None = None) -> list[dict]:
-    """The programs whose newest trial failed, as {"program", "version", "why", "at"}. A later good trial ends it."""
+    """The programs whose newest trial failed, as {"program", "version", "why", "at", "since"}. `at` is the newest failure, and
+    `since` the first one after the last good version, so it says for how long new versions are refused. A good trial ends it."""
     got = [_read(p) for p in sorted(((state or STATE) / "trials").glob("*.json"))]
-    return [{k: g.get(k) for k in ("program", "version", "why", "at")} for g in got if g and not g.get("ok")]
+    return [{k: g.get(k) for k in ("program", "version", "why", "at", "since")} for g in got if g and not g.get("ok")]
 
 
 def _trials(state: Path, program: list[str]) -> Path:
     """The file that holds what the newest trial of this program said, one for all servers of the machine."""
     return state / "trials" / (hashlib.sha256(json.dumps(program).encode()).hexdigest()[:16] + ".json")
+
+
+def _said(path: Path, program: list[str], version_: str, why: str) -> None:
+    """Write what became of `version_`: `why` it was refused, or "" for a good one."""
+    now, before = time.time(), _read(path)
+    since = before.get("since") if why and before and not before.get("ok") else now if why else None
+    _write(path, {"program": program, "version": version_, "ok": not why, "why": why, "at": now, "since": since or now})
 
 
 @contextlib.contextmanager
@@ -295,8 +303,8 @@ def trial(program: list[str], options: list[str], timeout: float = TRIAL_S) -> s
 class _Line:
     """What stands between the session (`client_in`, `client_out`) and the server's own standard input and output."""
 
-    def __init__(self, roots: list[str], state: Path, kept: dict):
-        self.roots, self.state, self.kept = roots, state, kept
+    def __init__(self, roots: list[str], state: Path, kept: dict, allow: Callable[[], bool] | None = None):
+        self.roots, self.state, self.kept, self.allow = roots, state, kept, allow
         self.program, self.options = _program(_started_as()), _options(_started_as())
         self.version = kept.get("wanted") if kept else None if _just_moved(roots, time.time()) else version(roots)
         self.changes = int(kept.get("changes", 0))
@@ -332,7 +340,7 @@ class _Line:
         path = _trials(self.state, self.program)
         got = _read(path)
         if got.get("version") == self.version and not got.get("ok"):
-            _write(path, {**got, "ok": True, "why": "", "at": time.time()})
+            _said(path, self.program, got["version"], "")
 
     def note(self) -> None:
         _write(self.state / "servers" / f"{os.getpid()}.json",
@@ -423,7 +431,7 @@ class _Line:
             if self.open or self.hello is None or time.monotonic() < self.not_before:
                 return False
         now = version(self.roots)
-        if now is None or now == self.version:
+        if now is None or now == self.version or not (self.allow is None or self.allow()):
             return False
         path = _trials(self.state, self.program)
         said = self.said(path, now)
@@ -438,7 +446,7 @@ class _Line:
             why = trial(self.program, self.options)
             if version(self.roots) != now:
                 return False                                # it moved during the trial, so the trial says nothing
-            _write(path, {"program": self.program, "version": now, "ok": not why, "why": why, "at": time.time()})
+            _said(path, self.program, now, why)
         if why:
             print(f"live_server: the new version was not taken, and the old one goes on: {why}", file=sys.stderr)
         return not why
@@ -535,9 +543,11 @@ def _load_again(kept: dict, why: BaseException | str, ends: tuple[int, int] = (0
     kept = dict(kept)
     program, options, wanted = kept.pop("program"), kept.pop("options"), kept.pop("wanted", None)
     state, rest, tries = Path(kept["state"]), base64.b64decode(kept["rest"]), int(kept.get("tries", 0))
-    if wanted and not moved:
-        _write(_trials(state, program), {"program": program, "version": wanted, "ok": False, "at": time.time(),
-                                         "why": f"it answered its trial and then did not load: {why!r}"[:300]})
+    if wanted and not moved and kept.get("refused") != wanted:
+        # once for each version: written at every try it would never grow old, and a server with a fault of its own would
+        # hold every other one back as long as its session lives
+        _said(_trials(state, program), program, wanted, f"it answered its trial and then did not load: {why!r}"[:300])
+        kept["refused"] = wanted
     while True:
         wait = min(RETRY_S[0] * 2 ** min(tries, 10), RETRY_S[1])
         tries += 1
@@ -565,8 +575,12 @@ def begun() -> bool:
     return bool(_KEPT) or ENV_TRIAL in os.environ
 
 
-def run(start: Callable[[], object], *, roots: Iterable[str | os.PathLike], state: Path | None = None) -> None:
-    """Serve with `start` (it reads standard input until its end), and take each new version of `roots` between two calls."""
+def run(start: Callable[[], object], *, roots: Iterable[str | os.PathLike], state: Path | None = None,
+        allow: Callable[[], bool] | None = None) -> None:
+    """Serve with `start` (it reads standard input until its end), and take each new version of `roots` between two calls.
+
+    `allow` is asked before a new version is taken, and while it answers False this server stays as it is. So a running
+    server can be told to stop changing without a new version of itself."""
     if ENV_TRIAL in os.environ:
         with contextlib.suppress(OSError, ValueError):
             os.write(int(os.environ[ENV_TRIAL]), b"reached")
@@ -578,7 +592,7 @@ def run(start: Callable[[], object], *, roots: Iterable[str | os.PathLike], stat
     if kept and version(where) != kept.get("wanted"):
         # it moved while this one was loaded, so old and new modules may stand beside each other here
         _load_again(kept, "the code changed while it was loaded", moved=True)
-    line = _Line(where, Path(state or STATE), kept)
+    line = _Line(where, Path(state or STATE), kept, allow)
     line.take_over()
     out = threading.Thread(target=line.outward, daemon=True)
     into = threading.Thread(target=line.inward, daemon=True)
