@@ -1,6 +1,8 @@
-"""Records in a Claude Code transcript that Claude Code writes about itself.
+"""Reading a Claude Code transcript: its last turn, and the records Claude Code writes about itself.
 
     delivery_notices(path, offset=0) -> (notices, next_offset)
+    last_turn(path) -> the records from the newest message of the user on
+    lines_from_end(path) -> the lines, newest first
 
 WHY. One Claude Code session can send a message straight into another (the SendMessage tool). The
 receiving session can hold the message for its user, refuse it outright (the setting
@@ -44,6 +46,7 @@ next call, which reads it whole. Lines that do not hold the marker are not parse
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 
@@ -144,6 +147,55 @@ def parse(text: str) -> dict:
             return {"kind": kind, "route": "remote", **_sends(m, count(m)), "reason": None}
     return {"kind": "unknown", "route": None, "count": None, "recipients": None, "msg_ids": None,
             "reason": None}
+
+
+def lines_from_end(path: Path | str, block: int = 1 << 20, limit: int | None = None, floor_at: int = 0):
+    """The file's lines, newest first, read backwards in blocks so a long transcript is not read
+    whole to find its last few records. With `limit`, only the last `limit` bytes are read, and with
+    `floor_at` nothing before that byte is. A line cut by either edge is not yielded."""
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        end, rest = f.tell(), b""
+        floor = max(floor_at, 0 if limit is None else end - limit, 0)
+        while end > floor:
+            start = max(floor, end - block)
+            f.seek(start)
+            chunk = f.read(end - start) + rest
+            lines = chunk.split(b"\n")
+            rest = lines.pop(0) if start > 0 else b""
+            for line in reversed(lines):
+                if line.strip():
+                    yield line.decode("utf-8", "replace")
+            end = start
+
+
+def is_tool_result(record: dict) -> bool:
+    """A tool result is stored as a user record, but it is not the user speaking."""
+    message = record.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    return isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+
+
+def last_turn(path: Path | str) -> list[dict]:
+    """The transcript's records from the newest message of the user to the end, oldest first, or every record when
+    the user said nothing yet.
+
+    Read from the end and only that far, however long the turn is, because a transcript can hold gigabytes and its
+    last turn a few hundred kilobytes. A line that is not a whole record (the last one can still be being written)
+    is left out."""
+    turn: list[dict] = []
+    for line in lines_from_end(path):
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        turn.append(record)
+        if record.get("type") == "user" and not is_tool_result(record):
+            break
+    turn.reverse()
+    return turn
 
 
 def delivery_notices(path: Path | str, offset: int = 0) -> tuple[list[dict], int]:

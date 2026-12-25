@@ -1,0 +1,1 @@
+`ask_what_you_need` and `raise_gate` read a transcript from its end and only to the newest message of the user. They kept the whole transcript in memory before, which took 4.3 GB and 8.5 seconds for one of 2.2 GB, close to a hook's usual limit of 10 seconds, after which a turn ends unchecked. `transcript.last_turn(path)` gives those records to any program.

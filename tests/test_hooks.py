@@ -1,3 +1,4 @@
+import io
 import json
 
 from claude_ops.hooks import ask_what_you_need as ask
@@ -291,3 +292,19 @@ def test_the_openings_are_read_from_the_environment(tmp_path):
                               input=json.dumps({"transcript_path": str(t)}), capture_output=True, check=True, timeout=60).stdout
     assert answer() == ""
     assert "which port" in answer(CLAUDE_OPS_ASK_DECIDE="You need to decide")
+
+
+def test_ask_reads_the_last_turn_of_the_file_past_a_half_written_line(tmp_path, monkeypatch, capsys):
+    asks = {"type": "assistant", "message": {"content": [{"type": "text", "text": "## What I need from you\n\nWhich port?"}]}}
+    done = {"type": "assistant", "message": {"content": [{"type": "text", "text": "Done."}]}}
+    said = {"type": "user", "message": {"content": "go"}}
+
+    def answer(*records, tail=""):
+        t = tmp_path / "t.jsonl"
+        t.write_text("".join(json.dumps(r) + "\n" for r in records) + tail)
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"transcript_path": str(t)})))
+        assert ask.main() == 0
+        return capsys.readouterr().out
+    assert answer(said, asks, said, done) == ""
+    assert "Which port?" in answer(said, done, said, asks)
+    assert "Which port?" in answer(said, done, said, asks, tail='{"type": "assis')

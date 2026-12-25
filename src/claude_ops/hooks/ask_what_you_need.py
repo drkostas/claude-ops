@@ -44,6 +44,8 @@ import shlex
 import subprocess
 import sys
 
+from ..transcript import is_tool_result, last_turn
+
 HEADING_TEXT = os.environ.get("CLAUDE_OPS_ASK_HEADING", "What I need from you")
 DECIDE_TEXT = os.environ.get("CLAUDE_OPS_ASK_DECIDE", "")
 NO_DECISION_TEXT = os.environ.get("CLAUDE_OPS_ASK_NO_DECISION", "")
@@ -177,19 +179,13 @@ def _unasked(body: str, what: str, tools: tuple[str, ...], instead: str = "") ->
     )
 
 
-def _is_tool_result(rec: dict) -> bool:
-    """A tool result is stored as a user record, but it is not the user speaking."""
-    content = (rec.get("message") or {}).get("content")
-    return isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
-
-
 def check(records: list[dict], heading: str = HEADING_TEXT, tools: tuple[str, ...] = ASK_TOOLS,
           decide: str = DECIDE_TEXT, no_decision: str = NO_DECISION_TEXT) -> str | None:
     """Why this turn may not end yet, or None when it may. A call of any of `tools` counts as the ask. `decide` and
     `no_decision` are the openings of a report without headings, and an empty one is not looked for."""
     start = 0
     for i in range(len(records) - 1, -1, -1):
-        if records[i].get("type") == "user" and not _is_tool_result(records[i]):
+        if records[i].get("type") == "user" and not is_tool_result(records[i]):
             start = i
             break
     asked, final_text = False, ""
@@ -227,9 +223,7 @@ def main() -> int:
         event = json.load(sys.stdin)
         if event.get("stop_hook_active") or not event.get("transcript_path"):
             return 0
-        with open(event["transcript_path"], encoding="utf-8") as fh:
-            records = [json.loads(line) for line in fh if line.strip()]
-        reason = check(records)
+        reason = check(last_turn(event["transcript_path"]))
     except Exception:  # noqa: BLE001 - fail open
         return 0
     if reason:
