@@ -63,7 +63,7 @@ import re
 import sys
 
 from . import commandline
-from ..transcript import is_tool_result, last_turn
+from ..transcript import ended_turn, is_tool_result
 from .ask_what_you_need import feedback
 
 DEFAULT_CONFIG = "~/.config/claude-ops/raise-gate.json"
@@ -231,7 +231,7 @@ def main(argv: list[str] | None = None) -> int:
         event = json.load(sys.stdin)
         if event.get("stop_hook_active") or not event.get("transcript_path"):
             return 0
-        reason = check(last_turn(event["transcript_path"]), cfg)
+        reason = check(ended_turn(event), cfg)
     except Exception:  # noqa: BLE001 - fail open
         return 0
     if reason:

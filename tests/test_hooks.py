@@ -308,3 +308,17 @@ def test_ask_reads_the_last_turn_of_the_file_past_a_half_written_line(tmp_path, 
     assert answer(said, asks, said, done) == ""
     assert "Which port?" in answer(said, done, said, asks)
     assert "Which port?" in answer(said, done, said, asks, tail='{"type": "assis')
+
+
+def test_ask_reads_a_final_text_that_is_not_in_the_file_yet(tmp_path, monkeypatch, capsys):
+    t = tmp_path / "t.jsonl"
+
+    def answer(said, *records):
+        t.write_text("".join(json.dumps(r) + "\n" for r in ({"type": "user", "message": {"content": "go"}}, *records)))
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"transcript_path": str(t), "last_assistant_message": said})))
+        assert ask.main() == 0
+        return capsys.readouterr().out
+    asked = {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": ask.ASK_TOOLS[0], "input": {}}]}}
+    assert "Which port?" in answer("## What I need from you\n\nWhich port?")
+    assert answer("## What I need from you\n\nWhich port?", asked) == ""
+    assert answer("All done.") == ""

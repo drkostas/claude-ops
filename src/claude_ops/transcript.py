@@ -2,6 +2,7 @@
 
     delivery_notices(path, offset=0) -> (notices, next_offset)
     last_turn(path) -> the records from the newest message of the user on
+    ended_turn(event) -> the same for the turn a Stop hook's event ends, with its final text
     lines_from_end(path) -> the lines, newest first
 
 WHY. One Claude Code session can send a message straight into another (the SendMessage tool). The
@@ -195,6 +196,18 @@ def last_turn(path: Path | str) -> list[dict]:
         if record.get("type") == "user" and not is_tool_result(record):
             break
     turn.reverse()
+    return turn
+
+
+def ended_turn(event: dict) -> list[dict]:
+    """The records of the turn that a Stop hook's `event` ends, the final text included.
+
+    Claude Code writes the transcript with a delay, so the final text is often not in the file yet when a Stop hook
+    reads it. The event carries that text in `last_assistant_message`, and it is added here as the newest record. An
+    event without it (an older Claude Code, or a turn that ended without text) gives what the file holds."""
+    turn, said = last_turn(event["transcript_path"]), event.get("last_assistant_message")
+    if isinstance(said, str) and said.strip():
+        turn.append({"type": "assistant", "message": {"role": "assistant", "content": said}})
     return turn
 
 

@@ -192,3 +192,12 @@ def test_nothing_before_the_last_turn_is_kept_or_parsed(tmp_path, monkeypatch):
     monkeypatch.setattr(transcript.json, "loads", lambda s: parsed.append(len(s)) or loads(s))
     assert transcript.last_turn(p) == [_user("go"), _says("Done")]
     assert len(parsed) == 2
+
+
+def test_the_final_text_of_a_stop_event_is_the_newest_record(tmp_path):
+    p = _write(tmp_path / "t.jsonl", [_user("go"), _result()])  # the final text is not written yet
+    turn = transcript.ended_turn({"transcript_path": str(p), "last_assistant_message": "Done"})
+    assert turn[:2] == [_user("go"), _result()]
+    assert [(r["type"], r["message"]["content"]) for r in turn[2:]] == [("assistant", "Done")]
+    for said in ({}, {"last_assistant_message": ""}, {"last_assistant_message": None}):
+        assert transcript.ended_turn({"transcript_path": str(p), **said}) == [_user("go"), _result()]
