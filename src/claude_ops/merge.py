@@ -312,35 +312,13 @@ def _newest(runs: list[dict]) -> dict:
     return max(runs, key=lambda r: (r.get("completed_at") or "", r.get("started_at") or "", r.get("id") or 0))
 
 
-def check_words(repo: str | None, sha: str, names, gh) -> dict[str, str]:
-    """What each of `names` said about itself, as one line per check.
-
-    A check run reports a title and a summary of its own, and gh's statusCheckRollup carries
-    neither, so this reads them from the commit's check runs. They are the difference between
-    "the scan is neutral" and the scan's own "1 secret uncovered". Returns an empty mapping when
-    they cannot be read, since the words only make a message better and must never replace it.
-
-    One name can belong to several runs on the same head, because a workflow that also runs on an
-    edit of the pull request runs again for each edit. By name alone the newest run is the one that
-    speaks. `run_words` matches each run exactly, and is what a merge message uses."""
-    wanted = {str(n) for n in names}
-    if not (sha and wanted):
-        return {}
-    runs = _all_runs(repo, sha, gh)
-    if not runs:
-        return {}
-    out = {}
-    for name in wanted:
-        mine = [r for r in runs if r.get("name") == name]
-        said = _said(_newest(mine)) if mine else ""
-        if said:
-            out[name] = said
-    return out
-
-
 def run_words(repo: str | None, sha: str, entries: list[dict], gh) -> list[str]:
     """Pure in its matching. What each rollup entry in `entries` said, in the same order ("" where
     it said nothing or could not be read).
+
+    A check run reports a title and a summary of its own, and neither is in the rollup, so they are
+    read from the commit's check runs. They are the difference between "the scan is neutral" and the
+    scan's own "1 secret uncovered". They only make a message better, so a failed read never raises.
 
     Each entry is matched to its own check run by id (`_run_id`), so when one name belongs to two
     runs, a failed run is shown with its own words and never with the words of the run that
