@@ -263,6 +263,15 @@ def test_a_server_started_as_a_module_with_options(repo, tmp_path):
     assert ls._program(["python", "x.py", "-m"]) == ["x.py", "-m"] and ls._options(["python", "x.py", "-m"]) == []
 
 
+def test_the_command_line_is_found_without_orig_argv(repo, session, monkeypatch):
+    monkeypatch.delattr(sys, "orig_argv", raising=False)
+    monkeypatch.setattr(sys, "argv", ["/x/server.py", "--flag"])
+    monkeypatch.setitem(sys.modules, "__main__", type(sys)("__main__"))
+    assert ls._program(ls._started_as()) == ["/x/server.py", "--flag"]
+    sys.modules["__main__"].__spec__ = type("Spec", (), {"name": "pkg.served"})
+    assert ls._program(ls._started_as()) == ["-m", "pkg.served", "--flag"]
+
+
 def test_the_version_of_a_branch_a_worktree_and_packed_refs(repo, tmp_path):
     want = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     assert ls.head(repo) == want

@@ -152,6 +152,15 @@ def refused(state: Path | None = None) -> list[dict]:
 
 # --- the program -------------------------------------------------------------------------------------------------------
 
+def _started_as() -> list[str]:
+    """The command line of this process, python's own options with it."""
+    if hasattr(sys, "orig_argv"):
+        return list(sys.orig_argv)
+    spec = getattr(sys.modules["__main__"], "__spec__", None)     # python 3.9 does not keep it
+    options = subprocess._args_from_interpreter_flags()           # type: ignore[attr-defined]
+    return [sys.executable, *options, *(["-m", spec.name] if spec else [sys.argv[0]]), *sys.argv[1:]]
+
+
 def _program(argv: list[str]) -> list[str]:
     """What python was given to run, without the options before it and without this module in front of it."""
     rest = argv[1:]
@@ -251,7 +260,7 @@ class _Line:
 
     def __init__(self, roots: list[str], state: Path, kept: dict):
         self.roots, self.state, self.kept = roots, state, kept
-        self.program, self.options = _program(sys.orig_argv), _options(sys.orig_argv)
+        self.program, self.options = _program(_started_as()), _options(_started_as())
         self.version = kept.get("wanted") if kept else None if _just_moved(roots, time.time()) else version(roots)
         self.changes = int(kept.get("changes", 0))
         self.tools: str | None = kept.get("tools")
@@ -405,7 +414,7 @@ def _take_kept() -> dict:
         return {}
     with os.fdopen(int(fd), "rb") as f:
         kept = json.loads(f.read())
-    for end, at in zip(kept.pop("ends"), (0, 1), strict=True):
+    for end, at in zip(kept.pop("ends"), (0, 1)):
         if end != at:
             os.dup2(end, at)
             os.close(end)
