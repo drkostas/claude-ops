@@ -311,6 +311,7 @@ class _Line:
         self.tools: str | None = kept.get("tools")
         self.hello: str | None = kept.get("hello")          # the session's own handshake, for the next version
         self.serves: bool | None = None                     # whether this version serves, or is loaded again (settled)
+        self.fault = ""                                     # what failed last while it decided about a change
         self.not_before = 0.0                               # no other change before this moment (time.monotonic)
         self.lock = threading.Lock()
         self.open: dict[str, str] = {}                      # {id of a request: its method}
@@ -398,7 +399,7 @@ class _Line:
             for line, rest in _lines(self.client_in, rest):
                 got = _message(line)
                 if "method" in got and "id" in got:
-                    if self.due():
+                    if self.wants():
                         self.become(line + b"\n" + rest)
                     if got["method"] == "initialize":
                         self.hello = line.decode()
@@ -425,6 +426,17 @@ class _Line:
         return True
 
     # the change ----------------------------------------------------------------------------------------------------
+    def wants(self) -> bool:
+        """due(), and whatever fails while it decides means that this server stays as it is. It is said once, not at each call.
+        An error that left here would end the thread that reads the session, and the session would lose its tools."""
+        try:
+            return self.due()
+        except Exception as e:                              # noqa: BLE001 - `allow` is the program's own code
+            if repr(e) != self.fault:
+                self.fault = repr(e)
+                print(f"live_server: it could not decide about a new version, and the old one goes on: {e!r}", file=sys.stderr)
+            return False
+
     def due(self) -> bool:
         """Whether this process should become another version now: no request is open and the new one proved itself."""
         with self.lock:
@@ -579,8 +591,8 @@ def run(start: Callable[[], object], *, roots: Iterable[str | os.PathLike], stat
         allow: Callable[[], bool] | None = None) -> None:
     """Serve with `start` (it reads standard input until its end), and take each new version of `roots` between two calls.
 
-    `allow` is asked before a new version is taken, and while it answers False this server stays as it is. So a running
-    server can be told to stop changing without a new version of itself."""
+    `allow` is asked before a new version is taken, and while it answers False or fails, this server stays as it is. So a
+    running server can be told to stop changing without a new version of itself."""
     if ENV_TRIAL in os.environ:
         with contextlib.suppress(OSError, ValueError):
             os.write(int(os.environ[ENV_TRIAL]), b"reached")

@@ -338,6 +338,28 @@ def test_changes_can_be_switched_off_while_a_server_runs(repo, tmp_path):
     assert s.close() == 0
 
 
+def test_a_failure_while_it_decides_never_ends_the_server(repo, tmp_path):
+    """`allow` reads a small file that people and programs write, so it can be half written or gone at that moment."""
+    said = tmp_path / "allow.json"
+    said.write_text("true")
+    allowed = lambda v: SERVER.format(version=v, tools=["a"]).replace(  # noqa: E731
+        "live_server.run(start,", f"live_server.run(start, allow=lambda: json.loads(Path({str(said)!r}).read_text()),")
+    publish(repo, "one", server=allowed("one"))
+    old = time.time() - 3600
+    os.utime(repo / ".git" / "HEAD", (old, old))
+    s = Session(repo, tmp_path)
+    s.hello()
+    said.write_text("{")
+    publish(repo, "two", server=allowed("two"))
+    assert s.ask()["said"][0] == "one" and s.ask()["said"][0] == "one"
+    said.unlink()
+    assert s.ask()["said"][0] == "one" and s.ask()["said"][0] == "one"
+    assert words(tmp_path).count("could not decide") == 2             # each failure once, not once a call
+    said.write_text("true")
+    assert s.ask()["said"] == ["two"] * 3
+    assert s.close() == 0
+
+
 def test_it_says_since_when_new_versions_are_refused(tmp_path):
     path = ls._trials(tmp_path, ["x"])
     ls._said(path, ["x"], "v1", "")
