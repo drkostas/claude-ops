@@ -21,18 +21,24 @@ A request that is open ends on the version it began with. A request that waits i
 writing a checkout (its index.lock is there), the version counts as unknown and nothing changes.
 
 When the new version proved itself and then does not load (another change arrived in that second), it is loaded again
-until it does, and the waiting request waits with it: the line to the session is never closed by a change.
+until it does. A request waits with it for a minute and is answered with an error then, and the other servers of the machine
+stay on their version meanwhile. When this process cannot be replaced at all (a full disk, an interpreter that is gone for a
+moment), the old version goes on. So the line to the session is never closed by a change, and a server whose session has
+ended ends too.
 
 It works on the lines of the stdio transport, so any MCP library can stand behind it, and it needs none itself.
 """
 from __future__ import annotations
 
 import base64
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
 import re
 import runpy
+import select
 import subprocess
 import sys
 import tempfile
@@ -45,7 +51,8 @@ from claude_ops import proclist
 
 #: names the inherited file that holds what the version before this one knew
 ENV_KEPT = "CLAUDE_OPS_LIVE_SERVER"
-#: set while a new version is only tried: run() then serves plainly and changes nothing
+#: set while a new version is only tried: run() then serves plainly and changes nothing, and says through the file with this
+#: number that it was reached
 ENV_TRIAL = "CLAUDE_OPS_LIVE_TRIAL"
 #: where the servers say which version they run, and what a trial answered
 STATE = Path(os.environ.get("CLAUDE_OPS_LIVE_SERVER_STATE") or Path.home() / ".local/state/claude-ops/live-server")
@@ -57,6 +64,10 @@ AGAIN_S = 600.0
 JUST_MOVED_S = 30.0
 #: the wait before a version that did not load is loaded again, doubled each time up to the second number
 RETRY_S = (0.5, 30.0)
+#: how long a request waits for a version that does not load before it is answered with an error
+PATIENCE_S = 60.0
+#: after this process could not be replaced, the old version goes on at least this long
+BLOCKED_S = 60.0
 OWN_ID = "claude-ops-live-server"
 _SHA = re.compile(r"[0-9a-f]{40,64}")
 
@@ -148,6 +159,29 @@ def refused(state: Path | None = None) -> list[dict]:
     return [{k: g.get(k) for k in ("program", "version", "why", "at")} for g in got if g and not g.get("ok")]
 
 
+def _trials(state: Path, program: list[str]) -> Path:
+    """The file that holds what the newest trial of this program said, one for all servers of the machine."""
+    return state / "trials" / (hashlib.sha256(json.dumps(program).encode()).hexdigest()[:16] + ".json")
+
+
+@contextlib.contextmanager
+def _alone(path: Path):
+    """True for the one server that may try now, False while another one does. The place is free again when its holder ends."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        f = open(path.with_suffix(".lock"), "w")  # noqa: SIM115 - closed below, which lets go of the place
+    except OSError:
+        yield True                                # no place can be kept here, so nobody waits for one
+        return
+    with f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+        else:
+            yield True
+
+
 # --- the program -------------------------------------------------------------------------------------------------------
 
 def _started_as() -> list[str]:
@@ -213,16 +247,21 @@ def _put(fd: int, line: bytes) -> None:
 
 
 def trial(program: list[str], options: list[str], timeout: float = TRIAL_S) -> str:
-    """"" when this version starts, answers the handshake and lists its tools, else why it does not."""
+    """"" when this version starts, answers the handshake, lists its tools and has called run(), else why it does not. One that
+    serves without run() would wait for a handshake that the session does not send again."""
     say = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
                 "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": OWN_ID, "version": "1"}}},
            {"jsonrpc": "2.0", "method": "notifications/initialized"},
            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}]
-    env = {**{k: v for k, v in os.environ.items() if k != ENV_KEPT}, ENV_TRIAL: "1"}
-    with tempfile.TemporaryFile() as err:
+    try:
+        err, reached = tempfile.TemporaryFile(), tempfile.TemporaryFile()
+    except OSError as e:
+        return f"it could not be tried: {e}"
+    env = {**{k: v for k, v in os.environ.items() if k != ENV_KEPT}, ENV_TRIAL: str(reached.fileno())}
+    with err, reached:
         try:
             p = subprocess.Popen([sys.executable, *options, *program], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                 stderr=err, env=env)
+                                 stderr=err, env=env, pass_fds=(reached.fileno(),))
         except OSError as e:
             return f"it could not be started: {e}"
         late = threading.Timer(timeout, p.kill)
@@ -245,7 +284,7 @@ def trial(program: list[str], options: list[str], timeout: float = TRIAL_S) -> s
             p.stdin.close()
             p.stdout.close()
         if listed is not None and isinstance((listed.get("result") or {}).get("tools"), list):
-            return ""
+            return "" if os.fstat(reached.fileno()).st_size else "it does not call live_server.run() any more"
         if not in_time:
             return f"it did not list its tools within {timeout:.0f} s"
         err.seek(0)
@@ -263,7 +302,8 @@ class _Line:
         self.changes = int(kept.get("changes", 0))
         self.tools: str | None = kept.get("tools")
         self.hello: str | None = kept.get("hello")          # the session's own handshake, for the next version
-        self.ready = threading.Event()
+        self.serves: bool | None = None                     # whether this version serves, or is loaded again (settled)
+        self.not_before = 0.0                               # no other change before this moment (time.monotonic)
         self.lock = threading.Lock()
         self.open: dict[str, str] = {}                      # {id of a request: its method}
         self.hidden: dict[str, dict | None] = {}            # the requests of this module: {id: the answer}
@@ -279,6 +319,20 @@ class _Line:
         os.dup2(w, 1)
         os.close(r)
         os.close(w)
+
+    def settled(self, serves: bool) -> bool:
+        """Whether this version serves. The first word counts, so it is never loaded again and reading the session at once."""
+        with self.lock:
+            if self.serves is None:
+                self.serves = serves
+            return self.serves
+
+    def proved(self) -> None:
+        """This version did not load at first, which held the other servers back. It serves now, so they may follow."""
+        path = _trials(self.state, self.program)
+        got = _read(path)
+        if got.get("version") == self.version and not got.get("ok"):
+            _write(path, {**got, "ok": True, "why": "", "at": time.time()})
 
     def note(self) -> None:
         _write(self.state / "servers" / f"{os.getpid()}.json",
@@ -328,9 +382,10 @@ class _Line:
         try:
             if self.kept:
                 rest = base64.b64decode(self.kept.get("rest", ""))
-                if not self.greet():
-                    return                                  # run() sees that it is not ready, and loads it again
-            self.ready.set()
+                if not self.greet() or not self.settled(True):
+                    return                                  # run() loads it again
+                self.proved()
+            self.settled(True)
             self.note()
             for line, rest in _lines(self.client_in, rest):
                 got = _message(line)
@@ -365,27 +420,47 @@ class _Line:
     def due(self) -> bool:
         """Whether this process should become another version now: no request is open and the new one proved itself."""
         with self.lock:
-            if self.open or self.hello is None:
+            if self.open or self.hello is None or time.monotonic() < self.not_before:
                 return False
         now = version(self.roots)
         if now is None or now == self.version:
             return False
-        path = self.state / "trials" / (hashlib.sha256(json.dumps(self.program).encode()).hexdigest()[:16] + ".json")
-        got = _read(path)
-        if got.get("version") == now and (got.get("ok") or time.time() - float(got.get("at") or 0) < AGAIN_S):
-            return bool(got.get("ok"))
-        why = trial(self.program, self.options)
-        if version(self.roots) != now:
-            return False                                    # it moved during the trial, so the trial says nothing
-        _write(path, {"program": self.program, "version": now, "ok": not why, "why": why, "at": time.time()})
+        path = _trials(self.state, self.program)
+        said = self.said(path, now)
+        if said is not None:
+            return said
+        with _alone(path) as mine:                          # a whole machine calls at once after a release
+            if not mine:
+                return False                                # another server tries it now, and this one goes on meanwhile
+            said = self.said(path, now)
+            if said is not None:
+                return said
+            why = trial(self.program, self.options)
+            if version(self.roots) != now:
+                return False                                # it moved during the trial, so the trial says nothing
+            _write(path, {"program": self.program, "version": now, "ok": not why, "why": why, "at": time.time()})
         if why:
             print(f"live_server: the new version was not taken, and the old one goes on: {why}", file=sys.stderr)
         return not why
 
+    @staticmethod
+    def said(path: Path, now: str) -> bool | None:
+        """What the trial of this version answered, or None when nobody tried it or its refusal is old."""
+        got = _read(path)
+        if got.get("version") == now and (got.get("ok") or time.time() - float(got.get("at") or 0) < AGAIN_S):
+            return bool(got.get("ok"))
+        return None
+
     def become(self, rest: bytes) -> None:
-        """Become the version that is on disk now. `rest` is everything the session sent that nobody answered yet."""
-        _again({"rest": base64.b64encode(rest).decode(), "hello": self.hello, "tools": self.tools, "roots": self.roots,
-                "changes": self.changes + 1}, self.program, self.options, (self.client_in, self.client_out))
+        """Become the version that is on disk now. `rest` is everything the session sent that nobody answered yet. It returns
+        only when this process cannot be replaced, and then the old version goes on."""
+        try:
+            _again({"rest": base64.b64encode(rest).decode(), "hello": self.hello, "tools": self.tools, "roots": self.roots,
+                    "changes": self.changes + 1, "state": str(self.state), "since": time.time()},
+                   self.program, self.options, (self.client_in, self.client_out))
+        except OSError as e:
+            self.not_before = time.monotonic() + BLOCKED_S
+            print(f"live_server: this process could not be replaced, and the old version goes on: {e}", file=sys.stderr)
 
 
 def _again(kept: dict, program: list[str], options: list[str], ends: tuple[int, int] = (0, 1)) -> None:
@@ -393,14 +468,19 @@ def _again(kept: dict, program: list[str], options: list[str], ends: tuple[int, 
 
     `ends` are the session's two ends, handed over by number. Put on 0 and 1 already here, they would end the old server's
     blocked read, and it would leave as if the session had ended, before the new version was there."""
-    f = tempfile.TemporaryFile()
-    f.write(json.dumps({**kept, "program": program, "options": options, "ends": ends}).encode())
-    f.seek(0)
-    for fd in (f.fileno(), *ends):
-        os.set_inheritable(fd, True)
-    os.environ[ENV_KEPT] = str(f.fileno())
-    sys.stderr.flush()
-    os.execv(sys.executable, [sys.executable, *options, "-m", "claude_ops.live_server", *program])
+    with tempfile.TemporaryFile() as f:
+        try:
+            f.write(json.dumps({**kept, "program": program, "options": options, "ends": ends}).encode())
+            f.seek(0)
+            for fd in (f.fileno(), *ends):
+                os.set_inheritable(fd, True)
+            os.environ[ENV_KEPT] = str(f.fileno())
+            sys.stderr.flush()
+            os.execv(sys.executable, [sys.executable, *options, "-m", "claude_ops.live_server", *program])
+        finally:                                            # only reached when it could not be replaced
+            os.environ.pop(ENV_KEPT, None)
+            for fd in ends:
+                os.set_inheritable(fd, False)
 
 
 _KEPT: dict = {}
@@ -419,24 +499,77 @@ def _take_kept() -> dict:
     return kept
 
 
-def _load_again(kept: dict, why: BaseException | str, ends: tuple[int, int] = (0, 1)) -> None:
-    tries = int(kept.get("tries", 0))
-    wait = min(RETRY_S[0] * 2 ** tries, RETRY_S[1])
-    print(f"live_server: the new version did not load ({why!r}), it is loaded again in {wait:g} s", file=sys.stderr)
-    time.sleep(wait)
-    _again({**{k: v for k, v in kept.items() if k not in ("wanted", "program", "options")}, "tries": tries + 1},
-           kept["program"], kept["options"], ends)
+def _heard(fd: int, timeout: float) -> tuple[bytes, bool]:
+    """What the session sent within `timeout`, and whether it is gone. It returns at once when either is known."""
+    if not select.select([fd], [], [], timeout)[0]:
+        return b"", False
+    try:
+        got = os.read(fd, 1 << 16)
+    except OSError:
+        return b"", True
+    return got, not got
+
+
+def _hold(rest: bytes, out: int, give_up: bool) -> bytes:
+    """Answer what can be answered while no version serves: a ping always, any request with an error once it waited long
+    enough. What is left waits for the new version."""
+    whole, sep, part = rest.rpartition(b"\n")
+    left = []
+    for line in whole.split(b"\n") if sep else []:
+        got = _message(line)
+        if "id" in got and got.get("method") == "ping":
+            _put(out, json.dumps({"jsonrpc": "2.0", "id": got["id"], "result": {}}).encode())
+        elif "id" in got and "method" in got and give_up:
+            _put(out, json.dumps({"jsonrpc": "2.0", "id": got["id"], "error": {"code": -32000, "message":
+                 "The server is taking a new version, and that does not load yet. Call again in a minute."}}).encode())
+        elif line.strip():
+            left.append(line + b"\n")
+    return b"".join(left) + part
+
+
+def _load_again(kept: dict, why: BaseException | str, ends: tuple[int, int] = (0, 1), *, moved: bool = False) -> None:
+    """Load the version on disk again after a wait, until it loads or the session is gone. It never returns.
+
+    While one server fails here, the others stay on the version they have (the trial's answer is taken back), unless the code
+    only `moved` while it was loaded."""
+    kept = dict(kept)
+    program, options, wanted = kept.pop("program"), kept.pop("options"), kept.pop("wanted", None)
+    state, rest, tries = Path(kept["state"]), base64.b64decode(kept["rest"]), int(kept.get("tries", 0))
+    if wanted and not moved:
+        _write(_trials(state, program), {"program": program, "version": wanted, "ok": False, "at": time.time(),
+                                         "why": f"it answered its trial and then did not load: {why!r}"[:300]})
+    while True:
+        wait = min(RETRY_S[0] * 2 ** min(tries, 10), RETRY_S[1])
+        tries += 1
+        print(f"live_server: the new version did not load ({why!r}), it is loaded again in {wait:g} s", file=sys.stderr)
+        end = time.monotonic() + wait
+        while (left := end - time.monotonic()) > 0:
+            more, gone = _heard(ends[0], left)
+            try:
+                rest = _hold(rest + more, ends[1], gone or time.time() - kept["since"] > PATIENCE_S)
+            except OSError:
+                gone = True
+            if gone:                                        # nobody is left to serve, and nobody else would end this process
+                (state / "servers" / f"{os.getpid()}.json").unlink(missing_ok=True)
+                sys.stderr.flush()
+                os._exit(0)
+        try:
+            _again({**kept, "rest": base64.b64encode(rest).decode(), "tries": tries}, program, options, ends)
+        except OSError as e:
+            why = e
 
 
 def begun() -> bool:
-    """Whether this process took over from an older version of the program. A program that calls run() only for some
-    sessions still has to call it then, because the session's handshake waits here and will not come again."""
-    return bool(_KEPT)
+    """Whether this process took over from an older version of the program, or is tried for that. A program that calls run()
+    only for some sessions still has to call it then, because the session's handshake waits here and will not come again."""
+    return bool(_KEPT) or ENV_TRIAL in os.environ
 
 
 def run(start: Callable[[], object], *, roots: Iterable[str | os.PathLike], state: Path | None = None) -> None:
     """Serve with `start` (it reads standard input until its end), and take each new version of `roots` between two calls."""
-    if os.environ.get(ENV_TRIAL):
+    if ENV_TRIAL in os.environ:
+        with contextlib.suppress(OSError, ValueError):
+            os.write(int(os.environ[ENV_TRIAL]), b"reached")
         start()
         return
     where = [str(r) for r in roots]
@@ -444,7 +577,7 @@ def run(start: Callable[[], object], *, roots: Iterable[str | os.PathLike], stat
     _KEPT.clear()
     if kept and version(where) != kept.get("wanted"):
         # it moved while this one was loaded, so old and new modules may stand beside each other here
-        _load_again(kept, "the code changed while it was loaded")
+        _load_again(kept, "the code changed while it was loaded", moved=True)
     line = _Line(where, Path(state or STATE), kept)
     line.take_over()
     out = threading.Thread(target=line.outward, daemon=True)
@@ -456,10 +589,10 @@ def run(start: Callable[[], object], *, roots: Iterable[str | os.PathLike], stat
         start()
     except Exception as e:                                  # noqa: BLE001 - a version that cannot start is loaded again
         why = e
-        if not kept or line.ready.is_set():
+        if not kept or line.settled(False):
             raise
     finally:
-        if kept and not line.ready.is_set():
+        if kept and not line.settled(False):
             _load_again(kept, why, (line.client_in, line.client_out))
         if not sys.stdout.closed:                           # a library may have closed it with its transport
             sys.stdout.flush()
@@ -478,7 +611,7 @@ def main() -> None:
         _KEPT.update(kept, wanted=version(kept["roots"]))
     try:
         if kept and _KEPT["wanted"] is None:
-            raise RuntimeError("git is still writing the code")
+            _load_again(_KEPT, "git is still writing the code", moved=True)
         if program[0] == "-m":
             sys.argv = program[1:]
             runpy.run_module(program[1], run_name="__main__", alter_sys=True)
@@ -489,7 +622,7 @@ def main() -> None:
     except Exception as e:                                  # noqa: BLE001 - whatever stops the load
         if not kept or not _KEPT:                           # run() was reached: it is the server's own error
             raise
-        _load_again(kept, e)
+        _load_again(_KEPT, e)
 
 
 if __name__ == "__main__":

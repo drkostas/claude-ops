@@ -1,4 +1,5 @@
 """live_server: a server becomes its new version between two calls, on one line to the session."""
+import fcntl
 import json
 import os
 import subprocess
@@ -228,11 +229,97 @@ def test_a_program_can_tell_that_it_took_over(repo, session, tmp_path):
     session.hello()
     asked = SERVER.format(version="two", tools=["a"]).replace("live_server.run(", "live_server.begun() and live_server.run(")
     publish(repo, "two", server=asked)
-    # begun() is false in a trial and at a first start, so this program serves only when it took over
-    assert session.ask()["said"][0] == "one" and ls.refused(tmp_path / "state")
-    publish(repo, "three", server=asked.replace("'two'", "'three'").replace(
-        "live_server.begun() and", "(os.environ.get('CLAUDE_OPS_LIVE_TRIAL') or live_server.begun()) and"))
-    assert session.ask()["said"] == ["three"] * 3
+    # begun() is false at a first start, and true in the trial and in the change, so this program is taken
+    assert session.ask()["said"] == ["two"] * 3 and ls.refused(tmp_path / "state") == []
+    alone = subprocess.run([sys.executable, "-c", "from claude_ops import live_server as l; print(l.begun())"], capture_output=True,
+                           text=True, env={**os.environ, "PYTHONPATH": SRC})
+    assert alone.stdout.strip() == "False"
+
+
+def test_a_version_that_does_not_hand_itself_over_is_not_taken(repo, session, tmp_path):
+    """What a revert of the change that brought run() looks like. It answers its trial like any plain server."""
+    session.hello()
+    publish(repo, "two", server=SERVER.format(version="two", tools=["a"]).replace(
+        "live_server.run(start, roots=", "(lambda s, roots: s())(start, roots="))
+    assert session.ask()["said"][0] == "one" and session.ask()["said"][0] == "one"
+    assert ls.refused(tmp_path / "state")[0]["why"] == "it does not call live_server.run() any more"
+
+
+def test_a_process_that_cannot_be_replaced_goes_on_as_it_is(repo, tmp_path):
+    """The interpreter's link is gone for a moment, as after an upgrade, when another server had tried the version already."""
+    link = tmp_path / "python"
+    link.symlink_to(sys.executable)
+    named = f"import sys\nsys.executable = {str(link)!r}\nfrom claude_ops import live_server as l\nl.BLOCKED_S = 4.0\n"
+    publish(repo, "one", server=named + SERVER.format(version="one", tools=["a"]))
+    old = time.time() - 3600
+    os.utime(repo / ".git" / "HEAD", (old, old))
+    a, b = Session(repo, tmp_path), Session(repo, tmp_path)
+    a.hello(), b.hello()
+    publish(repo, "two", server=named + SERVER.format(version="two", tools=["a"]))
+    assert a.ask()["said"] == ["two"] * 3
+    link.unlink()
+    assert b.ask()["said"][0] == "one" and "could not be replaced" in words(tmp_path)
+    assert b.ask()["pid"] == b.p.pid
+    assert words(tmp_path).count("could not be replaced") == 1        # not at every call, it waits a while
+    link.symlink_to(sys.executable)
+    time.sleep(4.1)
+    assert b.ask()["said"] == ["two"] * 3
+    assert a.close() == 0 and b.close() == 0
+
+
+#: in front of a server: it answers its trial and then does not load until `mended` exists
+BREAKS = """
+import os
+from pathlib import Path
+from claude_ops import live_server as l
+l.PATIENCE_S, l.RETRY_S = 1.0, (0.2, 0.4)
+if not os.environ.get("CLAUDE_OPS_LIVE_TRIAL") and not Path({mended!r}).exists():
+    raise RuntimeError("breaks after its trial")
+"""
+
+
+def test_a_version_that_breaks_after_its_trial_holds_back_nobody_else(repo, session, tmp_path):
+    other = Session(repo, tmp_path)
+    session.hello(), other.hello()
+    mended = tmp_path / "mended"
+    publish(repo, "two", server=BREAKS.format(mended=str(mended)) + SERVER.format(version="two", tools=["a"]))
+    waits, ping = session.send("call"), session.send("ping")
+    got = {m["id"]: m for m in (json.loads(session.p.stdout.readline()) for _ in range(2))}
+    assert got[ping]["result"] == {}                                  # the session sees that somebody is there
+    assert "does not load yet" in got[waits]["error"]["message"]
+    bad, = ls.refused(tmp_path / "state")
+    assert "breaks after its trial" in bad["why"]
+    assert other.ask()["said"][0] == "one"                            # it does not follow into the same loop
+    mended.write_text("x")
+    while ls.refused(tmp_path / "state"):
+        time.sleep(0.05)
+    assert session.ask()["said"] == ["two"] * 3 and other.ask()["said"] == ["two"] * 3
+    assert other.close() == 0
+
+
+def test_a_server_that_loads_again_ends_with_its_session(repo, tmp_path):
+    s = Session(repo, tmp_path)
+    s.hello()
+    publish(repo, "two", server=BREAKS.format(mended="/nowhere").replace("(0.2, 0.4)", "(0.2, 60.0)")
+            + SERVER.format(version="two", tools=["a"]))
+    s.send("call")
+    while "breaks after its trial" not in words(tmp_path):
+        time.sleep(0.05)
+    assert ls.running(tmp_path / "state") != []
+    assert s.close() == 0
+    assert ls.running(tmp_path / "state") == []
+
+
+def test_one_server_tries_a_version_and_the_others_go_on_meanwhile(repo, session, tmp_path):
+    session.hello()
+    publish(repo, "two")
+    place = ls._trials(tmp_path / "state", [str(repo / "server.py")]).with_suffix(".lock")
+    place.parent.mkdir(parents=True)
+    with open(place, "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert session.ask()["said"][0] == "one"
+        assert not place.with_suffix(".json").exists()                # it did not try beside the one that does
+    assert session.ask()["said"] == ["two"] * 3
 
 
 def test_many_changes_keep_one_process_and_its_open_files(repo, session):

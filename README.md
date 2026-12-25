@@ -1039,12 +1039,15 @@ if __name__ == "__main__":
     live_server.run(lambda: build().run(), roots=["/path/to/the/checkout"])
 ```
 
-`roots` are the git checkouts its code comes from, and the commits they stand on are its version. When a request arrives, no other one is open and a checkout stands on another commit, the new version is started once beside the old one and must answer the handshake and list its tools. Then the process replaces itself (`os.execv`), so it keeps its process id and its line to the session, starts with fresh memory, and never holds an old module beside a new one. The new version gets the session's handshake again and then the waiting request. The session hears `notifications/tools/list_changed` when the list of tools is another one.
+`roots` are the git checkouts its code comes from, and the commits they stand on are its version. When a request arrives, no other one is open and a checkout stands on another commit, the new version is started once beside the old one and must answer the handshake, list its tools and reach `run` itself. Then the process replaces itself (`os.execv`), so it keeps its process id and its line to the session, starts with fresh memory, and never holds an old module beside a new one. The new version gets the session's handshake again and then the waiting request. The session hears `notifications/tools/list_changed` when the list of tools is another one.
 
 - A request that is already open ends on the version it began with.
 - A version that does not start is not taken. The old one goes on, `live_server.refused()` says why, and the trial is made once for all servers of the machine and again after ten minutes.
+- While one server tries a version, the others go on with the old one, so a whole machine that calls at once after a release makes one trial.
+- A process that cannot be replaced (a full disk, an interpreter that is gone for a moment during an upgrade) goes on with the old version and tries again after a minute.
+- A version that answered its trial and then does not load is loaded again until it does. The other servers stay on their version meanwhile, `refused()` names it, a waiting call is answered with an error after a minute, and the server ends when its session does.
 - Nothing changes while git is still writing the checkout.
-- A program that uses this for some sessions only calls `run` when `live_server.begun()` says that it took over, whatever its list says by then.
+- A program that uses this for some sessions only calls `run` when `live_server.begun()` says that it took over or is tried for that, whatever its list says by then.
 - `live_server.running()` lists the servers with the commit each one runs, so a tool that restarts sessions for new code can leave these alone.
 
 The change costs the server's start twice for the first server that takes a version and once for every other one, and only when a call comes. It works on the lines of the transport, so it needs no MCP library and works with any. A session may keep the description of a tool it has loaded, so a new version should still accept the arguments of the old one, or say plainly what changed.
