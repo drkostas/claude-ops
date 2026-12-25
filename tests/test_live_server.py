@@ -224,6 +224,17 @@ def test_while_git_writes_nothing_changes(repo, session):
     assert session.ask()["said"] == ["two"] * 3
 
 
+def test_a_program_can_tell_that_it_took_over(repo, session, tmp_path):
+    session.hello()
+    asked = SERVER.format(version="two", tools=["a"]).replace("live_server.run(", "live_server.begun() and live_server.run(")
+    publish(repo, "two", server=asked)
+    # begun() is false in a trial and at a first start, so this program serves only when it took over
+    assert session.ask()["said"][0] == "one" and ls.refused(tmp_path / "state")
+    publish(repo, "three", server=asked.replace("'two'", "'three'").replace(
+        "live_server.begun() and", "(os.environ.get('CLAUDE_OPS_LIVE_TRIAL') or live_server.begun()) and"))
+    assert session.ask()["said"] == ["three"] * 3
+
+
 def test_many_changes_keep_one_process_and_its_open_files(repo, session):
     session.hello()
     pid = session.ask()["pid"]

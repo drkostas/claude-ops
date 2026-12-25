@@ -1044,6 +1044,7 @@ if __name__ == "__main__":
 - A request that is already open ends on the version it began with.
 - A version that does not start is not taken. The old one goes on, `live_server.refused()` says why, and the trial is made once for all servers of the machine and again after ten minutes.
 - Nothing changes while git is still writing the checkout.
+- A program that uses this for some sessions only calls `run` when `live_server.begun()` says that it took over, whatever its list says by then.
 - `live_server.running()` lists the servers with the commit each one runs, so a tool that restarts sessions for new code can leave these alone.
 
 The change costs the server's start twice for the first server that takes a version and once for every other one, and only when a call comes. It works on the lines of the transport, so it needs no MCP library and works with any. A session may keep the description of a tool it has loaded, so a new version should still accept the arguments of the old one, or say plainly what changed.

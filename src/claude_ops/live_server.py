@@ -421,6 +421,12 @@ def _load_again(kept: dict, why: BaseException | str, ends: tuple[int, int] = (0
            kept["program"], kept["options"], ends)
 
 
+def begun() -> bool:
+    """Whether this process took over from an older version of the program. A program that calls run() only for some
+    sessions still has to call it then, because the session's handshake waits here and will not come again."""
+    return bool(_KEPT)
+
+
 def run(start: Callable[[], object], *, roots: Iterable[str | os.PathLike], state: Path | None = None) -> None:
     """Serve with `start` (it reads standard input until its end), and take each new version of `roots` between two calls."""
     if os.environ.get(ENV_TRIAL):
