@@ -30,6 +30,10 @@
     "guarded_labels": {
       "status": "in_use"
     },
+    "held_devices": {
+      "status": "conditional",
+      "reason": "it refuses nothing until its settings name a device that somebody holds"
+    },
     "held_worktrees": {
       "status": "in_use"
     },

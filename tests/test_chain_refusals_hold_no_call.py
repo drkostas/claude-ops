@@ -87,6 +87,8 @@ CASES = {
                                       {"rules": [{"labels": [w], "message": "Ask."}]}),
     "held_worktrees": held_worktrees,
     "ignores_stdin": lambda tmp, w: (bash(f"echo {w} | rtk proxy grep {w}"), None),
+    "held_devices": lambda tmp, w: (bash(f"adb -s 192.0.2.10:5555 shell am start -d {w}"),
+                                    {"devices": [{"name": "the phone", "serials": ["192.0.2.10:5555"]}]}),
     "kept_out": kept_out,
     "mail_guard": lambda tmp, w: ({"tool_name": "mcp__mail__send", "tool_input": {**MAIL, "account": w, "to": f"{w}@example.net"}},
                                   {"mode": "enforce", "send_tools": ["mcp__mail__send"], "draft_tools": [], "rules": [],
