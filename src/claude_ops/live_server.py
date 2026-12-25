@@ -454,7 +454,8 @@ def run(start: Callable[[], object], *, roots: Iterable[str | os.PathLike], stat
     finally:
         if kept and not line.ready.is_set():
             _load_again(kept, why, (line.client_in, line.client_out))
-        sys.stdout.flush()
+        if not sys.stdout.closed:                           # a library may have closed it with its transport
+            sys.stdout.flush()
         os.dup2(2, 1)                                       # the end of the server's output, so the last answers are passed on
         out.join(timeout=5)
         (line.state / "servers" / f"{os.getpid()}.json").unlink(missing_ok=True)

@@ -303,6 +303,14 @@ def test_the_answers_before_the_end_are_passed_on(repo, tmp_path):
     s.p.stdout.close(); s.err.close()                                 # noqa: E702
 
 
+def test_a_library_that_closes_its_output_ends_well(repo, tmp_path):
+    publish(repo, "one", server=SERVER.format(version="one", tools=["a"]).replace(
+        "live_server.run(start,", "live_server.run(lambda: (start(), sys.stdout.close()),"))
+    s = Session(repo, tmp_path)
+    s.hello()
+    assert s.close() == 0
+
+
 def test_the_module_says_how_it_is_started():
     got = subprocess.run([sys.executable, "-m", "claude_ops.live_server"], capture_output=True, text=True,
                          env={**os.environ, "PYTHONPATH": SRC})
