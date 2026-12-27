@@ -403,6 +403,8 @@ KEPT_BRANCH_RULES = ("required_linear_history", "required_conversation_resolutio
                      "lock_branch", "allow_fork_syncing")
 KEPT_REVIEW_RULES = ("dismiss_stale_reviews", "require_code_owner_reviews", "require_last_push_approval",
                      "required_approving_review_count")
+#: lists of people a review rule may hold, which `guard_branch` does not carry over and therefore refuses
+PEOPLE_IN_REVIEWS = ("dismissal_restrictions", "bypass_pull_request_allowances")
 
 
 def _protection(repo: str, branch: str, run) -> dict | None:
@@ -452,8 +454,8 @@ def guard_branch(repo: str, branch: str | None = None, *, run=sh) -> dict:
     """Put a pull request in front of the default branch of `repo`, for administrators too, with no rewriting and no
     deleting. No second person is asked for, so somebody who works alone can still merge. The checks, reviews and
     other rules that stood on the branch stay as they are. Returns `branch_guard` read afterwards, with "changed".
-    Raises Refused when GitHub does not say what stands there, when the branch names who may push (that list is not
-    carried over), or when the guard does not stand afterwards."""
+    Raises Refused when GitHub does not say what stands there, when the branch names who may push, dismiss a review or
+    pass it (such a list is not carried over), or when the guard does not stand afterwards."""
     now = branch_guard(repo, branch, run)
     if now is None:
         raise Refused(f"GitHub did not say what guards the default branch of {repo}, so nothing was changed")
@@ -466,6 +468,10 @@ def guard_branch(repo: str, branch: str | None = None, *, run=sh) -> dict:
     if old.get("restrictions"):
         raise Refused(f"{branch} of {repo} names who may push, and that list would be lost, so nothing was changed")
     checks, reviews = old.get("required_status_checks"), old.get("required_pull_request_reviews")
+    named = [k for k in PEOPLE_IN_REVIEWS if (reviews or {}).get(k)]
+    if named:
+        raise Refused(f"the review rules of {branch} of {repo} name people ({', '.join(named)}), and that list would be "
+                      "lost, so nothing was changed")
     want = {
         "required_status_checks": checks and {
             "strict": checks["strict"],
