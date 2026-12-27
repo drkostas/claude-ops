@@ -1150,6 +1150,25 @@ A script can run `python3 -m claude_ops.clone_tree SRC DST`, which exits 1 with 
 
 The destination must not exist. Links stay links, and modes and the times of files are kept. Folders get the time of the copy. On a file system that cannot clone, the entries are copied. A failure raises `OSError` and removes the part that was made.
 
+## New worktrees that take no space
+
+Every git worktree holds its own copy of every file, though most are the same in all of them. `share-files` lets a new one share those with a checkout that stays, on APFS. A program that changes a file later gives that folder its own copy, and the others stay as they are.
+
+```bash
+claude-ops share-files ~/work/app-new-idea ~/work/app
+# 2155 files share their place now (54.6 MB), 1 stay their own
+```
+
+Afterwards git reads every shared file and compares it with the commit. One that differs, because somebody changed it in the other checkout meanwhile, is written again by git. Unsaved work in the new folder stays as it is.
+
+Use it before anything works in the new folder. git's `post-checkout` hook is the right place, because `git worktree add` waits for it. With `--hook` the command prints nothing and always exits 0, so a folder that cannot share is a normal folder.
+
+```sh
+#!/bin/sh
+case "$1" in *[!0]*) exit 0 ;; esac    # only a new worktree comes with a first word of zeros
+python3 -m claude_ops.share_files --hook "$HOME/work/app" --under "$HOME/work"; exit 0
+```
+
 ## Write a log line only when its state changes
 
 A job that runs every minute writes the same "still waiting" line every minute. `state_log` reads the log back and writes such a line only when what it says changes.
@@ -1188,7 +1207,7 @@ standstill.held_up("~/Library/Logs/standstill/standstill-20260101T120000Z.txt")
 # [('turnstile waiting for editor [1710], kernel mutex owned by kernel_task [0]', 10), ...]
 ```
 
-When a Mac answers nobody for about a minute and a half, its kernel ends it on purpose, and the report shows only what happened to run at that moment. A standstill that passes says more. `watch()` asks three small things every 10 seconds (a file made safe on the disk, a program started, a user's name looked up), and calls you once when one of them has had no answer for 30 seconds, or when the watcher itself got no turn for that long. `picture()` then lets macOS's `spindump` write down what every program waits for. It needs root, and by default asks `sudo -n`. `held_up()` reads the owners of the locks out of it. A picture holds the paths of running programs, so keep it private.
+When a Mac answers nobody for about a minute and a half, its kernel ends it on purpose, and the report shows only what happened to run at that moment. A standstill that passes says more. `watch()` asks three small things every 10 seconds (a file made safe on the disk, a program started, a user's name looked up), and calls you once when one of them has had no answer for 30 seconds, or when the watcher itself got no turn for that long. `picture()` then lets macOS's `spindump` write down what every program waits for. It needs root, and by default asks `sudo -n`. `held_up()` reads the owners of the locks out of it. `taken_at()` says when it really began, because in a complete standstill `spindump` itself has to wait too. A picture holds the paths of running programs, so keep it private.
 
 ## The adb server's log under a size
 

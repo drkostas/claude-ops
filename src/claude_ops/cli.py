@@ -693,6 +693,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 #: commands whose module parses its own arguments: name -> (module, one line for --help)
 TOOLS = {"union": ("union", "settle a rebase conflict where both sides only added lines"),
+         "share-files": ("share_files", "let a new git worktree share equal files with another checkout (APFS)"),
          "secret-shapes": ("secret_shapes", "refuse commits that add a line of a known secret shape"),
          "secret-lines": ("secret_lines", "which lines of a text show a password or key, never the value"),
          "mutate": ("mutate", "change code on purpose and check the tests catch it"),

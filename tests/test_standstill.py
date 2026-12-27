@@ -1,3 +1,4 @@
+import datetime as dt
 import os
 import sys
 import threading
@@ -111,3 +112,29 @@ def test_who_holds_things_up(tmp_path):
                  + "  1 main + 8 (a program about being blocked by nobody)\n")
     assert ss.held_up(p) == [("turnstile waiting for editor [17], kernel mutex owned by kernel_task [0]", 3),
                              ("turnstile waiting for WindowServer [263] after 2 hops", 1)]
+
+
+def test_a_picture_says_when_it_really_began(tmp_path):
+    p = tmp_path / "standstill-20260102T100000Z.txt"
+    p.write_text("Date/Time:        2026-01-02 12:01:40.417 +0200\nEnd time:         2026-01-02 12:01:42.422 +0200\n")
+    assert ss.taken_at(p).astimezone(dt.timezone.utc).isoformat() == "2026-01-02T10:01:40.417000+00:00"
+    p.write_text("no header\n")
+    assert ss.taken_at(p) is None
+
+
+def test_an_ask_that_fails_in_any_way_is_an_answer():
+    calls, over = [], threading.Event()
+
+    def broken():
+        calls.append(1)
+        if len(calls) >= 3:
+            over.set()
+        raise ValueError("not an OSError")
+
+    stop, still = threading.Event(), []
+    t = threading.Thread(target=ss.watch, args=(still.append,), daemon=True,
+                         kwargs={"after": 30, "every": 0.01, "asks": {"broken": broken}, "stop": stop})
+    t.start()
+    assert over.wait(20) and still == []
+    stop.set()
+    t.join(20)
