@@ -73,7 +73,14 @@ def remember(argv: Sequence[str], log: str, *, cwd: str | None = None,
 
 
 def _started_at(pid: int) -> float | None:
-    """When the process `pid` started, in epoch seconds, or None when that could not be read."""
+    """When the process `pid` started, in epoch seconds, or None when that could not be read. The kernel is
+    asked first, which starts no process, and ps where it does not answer."""
+    try:
+        row = proclist.one(pid)
+    except OSError:
+        row = None
+    if row is not None:
+        return row.started
     said = killguard.process_start(pid)
     try:
         return time.mktime(time.strptime(said, "%a %b %d %H:%M:%S %Y")) if said else None
@@ -96,8 +103,9 @@ def is_lost(row: dict, *, now: float | None = None, alive: Callable[[int], bool 
     return began is not None and began - row["started"] > SAME_S
 
 
-def pending(**how) -> list[dict]:
-    """Every job that has not ended, oldest first, each with `lost`. A file that cannot be read is left out."""
+def kept() -> list[dict]:
+    """The row of every job that has not ended, oldest first, with nothing asked about its process (`is_lost` asks
+    it for one row). A file that cannot be read is left out."""
     rows = []
     try:
         names = sorted(n for n in os.listdir(folder()) if n.endswith(".json"))
@@ -107,10 +115,15 @@ def pending(**how) -> list[dict]:
         try:
             with open(os.path.join(folder(), name)) as f:
                 row = json.load(f)
-            row = {**row, "job": name[:-len(".json")], "started": float(row["started"])}
+            rows.append({**row, "job": name[:-len(".json")], "started": float(row["started"])})
         except (OSError, ValueError, KeyError, TypeError):
             continue
-        rows.append({**row, "lost": is_lost(row, **how)})
+    return rows
+
+
+def pending(**how) -> list[dict]:
+    """Every job that has not ended, oldest first, each with `lost`."""
+    rows = [{**r, "lost": is_lost(r, **how)} for r in kept()]
     # a job that ended between the listing and the look at its process has taken its file with it
     return [r for r in rows if not r["lost"] or os.path.exists(os.path.join(folder(), f"{r['job']}.json"))]
 
