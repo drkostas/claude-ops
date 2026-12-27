@@ -156,7 +156,7 @@ it waited, 9 it conflicts with its base.
 It also reads whether GitHub can merge the pull request at all. A conflict with the base ends the wait after two
 looks and names the base, because no waiting changes that. Where a rule asks for up-to-date branches, a pull request
 that is only behind is brought up to date with `gh pr update-branch`, and the wait goes on for the checks of the commit
-that made. In Python that is `merge_when_green(..., update_behind=True)`, off by default because it writes to the
+that made. The last line then names both commits, the one it was asked for and the one it merged. In Python that is `merge_when_green(..., update_behind=True)`, off by default because it writes to the
 pull request's branch.
 
 It reads the pull request and the checks on its head over GitHub's REST API, not through gh's GraphQL

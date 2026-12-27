@@ -500,7 +500,8 @@ def merge_when_green(number: str, repo: str | None = None, *, method: str = "mer
 
     A pull request that conflicts with its base returns 9. `update_behind` brings one that is only behind its base up
     to date (`gh pr update-branch`) and waits for the checks of the commit that made, which must sit on the head it
-    may merge. It writes to the pull request's branch, so a caller asks for it. `timeout_s` covers all of it.
+    may merge. It writes to the pull request's branch, so a caller asks for it. `timeout_s` covers all of it. The line it
+    returns then names both commits, the one it was asked for and the one it merged.
 
     The wait is `wait_until_green`, which reads over REST and waits out a rate limit."""
     if method not in METHODS:
@@ -526,6 +527,7 @@ def merge_when_green(number: str, repo: str | None = None, *, method: str = "mer
             return 4, "the repository allows no merge method gh knows"
         method = allowed[0]
     end = clock() + timeout_s
+    asked = ""                             # the head it was asked to merge, once an update put another one on top
     while True:
         code, said, pr = wait_until_green(number, repo, timeout_s=max(0.0, end - clock()), poll_s=poll_s,
                                           settle_s=settle_s, allow_no_checks=allow_no_checks,
@@ -533,6 +535,7 @@ def merge_when_green(number: str, repo: str | None = None, *, method: str = "mer
                                           stop_behind=update_behind, gh=gh, sleep=sleep, clock=clock)
         if code != BEHIND:
             break
+        asked = asked or pr["headRefOid"]
         code, said, expect_head = _bring_up_to_date(number, repo, pr["headRefOid"], end=end, poll_s=poll_s,
                                                     gh=gh, sleep=sleep, clock=clock)
         if code != 0:
@@ -550,7 +553,10 @@ def merge_when_green(number: str, repo: str | None = None, *, method: str = "mer
     if after.get("state") != "MERGED":
         return 4, f"gh said it merged, but the pull request is {(after.get('state') or '').lower()}"
     oid = (after.get("mergeCommit") or {}).get("oid", "")
-    return 0, f"merged {head[:12]} as {oid[:12]} ({method}), every check on it passed"
+    said = f"merged {head[:12]} as {oid[:12]} ({method}), every check on it passed"
+    if asked and asked != head:
+        said += f". It was asked for {asked[:12]}, and {head[:12]} is that commit brought up to date with its base"
+    return 0, said
 
 
 def _bring_up_to_date(number: str, repo: str | None, head: str, *, end: float, poll_s: float, gh,
