@@ -1399,6 +1399,33 @@ waits for a lock that only the waiting thread could release. With a limit the pr
 stood to standard error and ends with code 1. A healthy clean-up runs whole and the code is 143. A second
 SIGTERM does not cut it. A program with a handler of its own calls `end_after(seconds)` there, just before it raises.
 
+## A request sent again is the same request
+
+A caller that gets no answer in time does not know whether its request was carried out. Sent again, the work can be done
+twice. `claude_ops.same_ask` gives both sides one key for it. The caller sends the key in the `Idempotency-Key` header
+and asks once more with the same key when the answer never came. The server answers a key it has seen with the answer
+of the first request, also while that one is still being worked out.
+
+```python
+from claude_ops import same_ask
+
+key = same_ask.new_key()                                    # the caller
+got = same_ask.once_more(lambda first_at: post(order, same_ask.headers(key, first_at)), timed_out)
+
+ASKS = same_ask.Asks()                                      # the server, one for the process
+key, first_at = same_ask.read(request.headers)
+ask = ASKS.begin(key, about=(path, body), first_at=first_at)
+if not ask.first:
+    return ask.wait(60)
+with ask:
+    ask.answer(place(order))
+```
+
+A key that comes back for another request raises `OtherAsk`. `ASKS.state(key)` says "running", "ended" or None for a key
+it does not know. The answers are kept in memory for ten minutes, so a server that was restarted knows none of them. The
+second send says when the first went out, and a server that has not known every request since then raises `Forgotten`
+and carries out nothing, so a restart between the two never does the work twice. Work that must hold across a restart needs the key where the work itself is recorded, such as a unique column.
+
 ## Keep a program on one version while its checkout moves
 
 A program that runs from a git checkout loads some modules late. When a deployment moves the checkout in between, a new
