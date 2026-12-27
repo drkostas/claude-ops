@@ -919,6 +919,10 @@ nothing, and is reported as "not proved" (exit 2) and never as closed. A way tha
 With `--browser` a Chromium without a window runs in the box too, started with `--no-sandbox`. It opens the pages that
 `--reach` names, and no link in them can reach another address or open another app.
 
+With `--https` the command may look up names and reach port 443 of every other machine, for a program that reads web pages.
+Port 443 of this Mac stays closed. macOS cannot tell the internet from the machines at home, so a router that answers on
+that port can be reached too. Such a command can send out whatever it may read, so name in `--read` only what may leave.
+
 A server that the box may reach stands outside it and acts with its own rights. A database administrator can start
 programs through it, for example. So start a database server in a box of its own, with `--database` for its shared
 memory and `--answer` for its socket file, and name that file with `--socket` in the box of the application. macOS

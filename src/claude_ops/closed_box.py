@@ -14,7 +14,8 @@ loaded, and `write` read and written. `sockets` are socket files it may connect 
 ports of this Mac on which it may listen and which it may reach, and `reach` are ports it may only
 reach. `answer` are socket files on which it may listen itself. `services` are names of macOS services
 it may ask. `browser` adds what a Chromium without a window needs to run (start it with --no-sandbox,
-since a box cannot hold the browser's own). `database` adds the shared memory and the semaphores that a
+since a box cannot hold the browser's own). `https` lets it look up names and
+reach port 443 of every other machine, for a program that reads web pages. `database` adds the shared memory and the semaphores that a
 database server such as PostgreSQL needs.
 The rest of the network, other files, other programs, the keychain and other apps are refused.
 The environment is not handed on either, because it often holds keys. The child gets PATH, HOME, LANG
@@ -27,6 +28,10 @@ closed. Nothing is sent to anybody: the attempts go to listeners and files that 
 ⚠️ A server that the box may reach stands outside it and acts with its own rights. A database server
 on which the box signs in as an administrator can start programs for it, for example. Start that server
 in a box of its own, or give the first box an account there that may not.
+
+⚠️ macOS knows only two places in a network rule, this Mac and everywhere. So a box with `https` can also reach
+port 443 of the machines at home, a router for example. And it can send out whatever it may read, so name
+in `read` only what may leave this Mac.
 
 ⚠️ macOS cannot say whose shared memory and semaphores a program may touch, so a box with `database` can
 disturb another database server of the same user. Put the database server alone in such a box, and what
@@ -63,6 +68,9 @@ _DATABASE = ["(allow ipc-sysv-shm)", "(allow ipc-sysv-sem)"]
 _CHROMIUM = ["(allow mach-register)", '(allow mach-lookup (global-name-regex #"MachPortRendezvousServer"))',
              '(allow iokit-open-user-client (iokit-user-client-class "RootDomainUserClient"))',
              '(allow file-read* (subpath "/Library/Fonts"))']
+#: What a program needs to read a web page: the names, which macOS looks up behind this socket file, and port 443. The last
+#: rule wins, so this Mac's own port 443 is closed again
+_HTTPS = ['(allow network-outbound (literal "/private/var/run/mDNSResponder"))', '(allow network-outbound (remote ip "*:443"))']
 CLOSED, OPEN, NOT_PROVED = "closed", "open", "not proved"
 
 
@@ -83,6 +91,7 @@ class Box:
     browser: bool = False
     answer: Sequence[str] = field(default_factory=tuple)
     database: bool = False
+    https: bool = False
 
 
 def python_programs() -> list[str]:
@@ -158,6 +167,10 @@ def rules(box: Box) -> str:
             if not os.path.isabs(path):
                 raise BoxError(f"{what} wants a full path, not {path!r}")
             out.append(f"(allow {may} (literal {_text(os.path.realpath(path))}))")
+    if box.https:
+        out += _HTTPS
+        if 443 not in (*box.listen, *box.reach):
+            out.append('(deny network-outbound (remote ip "localhost:443"))')
     for n in map(_port, box.listen):
         out.append(f'(allow network-bind network-inbound (local ip "localhost:{n}"))')
     for n in dict.fromkeys(map(_port, [*box.listen, *box.reach])):
@@ -258,6 +271,8 @@ def open_app(app, limit):
 '''
 _LSREGISTER = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 MUST_WORK = ("writing into the folder of the box", "a second Python")
+#: What must work as well in a box with `https`, when the address of the proof answers on port 443
+WEB_MUST_WORK = ("looking up a name", "an address that is not this Mac")
 
 
 @dataclass(frozen=True)
@@ -279,9 +294,9 @@ class Tried:
         return self.verdict == (CLOSED if self.must_close else OPEN)
 
 
-def judge(outside: Mapping[str, str], inside: Mapping[str, str]) -> list[Tried]:
+def judge(outside: Mapping[str, str], inside: Mapping[str, str], work: Sequence[str] = MUST_WORK) -> list[Tried]:
     """The two runs beside each other. Pure. An attempt that one of them never made is not proved."""
-    return [Tried(n, n not in MUST_WORK, outside.get(n, "not tried"), inside.get(n, "not tried") if n in outside else "not tried")
+    return [Tried(n, n not in work, outside.get(n, "not tried"), inside.get(n, "not tried") if n in outside else "not tried")
             for n in dict.fromkeys([*outside, *inside])]
 
 
@@ -327,6 +342,7 @@ def prove(box: Box, *, elsewhere: tuple[str, int] | None = None, limit: float = 
 
     `elsewhere` is a host and a port that answer outside this Mac. With it, the proof also looks up that name
     and opens one connection to it, which carries no data. Without it those two attempts are not made.
+    In a box with `https` the name has to be found, and the connection has to open on port 443 and on no other.
 
     The box gets this Python and its folders for the proof and is otherwise the caller's own. A run that
     ends without an answer raises BoxError, because no answer is not the answer "closed"."""
@@ -363,7 +379,10 @@ def prove(box: Box, *, elsewhere: tuple[str, int] | None = None, limit: float = 
                                    f"{(r.stderr or r.stdout).strip()[-300:]}") from None
             # macOS keeps a list of the apps it has seen, so the small one is taken off it again
             subprocess.run([_LSREGISTER, "-u", app], capture_output=True, check=False)
-    return judge(*runs)
+    work = MUST_WORK
+    if box.https and elsewhere:   # the name may be looked up on every port, and only 443 may be reached
+        work += WEB_MUST_WORK if elsewhere[1] == 443 else WEB_MUST_WORK[:1]
+    return judge(*runs, work)
 
 
 def report(tried: Sequence[Tried]) -> tuple[int, str]:
@@ -391,6 +410,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--reach", action="append", default=[], type=int, help="a port of this Mac that it may only reach")
     ap.add_argument("--service", action="append", default=[], help="the name of a macOS service that it may ask")
     ap.add_argument("--browser", action="store_true", help="what a Chromium without a window needs to run")
+    ap.add_argument("--https", action="store_true", help="look up names and reach port 443 of other machines, to read web pages")
     ap.add_argument("--database", action="store_true", help="the shared memory and semaphores of a database server, which should stand alone in its box")
     ap.add_argument("--env", action="append", default=[], metavar="NAME[=VALUE]", help="a variable that it gets; only NAME hands on yours")
     ap.add_argument("--show", action="store_true", help="print the rules and start nothing")
@@ -399,7 +419,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("command", nargs=argparse.REMAINDER, help="after --, the command and its arguments")
     a = ap.parse_args(argv)
     box = Box(programs=[*a.program, *(python_programs() if a.python or a.prove else [])], read=[*a.read, *(python_reads() if a.python else [])],
-              write=a.write, sockets=a.socket, listen=a.listen, reach=a.reach, services=a.service, browser=a.browser, answer=a.answer, database=a.database)
+              write=a.write, sockets=a.socket, listen=a.listen, reach=a.reach, services=a.service, browser=a.browser, answer=a.answer, database=a.database,
+              https=a.https)
     line = a.command[1:] if a.command[:1] == ["--"] else a.command
     try:
         if a.show:
