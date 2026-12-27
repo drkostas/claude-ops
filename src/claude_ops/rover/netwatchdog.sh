@@ -7,8 +7,9 @@
 # that starts late on a busy machine would otherwise count its own lateness as an outage and take a
 # hard rung first. A missed tick inside an outage (e.g. sleep) still counts.
 # Before any rung that cuts the link it asks a second way. While the interface has its address and the
-# router answers, cutting cannot help, so only the DNS and DHCP rung runs. A look that itself took
-# longer than SLOW_LOOK seconds proves nothing about the network, so it changes nothing.
+# router answers, cutting cannot help, so only DNS and DHCP are renewed, at most every RENEW_EVERY
+# seconds, and the outage of the link is over. A look that itself took longer than SLOW_LOOK seconds
+# proves nothing about the network, so it changes nothing, up to SLOW_LOOKS such looks in a row.
 # Every rung except the reboot is idempotent. The reboot is anti-thrash guarded.
 #
 # Safe-test env vars:
@@ -29,6 +30,8 @@ REBOOT_ENABLED="${REBOOT_ENABLED:-0}"      # reboot rung OFF by default; opt in 
 CONF="${CONF:-/etc/netwatchdog.conf}"; [ -r "$CONF" ] && . "$CONF"
 
 SLOW_LOOK="${SLOW_LOOK:-45}"               # a look that took longer than this many seconds is no reading
+SLOW_LOOKS="${SLOW_LOOKS:-3}"              # and so many in a row are left out, so a real outage is still repaired
+RENEW_EVERY="${RENEW_EVERY:-600}"          # a renewal can break connections inside the house, so not at each look
 PING="${PING:-/sbin/ping}"; CURL="${CURL:-/usr/bin/curl}"   # replaceable, so a test needs no network
 ROUTE="${ROUTE:-/sbin/route}"; IPCONFIG="${IPCONFIG:-/usr/sbin/ipconfig}"
 
@@ -43,11 +46,12 @@ log(){ local line; line="$(date '+%F %T') [netwatchdog] $*"; echo "$line" >>"$LO
 run(){ if [ "$SIMULATE" = "1" ]; then log "SIM> $*"; else eval "$*" >>"$LOGFILE" 2>&1; fi; }
 rejoin(){ if [ -n "$SSID" ]; then run "networksetup -setairportnetwork $IFACE '$SSID'"; else log "SSID not set in /etc/netwatchdog.conf, skipping the rejoin"; fi; }
 
-now=$(date +%s)
-last_ok=$now; fails=0; first_bad=0         # first_bad is the time of the first failed look of this outage
-[ -f "$STATE" ] && read -r last_ok fails first_bad < "$STATE" 2>/dev/null
-[ -z "${last_ok:-}" ] && last_ok=$now; [ -z "${fails:-}" ] && fails=0; [ -z "${first_bad:-}" ] && first_bad=0
-write_state(){ printf '%s %s %s\n' "$1" "$2" "${3:-0}" >"$STATE.tmp" 2>/dev/null && mv "$STATE.tmp" "$STATE" 2>/dev/null; }
+now=$(date +%s); began=$now
+# first_bad: the first failed look of this outage. slow: slow looks in a row. renewed: the last renewal behind a router.
+last_ok=$now; fails=0; first_bad=0; slow=0; renewed=0
+[ -f "$STATE" ] && read -r last_ok fails first_bad slow renewed < "$STATE" 2>/dev/null
+: "${last_ok:=$now}" "${fails:=0}" "${first_bad:=0}" "${slow:=0}" "${renewed:=0}"
+write_state(){ printf '%s %s %s %s %s\n' "$1" "$2" "${3:-0}" "${4:-0}" "${5:-0}" >"$STATE.tmp" 2>/dev/null && mv "$STATE.tmp" "$STATE" 2>/dev/null; }
 
 # ---------- redundant reachability probe: two independent signals (L3 ping + L7 captive) ----------
 probe(){
@@ -80,19 +84,25 @@ if probe; then
 fi
 
 # ---------- link is down: climb the ladder by absolute downtime ----------
-took=$(( $(date +%s) - now ))
-if router_answers; then                    # the link itself works, so nothing here may cut it
-  if [ "$took" -gt "$SLOW_LOOK" ]; then
-    log "NO READING: the look took ${took}s and the router answers, so nothing is changed"
-    exit 0
-  fi
-  log "NO INTERNET behind a router that answers -> dns flush + dhcp renew only, the link is not cut"
-  run "dscacheutil -flushcache"; run "killall -HUP mDNSResponder"; run "ipconfig set $IFACE DHCP"
+router=silent; router_answers && router=answers
+now=$(date +%s); took=$(( now - began ))
+if [ "$took" -gt "$SLOW_LOOK" ] && [ "$slow" -lt "$SLOW_LOOKS" ]; then
+  slow=$((slow+1)); write_state "$last_ok" "$fails" "$first_bad" "$slow" "$renewed"
+  log "NO READING: the look took ${took}s (${slow} in a row), so nothing is changed"
   exit 0
 fi
-now=$(date +%s)
+[ "$took" -gt "$SLOW_LOOK" ] || slow=0
+if [ "$router" = answers ]; then           # the link itself works: its outage is over, and nothing here may cut it
+  if [ $((now - renewed)) -ge "$RENEW_EVERY" ]; then
+    log "NO INTERNET behind a router that answers -> dns flush + dhcp renew only, the link is not cut"
+    run "dscacheutil -flushcache"; run "killall -HUP mDNSResponder"; run "ipconfig set $IFACE DHCP"
+    renewed=$now
+  fi
+  write_state "$last_ok" 0 0 "$slow" "$renewed"
+  exit 0
+fi
 [ "$fails" -gt 0 ] && [ "$first_bad" -gt 0 ] || first_bad=$now
-fails=$((fails+1)); down=$(( now - first_bad )); write_state "$last_ok" "$fails" "$first_bad"
+fails=$((fails+1)); down=$(( now - first_bad )); write_state "$last_ok" "$fails" "$first_bad" "$slow" "$renewed"
 log "DOWN fails=${fails} downtime=${down}s -> staged recovery"
 
 # Recovery order is deliberately stored-credential-FIRST. An explicit configured PSK is

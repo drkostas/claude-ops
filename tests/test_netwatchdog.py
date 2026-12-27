@@ -44,7 +44,7 @@ def ago(s: int) -> int:
 def test_a_network_that_answers_is_left_alone(dog):
     dog.state.write_text(f"{ago(4000)} 0\n")
     assert dog.run() == ""
-    last_ok, fails, _ = dog.state.read_text().split()
+    last_ok, fails, *_ = dog.state.read_text().split()
     assert int(last_ok) > ago(20) and fails == "0"
 
 
@@ -57,12 +57,39 @@ def test_the_link_is_never_cut_while_the_router_answers(dog):
     assert not any(c in said for c in CUTS)
 
 
-def test_a_look_that_was_too_slow_changes_nothing(dog):
-    """On a busy machine the look itself runs late. That says nothing about the network."""
-    dog.internet, dog.sleep = False, 1
+def test_one_lost_answer_after_an_hour_without_internet_starts_at_the_gentle_step(dog):
+    """The router answered, so the link's outage is over. Its next silent look is the first of a new one."""
+    dog.internet = False
+    dog.state.write_text(f"{ago(4000)} 1 {ago(3900)}\n")
+    assert "the link is not cut" in dog.run()
+    dog.router = False
+    said = dog.run()
+    assert "downtime=0s" in said and "TIER1" in said
+
+
+def test_dns_and_dhcp_are_not_renewed_at_each_look(dog):
+    dog.internet = False
+    assert "ipconfig set" in dog.run()
+    assert "ipconfig set" not in dog.run() + dog.run()
+    last_ok, fails, first, slow, renewed = dog.state.read_text().split()
+    dog.state.write_text(f"{last_ok} {fails} {first} {slow} {ago(700)}\n")
+    assert "ipconfig set" in dog.run()
+
+
+@pytest.mark.parametrize("router", [True, False])
+def test_a_look_that_was_too_slow_changes_nothing(dog, router):
+    """On a busy machine the look itself runs late, and the router's own answer can be late as well."""
+    dog.internet, dog.router, dog.sleep = False, router, 1
     dog.state.write_text(f"{ago(4000)} 1 {ago(3900)}\n")
     said = dog.run(SLOW_LOOK="2")
     assert "NO READING" in said and "SIM>" not in said
+
+
+def test_after_three_slow_looks_a_real_outage_is_repaired(dog):
+    dog.internet, dog.router, dog.sleep = False, False, 1
+    dog.state.write_text(f"{ago(4000)} 0 0 2\n")
+    assert "NO READING" in dog.run(SLOW_LOOK="2")
+    assert "TIER1" in dog.run(SLOW_LOOK="2")
 
 
 def test_the_first_failed_look_takes_the_gentle_step_however_old_the_last_good_one_is(dog):
