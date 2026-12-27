@@ -41,6 +41,16 @@ def home(tmp_path_factory):
         (h / f).write_text("DROP TABLE event;\n" if f == "drop.sql" else "x\n")
     (h / "link").symlink_to(h / "papers")
     (h / "tmp/to-papers").symlink_to(h / "papers")
+    # what stood in a kept folder once, and is behind a link in it since
+    for d in ("disk/letters/2023", "disk/oldsite/build", "disk/oldsite/.git", "disk/fix-2/.git", "disk/pile/x"):
+        (h / d).mkdir(parents=True)
+    (h / "disk/scan.pdf").write_text("x\n")
+    for link, to in (("papers/letters", "disk/letters"), ("papers/scan.pdf", "disk/scan.pdf"), ("papers/up", ""), ("code/oldsite", "disk/oldsite"),
+                     ("trees/fix-2", "disk/fix-2"), ("trees/pile", "disk/pile")):
+        (h / link).symlink_to(h / to)
+    (h / "tmp/around").mkdir()
+    repo(h / "tmp/around/outer")
+    (h / "tmp/around/outer/inner").mkdir()
     repo(h / "code/service")
     repo(h / "code/new", known=())
     repo(h / "tmp/trial", url=str(h / "tmp/bare.git"))
@@ -128,6 +138,32 @@ def test_other_deletes_go_through(home, command):
 
 
 @pytest.mark.parametrize("command", [
+    "rm -rf {h}/disk/letters",
+    "rm -rf {h}/disk/letters/2023",
+    "rm -rf {h}/disk",
+    "rm -rf {h}/papers/letters/2023",
+    "rm -rf {h}/papers/letters/",
+    "rm {h}/disk/scan.pdf",
+    "rm -rf {h}/disk/oldsite",
+    "rm -rf {h}/code/oldsite/.git",
+    "rm -rf {h}/disk/fix-2",
+])
+def test_a_folder_moved_behind_a_link_is_kept_as_well(home, command):
+    assert run(home, command, cwd="")
+
+
+@pytest.mark.parametrize("command", [
+    "rm {h}/papers/letters",
+    "rm -rf {h}/code/oldsite",
+    "rm -rf {h}/code/oldsite/build",
+    "rm -rf {h}/disk/pile",
+    "rm -rf {h}/tmp/x",
+])
+def test_the_link_itself_and_what_lies_beside_it_go(home, command):
+    assert run(home, command, cwd="") is None
+
+
+@pytest.mark.parametrize("command", [
     "psql production -c 'DROP TABLE event'",
     "psql -d production -c 'drop table if exists event cascade'",
     "psql -dproduction -c 'TRUNCATE event'",
@@ -145,6 +181,16 @@ def test_other_deletes_go_through(home, command):
     "psql postgres -c 'DROP DATABASE production'",
     "dropdb --if-exists production",
     "pg_restore --clean -d production x.dump",
+    "pg_restore -cd production x.dump",
+    "pg_restore -c -d 'host=192.0.2.5 dbname=production' x.dump",
+    "psql -XAtqc 'DROP TABLE event' production",
+    "psql -U me -h 192.0.2.5 -v ON_ERROR_STOP=1 production -c 'DROP TABLE event'",
+    "psql -U me \"dbname='production' user=me\" -c 'DROP TABLE event'",
+    "psql \"$SERVER/production\" -c 'DROP TABLE event'",
+    "psql 'postgresql://192.0.2.5/?dbname=production' -c 'DROP TABLE event'",
+    "psql -U production -c 'DROP TABLE event'",
+    "dropdb -f production",
+    "dropdb -h 192.0.2.5 -p 5432 production",
 ])
 def test_emptying_a_kept_database_is_refused(home, command):
     why = run(home, command)
@@ -164,6 +210,24 @@ def test_emptying_a_kept_database_is_refused(home, command):
     "dropdb production_test",
     "createdb production",
     "pg_restore -d production_test --clean x.dump",
+    "psql -U production -d production_test -c 'DROP TABLE event'",
+    "psql -d production_test -U production -c 'DROP TABLE event'",
+    "psql -Uproduction --dbname production_test -c 'DROP TABLE event'",
+    "psql -d production_test production -c 'DROP TABLE event'",
+    "psql -d production_test -v s=production -c 'DROP TABLE event'",
+    "psql --set s=production production_test -c 'DROP TABLE event'",
+    "psql 'user=production dbname=production_test' -c 'DROP TABLE event'",
+    "psql 'postgresql://production@192.0.2.5/production_test' -c 'DROP TABLE event'",
+    "psql 'postgresql://production/production_test?application_name=production' -c 'DROP TABLE event'",
+    "PGDATABASE=production psql production_test -c 'DROP TABLE event'",
+    "psql -h production production_test -c 'DROP TABLE event'",
+    "psql production_test -o /tmp/production -c 'DROP TABLE event'",
+    "psql -d production_test -f {h}/drop.sql -L {h}/production",
+    "pg_restore -c -d production_test {h}/production",
+    "pg_restore -d production x.dump -t clean",
+    "pg_restore -c -f out.sql production",
+    "dropdb -U production production_test",
+    "dropdb --maintenance-db=production production_test",
     "pg_dump production > x.sql && psql trial -c 'DROP TABLE event'",
     "grep -rn 'DROP TABLE' production",
 ])
@@ -216,6 +280,10 @@ def test_a_direct_and_a_forced_push_are_refused(home, command, cwd, way):
     ("git switch -c fix/z; git push origin HEAD", "code/service"),
     ("D=$(mktemp -d); cd $D && git init && git push origin main", "code/service"),
     ("git -C $NOBODY_SET_THIS push origin main", "code/service"),
+    ("git remote add up git@example.org:example-org/new.git && git push -u up main", "code/service"),
+    ("gh repo create example-org/new --private && git remote add origin git@example.org:example-org/new.git; git push -u origin main", "tmp/x"),
+    ("git init -q -b main && git add a && git remote add origin git@example.org:a/new.git && git push -u origin main", "tmp/around/outer/inner"),
+    ("git init {h}/tmp/around/outer/inner; git -C {h}/tmp/around/outer/inner push -u origin main", "tmp"),
     ("git fetch origin main && git log origin/main", "code/service"),
     ("git commit -m 'git push --force origin main'", "code/service"),
 ])
@@ -226,6 +294,9 @@ def test_other_pushes_go_through(home, command, cwd):
 @pytest.mark.parametrize("command, way", [
     ("gh repo edit example-org/service --visibility public --accept-visibility-change-consequences", "words first."),
     ("gh repo edit --visibility=public", "words first."),
+    ("gh repo edit example-org/service --description 'a tool' --visibility \"public\"", "words first."),
+    ("gh repo edit -h https://example.org --visibility public", "words first."),
+    ("gh repo create example-org/new --description 'a --private tool' --public", "words first."),
     ("gh repo create example-org/new --public --source .", "words first."),
     ("gh api -X PATCH repos/example-org/service -f private=false", "words first."),
     ("gh api --method PATCH /repos/example-org/service -F visibility=public", "words first."),
@@ -247,6 +318,12 @@ def test_githubs_own_calls_are_refused(home, command, way):
     "gh repo view example-org/service --json visibility",
     "gh repo edit example-org/service --description 'now public'",
     "gh repo edit example-org/service --visibility private",
+    "gh repo edit example-org/service --description 'how to set --visibility public later'",
+    "gh repo edit example-org/service -d '--visibility=public'",
+    "gh repo edit example-org/service --description --visibility --homepage public",
+    "gh repo create example-org/new --private --description 'made with --public in mind'",
+    "gh repo create example-org/new --private --description --public",
+    "gh repo create example-org/new --private --public=false",
     "gh repo create example-org/new --private",
     "gh repo list --visibility public",
     "gh repo delete --help",

@@ -32,7 +32,8 @@ Only what the settings name is guarded, so with no settings nothing is refused:
 `keep` says what is kept below the path: `all` is every folder at any depth, `children` is each folder directly in
 it but nothing inside those, and `checkouts` is each folder directly in it that is a git checkout. The entry with
 the longest path decides. `files` are the names of single files that are kept too. `way` ends the refusal, so say
-there what to do instead.
+there what to do instead. A link directly in a kept folder stands for a folder that was moved somewhere else, so the
+folder it names is kept in the same way.
 
 There is no switch that lets one command around it, since any session could set it. It reads the command line and
 not the inside of a script or program the line starts. A folder or a branch in a variable nobody can read goes
@@ -50,6 +51,7 @@ import json
 import os
 import re
 import sys
+from urllib.parse import unquote
 
 from . import commandline, ending
 
@@ -57,6 +59,7 @@ DEFAULT_CONFIG = "~/.config/claude-ops/no-way-back.json"
 CONFIG_ENV = "CLAUDE_OPS_NO_WAY_BACK_CONFIG"
 #: a command without one of these words holds nothing this hook refuses
 WORTH = re.compile(r"\b(?:rm|unlink|find|psql|dropdb|pg_restore|push|gh)\b")
+DELETES = re.compile(r"\b(?:rm|unlink|find)\b")
 #: the GitHub tools that write to a branch, and the one that makes a repository
 BRANCH_TOOLS = re.compile(r"^mcp__.*github.*__(?:push_files|create_or_update_file|delete_file)$", re.I)
 CREATE_TOOL = re.compile(r"^mcp__.*github.*__create_repository$", re.I)
@@ -66,6 +69,20 @@ NARROW = re.compile(r"^-(?:i?name|i?path|i?regex|[amc](?:min|time)|newer\w*|empt
 NOT_SQL = re.compile(r"--[^\n]*|/\*.*?\*/|'(?:[^']|'')*'", re.S)
 EMPTIES = re.compile(r"^\s*(?:DROP\s+(TABLE|SCHEMA|DATABASE)|(TRUNCATE)|(DELETE)\s+FROM)\b(?P<rest>.*)", re.I | re.S)
 TEMPORARY = re.compile(r"\bCREATE\s+TEMP(?:ORARY)?\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([\w.\"]+)", re.I)
+#: the options of each database program that take a value, by letter and by name
+CONNECTS = {"h": "host", "p": "port", "U": "username"}
+VALUED = {
+    "psql": {**CONNECTS, "c": "command", "d": "dbname", "f": "file", "F": "field-separator", "L": "log-file", "o": "output",
+             "P": "pset", "R": "record-separator", "T": "table-attr", "v": "variable", "": "set"},
+    "dropdb": {**CONNECTS, "": "maintenance-db"},
+    "pg_restore": {**CONNECTS, "d": "dbname", "f": "file", "F": "format", "I": "index", "j": "jobs", "L": "use-list", "n": "schema",
+                   "N": "exclude-schema", "P": "function", "S": "superuser", "t": "table", "T": "trigger", "": "role"},
+}
+#: an address, also one whose front stands in a variable nobody can read here (`$SERVER/production`)
+ADDRESS = re.compile(r"^(?:postgres(?:ql)?://|(?=\$[^=\s]*/))([^/?]*)/?([^?]*)\??(.*)$", re.S)
+#: the options of `gh repo edit` and `gh repo create` that take a value
+REPO_VALUED = {"-d", "--description", "-h", "--homepage", "--default-branch", "--add-topic", "--remove-topic", "--visibility",
+               "--squash-merge-commit-message", "-g", "--gitignore", "-l", "--license", "-r", "--remote", "-s", "--source", "-t", "--team"}
 MAX_DEPTH = 3
 MAX_PATHS = 2000
 MAX_SQL = 4_000_000
@@ -160,6 +177,27 @@ def under(path: str, top: str) -> str | None:
     return "" if p == t else path[len(t) + 1:] if p.startswith(t + "/") else None
 
 
+def keeping(cfg: dict) -> list[tuple[str, dict]]:
+    """[(a kept path, its entry)], what the settings name first and then what the links directly in it name. A link to a
+    folder that holds the kept one or the home folder adds nothing, since it would keep the whole disk."""
+    named = [(os.path.realpath(os.path.expanduser(str(e["path"]))), e) for e in listed(cfg, "kept") if e.get("path")]
+    home, behind = os.path.realpath(os.path.expanduser("~")), []
+    for top, entry in named:
+        try:
+            with os.scandir(top) as inside:
+                links = [e.path for e in inside if e.is_symlink()]
+        except OSError:
+            continue
+        for link in links:
+            to, keep = os.path.realpath(link), entry.get("keep")
+            if under(top, to) is not None or under(home, to) is not None or under(to, top) is not None:
+                continue
+            if keep == "checkouts" and not os.path.exists(os.path.join(to, ".git")):
+                continue
+            behind.append((to, entry if keep == "all" else {**entry, "keep": "itself"}))
+    return named + behind
+
+
 def lost(path: str, recursive: bool, kept: list[tuple[str, dict]], narrow: bool = False, unread: bool = False) -> tuple[str, dict] | None:
     """(what is lost, the entry that keeps it) when this path is deleted, or None. `narrow` is a `find` that takes only
     some of the files, and `unread` a path whose last part is not known."""
@@ -182,6 +220,8 @@ def lost(path: str, recursive: bool, kept: list[tuple[str, dict]], narrow: bool 
         return None
     if entry.get("keep") == "all":
         return "this deletes a folder inside one that is kept", entry
+    if entry.get("keep") == "itself":                             # the project a link names, and its history
+        return ("this deletes a project with everything in it", entry) if rest == ".git" and not narrow else None
     child = rest and not narrow and not unread and (rest.count("/") == 0 or (rest.count("/") == 1 and rest.endswith("/.git")))
     if child and (entry.get("keep") == "children" or os.path.exists(os.path.join(p, ".git")) or rest.endswith("/.git")):
         return "this deletes a project with everything in it", entry
@@ -241,37 +281,71 @@ def text_of(path: str) -> str:
         return ""
 
 
+def options(program: str, args: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
+    """([(option, its value)], the free words), read the way the database programs read their line. An option carries
+    its name or, when it has none here, its letter."""
+    valued, given, free, i = VALUED[program], [], [], 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a == "--":
+            return given, free + args[i:]
+        if a.startswith("--"):
+            name, joined, value = a[2:].partition("=")
+            if name in valued.values() and not joined:
+                value, i = args[i] if i < len(args) else "", i + 1
+            given.append((name, value))
+        elif a.startswith("-") and len(a) > 1:
+            for at, letter in enumerate(a[1:], 2):
+                if letter in valued:                              # the rest of the word is its value, else the next word
+                    value = a[at:]
+                    if not value:
+                        value, i = args[i] if i < len(args) else "", i + 1
+                    given.append((valued[letter], value))
+                    break
+                given.append((letter, ""))
+        else:
+            free.append(a)
+    return given, free
+
+
+def database(name: str) -> str:
+    """The database that a name, an address or a string of settings (`host=x dbname=y`) means, "" when it says none."""
+    m = ADDRESS.match(name)
+    if m:
+        asked = re.search(r"(?:^|&)dbname=([^&]*)", m[3])
+        return unquote(asked[1] if asked else m[2])
+    if "=" in name:
+        asked = re.search(r"(?:^|\s)dbname\s*=\s*(?:'([^']*)'|(\S+))", name)
+        return (asked[1] or asked[2] or "") if asked else ""
+    return name
+
+
 def emptying(cmd: dict, here: str, given: str, bases: list[dict]) -> str | None:
     """`given` is the text a pipe hands to this command, when the line holds it."""
     words = cmd["words"]
     program = os.path.basename(words[0])
-    if program not in ("psql", "dropdb", "pg_restore"):
+    if program not in VALUED:
         return None
-    args = [commandline.expand(a, cmd["names"]) for a in words[1:]]
-    sql, files, plain, i = [cmd["heredoc"] or "", given], list(cmd["stdin"]), [], 0
-    while i < len(args):
-        a, value = args[i], args[i + 1] if i + 1 < len(args) else ""
-        if a in ("-c", "--command"):
-            sql.append(value)
-            i += 1
-        elif a.startswith("--command=") or (a.startswith("-c") and program == "psql"):
-            sql.append(a.partition("=")[2] if a.startswith("--") else a[2:])
-        elif a in ("-f", "--file") or a.startswith("--file="):
-            files.append(os.path.join(here, a.partition("=")[2] or value))
-            i += a in ("-f", "--file")
-        else:
-            plain.append(a)
-        i += 1
-    plain.append(cmd["env"].get("PGDATABASE") or cmd["names"].get("PGDATABASE") or "")
-    acts = empties(";\n".join([*sql, *(text_of(f) for f in files)])) if program == "psql" else []
+    opts, free = options(program, [commandline.expand(a, cmd["names"]) for a in words[1:]])
+    last = dict(opts)
+    connected, acts = "", []
+    if program == "psql":
+        sql = [cmd["heredoc"] or "", given, *(v for o, v in opts if o == "command")]
+        files = [*cmd["stdin"], *(os.path.join(here, v) for o, v in opts if o == "file")]
+        acts = empties(";\n".join([*sql, *(text_of(f) for f in files)]))
+        if "dbname" not in last and free:
+            last["dbname"], free = free[0], free[1:]
+        said_by = {k: cmd["env"].get(k) or cmd["names"].get(k) or "" for k in ("PGDATABASE", "PGUSER")}
+        # with no database named, psql takes the one that is called like the user
+        connected = database(last.get("dbname", "")) or said_by["PGDATABASE"] or last.get("username") or said_by["PGUSER"]
+    elif program == "dropdb":
+        connected, acts = free[0] if free else "", [("dropdb", "")]
+    elif {"c", "clean"} & set(last):
+        connected, acts = database(last.get("dbname", "")), [("pg_restore --clean", "")]
     for base in bases:
         names = [str(n) for n in base.get("names") or []]
-        there = any(re.search(rf"(?:^|[/=]|^-d){re.escape(n)}(?:$|[?\s])", a) for n in names for a in plain)
-        what = next((w for w, name in acts if (name in names if w == "DROP DATABASE" else there)), None)
-        if there and program == "dropdb":
-            what = "dropdb"
-        if there and program == "pg_restore" and {"-c", "--clean"} & set(args):
-            what = "pg_restore --clean"
+        what = next((w for w, name in acts if (name if w == "DROP DATABASE" else connected) in names), None)
         if what:
             return said(f"{what} empties a database that is kept", base)
     return None
@@ -388,14 +462,19 @@ def request(args: list[str], cmd: dict, here: str) -> tuple[str, str, dict[str, 
 def github(cmd: dict, here: str, cfg: dict) -> str | None:
     args = [commandline.expand(a, cmd["names"]) for a in cmd["words"][1:]]
     public, delete, main = part(cfg, "public"), part(cfg, "delete_repository"), part(cfg, "main")
-    if {"--help", "-h"} & set(args[:3]):
+    if "--help" in args or args[1:] == ["-h"]:
         return None
     opens = said("this makes a repository public, and what was read there cannot be taken back", public) if public else None
     if args[:1] == ["repo"]:
-        verb, rest = args[1] if len(args) > 1 else "", " ".join(args[2:])
-        if verb == "edit" and re.search(r"(?:^|\s)--visibility[= ]public\b", rest):
+        verb, flags, i = args[1] if len(args) > 1 else "", {}, 2
+        while i < len(args):                                      # a description may hold any word, so it is no option
+            name, joined, value = args[i].partition("=")
+            takes = name in REPO_VALUED and not joined
+            flags[name] = args[i + 1] if takes and i + 1 < len(args) else value
+            i += 2 if takes else 1
+        if verb == "edit" and flags.get("--visibility", "").lower() == "public":
             return opens
-        if verb in ("create", "new") and re.search(r"(?:^|\s)--public(?:=true)?(?:\s|$)", rest):
+        if verb in ("create", "new") and flags.get("--public", "false").lower() in ("", "true", "1", "t"):
             return opens
         return said("this deletes a repository with its issues and its history", delete) if verb == "delete" and delete else None
     if args[:1] != ["api"]:
@@ -424,12 +503,13 @@ def github(cmd: dict, here: str, cfg: dict) -> str | None:
 def judge(command: str, cwd: str, cfg: dict, depth: int = 0) -> str | None:
     if depth > MAX_DEPTH or not WORTH.search(command):
         return None
-    kept = [(os.path.realpath(os.path.expanduser(str(e["path"]))), e) for e in listed(cfg, "kept") if e.get("path")]
+    kept = keeping(cfg) if DELETES.search(command) else []
     bases, main, force = listed(cfg, "databases"), part(cfg, "main"), part(cfg, "force")
     given = loops(command)
     moves = [(at, w) for at, c in enumerate(commandline.parse(command))
              if (w := commandline.unwrap(c["words"])) and os.path.basename(w[0]) in ("cd", "pushd", "popd")]
     on: dict[str, str] = {}                                       # folder -> the branch the line changed it to
+    made: set[str] = set()                                        # the folders the line makes a repository in
     text = ""                                                     # what the step in front of a pipe prints
     for cmd, here in commandline.steps(command, cwd):
         words, piped = cmd["words"], text if cmd["piped"] else ""
@@ -454,6 +534,13 @@ def judge(command: str, cwd: str, cfg: dict, depth: int = 0) -> str | None:
         elif program == "git" and (main or force) and not lost_track:
             inv = commandline.parse_git(words[1:], here, cmd["names"])
             if inv and not unread_folder(words, cmd["names"]):
+                if inv["sub"] == "init":
+                    at = next((commandline.expand(a, cmd["names"]) for before, a in zip([""] + inv["args"], inv["args"])
+                               if not a.startswith("-") and before not in ("-b", "--initial-branch", "--template", "--separate-git-dir")), "")
+                    made.add(os.path.normpath(os.path.join(inv["dir"], at)))
+                fresh = os.path.normpath(inv["dir"]) in made and not os.path.exists(os.path.join(inv["dir"], ".git"))
+                if fresh:                                         # git would answer for a repository around this folder
+                    continue
                 if inv["sub"] == "push":
                     why = pushing(inv, cmd["names"], on.get(inv["dir"]), main, force)
                 else:
