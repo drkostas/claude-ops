@@ -1,0 +1,1 @@
+`claude-ops closed-box --https` lets the boxed command look up names and reach port 443 of other machines, so a program that reads web pages can run in a box. Everything else stays closed, port 443 of this Mac included, and `--prove` checks both.

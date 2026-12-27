@@ -167,6 +167,35 @@ def test_what_a_browser_needs_opens_none_of_the_ways(box):
     assert cb.report(tried)[0] == 0, cb.report(tried)[1]
 
 
+def test_a_box_for_web_pages_reaches_one_port_of_other_machines_and_not_of_this_mac(box):
+    text = cb.rules(cb.Box(**{**box.__dict__, "https": True}))
+    assert '(allow network-outbound (remote ip "*:443"))' in text and text.count('"*:') == 1
+    # the last rule wins, so the refusal has to stand behind the permission
+    assert text.index('(deny network-outbound (remote ip "localhost:443"))') > text.index('"*:443"')
+    named = cb.rules(cb.Box(**{**box.__dict__, "https": True, "reach": [443]}))
+    assert '(deny network-outbound (remote ip "localhost:443"))' not in named
+
+
+@on_a_mac
+def test_what_a_web_page_needs_opens_none_of_the_other_ways(box):
+    tried = cb.prove(cb.Box(**{**box.__dict__, "https": True}))
+    assert cb.report(tried)[0] == 0, cb.report(tried)[1]
+
+
+@pytest.mark.parametrize("https, port, open_ways", [(True, 443, 2), (True, 80, 1), (False, 443, 0)])
+def test_the_proof_wants_the_web_open_only_in_a_box_for_it(box, monkeypatch, https, port, open_ways):
+    """Without the network: both runs are answered here, the one in the box as the rules of that box would have it."""
+    answers = {n: cb.OPEN for n in cb.WEB_MUST_WORK}
+    inside = {n: cb.OPEN if k < open_ways else "PermissionError" for k, n in enumerate(cb.WEB_MUST_WORK)}
+    runs = iter([answers, inside])
+    monkeypatch.setattr(cb.socket, "getaddrinfo", lambda *a: [(0, 0, 0, "", ("192.0.2.1", port))])
+    monkeypatch.setattr(cb.subprocess, "run", lambda argv, **k: subprocess.CompletedProcess(
+        argv, 0, "" if argv[0] == cb._LSREGISTER else json.dumps(next(runs)), ""))
+    tried = cb.prove(cb.Box(**{**box.__dict__, "https": https}), elsewhere=("example.org", port))
+    assert cb.report(tried)[0] == 0, cb.report(tried)[1]
+    assert sum(not t.must_close for t in tried) == open_ways
+
+
 #: makes a semaphore, says its number, and sets it, which is the step that a database server ends at without the permission
 SEMAPHORE = """import ctypes, os
 lib = ctypes.CDLL(None, use_errno=True)
