@@ -31,7 +31,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 
-from . import killguard
+from . import killguard, proclist
 
 #: how the supervisor learns which file is its job's. It takes the name out of the command's environment
 FILE_ENV = "CLAUDE_OPS_JOB_FILE"
@@ -81,27 +81,18 @@ def _started_at(pid: int) -> float | None:
         return None
 
 
-def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        pass
-    return True
-
-
-def is_lost(row: dict, *, now: float | None = None, alive: Callable[[int], bool] = _alive,
+def is_lost(row: dict, *, now: float | None = None, alive: Callable[[int], bool | None] = proclist.alive,
             started_at: Callable[[int], float | None] = _started_at) -> bool:
-    """Whether the job of this row is gone without having ended. A process that is there and whose start
-    cannot be read counts as the job, since a running job called lost would be started twice."""
+    """Whether the job of this row is gone without having ended. A process that cannot be asked, or is there
+    and whose start cannot be read, counts as the job, since a running job called lost would be started twice."""
     now = time.time() if now is None else now
     pid = row.get("pid")
     if not isinstance(pid, int):
         return now - row["started"] > START_S
-    if not alive(pid):
+    runs = alive(pid)
+    if runs is False:
         return True
-    began = started_at(pid)
+    began = started_at(pid) if runs else None
     return began is not None and began - row["started"] > SAME_S
 
 

@@ -86,6 +86,7 @@ ROW = {"job": "x", "argv": ["a"], "cwd": "/", "log": "/l", "session": None, "sta
     ({}, True, 1000.0 + jobs.SAME_S + 1, True),     # after a restart the pid belongs to another program
     ({}, True, 1000.0 + jobs.SAME_S - 1, False),    # a supervisor that a loaded machine started late
     ({}, True, None, False),                        # the start could not be read, so it is not called lost
+    ({}, None, 1000.0 + jobs.SAME_S + 1, False),    # nothing could be asked about the process at all
     ({"pid": None, "started": 5000.0 - jobs.START_S + 1}, False, None, False),   # it may still be starting
     ({"pid": None, "started": 5000.0 - jobs.START_S - 1}, False, None, True),
 ])
