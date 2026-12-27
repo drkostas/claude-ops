@@ -8,11 +8,12 @@ of the first. The key travels in the `Idempotency-Key` header (`HEADER`), the na
 The caller's half asks once more by itself, and only when the first answer never came:
 
     key = same_ask.new_key()
-    got = same_ask.once_more(lambda: post("/orders", order, headers={same_ask.HEADER: key}), timed_out)
+    got = same_ask.once_more(lambda first_at: post("/orders", order, same_ask.headers(key, first_at)), timed_out)
 
 The server's half is one `Asks` for the whole process:
 
-    ask = ASKS.begin(key, about=("/orders", digest(body)))
+    key, first_at = same_ask.read(request.headers)
+    ask = ASKS.begin(key, about=("/orders", digest(body)), first_at=first_at)
     if not ask.first:
         return ask.wait(60)             # the first one's answer, also when it is still being worked out
     with ask:                           # however this ends, those who wait are let go
@@ -21,18 +22,25 @@ The server's half is one `Asks` for the whole process:
 
 A key that comes back with another `about` is a caller's mistake and raises `OtherAsk`. `ask.wait` raises
 `StillRunning` when the first one takes longer than that, and `NoAnswer` when it ended without one, such as
-by an error. Answers are kept in memory for `keep_s` seconds after their request ended, and at most `most`
-of them, so a server that was restarted knows no key from before. Work that must hold across a restart
-needs the key where the work itself is recorded, such as a unique column.
+by an error.
+
+Answers are kept in memory for `keep_s` seconds after their request ended, and at most `most` of them, so a
+server that was restarted knows no key from before. A second send therefore says when the first went out
+(`FIRST_SENT`, seconds since 1970, so the two clocks must agree). A server that has known every request since
+then carries out a key it does not hold, because the first never arrived. One that has not raises
+`Forgotten` and carries out nothing. Work that must hold across a restart needs the key where the work
+itself is recorded, such as a unique column.
 """
 from __future__ import annotations
 
 import threading
 import time
 import uuid
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Mapping, TypeVar
 
 HEADER = "Idempotency-Key"
+#: when the first request with this key was sent, on a second one only
+FIRST_SENT = "Idempotency-First-Sent"
 #: a longer key is not one, and is refused rather than kept
 KEY_MAX = 200
 
@@ -41,6 +49,10 @@ T = TypeVar("T")
 
 class OtherAsk(ValueError):
     """This key was used for another request."""
+
+
+class Forgotten(LookupError):
+    """This was sent before, and whether the first was carried out is not known here."""
 
 
 class StillRunning(TimeoutError):
@@ -55,11 +67,32 @@ def new_key() -> str:
     return str(uuid.uuid4())
 
 
-def once_more(send: Callable[[], T], unanswered: Callable[[T], bool]) -> T:
-    """What `send()` answers, asked a second time when `unanswered` says that the first got none. Both calls must
-    carry the same key, so `send` is made with it. An answer of any other kind, a refusal too, is not asked again."""
-    got = send()
-    return send() if unanswered(got) else got
+def headers(key: str, first_at: float | None = None) -> dict[str, str]:
+    """The headers of a request with this key. `first_at` is when it was first sent, for one that is sent again."""
+    return {HEADER: key, **({} if first_at is None else {FIRST_SENT: repr(float(first_at))})}
+
+
+def read(got: Mapping[str, str]) -> tuple[str | None, float | None]:
+    """The key and the time of the first send in a request's headers, None for each that is not there. A time that is
+    no number reads as 0, which no server can vouch for, so such a request is carried out by none."""
+    key, sent = (got.get(HEADER) or "").strip() or None, got.get(FIRST_SENT)
+    if sent is None:
+        return key, None
+    try:
+        at = float(sent)
+    except ValueError:
+        return key, 0.0
+    return key, at if at == at else 0.0
+
+
+def once_more(send: Callable[[float | None], T], unanswered: Callable[[T], bool],
+              clock: Callable[[], float] = time.time) -> T:
+    """What `send(None)` answers, or, when `unanswered` says that it got no answer, what `send(first_at)` answers, with
+    the time the first was sent. Both must carry the same key. An answer of any other kind, a refusal too, is not
+    asked again."""
+    first_at = clock()
+    got = send(None)
+    return send(first_at) if unanswered(got) else got
 
 
 class Ask:
@@ -96,12 +129,16 @@ class Ask:
 class Asks:
     """The requests a server has in hand and those that ended a short time ago, by their keys."""
 
-    def __init__(self, *, keep_s: float = 600.0, most: int = 500, clock: Callable[[], float] = time.monotonic):
+    def __init__(self, *, keep_s: float = 600.0, most: int = 500, clock: Callable[[], float] = time.time):
         self._keep_s, self._most, self._clock = keep_s, most, clock
         self._lock, self._held = threading.Lock(), {}      # type: ignore[var-annotated]
+        #: every request that came after this moment is held here. It starts with the first request and not with the
+        #: process, because a server that takes over from another may have started long before its first request
+        self._since: float | None = None
 
-    def begin(self, key: str, about: Any = None) -> Ask:
-        """The request with this key. `about` is what it asks for, anything that can be compared."""
+    def begin(self, key: str, about: Any = None, *, first_at: float | None = None) -> Ask:
+        """The request with this key. `about` is what it asks for, anything that can be compared. `first_at` is when it
+        was first sent, for one that says it is sent again."""
         if not key or len(key) > KEY_MAX:
             raise ValueError(f"a key is 1 to {KEY_MAX} characters")
         with self._lock:
@@ -111,7 +148,11 @@ class Asks:
                 if held["about"] != about:
                     raise OtherAsk("this key was used for another request")
                 return Ask(False, held, self._clock)
-            held = self._held[key] = {"about": about, "over": threading.Event(), "ended": None}
+            if self._since is None:
+                self._since = self._clock()
+            if first_at is not None and first_at <= self._since:
+                raise Forgotten("this was sent before, and whether it was carried out is not known here")
+            held = self._held[key] = {"about": about, "began": self._clock(), "over": threading.Event(), "ended": None}
             return Ask(True, held, self._clock)
 
     def state(self, key: str) -> str | None:
@@ -127,4 +168,4 @@ class Asks:
         extra = len(ended) - self._most
         for n, (at, k) in enumerate(ended):
             if at <= old or n < extra:
-                del self._held[k]
+                self._since = max(self._since or 0.0, self._held.pop(k)["began"])

@@ -5,7 +5,7 @@ import threading
 import pytest
 
 from claude_ops import same_ask
-from claude_ops.same_ask import Asks, NoAnswer, OtherAsk, StillRunning
+from claude_ops.same_ask import Asks, Forgotten, NoAnswer, OtherAsk, StillRunning
 
 
 def test_only_a_call_without_an_answer_is_sent_again():
@@ -15,13 +15,13 @@ def test_only_a_call_without_an_answer_is_sent_again():
         left = list(answers)
         sent.clear()
 
-        def send():
-            sent.append(1)
+        def send(first_at):
+            sent.append(first_at)
             return left.pop(0)
         return send
 
     lost = lambda got: got is None   # noqa: E731
-    assert same_ask.once_more(sender(None, "done"), lost) == "done" and len(sent) == 2
+    assert same_ask.once_more(sender(None, "done"), lost) == "done" and sent[0] is None and sent[1] > 0
     assert same_ask.once_more(sender("refused", "done"), lost) == "refused" and len(sent) == 1
     # twice at most, so a server that answers nobody is not asked for ever
     assert same_ask.once_more(sender(None, None, "done"), lost) is None and len(sent) == 2
@@ -95,3 +95,29 @@ def test_a_key_that_is_none_is_refused():
             Asks().begin(key)
     assert Asks().begin("x" * same_ask.KEY_MAX).first
     assert same_ask.new_key() != same_ask.new_key()
+
+
+def test_a_second_send_is_carried_out_only_when_the_first_surely_never_came():
+    now = [1000.0]
+    asks = Asks(keep_s=60, clock=lambda: now[0])
+    with pytest.raises(Forgotten):          # the first request of a new server was sent to the one before it
+        asks.begin("lost", first_at=999.0)
+    assert asks.state("lost") is None       # nothing was begun, so asking again says the same
+    now[0] = 1010.0
+    assert asks.begin("never came", first_at=1005.0).first
+    with asks.begin("old") as a:
+        a.answer(1)
+    now[0] = 1071.0                         # "old" is forgotten here, and with it every request up to its time
+    asks.begin("other")
+    for sent in (1005.0, 1010.0):
+        with pytest.raises(Forgotten):
+            asks.begin("old", first_at=sent)
+    assert asks.begin("new", first_at=1010.5).first
+
+
+def test_the_headers_say_what_they_were_given():
+    assert same_ask.read(same_ask.headers("k")) == ("k", None)
+    assert same_ask.read(same_ask.headers("k", 1700000000.123456)) == ("k", 1700000000.123456)
+    assert same_ask.read({}) == (None, None)
+    for wrong in ("yesterday", "", "nan"):
+        assert same_ask.read({same_ask.HEADER: "k", same_ask.FIRST_SENT: wrong}) == ("k", 0.0)

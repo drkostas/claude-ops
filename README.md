@@ -1399,10 +1399,11 @@ of the first request, also while that one is still being worked out.
 from claude_ops import same_ask
 
 key = same_ask.new_key()                                    # the caller
-got = same_ask.once_more(lambda: post(order, {same_ask.HEADER: key}), timed_out)
+got = same_ask.once_more(lambda first_at: post(order, same_ask.headers(key, first_at)), timed_out)
 
 ASKS = same_ask.Asks()                                      # the server, one for the process
-ask = ASKS.begin(key, about=(path, body))
+key, first_at = same_ask.read(request.headers)
+ask = ASKS.begin(key, about=(path, body), first_at=first_at)
 if not ask.first:
     return ask.wait(60)
 with ask:
@@ -1410,8 +1411,9 @@ with ask:
 ```
 
 A key that comes back for another request raises `OtherAsk`. `ASKS.state(key)` says "running", "ended" or None for a key
-it does not know. The answers are kept in memory for ten minutes, so a server that was restarted knows none of them. Work
-that must hold across a restart needs the key where the work itself is recorded, such as a unique column.
+it does not know. The answers are kept in memory for ten minutes, so a server that was restarted knows none of them. The
+second send says when the first went out, and a server that has not known every request since then raises `Forgotten`
+and carries out nothing, so a restart between the two never does the work twice. Work that must hold across a restart needs the key where the work itself is recorded, such as a unique column.
 
 ## One line of JSON under a length
 
