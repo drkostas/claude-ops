@@ -247,7 +247,10 @@ def _off(off: object) -> dict:
     said = off if isinstance(off, dict) else {"why": off}
     since = None
     with contextlib.suppress(ValueError, TypeError):
-        since = int(datetime.datetime.fromisoformat(said["since"]).timestamp()) if "since" in said else None
+        if "since" in said:
+            # Python 3.9 and 3.10 read a zone only as +02:00, so +0200 and Z are written that way first
+            at = re.sub(r"([+-]\d\d)(\d\d)$", r"\1:\2", re.sub(r"Z$", "+00:00", said["since"]))
+            since = int(datetime.datetime.fromisoformat(at).timestamp())
     why = said.get("why")
     return {"since": since, "why": why if isinstance(why, str) else None}
 

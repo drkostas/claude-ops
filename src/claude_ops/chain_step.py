@@ -26,10 +26,10 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import datetime
 import json
 import os
 import sys
-import time
 
 from claude_ops.hooks import chain
 
@@ -94,7 +94,7 @@ def switch(path: str, name: str, why: str | None) -> tuple[dict, bool]:
     if why:
         if step.get("keep"):
             raise Refused(f"{chain.step_name(step)} stays on. {kept(step)}")
-        step["off"] = {"since": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "why": why}
+        step["off"] = {"since": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "why": why}
     else:
         del step["off"]
     write(path, before, data)

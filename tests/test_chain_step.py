@@ -213,7 +213,8 @@ def test_a_broken_step_that_is_taken_out_is_only_out(conf, monkeypatch, capsys):
 
 @pytest.mark.parametrize("off,since,why", [
     (True, None, None), ("too slow", None, "too slow"), ({"why": "x", "since": "soon"}, None, "x"), ({"since": 5}, None, None),
-    ({"why": 7, "since": "2026-01-02T03:04:05+0200"}, 1767315845, None)])
+    ({"why": 7, "since": "2026-01-02T03:04:05+0200"}, 1767315845, None),
+    ({"why": "x", "since": "2026-01-02T01:04:05Z"}, 1767315845, "x")])
 def test_a_step_marked_by_hand_says_what_the_file_says(conf, capsys, off, since, why):
     data = json.loads(conf.read_text())
     data["steps"][0]["off"] = off
