@@ -13,6 +13,7 @@ from importlib import resources
 from pathlib import Path
 
 from . import __version__, chat, inject, restore, sessions, slots, unsaved
+from .waiting import span, span_words
 
 SKILLS = ("claude-ops", "chat-watcher", "mentor", "rover")
 
@@ -309,11 +310,12 @@ def cmd_unwrap_github(a) -> int:
 
 def cmd_merge(a) -> int:
     from . import merge
+    print(f"waiting at most {span_words(a.timeout)}", file=sys.stderr, flush=True)
     if len(a.numbers) == 1 and not a.confirm_prod:
         code, said = merge.merge_when_green(a.numbers[0], a.repo, method=a.method,
-                                            timeout_s=a.timeout * 60, poll_s=a.poll,
+                                            timeout_s=a.timeout, poll_s=a.poll,
                                             allow_no_checks=a.allow_no_checks,
-                                            follow_head=a.follow_head,
+                                            follow_head=a.follow_head, update_behind=True,
                                             dependency_bump=a.dependency_bump, dependency_follow=a.dependency_follow,
                                             dependency_bots=tuple(merge.dependency_bump.UPDATERS) + tuple(a.bot or ()))
         print(said, file=sys.stdout if code == 0 else sys.stderr)
@@ -322,7 +324,7 @@ def cmd_merge(a) -> int:
         print("--dependency-bump and --allow-no-checks apply to a single pull request only",
               file=sys.stderr)
         return 2
-    code, said = merge.cascade(a.numbers, a.repo, method=a.method, timeout_s=a.timeout * 60,
+    code, said = merge.cascade(a.numbers, a.repo, method=a.method, timeout_s=a.timeout,
                                poll_s=a.poll, confirm_prod=a.confirm_prod, follow_head=a.follow_head,
                                prod_environment=a.prod_environment)
     print(said, file=sys.stdout if code == 0 else sys.stderr)
@@ -347,7 +349,7 @@ def cmd_open_pr(a) -> int:
 def cmd_rescan(a) -> int:
     from . import rescan
     code, said = rescan.rescan(a.number, a.repo, head=a.head, pattern=a.title or rescan.INCOMPLETE,
-                               timeout_s=a.timeout * 60,
+                               timeout_s=a.timeout,
                                poll_s=a.poll)
     print(said, file=sys.stdout if code == 0 else sys.stderr)
     return code
@@ -489,7 +491,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--repo", help="owner/name (default: the repository of the current folder)")
     s.add_argument("--method", choices=("merge", "squash", "rebase", "auto"), default="merge",
                    help="auto: the first of merge, squash and rebase the repository allows")
-    s.add_argument("--timeout", type=float, default=30, help="minutes to wait for running checks")
+    s.add_argument("--timeout", type=span("m"), default="30", metavar="TIME",
+                   help="how long to wait for running checks, 90s, 40m or 2h; a bare number is minutes, where "
+                        "checks' is seconds (default 30)")
     s.add_argument("--poll", type=float, default=20, help="seconds between checks")
     s.add_argument("--allow-no-checks", action="store_true",
                    help="merge a pull request that has no checks at all (one pull request only)")
@@ -533,7 +537,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--head", help="act only while this is the pull request's head (exit 8 otherwise)")
     s.add_argument("--title", default=None, help="a regular expression for a run's title that says the app could "
                                                  "not complete (default: 'could not complete', any case)")
-    s.add_argument("--timeout", type=float, default=30, help="minutes to wait for the new runs")
+    s.add_argument("--timeout", type=span("m"), default="30", metavar="TIME",
+                   help="how long to wait for the new runs, 90s, 40m or 2h; a bare number is minutes (default 30)")
     s.add_argument("--poll", type=float, default=20, help="seconds between reads")
     s.set_defaults(func=cmd_rescan)
 

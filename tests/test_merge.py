@@ -39,9 +39,10 @@ def as_rest(view, words=None):
     return runs, statuses
 
 
-def rest_pr(head=HEAD, merged=False, merge_sha="fedcba9876543", base="main"):
-    """A pull request as the REST API returns it."""
-    return {"state": "closed" if merged else "open", "merged": merged, "head": {"sha": head},
+def rest_pr(head=HEAD, merged=False, merge_sha="fedcba9876543", base="main", state="CLEAN"):
+    """A pull request as the REST API returns it, with `state` as its merge state."""
+    return {"mergeable": state != "DIRTY", "mergeable_state": state.lower(),
+            "state": "closed" if merged else "open", "merged": merged, "head": {"sha": head},
             "base": {"ref": base}, "merge_commit_sha": merge_sha}
 
 
@@ -232,7 +233,7 @@ class FakeRepo:
 
     def __init__(self, prs, *, strict=False, checks="success", deployment="success"):
         self.prs = {p.n: p for p in prs}
-        self.strict, self.checks, self.deployment = strict, checks, deployment
+        self.strict, self.checks, self.deployment, self.runs = strict, checks, deployment, []
         self.calls = []
 
     def __call__(self, args):
@@ -288,7 +289,7 @@ class FakeRepo:
     def _api(self, path):
         if "/pulls/" in path:                  # the single merge reads the pull request over REST
             p = self.prs[path.rsplit("/", 1)[-1]]
-            return run(out=json.dumps(rest_pr(head=p.oid, merged=p.merged, merge_sha=p.merge_oid)))
+            return run(out=json.dumps(rest_pr(head=p.oid, merged=p.merged, merge_sha=p.merge_oid, state=p.status)))
         if "/commits/" in path and path.rsplit("/", 2)[-2] == "commits":
             sha = path.rsplit("/", 1)[-1]      # update-branch's commit sits on the head it updated
             return run(out=(sha[:-1] if sha.endswith("u") else "") + "\n")
@@ -302,8 +303,12 @@ class FakeRepo:
                 return run(out=json.dumps({"check_runs": [
                     {"id": None, "name": "ci", "status": "completed" if done else "in_progress",
                      "conclusion": "success" if done else None}]}))
+            if self.checks is None:            # the repository runs nothing on a merge commit
+                return run(out=json.dumps({"check_runs": []}))
             return run(out=json.dumps({"check_runs": [{"name": "ci", "status": "completed",
                                                        "conclusion": self.checks}]}))
+        if "actions/runs" in path:
+            return run(out=json.dumps({"workflow_runs": self.runs}))
         if "/statuses" in path:
             return run(out=json.dumps([{"state": self.deployment}]))
         if "deployments" in path:
@@ -472,6 +477,78 @@ def test_confirm_production_needs_both_checks_and_the_deployment():
     ok, msg = merge.confirm_production("owner/repo", "abc", gh=FakeRepo([], checks="failure"),
                                        sleep=lambda s: None, clock=lambda: 0.0)
     assert not ok and "did not pass" in msg
+
+
+def one(gh, number="1", **kw):
+    """merge_when_green on a set of pull requests, on a clock that moves only when it sleeps."""
+    t = [0.0]
+    kw.setdefault("update_behind", True)
+    code, said_ = merge.merge_when_green(number, "owner/repo", gh=gh, poll_s=10, settle_s=30, timeout_s=600,
+                                         sleep=lambda s: t.__setitem__(0, t[0] + s), clock=lambda: t[0], **kw)
+    return code, said_, t[0]
+
+
+def updates(gh):
+    return [c for c in gh.calls if c[:2] == ["pr", "update-branch"]]
+
+
+def test_a_conflict_ends_a_single_merge_before_any_waiting():
+    gh = FakeRepo([PR(1, status="DIRTY")])
+    code, said_, waited = one(gh)
+    assert code == 9 and "conflicts with main" in said_ and not merges_of(gh, "1"), said_
+    assert waited == 10, "one more look, since the first may be of a moment before a push"
+
+
+def test_a_single_pull_request_behind_its_base_is_brought_up_to_date_and_merged():
+    gh = FakeRepo([PR(1, status="BEHIND")])
+    code, said_, _ = one(gh)
+    assert code == 0 and gh.prs["1"].merged and len(updates(gh)) == 1, said_
+    assert gh.prs["1"].oid[:12] in said_, "it merges the commit the update made"
+
+
+def test_a_caller_that_does_not_ask_for_it_gets_no_write_to_the_branch():
+    gh = FakeRepo([PR(1, status="BEHIND")])
+    code, said_, _ = one(gh, update_behind=False)
+    assert code == 2 and not updates(gh) and not gh.prs["1"].merged, said_
+
+
+def test_a_push_during_the_update_is_not_merged():
+    class Pushed(FakeRepo):
+        def __call__(self, args):
+            got = super().__call__(args)
+            if args[:2] == ["pr", "update-branch"]:
+                self.prs["1"].oid = "somebodyelse"
+            return got
+    gh = Pushed([PR(1, status="BEHIND")])
+    code, said_, _ = one(gh)
+    assert code == 8 and not gh.prs["1"].merged, said_
+
+
+def test_an_update_github_refuses_is_said():
+    class Refused(FakeRepo):
+        def __call__(self, args):
+            return run(1, err="no write access") if args[:2] == ["pr", "update-branch"] else super().__call__(args)
+    code, said_, _ = one(Refused([PR(1, status="BEHIND")]))
+    assert code == 4 and "no write access" in said_, said_
+
+
+def confirm(gh, timeout_s=600):
+    t = [0.0]
+    ok, msg = merge.confirm_production("owner/repo", "abc", gh=gh, poll_s=10, settle_s=30, timeout_s=timeout_s,
+                                       sleep=lambda s: t.__setitem__(0, t[0] + s), clock=lambda: t[0])
+    return ok, msg, t[0]
+
+
+def test_a_good_deployment_of_a_commit_without_checks_is_confirmed():
+    ok, msg, waited = confirm(FakeRepo([], checks=None))
+    assert ok and "no check runs on that commit" in msg and waited == 30, msg
+
+
+def test_a_commit_whose_workflow_has_not_made_its_checks_yet_is_waited_for():
+    gh = FakeRepo([], checks=None)
+    gh.runs = [{"name": "Tests", "status": "queued"}]
+    ok, msg, _ = confirm(gh, timeout_s=100)
+    assert not ok and "timed out (checks none reported" in msg, msg
 
 
 def said(name, title, summary=""):

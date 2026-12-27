@@ -11,7 +11,7 @@ outcome its own exit status. A read refused for the rate limit, or one that gets
 again at the next look and never counts as a failure.
 
     claude-ops checks 123 --wait                          # the repository of the current folder
-    claude-ops checks 123 --repo owner/name --wait --timeout 3600 --interval 60
+    claude-ops checks 123 --repo owner/name --wait --timeout 1h --interval 60
     claude-ops checks 123 --repo owner/name               # read once, the same exit codes
 
 "Passed" is merge's reading. Every check on the head passed, no workflow run on the head is still
@@ -20,9 +20,14 @@ going, every check the base branch requires has reported (where that list can be
 push. The head is read again on each look, so a push while it waits is followed to the new head, and
 the head that was judged is named in the last line.
 
+A pull request in conflict with its base is its own answer. GitHub starts no pull request workflow then, so the
+checks of other apps can all be green while no test ran. When no workflow of the repository ran on the head, that is
+exit 9 and never a pass.
+
 Exit codes: 0 every check passed, 3 a check did not pass (named, with what it said), 4 GitHub could not
 be read until the timeout, or refused a read no later read can change (no such pull request, no
-access), 2 checks still running at the timeout (or none reported), 1 the arguments were wrong.
+access), 9 it conflicts with its base and no workflow ran on its head, 2 checks still running at the timeout (or none
+reported), 1 the arguments were wrong.
 """
 from __future__ import annotations
 
@@ -31,6 +36,7 @@ import sys
 import time
 
 from . import merge
+from .waiting import span, span_words
 
 #: the defaults of --timeout, --interval and --settle, in seconds
 TIMEOUT_S, INTERVAL_S, SETTLE_S = 1800.0, 30.0, 60.0
@@ -41,8 +47,8 @@ def judge(number: str, repo: str | None = None, *, wait: bool = False, timeout_s
           sleep=time.sleep, clock=time.monotonic) -> tuple[int, str]:
     """(exit code, one line) for the checks on the pull request's head.
 
-    Without `wait` it reads once: 0 passed, 3 failed, 4 unreadable, 2 anything else (running, none,
-    a run still going). With `wait` it reads every `interval_s` until one of those is final or
+    Without `wait` it reads once: 0 passed, 3 failed, 4 unreadable, 9 in conflict with nothing run, 2 anything else
+    (running, none, a run still going). With `wait` it reads every `interval_s` until one of those is final or
     `timeout_s` has passed. `gh(args)` runs gh and returns a CompletedProcess; tests pass their own."""
     code, said, pr = merge.wait_until_green(
         number, repo, timeout_s=timeout_s if wait else 0, poll_s=interval_s,
@@ -68,14 +74,16 @@ def main(argv: list[str] | None = None) -> int:
     ap = _Parser(prog="claude-ops checks",
                  description="Wait for the checks on a pull request's head over GitHub's REST API. Exit 0 every "
                              "check passed, 3 a check did not pass, 4 GitHub could not be read until the timeout, "
-                             "2 checks still running at the timeout, 1 wrong arguments. A rate-limit refusal is "
+                             "9 it conflicts with its base and no workflow ran, 2 checks still running at the timeout, "
+                             "1 wrong arguments. A rate-limit refusal is "
                              "retried, never counted as a failure.")
     ap.add_argument("number", help="the pull request number")
     ap.add_argument("--repo", help="owner/name (default: the repository of the current folder)")
     ap.add_argument("--wait", action="store_true",
                     help="wait until the checks end or the timeout passes (default: read once)")
-    ap.add_argument("--timeout", type=float, default=TIMEOUT_S, metavar="SECONDS",
-                    help=f"seconds to wait with --wait (default {TIMEOUT_S:g})")
+    ap.add_argument("--timeout", type=span("s"), default=TIMEOUT_S, metavar="TIME",
+                    help=f"how long to wait with --wait, 90s, 40m or 2h; a bare number is seconds, where merge's is "
+                         f"minutes (default {TIMEOUT_S:g})")
     ap.add_argument("--interval", type=float, default=INTERVAL_S, metavar="SECONDS",
                     help=f"seconds between reads with --wait (default {INTERVAL_S:g})")
     ap.add_argument("--settle", type=float, default=SETTLE_S, metavar="SECONDS",
@@ -84,6 +92,8 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     if min(a.timeout, a.interval, a.settle) < 0:
         ap.error("--timeout, --interval and --settle cannot be negative")
+    if a.wait:
+        print(f"waiting at most {span_words(a.timeout)}", file=sys.stderr, flush=True)
     code, said = judge(a.number, a.repo, wait=a.wait, timeout_s=a.timeout, interval_s=a.interval,
                        settle_s=a.settle)
     print(said, file=sys.stdout if code == 0 else sys.stderr)

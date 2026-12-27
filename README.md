@@ -140,7 +140,7 @@ that is not a limit, 4 the limit refused every try, 5 the branch is not on the r
 
 ```bash
 claude-ops merge 123                                   # the repository of the current folder
-claude-ops merge 123 --repo owner/name --method squash # waits up to 30 minutes for running checks
+claude-ops merge 123 --repo owner/name --method squash # waits up to 30 minutes for running checks (--timeout 45m, 2h)
 claude-ops merge 123 --repo owner/name --method auto --dependency-bump minor   # a bot's update only
 ```
 
@@ -151,7 +151,13 @@ with nothing merged (`--follow-head` merges whatever head is green at the end in
 the merge commit of the command's own `update-branch` counts as the same head.
 Exit codes: 0 merged, 2 still running or no checks, 3 a check failed, 4 the merge was refused or
 GitHub could not be read, 5 not open, 6 not the dependency update asked for, 8 the head moved while
-it waited.
+it waited, 9 it conflicts with its base.
+
+It also reads whether GitHub can merge the pull request at all. A conflict with the base ends the wait after two
+looks and names the base, because no waiting changes that. Where a rule asks for up-to-date branches, a pull request
+that is only behind is brought up to date with `gh pr update-branch`, and the wait goes on for the checks of the commit
+that made. In Python that is `merge_when_green(..., update_behind=True)`, off by default because it writes to the
+pull request's branch.
 
 It reads the pull request and the checks on its head over GitHub's REST API, not through gh's GraphQL
 `statusCheckRollup`. The two APIs have separate hourly allowances, and GraphQL's can run out while
@@ -198,7 +204,7 @@ names the open security alerts the update closes, with their severity, from the 
 
 ```bash
 claude-ops checks 123 --wait                              # the repository of the current folder
-claude-ops checks 123 --repo owner/name --wait --timeout 3600 --interval 60
+claude-ops checks 123 --repo owner/name --wait --timeout 1h --interval 60
 claude-ops checks 123 --repo owner/name                   # read once, the same exit codes
 ```
 
@@ -210,9 +216,19 @@ decision `claude-ops merge` uses, and gives each outcome its own exit status.
 
 Exit codes: 0 every check passed, 3 a check did not pass (named, with what the check said about
 itself), 4 GitHub could not be read until the timeout, or refused a read that cannot change (no such
-pull request, no access), 2 checks still running at the timeout (or none reported), 1 wrong
-arguments. A read refused for the rate limit, a server error, or no answer at all is tried again at
-the next interval and is never counted as a failure.
+pull request, no access), 9 it conflicts with its base and no workflow ran on its head, 2 checks still
+running at the timeout (or none reported), 1 wrong arguments. A read refused for the rate limit, a
+server error, or no answer at all is tried again at the next interval and is never counted as a
+failure. Once a look could be read, any other refusal, such as a 404 for a commit GitHub named a moment
+before, ends the wait only when three looks in a row get one.
+
+GitHub starts no pull request workflow while a pull request conflicts with its base. The checks of other
+apps, a secret scanner for example, still run and pass, so "every check passed" would be true with no
+test run. That is what exit 9 is for. A conflict that came after the workflows ran is not one.
+
+`--timeout` takes `90s`, `40m` or `2h` here, in `merge` and in `rescan`. A bare number means seconds for `checks` and
+minutes for the other two, as it always did, and the first line `checks --wait` and `merge` print says how long they
+wait.
 
 "Passed" is merge's reading. Every check run and commit status on the head passed (`neutral` does
 not), no workflow run on the head is still going, every check the base branch requires has reported
