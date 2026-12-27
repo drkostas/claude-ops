@@ -49,9 +49,36 @@ def test_top_that_fails_or_says_nothing_is_unknown_and_never_empty(monkeypatch):
     assert footprint.every_gb(timeout=1) is None
 
 
+WITH_PACKED = """Processes: 3 total
+
+PID    MEM    CMPRS
+3724   4111M+ 1024M-
+219    753M-  512M
+90     0B     0B
+"""
+
+
+def test_what_macos_compressed_is_read_beside_the_footprint():
+    sizes = footprint.parse_sizes(WITH_PACKED)
+    assert list(sizes) == [3724, 219, 90]
+    assert sizes[219].packed == 0.5 and sizes[3724].packed == 1 and round(sizes[3724].footprint, 3) == 4.015
+    assert footprint.parse_top(WITH_PACKED) == {pid: size.footprint for pid, size in sizes.items()}
+    assert footprint.parse_sizes(TOP)[3011] == (4.01, None), "a text without the column says so, and not 0"
+
+
+def test_compressed_memory_that_no_process_owns_is_what_is_left_over():
+    sizes = footprint.parse_sizes(WITH_PACKED)
+    assert footprint.packed_by_nobody_gb(sizes, 65536 * 10) == 8.5
+    assert footprint.packed_by_nobody_gb(sizes, 65536) == -0.5, "a shared page counts for each of its owners"
+    assert footprint.packed_by_nobody_gb(sizes, 65536 * 10, page_bytes=4096) == 1.0
+    assert footprint.packed_by_nobody_gb(footprint.parse_sizes(TOP), 65536) is None
+
+
 @mac
 def test_every_users_processes_are_in_the_table():
-    sizes = footprint.every_gb(timeout=120)
+    both = footprint.every_size(timeout=120)
+    assert all(size.packed is not None for size in both.values())
+    sizes = {pid: size.footprint for pid, size in both.items()}
     assert sizes[1] > 0 and footprint.footprint_gb(1) is None, "launchd belongs to root"
     assert 0.2 < sizes[os.getpid()] / footprint.footprint_gb(os.getpid()) < 5
     assert proclist.path(1) == "/sbin/launchd"
