@@ -1,0 +1,1 @@
+`claude-ops chain-step off STEP --why "..."` takes one step out of a hook chain, for a check that refuses what it should let through, and `chain-step on STEP` puts it back in its place with its settings. `chain-step list` shows every step and, for one that is out, since when and why. In the chain's file a step with `off` in it is not run.

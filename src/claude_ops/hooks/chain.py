@@ -58,6 +58,13 @@ things say that it was skipped:
   is optional, and without them the step's own `tools` decide. A list of such objects refuses what any of
   them names, for a step that guards one set of words in a shell command and another in an MCP call.
 
+A step with `off` in it is not run, and it keeps its place and its settings in the file. That is the way out when a
+check refuses what it should let through. `claude-ops chain-step` (`claude_ops.chain_step`) writes it, with the time
+and the reason, takes it away again, and lists the steps:
+
+    claude-ops chain-step off held_devices --why "it refuses a call the person allowed"
+    claude-ops chain-step on held_devices
+
 Claude Code ends a hook that runs past the `timeout` in settings.json, and the call then goes on with nothing
 checked. So the chain keeps its own time. It stops by itself `limit_s` seconds after its process began (24 when
 the file does not say, for a hook timeout of 30; keep it some seconds below yours), which counts the time a busy
@@ -201,7 +208,7 @@ def _steps(text: str) -> list[dict]:
     steps = json.loads(text)["steps"]
     if not isinstance(steps, list):
         raise TypeError("steps is not a list")
-    return [s for s in steps if isinstance(s, dict)]
+    return [s for s in steps if isinstance(s, dict) and not s.get("off")]
 
 
 def _limit(text: str) -> float:
