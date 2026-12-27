@@ -1854,6 +1854,12 @@ python -m venv .venv && .venv/bin/pip install -e '.[test]'
 
 The tests use temporary chat folders, fake senders and fake lock links, so they need no running chats.
 
+## Related projects
+
+- [claude-human](https://github.com/drkostas/claude-human) shows a Mac window on a phone, sends phone notifications and asks a person to do a step an agent cannot do.
+- [margin](https://github.com/drkostas/margin) publishes a repository's markdown to an Outline wiki and brings the comments back to an agent.
+- [ditto-code](https://github.com/drkostas/ditto-code) runs Claude Code on a local model.
+
 ## License
 
 MIT
