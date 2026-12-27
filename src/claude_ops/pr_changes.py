@@ -51,6 +51,11 @@ which open pull request already changes the same function, by number.
   the list is whole, and `same_work_lines` adds a line saying how many could not be read when it is
   not, so a list missing some never reads as all of them.
 
+- `touching(repo, files, git_dir, since=...)` is the same question asked with files in hand: the open
+  pull requests that change one of them, what reached the main branch after the commit `since` and
+  changed one of them (`landed`, from the clone alone), and a line for each thing that could not be
+  read, so an empty answer is never one that was not read.
+
 The read is done in batches of `BATCH` pull requests: one `git rev-list` for each base finds the
 merge bases, one `git diff-tree --stdin` prints every diff, and `git cat-file` reads each changed
 file's text once (by its blob id, in groups of at most `BLOB_BYTES`), so a repository with hundreds
@@ -900,6 +905,74 @@ def same_work_lines(found: dict) -> list[str]:
     if not found["complete"]:
         nums = ", ".join(f"#{n}" for n in found["unread"][:5]) + (", ..." if len(found["unread"]) > 5 else "")
         out.append(f"this list is incomplete: {len(found['unread'])} of {found['open']} open pull requests {UNREAD} ({nums})")
+    return out
+
+
+#: the pull request a commit on the main branch came from, in the subject a merge or a squash gives it
+MERGED_AS = re.compile(r"^Merge pull request #(\d+)\b|\(#(\d+)\)$")
+
+
+def landed(git_dir: str, files, since: str, *, main: str = "origin/main", run=subprocess.run) -> tuple[list[dict], str]:
+    """(what reached `main` after the commit `since` and changed one of `files`, newest first, ""), or ([], why) when
+    git could not say, so an empty list with no reason means that nothing did. Each is {"number", "commit", "at",
+    "files"}, where `number` is the pull request its subject names or None, and `files` the ones of `files` it changed.
+    It reads the first parents only, so a merge counts once and with everything it brought. `main` is the clone's own
+    copy of the branch, so fetch first when the newest matters."""
+    wanted = sorted(set(files))
+    if not wanted:
+        return [], ""
+    said, why = _git(git_dir, "--literal-pathspecs", "log", "--first-parent", "-m", "--name-only", "-z",
+                     "--format=%x01%H%x02%cI%x02%s%x02", f"{since}..{main}", "--", *wanted, run=run)
+    if said is None:
+        return [], why
+    out = []
+    for block in said.split("\x01")[1:]:
+        commit, at, subject, names = block.split("\x02", 3)
+        named = MERGED_AS.search(subject)
+        changed = {n.strip("\n") for n in names.split("\0")}
+        out.append({"number": int(named.group(1) or named.group(2)) if named else None, "commit": commit, "at": at,
+                    "files": [f for f in wanted if f in changed]})
+    return out, ""
+
+
+def touching(repo: str | None, files, git_dir: str = ".", *, since: str | None = None, main: str = "origin/main",
+             exclude=(), listing: list[dict] | None = None, run=subprocess.run, env: dict | None = None,
+             deadline_s: float | None = None, clock=time.monotonic, **kw) -> dict:
+    """Which other changes touch one of `files`: {"open": the open pull requests, "live": what reached `main` after the
+    commit `since` (`landed`, asked only when `since` is given), "unread": a line for each thing that could not be read}.
+    An open one is {"number", "title", "branch", "head", "files"}, with the files it shares.
+
+    An empty list beside a line in "unread" does not mean that nobody touches the files, so show those lines too. A
+    shared file does not mean that two changes conflict either, which only a merge of the two can say.
+
+    `exclude` holds the numbers and branches of the caller's own pull requests. `listing` stands in for `changes`, and
+    `kw` goes to it. `deadline_s` is one clock over both reads. The clone is read first, so a slow GitHub costs only the
+    open pull requests."""
+    out: dict = {"open": [], "live": [], "unread": []}
+    wanted = set(files)
+    if not wanted:
+        return out
+    skip = {str(e) for e in exclude}
+    run = with_env(run, env)
+    left = None
+    if deadline_s is not None:
+        run, left = within(run, deadline_s, clock=clock)
+    if since:
+        rows, why = landed(git_dir, wanted, since, main=main, run=run)
+        if why:
+            out["unread"].append(f"what reached {main} after {since[:10]} {UNREAD}: {why}")
+        out["live"] = [r for r in rows if str(r["number"]) not in skip]
+    problems: list[str] = []
+    if listing is None:
+        listing = changes(repo, git_dir, run=run, unread=problems, clock=clock,
+                          deadline_s=None if left is None else max(0.0, left()), **kw)
+    others = _listed(listing, exclude)
+    out["unread"] += unread_lines(others, problems)
+    for r in others:
+        shared = sorted(wanted & set(r.get("files") or {}))
+        if shared and not r.get("unread"):
+            out["open"].append({"number": r.get("number"), "title": r.get("title", ""), "branch": r.get("branch", ""),
+                                "head": r.get("head"), "files": shared})
     return out
 
 
