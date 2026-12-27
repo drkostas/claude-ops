@@ -1207,7 +1207,7 @@ standstill.held_up("~/Library/Logs/standstill/standstill-20260101T120000Z.txt")
 # [('turnstile waiting for editor [1710], kernel mutex owned by kernel_task [0]', 10), ...]
 ```
 
-When a Mac answers nobody for about a minute and a half, its kernel ends it on purpose, and the report shows only what happened to run at that moment. A standstill that passes says more. `watch()` asks three small things every 10 seconds (a file made safe on the disk, a program started, a user's name looked up), and calls you once when one of them has had no answer for 30 seconds, or when the watcher itself got no turn for that long. `picture()` then lets macOS's `spindump` write down what every program waits for. It needs root, and by default asks `sudo -n`. `held_up()` reads the owners of the locks out of it. A picture holds the paths of running programs, so keep it private.
+When a Mac answers nobody for about a minute and a half, its kernel ends it on purpose, and the report shows only what happened to run at that moment. A standstill that passes says more. `watch()` asks three small things every 10 seconds (a file made safe on the disk, a program started, a user's name looked up), and calls you once when one of them has had no answer for 30 seconds, or when the watcher itself got no turn for that long. `picture()` then lets macOS's `spindump` write down what every program waits for. It needs root, and by default asks `sudo -n`. `held_up()` reads the owners of the locks out of it. `taken_at()` says when it really began, because in a complete standstill `spindump` itself has to wait too. A picture holds the paths of running programs, so keep it private.
 
 ## The adb server's log under a size
 
