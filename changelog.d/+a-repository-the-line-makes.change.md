@@ -1,0 +1,1 @@
+`claude_ops.hooks.no_way_back` judges a push from a repository that the same line makes (`git init`, `git clone`) by the remotes the line names, so a forced push from a new folder is refused as well. A `\c name` in the text for psql counts from there on.

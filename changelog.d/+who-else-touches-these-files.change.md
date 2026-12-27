@@ -1,0 +1,1 @@
+`pr_changes.touching` answers which other changes touch a set of files. It lists the open pull requests, what reached the main branch after a given commit (`pr_changes.landed`, read from the clone alone), and what could not be read, so an empty answer always means that nobody touches them.

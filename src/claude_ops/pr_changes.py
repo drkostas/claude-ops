@@ -51,6 +51,11 @@ which open pull request already changes the same function, by number.
   the list is whole, and `same_work_lines` adds a line saying how many could not be read when it is
   not, so a list missing some never reads as all of them.
 
+- `touching(repo, files, git_dir, since=...)` is the same question asked with files in hand: the open
+  pull requests that change one of them, what reached the main branch after the commit `since` and
+  changed one of them (`landed`, from the clone alone), and a line for each thing that could not be
+  read, so an empty answer is never one that was not read.
+
 The read is done in batches of `BATCH` pull requests: one `git rev-list` for each base finds the
 merge bases, one `git diff-tree --stdin` prints every diff, and `git cat-file` reads each changed
 file's text once (by its blob id, in groups of at most `BLOB_BYTES`), so a repository with hundreds
@@ -703,7 +708,9 @@ DOTTED_HEAD = re.compile(r"\b([A-Z][A-Za-z0-9_]*)\.[A-Za-z_]")
 CALLED = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
 BACKTICKED = re.compile(r"`([A-Za-z_]\w*)`")
 DOTTED = re.compile(r"\b[A-Za-z_]\w*\.([A-Za-z_]\w*)\b")
-UNDERSCORED = re.compile(r"\b([A-Za-z]\w*_\w+)\b")
+#: a name with an underscore inside, or one that begins with it and does not end with it (`_take_lock`, never `__init__` or an
+#: emphasised `_word_`)
+UNDERSCORED = re.compile(r"\b([A-Za-z]\w*_\w+|_+[A-Za-z]\w*[A-Za-z0-9])\b")
 
 
 def names_in(text: str) -> dict[str, set[str]]:
@@ -730,33 +737,42 @@ def _listed(listing: list[dict], exclude=()) -> list[dict]:
 
 #: the time the look at the named files themselves may take, after the read of the pull requests (`functions_held`)
 HELD_S = 10.0
+#: the third part of a `functions_held` key for a file as it stood where the branch began
+START = "start"
 
 
 def functions_held(listing: list[dict], text: str, *, git_dir: str = ".", exclude=(), ref_prefix: str = "origin/",
-                   run=subprocess.run, env: dict | None = None) -> dict[tuple[str, str], frozenset | None] | None:
+                   run=subprocess.run, env: dict | None = None) -> dict[tuple, frozenset | None] | None:
     """{(branch, path): the functions the file holds there} for each file the text names, on the branch and on the base of
-    every pull request that changes it. A file that is not there holds none, and one whose functions cannot be told (a
+    every pull request that changes it, and under (branch, path, START) where the branch began, so that a branch older
+    than the function is told from one that removed it. A file that is not there holds none, and one whose functions cannot be told (a
     syntax error, or no definition in it) is None. {} when the text names no file together with a function, which reads
     nothing, and None when git could not answer. `overlaps` needs it to say that a pull request changes the file and NOT
     the function the text names."""
     named = names_in(text)
     if not named["files"] or not named["functions"]:
         return {}
-    where = {(ref, path) for pr in _listed(listing, exclude) for path in (pr.get("files") or {})
-             if _named_path(path, named["files"]) for ref in (pr.get("branch") or "", pr.get("base") or "main")}
-    if not where:
+    rows = [(pr.get("branch") or "", pr.get("base") or "main", path) for pr in _listed(listing, exclude)
+            for path in (pr.get("files") or {}) if _named_path(path, named["files"])]
+    if not rows:
         return {}
     bounded, _left = within(with_env(run, env), HELD_S)
+    where = {(ref, path): f"{ref_prefix}{ref}:{path}" for branch, base, path in rows for ref in (branch, base)}
     try:
-        got = definitions_at(git_dir, [f"{ref_prefix}{ref}:{path}" for ref, path in sorted(where)], run=bounded)
+        oids = ref_oids(git_dir, run=bounded)
+        pairs = {b: (oids[f"{ref_prefix}{base}"], oids[f"{ref_prefix}{b}"]) for b, base, _ in rows
+                 if f"{ref_prefix}{base}" in oids and f"{ref_prefix}{b}" in oids}
+        starts = merge_bases(git_dir, pairs, run=bounded)
+        where.update({(b, path, START): f"{starts[b]}:{path}" for b, _, path in rows if b in starts})
+        got = definitions_at(git_dir, sorted(set(where.values())), run=bounded)
     except (OSError, subprocess.SubprocessError):
         got = None
     if got is None:
         return None
-    out: dict[tuple[str, str], frozenset | None] = {}
-    for ref, path in where:
-        defs = got.get(f"{ref_prefix}{ref}:{path}")
-        out[(ref, path)] = frozenset() if defs is None else (frozenset(d[0] for d in defs) or None)
+    out: dict[tuple, frozenset | None] = {}
+    for key, spec in where.items():
+        defs = got.get(spec)
+        out[key] = frozenset() if defs is None else (frozenset(d[0] for d in defs) or None)
     return out
 
 
@@ -767,7 +783,7 @@ def overlaps(listing: list[dict], text: str, *, exclude=(), held: dict | None = 
 
     `held` (from `functions_held`) lets the answer be about the function when the text names a file and a function of it.
     A pull request whose branch no longer has that function carries `gone` True beside its name, and one that changes only
-    other parts of the file has the function "" with `not`, the named functions it leaves alone, and `changes`, the
+    other parts of the file, or whose branch began before the function was there, has the function "" with `not`, the named functions it leaves alone, and `changes`, the
     functions it changes there. Without `held` both are a change of the file."""
     named = names_in(text)
     out: list[dict] = []
@@ -782,8 +798,10 @@ def overlaps(listing: list[dict], text: str, *, exclude=(), held: dict | None = 
             mine = (held or {}).get((pr.get("branch") or "", path))
             if not asked or mine is None:
                 out.append({**row, "function": ""})
-            elif asked - mine:
-                out += [{**row, "function": fn, "gone": True} for fn in asked - mine]
+                continue
+            began = (held or {}).get((pr.get("branch") or "", path, START))
+            if gone := (asked - mine if began is None else (asked - mine) & began):
+                out += [{**row, "function": fn, "gone": True} for fn in gone]
             else:
                 out.append({**row, "function": "", "not": sorted(asked), "changes": list(fns)})
     seen: set[tuple] = set()
@@ -803,7 +821,8 @@ REST_PRS, REST_FNS = 10, 3
 def overlap_lines(found: list[dict], text: str, held: dict | None = None) -> list[str]:
     """`overlaps`' answer as lines: one for each change of what the text names, then one for each file whose other parts
     are changed ("2 open pull requests change src/a.py but not spawn_helpers: #12 (move, keep), #13 (no function)"). When the
-    text names one file and a function that is not found in it, the last line says so, and that the answer is about the file."""
+    text names one file and a function that is not found in it, the last line says so, and that the answer is about the file.
+    With `held` None (`functions_held` got no answer) the last line says that the functions could not be read."""
     out, rest = [], {}
     for o in found:
         title = f" ({o['title']})" if o["title"] else ""
@@ -823,7 +842,10 @@ def overlap_lines(found: list[dict], text: str, held: dict | None = None) -> lis
     named = names_in(text)
     paths = {o["path"] for o in found if not o["function"]}
     missing = sorted(named["functions"] - {o["function"] for o in found} - {fn for o in found for fn in o.get("not", ())})
-    if held != {} and len(named["files"]) == 1 and len(paths) == 1 and missing:
+    if held is None and paths and named["functions"]:
+        out.append(f"the functions of {', '.join(sorted(paths))} could not be read, so for each pull request named by the file alone "
+                   "nothing is said about its functions")
+    elif held and len(named["files"]) == 1 and len(paths) == 1 and missing:
         names = ", ".join(missing[:REST_FNS]) + (f" and {len(missing) - REST_FNS} more" if len(missing) > REST_FNS else "")
         out.append(f"nothing is said about {names}, which could not be found among the functions of {next(iter(paths))}" if rest else
                    f"this answers for the whole of {next(iter(paths))}, because {names} could not be found among its functions")
@@ -883,6 +905,74 @@ def same_work_lines(found: dict) -> list[str]:
     if not found["complete"]:
         nums = ", ".join(f"#{n}" for n in found["unread"][:5]) + (", ..." if len(found["unread"]) > 5 else "")
         out.append(f"this list is incomplete: {len(found['unread'])} of {found['open']} open pull requests {UNREAD} ({nums})")
+    return out
+
+
+#: the pull request a commit on the main branch came from, in the subject a merge or a squash gives it
+MERGED_AS = re.compile(r"^Merge pull request #(\d+)\b|\(#(\d+)\)$")
+
+
+def landed(git_dir: str, files, since: str, *, main: str = "origin/main", run=subprocess.run) -> tuple[list[dict], str]:
+    """(what reached `main` after the commit `since` and changed one of `files`, newest first, ""), or ([], why) when
+    git could not say, so an empty list with no reason means that nothing did. Each is {"number", "commit", "at",
+    "files"}, where `number` is the pull request its subject names or None, and `files` the ones of `files` it changed.
+    It reads the first parents only, so a merge counts once and with everything it brought. `main` is the clone's own
+    copy of the branch, so fetch first when the newest matters."""
+    wanted = sorted(set(files))
+    if not wanted:
+        return [], ""
+    said, why = _git(git_dir, "--literal-pathspecs", "log", "--first-parent", "-m", "--name-only", "-z",
+                     "--format=%x01%H%x02%cI%x02%s%x02", f"{since}..{main}", "--", *wanted, run=run)
+    if said is None:
+        return [], why
+    out = []
+    for block in said.split("\x01")[1:]:
+        commit, at, subject, names = block.split("\x02", 3)
+        named = MERGED_AS.search(subject)
+        changed = {n.strip("\n") for n in names.split("\0")}
+        out.append({"number": int(named.group(1) or named.group(2)) if named else None, "commit": commit, "at": at,
+                    "files": [f for f in wanted if f in changed]})
+    return out, ""
+
+
+def touching(repo: str | None, files, git_dir: str = ".", *, since: str | None = None, main: str = "origin/main",
+             exclude=(), listing: list[dict] | None = None, run=subprocess.run, env: dict | None = None,
+             deadline_s: float | None = None, clock=time.monotonic, **kw) -> dict:
+    """Which other changes touch one of `files`: {"open": the open pull requests, "live": what reached `main` after the
+    commit `since` (`landed`, asked only when `since` is given), "unread": a line for each thing that could not be read}.
+    An open one is {"number", "title", "branch", "head", "files"}, with the files it shares.
+
+    An empty list beside a line in "unread" does not mean that nobody touches the files, so show those lines too. A
+    shared file does not mean that two changes conflict either, which only a merge of the two can say.
+
+    `exclude` holds the numbers and branches of the caller's own pull requests. `listing` stands in for `changes`, and
+    `kw` goes to it. `deadline_s` is one clock over both reads. The clone is read first, so a slow GitHub costs only the
+    open pull requests."""
+    out: dict = {"open": [], "live": [], "unread": []}
+    wanted = set(files)
+    if not wanted:
+        return out
+    skip = {str(e) for e in exclude}
+    run = with_env(run, env)
+    left = None
+    if deadline_s is not None:
+        run, left = within(run, deadline_s, clock=clock)
+    if since:
+        rows, why = landed(git_dir, wanted, since, main=main, run=run)
+        if why:
+            out["unread"].append(f"what reached {main} after {since[:10]} {UNREAD}: {why}")
+        out["live"] = [r for r in rows if str(r["number"]) not in skip]
+    problems: list[str] = []
+    if listing is None:
+        listing = changes(repo, git_dir, run=run, unread=problems, clock=clock,
+                          deadline_s=None if left is None else max(0.0, left()), **kw)
+    others = _listed(listing, exclude)
+    out["unread"] += unread_lines(others, problems)
+    for r in others:
+        shared = sorted(wanted & set(r.get("files") or {}))
+        if shared and not r.get("unread"):
+            out["open"].append({"number": r.get("number"), "title": r.get("title", ""), "branch": r.get("branch", ""),
+                                "head": r.get("head"), "files": shared})
     return out
 
 

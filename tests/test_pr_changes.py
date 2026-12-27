@@ -427,6 +427,8 @@ def test_names_in_finds_paths_and_function_names_and_leaves_everyday_words():
     assert pc.names_in("touch chain.sh and Dispatcher.move")["functions"] == {"Dispatcher", "move"}
     assert named["functions"] == {"kept_by_owner", "settle_taken", "spawn_helpers"}
     assert pc.names_in("")["functions"] == set()
+    assert pc.names_in("chain.sh _settle_taken, _settle and __init__ or _word_")["functions"] == {"_settle_taken", "_settle"}, \
+        "a private function is a name too, and an emphasised word is not"
 
 
 def test_overlaps_and_warnings_name_the_pull_request_function_and_file(repo):
@@ -517,7 +519,33 @@ def test_functions_held_reads_nothing_without_a_file_and_a_function_and_says_whe
     assert held is None and calls and all(0 < s <= pc.HELD_S for s in calls)
     assert pc.overlap_lines(pc.overlaps(rows, text, held=held), text, held) == [
         "open pull request #12 (Keep open questions) already changes chain.sh",
-        "this answers for the whole of chain.sh, because tell could not be found among its functions"]
+        "the functions of chain.sh could not be read, so for each pull request named by the file alone nothing is said about its functions"]
+    both = "chain.sh tell() settle_taken()"                 # one pull request changes a named function, which hid the silence
+    more = rows + [{**rows[0], "number": 21, "title": "Other", "files": {"chain.sh": []}}]
+    assert pc.overlap_lines(pc.overlaps(more, both, held=None), both, None)[-1].startswith("the functions of chain.sh could not be read")
+    assert pc.overlap_lines(pc.overlaps(rows, "chain.sh", held={}), "chain.sh", {}) == [
+        "open pull request #12 (Keep open questions) already changes chain.sh"], "a text with no function misses nothing"
+
+
+def test_a_branch_older_than_the_function_did_not_remove_it(repo):
+    git(repo, "checkout", "-q", "-b", "feat/older")
+    (repo / "src" / "dispatch.py").write_text(PY + "LIMIT = 3\n")
+    git(repo, "commit", "-q", "-am", "older")
+    git(repo, "checkout", "-q", "main")
+    (repo / "src" / "dispatch.py").write_text(PY + "\n\ndef brand_new():\n    return 4\n")
+    git(repo, "commit", "-q", "-am", "main goes on")
+    git(repo, "checkout", "-q", "-b", "fix/removes")
+    (repo / "src" / "dispatch.py").write_text(PY)
+    git(repo, "commit", "-q", "-am", "removes it")
+    git(repo, "checkout", "-q", "main")
+    prs = [{"number": 31, "branch": "feat/older", "base": "main", "title": "Older"},
+           {"number": 32, "branch": "fix/removes", "base": "main", "title": "Removes"}]
+    rows = pc.changes(None, str(repo), prs=prs, cache=None, ref_prefix="")
+    text = "src/dispatch.py brand_new"
+    held = pc.functions_held(rows, text, git_dir=str(repo), ref_prefix="")
+    assert pc.overlap_lines(pc.overlaps(rows, text, held=held), text, held) == [
+        "open pull request #32 (Removes) already changes src/dispatch.py, and its branch has no brand_new there",
+        "1 open pull request changes src/dispatch.py but not brand_new: #31 (no function)"]
 
 
 def test_warnings_read_the_named_files_too_when_they_read_the_pull_requests(repo, monkeypatch):
@@ -846,3 +874,74 @@ def test_a_call_that_names_its_own_env_keeps_it():
     run(["git"], env=None)
     assert seen == [{"B": "2"}, {"A": "1"}, {"A": "1"}]
     assert pc.with_env(print, None) is print
+
+
+def _land(repo, branch, subject):
+    """Bring `branch` to main the way the forge does, as a merge with `subject`, and answer the commit."""
+    git(repo, "checkout", "-q", "main")
+    git(repo, "merge", "-q", "--no-ff", "-m", subject, branch)
+    return git(repo, "rev-parse", "HEAD").stdout.strip()
+
+
+def test_landed_names_the_merges_after_a_commit_that_changed_one_of_the_files(repo):
+    start = git(repo, "rev-parse", "main").stdout.strip()
+    merge = _land(repo, "fix/keep", "Merge pull request #12 from x/fix/keep")
+    (repo / "NOTES.md").write_text("notes\nmore\nand more\n")
+    git(repo, "commit", "-q", "-am", "Write more notes (#14)")
+    squash = git(repo, "rev-parse", "HEAD").stdout.strip()
+    rows, why = pc.landed(str(repo), ["NOTES.md", "chain.sh", "app.ts"], start, main="main")
+    assert why == "" and [(r["number"], r["commit"], r["files"]) for r in rows] == [
+        (14, squash, ["NOTES.md"]), (12, merge, ["NOTES.md", "chain.sh"])]
+    # the merge itself is not after itself, and a file nobody changed since is no match
+    assert [r["number"] for r in pc.landed(str(repo), ["NOTES.md"], merge, main="main")[0]] == [14]
+    assert pc.landed(str(repo), ["app.ts"], start, main="main") == ([], "")
+    # a name with a pattern sign is that one file and never a pattern
+    assert pc.landed(str(repo), ["*.md"], start, main="main") == ([], "")
+
+
+def test_landed_says_why_when_git_cannot_answer(repo):
+    rows, why = pc.landed(str(repo), ["NOTES.md"], "0" * 40, main="main")
+    assert rows == [] and why
+
+
+def test_touching_lists_the_open_ones_and_what_landed_and_leaves_out_the_callers_own(repo):
+    start = git(repo, "rev-parse", "main").stdout.strip()
+    listing = pc.changes(None, str(repo), prs=PRS, cache=None, ref_prefix="")
+    _land(repo, "fix/keep", "Merge pull request #12 from x/fix/keep")
+    got = pc.touching(None, ["src/dispatch.py", "views.sql"], str(repo), since=start, main="main", exclude=[12],
+                      listing=listing)
+    assert [(r["number"], r["files"]) for r in got["open"]] == [(13, ["src/dispatch.py"])]
+    assert got["live"] == [] and got["unread"] == []
+    other = pc.touching(None, ["src/dispatch.py", "views.sql"], str(repo), since=start, main="main", exclude=[13],
+                        listing=listing)
+    assert [(r["number"], r["files"]) for r in other["live"]] == [(12, ["src/dispatch.py", "views.sql"])]
+    # near miss: a file of the same name in another folder is another file
+    assert pc.touching(None, ["dispatch.py"], str(repo), listing=listing) == {"open": [], "live": [], "unread": []}
+
+
+def test_touching_never_answers_nobody_for_what_it_could_not_read(repo):
+    listing = [{"number": 15, "branch": "gone", "base": "main", "title": "Gone", "files": {}, "unread": "it is not here"}]
+    got = pc.touching(None, ["NOTES.md"], str(repo), since="0" * 40, main="main", listing=listing)
+    assert got["open"] == [] and got["live"] == [] and len(got["unread"]) == 2
+    assert all(pc.UNREAD in line for line in got["unread"]) and "#15" in got["unread"][1]
+
+    def no_gh(argv, *a, **kw):
+        if argv[0] == "gh":
+            return subprocess.CompletedProcess(argv, 1, "", "HTTP 502")
+        return subprocess.run(argv, *a, **kw)
+    failed = pc.touching("owner/name", ["NOTES.md"], str(repo), run=no_gh, cache=None)
+    assert failed["open"] == [] and len(failed["unread"]) == 1 and pc.UNREAD in failed["unread"][0]
+
+
+def test_touching_spends_one_clock_on_both_reads_and_the_clone_goes_first(repo):
+    start = git(repo, "rev-parse", "main").stdout.strip()
+    _land(repo, "fix/keep", "Merge pull request #12 from x/fix/keep")
+    now = [0.0]
+
+    def slow(argv, *a, **kw):
+        now[0] += 6
+        return subprocess.run(argv, *a, **kw)
+    got = pc.touching("owner/name", ["NOTES.md"], str(repo), since=start, main="main", run=slow, clock=lambda: now[0],
+                      deadline_s=5, cache=None)
+    assert [r["number"] for r in got["live"]] == [12]
+    assert got["open"] == [] and got["unread"] and all(pc.UNREAD in line for line in got["unread"])

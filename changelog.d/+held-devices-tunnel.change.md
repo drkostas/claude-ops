@@ -1,0 +1,1 @@
+`claude_ops.hooks.held_devices` knows a device behind a tunnel on this machine (`localhost:15555`) by its port, so naming one leaves the other tunnels alone, and it knows a device by its serial under the name adb gives it over wireless debugging.

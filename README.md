@@ -156,7 +156,7 @@ it waited, 9 it conflicts with its base.
 It also reads whether GitHub can merge the pull request at all. A conflict with the base ends the wait after two
 looks and names the base, because no waiting changes that. Where a rule asks for up-to-date branches, a pull request
 that is only behind is brought up to date with `gh pr update-branch`, and the wait goes on for the checks of the commit
-that made. In Python that is `merge_when_green(..., update_behind=True)`, off by default because it writes to the
+that made. The last line then names both commits, the one it was asked for and the one it merged. In Python that is `merge_when_green(..., update_behind=True)`, off by default because it writes to the
 pull request's branch.
 
 It reads the pull request and the checks on its head over GitHub's REST API, not through gh's GraphQL
@@ -1093,7 +1093,9 @@ Each Tavily API key has its own usage limit. One MCP server per key means one pr
                            "env": {"TAVILY_API_KEYS": "tvly-one,tvly-two,tvly-three"}}}}
 ```
 
-A refused key rests for an hour (a day when it is invalid or the plan's limit is reached), and the next request starts with the next key. Which keys rest is kept in `~/.local/state/claude-ops/tavily-keys.json` (`CLAUDE_OPS_TAVILY_STATE` names another), as a hash of each key and the time it may be used again, so the servers of several chats skip the same spent key. When every key rests, the tool says so and when the first comes back.
+A refused key rests for an hour (a day when it is invalid or the plan's limit is reached), and the next request starts with the next key. Which keys rest is kept in `~/.local/state/claude-ops/tavily-keys.json` (`CLAUDE_OPS_TAVILY_STATE` names another), as a hash of each key and the time it may be used again, so the servers of several chats skip the same spent key. When every key rests, the tool says so and when the first is tried again.
+
+A plan's credits are for a month, so a key that has spent them is refused after each rest until its next month begins. `python3 -m claude_ops.tavily --usage` prints what each key has used, its limit and what is left, as JSON with a hash of each key. `tavily.usage(keys)` returns the same rows. Asking costs no credit, so a job can warn before the last key is empty.
 
 ## An Android device back on adb after a restart
 
@@ -1415,6 +1417,26 @@ it does not know. The answers are kept in memory for ten minutes, so a server th
 second send says when the first went out, and a server that has not known every request since then raises `Forgotten`
 and carries out nothing, so a restart between the two never does the work twice. Work that must hold across a restart needs the key where the work itself is recorded, such as a unique column.
 
+## Keep a program on one version while its checkout moves
+
+A program that runs from a git checkout loads some modules late. When a deployment moves the checkout in between, a new
+module meets old ones and the program fails with `cannot import name ...`, although neither version has a fault.
+`claude_ops.one_version.keep`, called first in the package's own `__init__.py`, ends that.
+
+```python
+# mypackage/__init__.py
+from claude_ops import one_version
+one_version.keep("mypackage")        # ["mypackage"], or [] when there is nothing to keep
+```
+
+Every module of the package that loads later comes from the commit the checkout was on when the program began, also one
+the new version took away. A file that did not change costs one look at its time, and only a changed one asks git. The
+next start of the program has the new version. It does nothing in a checkout that is on a branch, because an edit there is
+meant to be loaded.
+
+Not covered are files that are no Python modules, and other programs that this one starts. A long-running program
+keeps its version until it is restarted, for the modules it loads late too.
+
 ## One line of JSON under a length
 
 A job that logs each run as one line of JSON often keeps the line short with a slice,
@@ -1459,6 +1481,20 @@ It checks once a minute and prints one line when it ends.
 | timeout | 2 | it was still changing after `--max-hours` (12 by default) |
 
 Run it as a background command next to the work, and the end of that command tells the session that started it. A stall line says what the session was waiting on, for example a tool call with no result. In Python it is `claude_ops.watch.stall(...)`, which takes the clock and the sleep as arguments, and `stall_check(...)` looks once.
+
+## What each chat, model and piece of work cost, by the hour
+
+```
+claude-ops meter keep --days 7
+claude-ops meter spent --days 7 --by session_id,model,effort
+```
+
+`keep` adds up every quarter of an hour once and stores the sums beside the raw rows, so a question about a month is
+answered in a moment. Run it about every hour. It counts each quarter half an hour after its end and once more a day
+later, and an interrupted run goes on where it stopped. `spent` adds the quarters up by chat, account, model, effort
+level or work item, in dollars at list price and in tokens, and counts the youngest time fresh. A quarter that nobody
+counted is named under `uncounted` and never read as zero. In Python, `claude_ops.meter_slots.totals(cuts, by=...)`
+takes any moments to cut at, for example the midnights of a week.
 
 ## What each kind of token costs your weekly limit
 

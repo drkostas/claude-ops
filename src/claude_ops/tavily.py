@@ -28,8 +28,15 @@ with the same names and arguments: tavily_search, tavily_extract, tavily_crawl, 
 tavily_research. A key Tavily refuses for its limit (HTTP 429, 432, 433) rests for REST_S, and an
 invalid one (401) for a day; the request goes on with the next key. Which keys rest is kept in a small
 state file (STATE, a hash of each key and when it may be used again, never the key), so the servers of
-several chats skip the same spent key. When every key rests, the tool says so and when the first comes
-back. It needs no package beyond the standard library.
+several chats skip the same spent key. When every key rests, the tool says so and when the first is
+tried again. It needs no package beyond the standard library.
+
+A plan's credits are for a month, so a key that has spent them is refused again after each rest until
+its next month begins. `usage` asks Tavily what each key has used, which costs no credit, and
+
+    TAVILY_API_KEYS=... python3 -m claude_ops.tavily --usage
+
+prints it as JSON, for a warning before the last key is empty.
 """
 from __future__ import annotations
 
@@ -145,6 +152,38 @@ def call(keys: Keys, method: str, path: str, body: dict | None, send: Http = htt
     raise Exhausted()
 
 
+def _credits(row: dict, used: str, limit: str) -> tuple[int, int] | None:
+    """(used, limit) of one part of Tavily's usage answer, None when it names no limit or no number."""
+    got = row.get(used), row.get(limit)
+    return got if all(isinstance(n, int) and not isinstance(n, bool) for n in got) else None
+
+
+def usage(keys: list[str], send: Http = http) -> list[dict]:
+    """What each key has used of its credits this month, one row a key in the order given:
+    {"key": its fingerprint, "used", "limit", "left", "error"}. The numbers are the account's plan or
+    the key's own limit, whichever leaves less. A key Tavily does not answer for has None in all three
+    and the reason in `error`, and so has one with no limit. Pay-as-you-go credits are not counted.
+    Keys of one account share its plan, so their rows show the same credits and must not be added up."""
+    rows = []
+    for key in keys:
+        row = {"key": fingerprint(key), "used": None, "limit": None, "left": None, "error": None}
+        rows.append(row)
+        status, out = send("GET", f"{API}/usage", key, None)
+        out = out if isinstance(out, dict) else {}
+        if status != 200:
+            row["error"] = f"HTTP {status}" if status else str(out.get("error") or "no answer")
+            continue
+        parts = [_credits(out.get("account") or {}, "plan_usage", "plan_limit"),
+                 _credits(out.get("key") or {}, "usage", "limit")]
+        known = [p for p in parts if p]
+        if not known:
+            row["error"] = "Tavily named no limit"
+            continue
+        row["used"], row["limit"] = min(known, key=lambda p: p[1] - p[0])
+        row["left"] = max(0, row["limit"] - row["used"])
+    return rows
+
+
 def _str(desc: str) -> dict:
     return {"type": "string", "description": desc}
 
@@ -252,7 +291,8 @@ def run_tool(keys: Keys, name: str, args: dict, send: Http = http, sleep=time.sl
     except Exhausted:
         back = keys.back_at()
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(back)) if back else "unknown"
-        return f"every Tavily key is at its limit or invalid; the first may be used again at {when}", True
+        return (f"every Tavily key is at its limit or invalid; the first is tried again at {when}. A key that has spent "
+                "its plan's credits for the month is refused again until its next month begins"), True
 
 
 def handle(msg: dict, keys: Keys, send: Http = http) -> dict | None:
@@ -336,8 +376,17 @@ def serve(stdin=sys.stdin, stdout=sys.stdout, keys: Keys | None = None, send: Ht
 
 def main(argv: "list[str] | None" = None) -> int:
     """`python3 -m claude_ops.tavily` speaks over standard input, one server per chat, as before.
-    `--http [host:port]` listens instead, so every chat on the machine shares one server."""
+    `--http [host:port]` listens instead, so every chat on the machine shares one server.
+    `--usage` prints what each key has used this month as JSON and ends, 1 when no key answered."""
     args = list(sys.argv[1:] if argv is None else argv)
+    if "--usage" in args:
+        keys = keys_from_env()
+        if not keys:
+            print("set TAVILY_API_KEYS (keys separated by commas) or TAVILY_API_KEY", file=sys.stderr)
+            return 2
+        rows = usage(keys)
+        print(json.dumps(rows, indent=2))
+        return 0 if any(row["error"] is None for row in rows) else 1
     if "--http" not in args:
         return serve()
     where = args[args.index("--http") + 1:]

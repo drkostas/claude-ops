@@ -11,9 +11,11 @@ What is refused:
   whatever its entry in the settings keeps. A `~`, a variable the line sets, a loop over names and a `*` are read
   the way the shell reads them. A path that does not exist and a link are left alone, because nothing is lost;
 - **emptying a named database**: `DROP TABLE`, `DROP SCHEMA`, `DROP DATABASE`, `TRUNCATE` and a `DELETE` without
-  `WHERE` handed to `psql` by an option, a here-document, a pipe or a file, and `dropdb` or `pg_restore --clean`;
+  `WHERE` handed to `psql` by an option, a here-document, a pipe or a file, and `dropdb` or `pg_restore --clean`.
+  A `\\c name` in the text counts from there on. A service (`PGSERVICE`, `service=`) is not read, so what it names is not known;
 - **changing the main branch directly**: a push to it, its deletion, and the API calls and GitHub tools that write
-  there. The first push of a new repository goes through, and so does a remote that is a folder on this disk;
+  there. The first push of a new repository goes through, and so does a remote that is a folder on this disk.
+  A repository that the line itself makes (`git init`, `git clone`) is judged by the remotes that the line names;
 - **a forced push without a lease**, to any branch. With `--force-with-lease` git itself refuses when somebody has
   pushed in between, so that goes through on every branch but the main one;
 - **making a repository public**, by `gh`, by the API or by a GitHub tool, and **deleting one**.
@@ -83,6 +85,11 @@ ADDRESS = re.compile(r"^(?:postgres(?:ql)?://|(?=\$[^=\s]*/))([^/?]*)/?([^?]*)\?
 #: the options of `gh repo edit` and `gh repo create` that take a value
 REPO_VALUED = {"-d", "--description", "-h", "--homepage", "--default-branch", "--add-topic", "--remove-topic", "--visibility",
                "--squash-merge-commit-message", "-g", "--gitignore", "-l", "--license", "-r", "--remote", "-s", "--source", "-t", "--team"}
+#: `\\c name` in a text for psql: what follows runs in that database. The first part steps over quotes and comments
+SWITCH = re.compile(NOT_SQL.pattern + r"|\\c(?:onnect)?(?!\w)(?P<to>[^\n\\]*)", re.S)
+#: the options of `git clone` that take a value as the next word
+CLONE_VALUED = {"-b", "--branch", "-o", "--origin", "-c", "--config", "-u", "--upload-pack", "-j", "--jobs", "--depth", "--reference",
+                "--reference-if-able", "--template", "--separate-git-dir", "--filter", "--shallow-since", "--shallow-exclude"}
 MAX_DEPTH = 3
 MAX_PATHS = 2000
 MAX_SQL = 4_000_000
@@ -321,6 +328,20 @@ def database(name: str) -> str:
     return name
 
 
+def by_database(text: str, connected: str) -> list[tuple[str, str]]:
+    """[(a database, the part of the text that runs in it)], beginning with the one psql is connected to."""
+    out, start = [], 0
+    for m in SWITCH.finditer(text):
+        if m["to"] is None:
+            continue
+        out.append((connected, text[start:m.start()]))
+        start = m.end()
+        to = re.match(r"""\s*(?:"([^"]*)"|'([^']*)'|(.*=.*)|([^\s;]+))""", m["to"].rstrip(" ;"))
+        name = next((g for g in to.groups() if g), "") if to else ""
+        connected = connected if name in ("", "-") else database(name) or connected
+    return [*out, (connected, text[start:])]
+
+
 def emptying(cmd: dict, here: str, given: str, bases: list[dict]) -> str | None:
     """`given` is the text a pipe hands to this command, when the line holds it."""
     words = cmd["words"]
@@ -329,23 +350,24 @@ def emptying(cmd: dict, here: str, given: str, bases: list[dict]) -> str | None:
         return None
     opts, free = options(program, [commandline.expand(a, cmd["names"]) for a in words[1:]])
     last = dict(opts)
-    connected, acts = "", []
+    acts = []                                                     # (what empties, its name in the statement, the database)
     if program == "psql":
         sql = [cmd["heredoc"] or "", given, *(v for o, v in opts if o == "command")]
         files = [*cmd["stdin"], *(os.path.join(here, v) for o, v in opts if o == "file")]
-        acts = empties(";\n".join([*sql, *(text_of(f) for f in files)]))
         if "dbname" not in last and free:
             last["dbname"], free = free[0], free[1:]
         said_by = {k: cmd["env"].get(k) or cmd["names"].get(k) or "" for k in ("PGDATABASE", "PGUSER")}
         # with no database named, psql takes the one that is called like the user
         connected = database(last.get("dbname", "")) or said_by["PGDATABASE"] or last.get("username") or said_by["PGUSER"]
+        acts = [(what, name, base) for base, part in by_database(";\n".join([*sql, *(text_of(f) for f in files)]), connected)
+                for what, name in empties(part)]
     elif program == "dropdb":
-        connected, acts = free[0] if free else "", [("dropdb", "")]
+        acts = [("dropdb", "", free[0] if free else "")]
     elif {"c", "clean"} & set(last):
-        connected, acts = database(last.get("dbname", "")), [("pg_restore --clean", "")]
+        acts = [("pg_restore --clean", "", database(last.get("dbname", "")))]
     for base in bases:
         names = [str(n) for n in base.get("names") or []]
-        what = next((w for w, name in acts if (name if w == "DROP DATABASE" else connected) in names), None)
+        what = next((w for w, name, at in acts if (name if w == "DROP DATABASE" else at) in names), None)
         if what:
             return said(f"{what} empties a database that is kept", base)
     return None
@@ -362,13 +384,14 @@ def branch(ref: str) -> str:
     return ref.removeprefix("refs/heads/")
 
 
-def answer(git: commandline.Git, *args: str) -> str:
-    out = git.run(*args)
+def answer(git: commandline.Git | None, *args: str) -> str:
+    out = git.run(*args) if git else None
     return out.decode(errors="replace").strip() if out else ""
 
 
-def pushing(inv: dict, names: dict, on: str | None, main: dict | None, force: dict | None) -> str | None:
-    """`on` is the branch an earlier command of the line changed to, or None."""
+def pushing(inv: dict, names: dict, on: str | None, main: dict | None, force: dict | None, new: dict | None = None) -> str | None:
+    """`on` is the branch an earlier command of the line changed to, or None. `new` is what the line says of a repository
+    it makes itself ({"remotes": {name: address}, "read": whether it holds what the server has}), since git cannot answer yet."""
     args, i = [commandline.expand(a, names) for a in inv["args"]], 0
     options, plain, remote = [], [], ""
     while i < len(args):
@@ -381,7 +404,7 @@ def pushing(inv: dict, names: dict, on: str | None, main: dict | None, force: di
     short = "".join(o[1:] for o in options if re.fullmatch(r"-[A-Za-z]+", o))
     if "n" in short or "--dry-run" in options:
         return None
-    git = commandline.Git(inv["dir"], inv["globals"])
+    git = None if new else commandline.Git(inv["dir"], inv["globals"])
     remote, specs = (plain[0] if plain else remote), plain[1:]
     current = on or answer(git, "symbolic-ref", "--quiet", "--short", "HEAD")
     to = []                                                       # the branches this push writes
@@ -395,20 +418,42 @@ def pushing(inv: dict, names: dict, on: str | None, main: dict | None, force: di
         aim = answer(git, "rev-parse", "--abbrev-ref", f"{current}@{{push}}") if current else ""
         remote, to = (remote or aim.partition("/")[0]), [aim.partition("/")[2] or current]
     remote = remote or "origin"
-    url = remote if ":" in remote or "/" in remote else answer(git, "remote", "get-url", "--push", remote)
+    url = remote if ":" in remote or "/" in remote else new["remotes"].get(remote, "") if new else answer(
+        git, "remote", "get-url", "--push", remote)
     if not to or not elsewhere(url):
         return None
     if main:
         for b in to:
-            if b in (main.get("branches") or ["main", "master"]) and (
-                    url == remote or git.run("show-ref", "--verify", "--quiet", f"refs/remotes/{remote}/{b}") is not None):
+            if b in (main.get("branches") or ["main", "master"]) and (url == remote or (new["read"] if new else git.run(
+                    "show-ref", "--verify", "--quiet", f"refs/remotes/{remote}/{b}") is not None)):
                 return said("this changes the main branch of a repository directly", main)
     if force and ("f" in short or {"--force", "--mirror"} & set(options) or any(s.startswith("+") for s in specs)):
         return said("a forced push without a lease can take away work that somebody else has sent", force)
     return None
 
 
-def changed_to(inv: dict, names: dict) -> str | None:
+def makes(inv: dict, names: dict, main: dict | None) -> tuple[str, dict, str] | None:
+    """(the folder, what `pushing` needs to know of it, its branch) for a `git init` or a `git clone`."""
+    valued = CLONE_VALUED if inv["sub"] == "clone" else {"-b", "--initial-branch", "--template", "--separate-git-dir"}
+    free, asked, args = [], {}, [commandline.expand(a, names) for a in inv["args"]]
+    for before, a in zip([""] + args, args):
+        if before in valued:
+            asked[before] = a
+        elif a.startswith("--") and "=" in a:
+            asked[a.partition("=")[0]] = a.partition("=")[2]
+        elif not a.startswith("-"):
+            free.append(a)
+    if inv["sub"] == "init":
+        return os.path.join(inv["dir"], *free[:1]), {"remotes": {}, "read": False}, ""
+    if not free:
+        return None
+    folder = free[1] if len(free) > 1 else re.sub(r"\.git$", "", re.split(r"[/:]", free[0].rstrip("/"))[-1])
+    # a clone stands on the branch that others build on, unless the line asks for another one
+    return (os.path.join(inv["dir"], folder), {"remotes": {asked.get("-o") or asked.get("--origin") or "origin": free[0]}, "read": True},
+            asked.get("-b") or asked.get("--branch") or ((main or {}).get("branches") or ["main"])[0])
+
+
+def changed_to(inv: dict, names: dict, new: dict | None = None) -> str | None:
     """The branch a `git checkout` or `git switch` leaves the folder on, or None when it changes none."""
     if inv["sub"] not in ("checkout", "switch") or "--" in inv["args"]:
         return None
@@ -417,7 +462,7 @@ def changed_to(inv: dict, names: dict) -> str | None:
         if a in ("-b", "-B", "-c", "-C", "--create", "--force-create", "--orphan"):
             return args[i + 1]
     name = next((a for a in args if not a.startswith("-")), "")
-    known = name and commandline.Git(inv["dir"], inv["globals"]).run("show-ref", "--verify", "--quiet", f"refs/heads/{name}") is not None
+    known = name and new or name and commandline.Git(inv["dir"], inv["globals"]).run("show-ref", "--verify", "--quiet", f"refs/heads/{name}") is not None
     return name if known else None
 
 
@@ -509,7 +554,7 @@ def judge(command: str, cwd: str, cfg: dict, depth: int = 0) -> str | None:
     moves = [(at, w) for at, c in enumerate(commandline.parse(command))
              if (w := commandline.unwrap(c["words"])) and os.path.basename(w[0]) in ("cd", "pushd", "popd")]
     on: dict[str, str] = {}                                       # folder -> the branch the line changed it to
-    made: set[str] = set()                                        # the folders the line makes a repository in
+    made: dict[str, dict] = {}                                    # the folders the line makes a repository in, with their remotes
     text = ""                                                     # what the step in front of a pipe prints
     for cmd, here in commandline.steps(command, cwd):
         words, piped = cmd["words"], text if cmd["piped"] else ""
@@ -534,17 +579,23 @@ def judge(command: str, cwd: str, cfg: dict, depth: int = 0) -> str | None:
         elif program == "git" and (main or force) and not lost_track:
             inv = commandline.parse_git(words[1:], here, cmd["names"])
             if inv and not unread_folder(words, cmd["names"]):
-                if inv["sub"] == "init":
-                    at = next((commandline.expand(a, cmd["names"]) for before, a in zip([""] + inv["args"], inv["args"])
-                               if not a.startswith("-") and before not in ("-b", "--initial-branch", "--template", "--separate-git-dir")), "")
-                    made.add(os.path.normpath(os.path.join(inv["dir"], at)))
-                fresh = os.path.normpath(inv["dir"]) in made and not os.path.exists(os.path.join(inv["dir"], ".git"))
-                if fresh:                                         # git would answer for a repository around this folder
+                if inv["sub"] in ("init", "clone") and (it := makes(inv, cmd["names"], main)):
+                    folder = os.path.normpath(it[0])
+                    if folder not in made and not os.path.exists(os.path.join(folder, ".git")):
+                        made[folder], on[folder] = it[1], it[2]
                     continue
+                new = made.get(os.path.normpath(inv["dir"]))      # git would answer for a repository around this folder
+                if new and inv["sub"] in ("fetch", "pull"):
+                    new["read"] = True
+                if new and inv["sub"] == "remote" and inv["args"][:1] in (["add"], ["set-url"]):
+                    free = [commandline.expand(a, cmd["names"]) for before, a in zip(inv["args"], inv["args"][1:])
+                            if not a.startswith("-") and before not in ("-t", "-m")]
+                    new["remotes"].update([free[:2]] if len(free) > 1 else [])
                 if inv["sub"] == "push":
-                    why = pushing(inv, cmd["names"], on.get(inv["dir"]), main, force)
+                    why = pushing(inv, cmd["names"], on.get(os.path.normpath(inv["dir"])), main, force, new)
                 else:
-                    on[inv["dir"]] = changed_to(inv, cmd["names"]) or on.get(inv["dir"], "")
+                    at = os.path.normpath(inv["dir"])
+                    on[at] = changed_to(inv, cmd["names"], new) or on.get(at, "")
         if why:
             return why
     return None
