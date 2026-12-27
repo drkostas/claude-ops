@@ -124,6 +124,43 @@ def test_a_second_helper_adds_its_cost_and_gives_the_state(tree, root):
     assert (did["state"], did["new_tokens"], did["steps"]) == ("running", 48, 3)
 
 
+def test_a_path_can_be_ended_again_with_better_words(tree, root):
+    done(root, "aaaaaa1")
+    say(tree, "helper", root, id="1", agent="aaaaaa1")
+    for said_ in ("first words", "better words"):
+        say(tree, "end", root, id="1", said=said_)
+    assert read(tree, root)["paths"]["1"]["said"] == "better words"
+
+
+def test_one_command_walks_the_disk_once_at_most(tree, root, monkeypatch):
+    walks, reads = [], []
+    find, measure = research.find, research.measure
+    monkeypatch.setattr(research, "find", lambda agents, r: walks.append(sorted(agents)) or find(agents, r))
+    monkeypatch.setattr(research, "measure", lambda f, now=None: reads.append(f.name) or measure(f, now))
+    for i in "234":
+        say(tree, "path", root, id=i, question="x")
+        say(tree, "helper", root, id=i, agent=f"aaaaaa{i}")          # its transcript is not written yet
+    for i in "234":
+        done(root, f"aaaaaa{i}")
+    walks.clear(), reads.clear()
+    say(tree, "lead", root, id="1", question="x")
+    assert walks == [["aaaaaa2", "aaaaaa3", "aaaaaa4"]] and len(reads) == 3
+    walks.clear(), reads.clear()
+    say(tree, "end", root, id="2", said="x")
+    assert len([w for w in walks if w]) == 1 and len(reads) == 3
+
+
+def test_a_transcript_whose_place_is_written_down_needs_no_walk(tree, root, monkeypatch):
+    done(root, "aaaaaa1")
+    say(tree, "helper", root, id="1", agent="aaaaaa1")
+    find = research.find
+    monkeypatch.setattr(research, "find", lambda agents, r: pytest.fail(f"walked for {agents}") if agents else {})
+    assert read(tree, root)["paths"]["1"]["did"]["state"] == "finished"
+    monkeypatch.setattr(research, "find", find)
+    (root / "-path-to").rename(root / "-path-moved")                  # the session went to another folder
+    assert read(tree, root)["paths"]["1"]["did"]["state"] == "finished"
+
+
 def test_leads_become_paths_with_all_their_parents(tree, root):
     say(tree, "path", id="2", question="Who built it?")
     assert [say(tree, "lead", id=i, question=q)["lead"] for i, q in (("1", "a"), ("2", "b"), ("2", "c"), ("2", "d"))] == ["L1", "L2", "L3", "L4"]

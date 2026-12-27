@@ -73,12 +73,51 @@ def _parts(message: dict, kind: str) -> list[dict]:
     return [c for c in content if isinstance(c, dict) and c.get("type") == kind] if isinstance(content, list) else []
 
 
-def transcript_of(agent: str, root: Path | None = None) -> Path | None:
-    """The transcript of the helper with this id, None when there is none (Claude Code deletes old ones)."""
-    if not AGENT.fullmatch(agent):
-        raise Refused(f"{agent!r} is not the id of a helper")
-    base = Path(root) if root is not None else paths.PROJECTS
-    return next(iter(sorted(base.glob(f"*/*/subagents/**/agent-{agent}.jsonl"))), None)
+def find(agents: set[str], root: Path) -> dict[str, Path]:
+    """The transcripts of these helpers under `root`, in one walk over the sessions' folders that ends when all are
+    found. A helper whose transcript is not there is left out (Claude Code deletes old ones)."""
+    wanted, found = {f"agent-{a}.jsonl": a for a in agents}, {}
+    if not wanted:
+        return found
+    for folder in root.glob("*/*/subagents"):
+        # a helper that a workflow started writes one folder deeper
+        for d in (folder, *folder.glob("workflows/*")):
+            with contextlib.suppress(OSError):
+                for name in wanted.keys() & set(os.listdir(d)):
+                    found[wanted[name]] = d / name
+        if len(found) == len(wanted):
+            break
+    return found
+
+
+class _Helpers:
+    """The transcripts of a tree's helpers for the time of one command. The disk is walked once at most, and not at all
+    when each transcript is still where its line in research.jsonl says. Each one is read once."""
+
+    def __init__(self, root: Path | None, now: float | None):
+        self.root, self.now = Path(root) if root is not None else paths.PROJECTS, now
+        self.where: dict[str, Path | None] = {}
+        self.read: dict[str, dict] = {}
+
+    def look_for(self, helpers: dict[str, str | None]) -> None:
+        """Find these helpers, {id: where its transcript was, under the root, or None}."""
+        for agent, rel in helpers.items():
+            if agent not in self.where and rel and (self.root / rel).is_file():
+                self.where[agent] = self.root / rel
+        missing = {a for a in helpers if a not in self.where}
+        self.where |= dict.fromkeys(missing) | find(missing, self.root)
+
+    def rel(self, agent: str) -> str | None:
+        at = self.where.get(agent)
+        return str(at.relative_to(self.root)) if at else None
+
+    def did(self, agent: str) -> dict | None:
+        at = self.where.get(agent)
+        if at is None:
+            return None
+        if agent not in self.read:
+            self.read[agent] = measure(at, self.now)
+        return self.read[agent]
 
 
 def measure(path: Path, now: float | None = None) -> dict:
@@ -149,11 +188,11 @@ def fold(lines: list[dict]) -> dict:
             tree["paths"][x["id"]] = {
                 "question": x["question"], "view": x["view"], "parents": parents, "leads": x["leads"], "at": x["at"],
                 "layer": 1 + max((tree["paths"][q]["layer"] for q in parents), default=0),
-                "helpers": [], "cut": None, "said": None, "note": None, "measured": None}
+                "helpers": {}, "cut": None, "said": None, "note": None, "measured": None}
             for lead in x["leads"]:
                 tree["leads"][lead] |= {"became": "path", "path": x["id"]}
         elif do == "helper":
-            p["helpers"].append(x["agent"])
+            p["helpers"][x["agent"]] = x["file"]
             p |= {"said": None, "note": None, "measured": None}
         elif do == "end":
             p |= {"said": x["said"], "note": x["note"], "measured": x["measured"]}
@@ -166,32 +205,34 @@ def fold(lines: list[dict]) -> dict:
     return tree
 
 
-def _figures(p: dict, root: Path | None, now: float | None) -> dict:
+def _figures(p: dict, helpers: _Helpers) -> dict:
     """What the helpers of one path did together. The state is that of the last one."""
     if p["measured"]:
         return p["measured"]
     if not p["helpers"]:
         return {"state": "waiting"}
-    found = [t for t in (transcript_of(a, root) for a in p["helpers"]) if t]
-    if not found:
+    each = [helpers.did(a) for a in p["helpers"]]
+    known = [e for e in each if e]
+    if not known:
         return {"state": "unknown"}
-    each = [measure(t, now) for t in found]
-    out = {k: v for k, v in each[-1].items() if k != "answer"}
-    out["began"] = min((e["began"] for e in each if e["began"]), default=None)
-    out |= {k: round(sum(e[k] for e in each), 1) for k in ("minutes", "steps", "new_tokens", "cached_tokens")}
-    if transcript_of(p["helpers"][-1], root) is None:
-        out["state"] = "unknown"
-    return out
+    out = {k: v for k, v in known[-1].items() if k != "answer"}
+    out["began"] = min((e["began"] for e in known if e["began"]), default=None)
+    out |= {k: round(sum(e[k] for e in known), 1) for k in ("minutes", "steps", "new_tokens", "cached_tokens")}
+    return out if each[-1] else out | {"state": "unknown"}
+
+
+def _measured(tree: dict, helpers: _Helpers) -> dict:
+    helpers.look_for({a: rel for p in tree["paths"].values() if not p["measured"] for a, rel in p["helpers"].items()})
+    for p in tree["paths"].values():
+        p["did"] = _figures(p, helpers)
+    tree["open_leads"] = [k for k, v in tree["leads"].items() if v["became"] is None]
+    return tree
 
 
 def read(folder: Path | str, root: Path | None = None, now: float | None = None) -> dict:
     """The whole tree, with the figures of each path under "did". A path that was cut while its helper runs says so in
     both places ("cut" and "did"), because cutting a path does not stop anybody."""
-    tree = fold(_lines(Path(folder)))
-    for p in tree["paths"].values():
-        p["did"] = _figures(p, root, now)
-    tree["open_leads"] = [k for k, v in tree["leads"].items() if v["became"] is None]
-    return tree
+    return _measured(fold(_lines(Path(folder))), _Helpers(root, now))
 
 
 def _cell(text: object) -> str:
@@ -274,14 +315,15 @@ def say(folder: Path | str, do: str, root: Path | None = None, now: float | None
             lines = []
         else:
             lines = _lines(folder)
-        line = {"at": now, "do": do, **_checked(folder, do, fold(lines), x, root, now)}
+        helpers = _Helpers(root, now)
+        line = {"at": now, "do": do, **_checked(folder, do, fold(lines), x, helpers)}
         with open(folder / LOG, "a", encoding="utf-8") as f:
             f.write(json.dumps(line, ensure_ascii=False) + "\n")
-        _write(tree_md, words(read(folder, root, now)))
+        _write(tree_md, words(_measured(fold([*lines, line]), helpers)))
     return line
 
 
-def _checked(folder: Path, do: str, tree: dict, x: dict, root: Path | None, now: float) -> dict:
+def _checked(folder: Path, do: str, tree: dict, x: dict, helpers: _Helpers) -> dict:
     """The fields of one line, or Refused."""
     if do == "new":
         layers = x.get("layers")
@@ -316,7 +358,10 @@ def _checked(folder: Path, do: str, tree: dict, x: dict, root: Path | None, now:
         owner = next((k for k, p in tree["paths"].items() if x["agent"] in p["helpers"]), None)
         if owner:
             raise Refused(f"this helper has path {owner} already")
-        return {"id": key, "agent": x["agent"]}
+        # with every other helper that the table needs, so that one walk finds them all
+        helpers.look_for({a: rel for p in tree["paths"].values() if not p["measured"] for a, rel in p["helpers"].items()}
+                         | {x["agent"]: None})
+        return {"id": key, "agent": x["agent"], "file": helpers.rel(x["agent"])}
     if do == "lead":
         return {"id": key, "lead": f"L{len(tree['leads']) + 1}", "question": _need(x.get("question"), "the new question")}
     if do in ("cut", "back"):
@@ -325,10 +370,12 @@ def _checked(folder: Path, do: str, tree: dict, x: dict, root: Path | None, now:
         return {"id": key, "why": _need(x.get("why"), "why")}
     if do == "end":
         said = _need(x.get("said"), "in one sentence what it brought")
-        did = _figures(path | {"measured": None}, root, now)
+        path["measured"] = None          # a path that ended before is measured again
+        _measured(tree, helpers)
+        did = path["did"]
         if did["state"] != "finished":
             raise Refused(f"path {key} has no finished answer, its state is {did['state']}")
-        answer = measure(transcript_of(path["helpers"][-1], root), now)["answer"]
+        answer = helpers.did(list(path["helpers"])[-1])["answer"]
         if not answer:
             raise Refused(f"the helper of path {key} ended without a text")
         (folder / NOTES).mkdir(exist_ok=True)
