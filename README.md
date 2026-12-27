@@ -1388,6 +1388,26 @@ waits for a lock that only the waiting thread could release. With a limit the pr
 stood to standard error and ends with code 1. A healthy clean-up runs whole and the code is 143. A second
 SIGTERM does not cut it. A program with a handler of its own calls `end_after(seconds)` there, just before it raises.
 
+## Keep a program on one version while its checkout moves
+
+A program that runs from a git checkout loads some modules late. When a deployment moves the checkout in between, a new
+module meets old ones and the program fails with `cannot import name ...`, although neither version has a fault.
+`claude_ops.one_version.keep`, called first in the package's own `__init__.py`, ends that.
+
+```python
+# mypackage/__init__.py
+from claude_ops import one_version
+one_version.keep("mypackage")        # ["mypackage"], or [] when there is nothing to keep
+```
+
+Every module of the package that loads later comes from the commit the checkout was on when the program began, also one
+the new version took away. A file that did not change costs one look at its time, and only a changed one asks git. The
+next start of the program has the new version. It does nothing in a checkout that is on a branch, because an edit there is
+meant to be loaded.
+
+Not covered are files that are no Python modules, and other programs that this one starts. A long-running program
+keeps its version until it is restarted, for the modules it loads late too.
+
 ## One line of JSON under a length
 
 A job that logs each run as one line of JSON often keeps the line short with a slice,
