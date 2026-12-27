@@ -300,3 +300,96 @@ def test_a_kill_of_a_recorded_detached_group_is_allowed_and_any_other_group_is_n
     assert own == {9001}
     assert hook.check_kill(["-TERM", "-9001"], {}, owns=lambda: own) is None
     assert hook.check_kill(["-TERM", "-9002"], {}, owns=lambda: own)
+
+
+# --- a listing beside a kill, and a listing that feeds it ----------------------------------------------
+
+MANY = [f"/opt/tool worker {n}" for n in range(9)]
+#: a listing that is only shown, beside a kill whose target comes from elsewhere
+ONLY_SHOWN = [
+    'echo "$(ps aux | grep worker | awk \'{print $2}\')"; P=$(lsof -ti:8080 | head -1); kill $P',
+    'N=$(pgrep worker | wc -l); echo "$N left"; P=$(lsof -ti:8080 | head -1); kill "$P"',
+    'server & P=$!; sleep 1; echo "$(pgrep worker)" | head -3; kill $P',
+    'for i in 1 2 3; do N=$(pgrep worker | wc -l); [ "$N" -gt 0 ] && echo "$i $N"; done; P=$(cat server.pid); kill ${P}',
+    'N=$(pgrep worker | wc -l); real=$((real+1)); echo "${N}/${#N}/$((N+1))"; P=$(cat server.pid); kill $P',
+    'N=$(pgrep worker); M="all $N"; if [ -n "$M" ]; then echo "$M" >&2; fi; kill $OTHER',
+]
+#: the same listing, whose output can come to the kill
+FEEDS = [
+    'P=$(pgrep worker); kill $P',
+    'N=$(pgrep worker); P="$N"; kill $P',
+    'N=$(pgrep worker); P=$(echo "$N" | sort); kill $P',
+    'N=$(pgrep worker); P=""; P+="$N"; kill $P',
+    'N=$(pgrep worker); for p in $N; do kill $p; done',
+    'for p in $(pgrep worker); do kill "$p"; done',
+    'echo "$(pgrep worker)" > pids; P=$(cat pids); kill $P',                       # a file that is read later
+    'N=$(pgrep worker | tee pids); P=$(cat pids); kill $P',
+    'N=$(pgrep worker); { echo "$N"; } > pids; P=$(cat pids); kill $P',
+    'N=$(pgrep worker); if true; then echo "$N"; fi > pids; P=$(cat pids); kill $P',
+    'N=$(pgrep worker); cat > pids <<E\n$N\nE\nP=$(cat pids); kill $P',
+    'N=$(pgrep worker); printf "%s" "$N" | tee pids; P=$(cat pids); kill $P',
+    'echo "$(pgrep worker)" | while read p; do kill $p; done',                     # a while read loop
+    'while read p; do kill $p; done <<< "$(pgrep worker)"',
+    'N=$(pgrep worker); read P <<< "$N"; kill $P',
+    'N=$(pgrep worker); echo "$N" | xargs kill; kill $OTHER',                      # xargs
+    'A=($(pgrep worker)); kill ${A[0]} ${A[1]} ${A[2]}',                           # an array
+    'A=($(pgrep worker)); P="${A[@]}"; kill $P',
+    'N=$(pgrep worker); set -- $N; kill $1',
+    'f() { echo "$(pgrep worker)"; }; P=$(f); kill $P',                            # a function that is called later
+    'N=$(pgrep worker); for p in ${=N}; do kill $p; done',                         # the forms of zsh
+    'N=$(pgrep worker); for p in $=N; do kill $p; done',
+    'N=$(pgrep worker)\nfor p in ${(f)N}; do kill "$p"; done',
+    'N=$(pgrep worker); M=N; P=${(P)M}; kill $P',                                  # a name that names it
+    'N=$(pgrep worker); M=N; P=${!M}; kill $P',
+    'declare -n P=N; N=$(pgrep worker); kill $P',
+    'N=$(pgrep worker); P=$((N + 1)); kill $P',                          # arithmetic
+    'N=$(pgrep worker); ((P = N)); kill $P',
+    'N=$(pgrep worker); let P=N; kill $P',
+    'P=$(pgrep -f "worker\\(a"); for p in $P; do kill $p; done; echo "$(pgrep worker | wc -l) left"',
+    'N=$(pgrep worker); python3 keep.py "$N"; P=$(python3 give.py); kill $P',      # a program nobody can look into
+    'N=$(pgrep worker); eval "P=\$N"; kill $P',
+    'printf -v P "%s" "$(pgrep worker)"; kill $P',
+    'N=$(pgrep worker); : ${P:=$N}; kill $P',
+    '[[ "$(pgrep worker)" =~ (.*) ]]; P=${BASH_REMATCH[1]}; kill $P',
+    'echo "$(pgrep worker)"; kill $_',
+    'echo "$(pgrep worker)"; P=$_; kill $P',
+    '[[ "$(pgrep worker)" =~ [0-9]+ ]]; P=$BASH_REMATCH; kill $P',
+    'echo "${P:=$(pgrep worker)}"; kill $P',
+    'f() {\n  echo "$(pgrep worker)"\n}\nP=$(f); kill $P',
+    '(echo "$(pgrep worker)"; true) > pids; P=$(cat pids); kill $P',
+    'echo "$(pgrep worker)"; cat > a.txt <<E\n$(date\nE\nkill $P',                 # a text the reading cannot follow
+    'PATH="$(pgrep worker)"; P=$(python3 give.py); kill $P',
+    'export PATH="$(pgrep worker)"; P=$(python3 give.py); kill $P',
+]
+
+
+def _many(args):
+    return list(MANY)
+
+
+@pytest.mark.parametrize("command", ONLY_SHOWN)
+def test_a_listing_that_is_only_shown_is_no_target_of_a_kill_beside_it(command, monkeypatch):
+    assert hook.check_command(command, {}, _many) is None
+    monkeypatch.setattr(hook, "reaches_kill", lambda *a: True)
+    assert "processes" in hook.check_command(command, {}, _many), "the first reading refuses it, or this proves nothing"
+
+
+@pytest.mark.parametrize("command", FEEDS)
+def test_a_listing_whose_output_can_come_to_the_kill_stays_refused(command):
+    assert hook.check_command(command, {}, _many)
+
+
+def test_a_shown_listing_that_reaches_a_protected_process_stays_refused():
+    cfg = {"protected": {"names": ["sshd"]}}
+    assert "sshd" in hook.check_command('echo "$(pgrep ssh)"; kill $P', cfg, _many)
+
+
+def test_an_error_of_the_closer_reading_takes_no_refusal_away(monkeypatch, capsys):
+    def breaks(command):
+        raise KeyError("x")
+    monkeypatch.setattr(hook.commandline, "read", breaks)
+    monkeypatch.setattr(hook, "processes", _many)
+    monkeypatch.setattr(hook.check, "__defaults__", (_many, hook.session_groups))
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"tool_name": "Bash", "tool_input": {"command": ONLY_SHOWN[0]}})))
+    rc = hook.main(["--config", "/dev/null"])
+    assert rc == 2 and rc.aside == "KeyError" and capsys.readouterr().err.startswith("Blocked:")

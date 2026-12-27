@@ -1,0 +1,1 @@
+The wide-kill hook no longer takes a process listing that is only shown for the target of a `kill` beside it (`echo "$(pgrep x | wc -l) left"; kill $P`). A listing whose output can come to the kill in any way stays refused.

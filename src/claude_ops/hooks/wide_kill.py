@@ -18,6 +18,10 @@ shapes and has no approval path, because a person who is away cannot give one:
   is signalled, and so do options written together (`-fv`, `-fu root`);
 - any `kill` with more than a few targets.
 
+A listing in a `$(...)` beside a `kill` whose target is a variable counts as its target too, unless every way
+its output goes is known and none leads to that variable: it is shown, or kept in other variables. A file,
+a loop that reads, an array, a function and any program that does more than show its words lead to the kill.
+
 It lets through what is narrow: `kill <pid>`, `kill -TERM $!`, a few literal pids, and
 `lsof -ti:<port> | xargs kill`. The programs `bash -c`, `sh -c`, `zsh -c` and `eval` are read inside.
 The refusal names the safe way. The pids themselves are checked by `claude_ops.killguard`, which a
@@ -435,6 +439,100 @@ def shell_script(words: list[str]) -> str | None:
     return None
 
 
+#: a variable is set by a word like this, by `for`, or by a command that is none of the ones below
+_SETS = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\+?=")
+#: a variable that is read, in the forms of bash and zsh (`$P`, `${P%x}`, `$=P`, `${=P}`, `${#P}`)
+_USED = re.compile(r"\$[=~^+#]*(?:\{[=~^+#]*)?([A-Za-z_][A-Za-z0-9_]*)")
+#: a form of it that none of these is, such as the variable another one names (`${!P}`, `${(P)N}`)
+_OTHER_FORM = re.compile(r"\$\{(?![=~^+#]*[A-Za-z_$]|[0-9@*?#$-])")
+#: commands that read a variable by its bare name, as arithmetic does
+_BARE = {"let", "declare", "typeset", "local", "integer", "float", "readonly", "export", "nameref"}
+_MARK = re.compile(r"__sub(\d+)__")
+#: commands that only show or compare what they are given
+_SHOWS = {"echo", "printf", "[", "[[", "test"}
+#: words that end a group whose output can be sent on as a whole
+_ENDS_GROUP = {"}", "done", "fi", "esac"}
+
+
+def _goes_on(step: dict) -> bool:
+    """Whether what the step prints, or its errors, lands in a file."""
+    return any(w not in commandline.NOT_FILES and not re.fullmatch(r"&?\d", w) for w in [*step["writes"], *step["errors"]])
+
+
+def _only_prints(text: str) -> bool:
+    """Whether everything in this text only reads and prints, so that all it knows is in its output."""
+    text, inner = split_substitutions(text)
+    for step in commandline.parse(text):
+        words = commandline.unwrap(step["words"])
+        while words and _SETS.match(words[0]):
+            words = words[1:]
+        if _goes_on(step) or words and not commandline._only_reads(words):
+            return False
+    return all(map(_only_prints, inner))
+
+
+def reaches_kill(command: str, text: str, subs: list[str], steps: list[dict], n: int) -> bool:
+    """Whether the output of the substitution `n` can come to a variable or a substitution that a `kill` of this line
+    takes as its target. False only when every way it goes is known: into variables, from them into others, and to
+    the terminal. A file, a pipe into anything but a reader, a function, an array, `read`, `set` and every program that
+    does more than show its words count as a way to the kill, because nobody can follow the output there."""
+    reading = commandline.read(command)
+    if commandline.unclear_in(reading) or commandline._FUNCTION.search(text) or _OTHER_FORM.search(command) or \
+            re.search(r"\bfunction\b|\$\{?_\b", command):
+        return True
+    seen = [commandline.without_heredoc_bodies(p["text"]) for p in reading["inside"] if p["kind"] in ("$(", "`")]
+    if seen != subs:
+        return True                             # the two readings differ, so a part that feeds the kill may be missing
+    names: set[str] = set()                     # what holds the output, or a part of it
+    marks = {n}
+
+    def used(word: str, bare: bool = False) -> bool:
+        return bool(names.intersection(re.findall(r"\w+", word) if bare or "$((" in word or "$[" in word else _USED.findall(word)))
+
+    def held(word: str, bare: bool = False) -> bool:
+        return any(int(m) in marks for m in _MARK.findall(word)) or used(word, bare)
+
+    before = None
+    while before != (len(names), len(marks)):
+        before = len(names), len(marks)
+        marks.update(m for m, sub in enumerate(subs) if used(sub))
+        for i, step in enumerate(steps):
+            words = commandline.unwrap(step["words"])
+            if held(" ".join([step["heredoc"] or "", *step["reads"], *step["writes"], *step["errors"]])):
+                return True
+            while words and _SETS.match(words[0]):
+                words = words[1:]
+            own = step["words"][:len(step["words"]) - len(words)]
+            for w in (w for w in own if held(w, bool(step["frames"]))):
+                m = _SETS.match(w)
+                if not m:
+                    return True
+                names.add(m.group(1))
+            if not any(held(w, bool(step["frames"]) or os.path.basename(words[0]) in _BARE) for w in words):
+                continue
+            if words[0] == "for" and words[2:3] == ["in"] and re.fullmatch(r"\w+", words[1]):
+                names.add(words[1])
+                continue
+            prog = os.path.basename(words[0])
+            if prog == "kill":
+                return True
+            if prog not in _SHOWS or step["frames"] or _goes_on(step) or prog == "printf" and "-v" in words or \
+                    "=~" in words or re.search(r"\$\{\w+:?=", " ".join(words)):
+                return True
+            while steps[i]["after"] == "|":
+                i += 1
+                words = commandline.unwrap(steps[i]["words"]) if i < len(steps) else []
+                if not words or not commandline._only_reads(words) or _goes_on(steps[i]):
+                    return True
+            if any(_ENDS_GROUP.intersection(st["words"][:1]) and (st["after"] == "|" or _goes_on(st)) for st in steps[i:]):
+                return True
+        if any(used(d["text"]) for d in reading["documents"]):
+            return True                         # a here-document that holds it, and that a program reads
+        if not all(_only_prints(subs[m]) for m in marks):
+            return True
+    return bool(names.intersection(os.environ))  # an environment variable, which every program of the line reads
+
+
 def check_command(command: str, cfg: dict, resolve: Resolver, depth: int = 0,
                   owns: Callable[[], set[int] | None] = session_groups) -> str | None:
     if "kill" not in command or depth > MAX_DEPTH:
@@ -486,9 +584,25 @@ def check_command(command: str, cfg: dict, resolve: Resolver, depth: int = 0,
         if kills:
             why = producers([st["words"] for st in commandline.parse(split_substitutions(sub)[0])],
                              cfg, resolve, strict=n in direct or var_target, direct=n in direct)
+            if why and n not in direct and var_target:
+                why = _judged_apart(why, command, text, subs, steps, n, cfg, resolve)
             if why:
                 return why
     return None
+
+
+def _judged_apart(why: str, command: str, text: str, subs: list[str], steps: list[dict], n: int, cfg: dict,
+                  resolve: Resolver) -> str | None:
+    """`why` the substitution `n` is refused, unless its output is shown not to reach the variable the kill takes. It is
+    then judged like any other listing beside a kill, where a protected process alone is refused."""
+    try:
+        if reaches_kill(command, text, subs, steps, n):
+            return why
+    except Exception as e:  # noqa: BLE001 - an error of the closer reading must take no refusal away
+        ending.aside(type(e).__name__)
+        return why
+    return producers([st["words"] for st in commandline.parse(split_substitutions(subs[n])[0])], cfg, resolve,
+                     strict=False, direct=False)
 
 
 def check(payload: dict, cfg: dict, resolve: Resolver = processes,
