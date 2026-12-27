@@ -1,4 +1,5 @@
 import os
+import sys
 import threading
 import time
 
@@ -71,6 +72,7 @@ def test_a_watcher_that_got_no_turn_itself_says_so(monkeypatch):
     assert said[0][0] == [ss.TURN] and said[0][1] >= 0.4 and said[1] == "over"
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="they ask macOS")
 def test_the_real_asks_answer():
     for name, ask in ss.ASKS.items():
         ask()

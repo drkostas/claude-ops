@@ -14,7 +14,7 @@ half a second, so 30 seconds is no ordinary busy moment. Time asleep does not co
 
 `picture` runs macOS's own `spindump`, which needs root, and keeps the newest few files. `held_up(path)` reads one: who the
 waiting threads wait for, and which lock it is, most waits first. ⚠️ One picture took 15 seconds of one processor, spread
-over four minutes on a busy Mac, and 13 MB. ⚠️ It holds the paths of running programs, so treat it as private. macOS only.
+over four to seven minutes on a busy Mac, and 13 to 20 MB. ⚠️ It holds the paths of running programs, so treat it as private. macOS only.
 """
 from __future__ import annotations
 
