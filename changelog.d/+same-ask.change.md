@@ -1,0 +1,1 @@
+`same_ask` makes a request that is sent again the same request. A caller that got no answer in time did not know whether its request was carried out, and sending it again could do the work twice. The caller now sends one key with both, in the `Idempotency-Key` header, and `Asks` gives the second the answer of the first, also while the first is still being worked out.
