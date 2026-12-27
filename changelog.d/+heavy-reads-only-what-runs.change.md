@@ -1,0 +1,1 @@
+`heavy` no longer refuses a job because a data file in its command names a program that queues itself. It reads a file for those names only when the command can run it. A call with an option before the chat name and the description now says that the two names come first.

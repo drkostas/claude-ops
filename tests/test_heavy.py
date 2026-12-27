@@ -84,6 +84,15 @@ def test_a_job_that_queues_itself_is_refused_before_it_waits(tmp_path):
     rc, out = heavy("bash", str(plain))
     assert rc == 0 and ran.exists(), f"a script that names none of them runs: {out}"
     ran.unlink()
+    data = tmp_path / "messages.json"
+    data.write_text('[{"text": "please run queue_me.sh again"}]')
+    rc, out = heavy("bash", str(plain), str(data))
+    assert rc == 0 and ran.exists(), f"a data file that names one is only read, so the job runs: {out}"
+    ran.unlink()
+    bare = tmp_path / "bare"
+    bare.write_text("bash ./queue_me.sh\n")
+    rc, out = heavy("bash", "-e", str(bare))
+    assert rc == 2 and "it runs queue_me.sh" in out, f"a script with no #! and no ending, run by a shell: {out}"
     rc, out = heavy("bash", str(wrapper), HEAVY_SELF_QUEUED="")
     assert rc == 0 and ran.exists(), f"without HEAVY_SELF_QUEUED nothing is refused: {out}"
     ran.unlink()
@@ -618,6 +627,9 @@ def test_a_finished_job_says_what_it_took_and_tells_its_chat(hq):
     rc, out = hq.heavy("n-chat", "both", "--max-hold", "5", "--notify", "--", "true", HEAVY_NOTIFY=f"bash {fake}")
     hq.check(rc == 0 and told.read_text().count("n-chat|From") == 2,
              "--max-hold and --notify go together, in either order")
+    rc, out = hq.heavy("--need-gb", "1", "n-chat", "order", "--", "true")
+    hq.check(rc == 2 and "come first" in out and "I read --need-gb" in out,
+             f"an option before the two names is named as the fault: {out[-300:]!r}")
     rc, out = hq.heavy("n-chat", "x", "--loud", "--", "true")
     hq.check(rc == 2 and "usage" in out, "an option it does not know is refused")
     assert not hq.failures, hq.failures
