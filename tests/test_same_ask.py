@@ -41,6 +41,11 @@ def test_the_second_with_a_key_gets_the_answer_of_the_first():
     again.join(10)
     assert got == [{"id": 7}] and done == ["order 1"] and asks.state("k") == "ended"
     assert asks.begin("k", "order 1").wait(0) == {"id": 7}
+    assert asks.answer("k") == {"id": 7}
+    asks.begin("runs")
+    for none in ("runs", "never seen"):
+        with pytest.raises(NoAnswer):
+            asks.answer(none)
 
 
 def test_another_request_under_the_same_key_is_refused():

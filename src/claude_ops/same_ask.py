@@ -163,6 +163,14 @@ class Asks:
             held = self._held.get(key)
         return None if held is None else "ended" if held["over"].is_set() else "running"
 
+    def answer(self, key: str) -> Any:
+        """The answer of the request with this key that has ended. NoAnswer when there is none to give."""
+        with self._lock:
+            held = self._held.get(key)
+        if held is None or not held["over"].is_set() or "value" not in held:
+            raise NoAnswer("no answer is held for this key")
+        return held["value"]
+
     def _forget(self) -> None:
         # one that still runs is never forgotten, or the request sent again would be carried out beside it
         ended = sorted((h["ended"], k) for k, h in self._held.items() if h["ended"] is not None)
