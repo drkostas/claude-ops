@@ -32,7 +32,10 @@ which open pull request already changes the same function, by number.
   directory and a code extension, a word followed by `(`, a word in backticks, the last part of a
   dotted name, or a word with an underscore. Short and everyday words are left out.
 - `overlaps(changes, text)` lists {number, title, path, function} where an open pull request
-  changes a function the text names, or a code file it names by path.
+  changes a function the text names, or a code file it names by path. With `functions_held`'s
+  reading of the named files, a text that names a file and a function of it is answered for the
+  function: a pull request that changes other parts of the file is told apart from one that changes
+  the function, and from one whose branch no longer has it.
 - `warnings(text, repo=..., git_dir=...)` are those as lines, such as "open pull request #12
   (A title) already changes spawn_helpers in src/pkg/dispatch.py", followed by `unread_lines`: one
   line per pull request that could not be read ("open pull request #14 (A title) could not be read:
@@ -56,7 +59,8 @@ cannot read is read alone, which says why.
 
     claude-ops pr-changes --repo owner/name [--git-dir DIR] [--fetch] [--deadline SECONDS] [--text "..." | --same-as PR] [--json]
 
-The command exits 1 when `--text` has overlaps or `--same-as` lists any, 2 when nothing (or not
+The command exits 1 when `--text` has overlaps (a change of the same file that leaves the named
+function alone is printed and is none) or `--same-as` lists any, 2 when nothing (or not
 everything) could be read, and 0 otherwise. With `--json` the unread lines go to standard error, so
 the output stays JSON.
 """
@@ -478,6 +482,39 @@ def blob_ids(git_dir: str, specs: list[str], *, run=subprocess.run) -> dict[str,
     return out
 
 
+def definitions_at(git_dir: str, specs: list[str], *, run=subprocess.run,
+                   defs: dict | None = None) -> dict[str, list[tuple[str, int, int]]] | None:
+    """{"<commit>:<path>": its `definitions`} for each spec, from two or more `git cat-file` calls for all of them. A spec
+    git holds no file for is absent, and None means git failed. Each file not read before is read once, in groups of at
+    most BLOB_BYTES, and its text is dropped once parsed. `defs` keeps the definitions by the file's blob id."""
+    defs = {} if defs is None else defs
+    ids = blob_ids(git_dir, specs, run=run)
+    if ids is None:
+        return None
+
+    def key_of(spec: str) -> tuple[str, str]:
+        return ids[spec][0], os.path.splitext(spec)[1].lower()
+
+    wanted: dict[tuple[str, str], tuple[str, int]] = {}
+    for spec in ids:
+        if key_of(spec) not in defs:
+            wanted.setdefault(key_of(spec), (spec, ids[spec][1]))
+    group: list[str] = []
+    size = 0
+    for spec, n in [*wanted.values(), ("", 0)]:
+        if group and (not spec or size + n > BLOB_BYTES):
+            texts = blob_texts(git_dir, group, run=run)
+            if texts is None:
+                return None
+            for one in group:
+                defs[key_of(one)] = definitions(one.split(":", 1)[1], texts[one][1]) if one in texts else []
+            group, size = [], 0
+        if spec:
+            group.append(spec)
+            size += n
+    return {spec: defs[key_of(spec)] for spec in ids}
+
+
 def read_batch(git_dir: str, rows: list[dict], *, run=subprocess.run, ref_prefix: str = "origin/",
                oids: dict[str, str] | None = None, defs: dict | None = None) -> dict[int, dict[str, list[str]]]:
     """{index in `rows`: {path: [function, ...]}} of what each pull request's branch changes over its base, the same
@@ -505,37 +542,15 @@ def read_batch(git_dir: str, rows: list[dict], *, run=subprocess.run, ref_prefix
         return {}
     ranges = {head: diff_ranges(texts.get(head, "")) for head in by_head}
     specs = [f"{head}:{path}" for head, paths in ranges.items() for path in paths if path.lower().endswith(CODE)]
-    ids = blob_ids(git_dir, specs, run=run)
-    if ids is None:
+    held = definitions_at(git_dir, specs, run=run, defs=defs)
+    if held is None:
         return {}
-
-    def key_of(spec: str) -> tuple[str, str]:
-        return ids[spec][0], os.path.splitext(spec)[1].lower()
-
-    # each file not read before is read once, in groups of at most BLOB_BYTES, and its text is dropped once parsed
-    wanted: dict[tuple[str, str], tuple[str, int]] = {}
-    for spec in ids:
-        if key_of(spec) not in defs:
-            wanted.setdefault(key_of(spec), (spec, ids[spec][1]))
-    group: list[str] = []
-    size = 0
-    for spec, n in [*wanted.values(), ("", 0)]:
-        if group and (not spec or size + n > BLOB_BYTES):
-            texts = blob_texts(git_dir, group, run=run)
-            if texts is None:
-                return {}
-            for one in group:
-                defs[key_of(one)] = definitions(one.split(":", 1)[1], texts[one][1]) if one in texts else []
-            group, size = [], 0
-        if spec:
-            group.append(spec)
-            size += n
     out: dict[int, dict[str, list[str]]] = {}
     for i, head in take.items():
         files: dict[str, list[str]] = {}
         for path, rs in ranges[head].items():
             spec = f"{head}:{path}"
-            files[path] = functions_in(defs[key_of(spec)], rs) if spec in ids else []
+            files[path] = functions_in(held[spec], rs) if spec in held else []
         out[i] = files
     return out
 
@@ -703,23 +718,74 @@ def names_in(text: str) -> dict[str, set[str]]:
     return {"files": files, "functions": functions}
 
 
-def overlaps(listing: list[dict], text: str, *, exclude=()) -> list[dict]:
+def _named_path(path: str, files: set[str]) -> bool:
+    """Whether a text's `files` name `path`: in full, by its end, or by its bare name."""
+    return path in files or any(path.endswith("/" + f) or ("/" not in f and path.rsplit("/", 1)[-1] == f) for f in files)
+
+
+def _listed(listing: list[dict], exclude=()) -> list[dict]:
+    skip = {str(e) for e in exclude}
+    return [pr for pr in listing if str(pr.get("number")) not in skip and (pr.get("branch") or "") not in skip]
+
+
+#: the time the look at the named files themselves may take, after the read of the pull requests (`functions_held`)
+HELD_S = 10.0
+
+
+def functions_held(listing: list[dict], text: str, *, git_dir: str = ".", exclude=(), ref_prefix: str = "origin/",
+                   run=subprocess.run, env: dict | None = None) -> dict[tuple[str, str], frozenset | None] | None:
+    """{(branch, path): the functions the file holds there} for each file the text names, on the branch and on the base of
+    every pull request that changes it. A file that is not there holds none, and one whose functions cannot be told (a
+    syntax error, or no definition in it) is None. {} when the text names no file together with a function, which reads
+    nothing, and None when git could not answer. `overlaps` needs it to say that a pull request changes the file and NOT
+    the function the text names."""
+    named = names_in(text)
+    if not named["files"] or not named["functions"]:
+        return {}
+    where = {(ref, path) for pr in _listed(listing, exclude) for path in (pr.get("files") or {})
+             if _named_path(path, named["files"]) for ref in (pr.get("branch") or "", pr.get("base") or "main")}
+    if not where:
+        return {}
+    bounded, _left = within(with_env(run, env), HELD_S)
+    try:
+        got = definitions_at(git_dir, [f"{ref_prefix}{ref}:{path}" for ref, path in sorted(where)], run=bounded)
+    except (OSError, subprocess.SubprocessError):
+        got = None
+    if got is None:
+        return None
+    out: dict[tuple[str, str], frozenset | None] = {}
+    for ref, path in where:
+        defs = got.get(f"{ref_prefix}{ref}:{path}")
+        out[(ref, path)] = frozenset() if defs is None else (frozenset(d[0] for d in defs) or None)
+    return out
+
+
+def overlaps(listing: list[dict], text: str, *, exclude=(), held: dict | None = None) -> list[dict]:
     """[{number, title, path, function}] where an open pull request changes a function the text
     names, or a code file it names by path (function ""). `exclude` are numbers or branches to
-    leave out, such as the session's own pull request."""
+    leave out, such as the session's own pull request.
+
+    `held` (from `functions_held`) lets the answer be about the function when the text names a file and a function of it.
+    A pull request whose branch no longer has that function carries `gone` True beside its name, and one that changes only
+    other parts of the file has the function "" with `not`, the named functions it leaves alone, and `changes`, the
+    functions it changes there. Without `held` both are a change of the file."""
     named = names_in(text)
     out: list[dict] = []
-    skip = {str(e) for e in exclude}
-    for pr in listing:
-        if str(pr.get("number")) in skip or (pr.get("branch") or "") in skip:
-            continue
+    for pr in _listed(listing, exclude):
         for path, fns in (pr.get("files") or {}).items():
-            if path in named["files"] or any(path.endswith("/" + f) or ("/" not in f and path.rsplit("/", 1)[-1] == f)
-                                             for f in named["files"]):
-                out.append({"number": pr["number"], "title": pr.get("title", ""), "path": path, "function": ""})
-            for fn in fns:
-                if fn in named["functions"]:
-                    out.append({"number": pr["number"], "title": pr.get("title", ""), "path": path, "function": fn})
+            row = {"number": pr["number"], "title": pr.get("title", ""), "path": path}
+            touched = [fn for fn in fns if fn in named["functions"]]
+            out += [{**row, "function": fn} for fn in touched]
+            if touched or not _named_path(path, named["files"]):
+                continue
+            asked = named["functions"] & ((held or {}).get((pr.get("base") or "main", path)) or frozenset())
+            mine = (held or {}).get((pr.get("branch") or "", path))
+            if not asked or mine is None:
+                out.append({**row, "function": ""})
+            elif asked - mine:
+                out += [{**row, "function": fn, "gone": True} for fn in asked - mine]
+            else:
+                out.append({**row, "function": "", "not": sorted(asked), "changes": list(fns)})
     seen: set[tuple] = set()
     kept = []
     for o in sorted(out, key=lambda o: (o["number"], o["path"], o["function"])):
@@ -728,6 +794,40 @@ def overlaps(listing: list[dict], text: str, *, exclude=()) -> list[dict]:
             seen.add(k)
             kept.append(o)
     return kept
+
+
+#: how many pull requests the line about the rest of a file names, and how many functions of each
+REST_PRS, REST_FNS = 10, 3
+
+
+def overlap_lines(found: list[dict], text: str, held: dict | None = None) -> list[str]:
+    """`overlaps`' answer as lines: one for each change of what the text names, then one for each file whose other parts
+    are changed ("2 open pull requests change src/a.py but not spawn_helpers: #12 (move, keep), #13 (no function)"). When the
+    text names one file and a function that is not found in it, the last line says so, and that the answer is about the file."""
+    out, rest = [], {}
+    for o in found:
+        title = f" ({o['title']})" if o["title"] else ""
+        if "not" in o:
+            rest.setdefault((o["path"], tuple(o["not"])), []).append(o)
+        elif o.get("gone"):
+            out.append(f"open pull request #{o['number']}{title} already changes {o['path']}, and its branch has no {o['function']} there")
+        else:
+            out.append(f"open pull request #{o['number']}{title} already changes "
+                       + (f"{o['function']} in {o['path']}" if o["function"] else o["path"]))
+    for (path, fns), rows in sorted(rest.items()):
+        each = [f"#{o['number']} (" + (", ".join(o["changes"][:REST_FNS]) + (f" and {len(o['changes']) - REST_FNS} more"
+                if len(o["changes"]) > REST_FNS else "") if o["changes"] else "no function") + ")" for o in rows]
+        more = f" and {len(each) - REST_PRS} more" if len(each) > REST_PRS else ""
+        out.append(f"{len(rows)} open pull request{'s change' if len(rows) > 1 else ' changes'} {path} but not "
+                   f"{' or '.join(fns)}: {', '.join(each[:REST_PRS])}{more}")
+    named = names_in(text)
+    paths = {o["path"] for o in found if not o["function"]}
+    missing = sorted(named["functions"] - {o["function"] for o in found} - {fn for o in found for fn in o.get("not", ())})
+    if held != {} and len(named["files"]) == 1 and len(paths) == 1 and missing:
+        names = ", ".join(missing[:REST_FNS]) + (f" and {len(missing) - REST_FNS} more" if len(missing) > REST_FNS else "")
+        out.append(f"nothing is said about {names}, which could not be found among the functions of {next(iter(paths))}" if rest else
+                   f"this answers for the whole of {next(iter(paths))}, because {names} could not be found among its functions")
+    return out
 
 
 def same_work(listing: list[dict], files: dict[str, list[str]], *, exclude=(), limit: int = 5) -> dict:
@@ -803,7 +903,7 @@ def unread_lines(listing: list[dict], problems=()) -> list[str]:
 
 
 def warnings(text: str, *, repo: str | None = None, git_dir: str = ".", exclude=(), listing: list[dict] | None = None,
-             with_unread: bool = True, env: dict | None = None, **kw) -> list[str]:
+             with_unread: bool = True, env: dict | None = None, held: dict | None = None, **kw) -> list[str]:
     """One line per overlap: "open pull request #12 (A title) already changes spawn_helpers in
     src/pkg/dispatch.py", then `unread_lines` for what could not be read (`with_unread=False` leaves
     those out). `listing` stands in for `changes` (a test's, or one already in hand).
@@ -811,17 +911,17 @@ def warnings(text: str, *, repo: str | None = None, git_dir: str = ".", exclude=
     `listing` it returns [] before anything is read: no reading could name an overlap, and a line
     about a pull request that could not be read says nothing about such a text. A `listing` already
     in hand still gives its unread lines. `env` is the environment of every process the read
-    starts (`changes`)."""
+    starts (`changes`). `held` is what `functions_held` read, asked here when the pull requests are read here too, so a
+    text that names a file and a function is answered for the function (`overlap_lines`)."""
     named = names_in(text)
     if listing is None and not named["files"] and not named["functions"]:
         return []
     problems: list[str] = []
     rows = changes(repo, git_dir, unread=problems, env=env, **kw) if listing is None else listing
-    out = []
-    for o in overlaps(rows, text, exclude=exclude):
-        what = f"{o['function']} in {o['path']}" if o["function"] else o["path"]
-        title = f" ({o['title']})" if o["title"] else ""
-        out.append(f"open pull request #{o['number']}{title} already changes {what}")
+    if held is None and listing is None:
+        held = functions_held(rows, text, git_dir=git_dir, exclude=exclude, env=env,
+                              **{k: kw[k] for k in ("run", "ref_prefix") if k in kw})
+    out = overlap_lines(overlaps(rows, text, exclude=exclude, held=held), text, {} if held is None and listing is not None else held)
     if with_unread:
         out += unread_lines(rows, problems)
     return out
@@ -862,15 +962,16 @@ def main(argv: list[str] | None = None) -> int:
                 print(line)
         return 1 if found["prs"] else (0 if found["complete"] and not problems else 2)
     if a.text:
-        found = overlaps(rows, a.text, exclude=a.exclude)
+        held = functions_held(rows, a.text, git_dir=a.git_dir, exclude=a.exclude, ref_prefix=a.ref_prefix)
+        found = overlaps(rows, a.text, exclude=a.exclude, held=held)
         if a.json:
             print(json.dumps(found, indent=1))
             for line in unread:
                 print(line, file=sys.stderr)
         else:
-            for line in warnings(a.text, exclude=a.exclude, listing=rows):
+            for line in overlap_lines(found, a.text, held) + unread:
                 print(line)
-        return 1 if found else (2 if unread else 0)
+        return 1 if any("not" not in o for o in found) else (2 if unread else 0)
     if a.json:
         print(json.dumps(rows, indent=1))
         for line in problems:

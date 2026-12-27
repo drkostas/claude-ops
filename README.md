@@ -712,7 +712,9 @@ claude-ops npm-lock repair --repo owner/name --severity critical        # move w
   changes against its base (a `git diff` over fetched `origin/` refs, then the file's own
   definitions: Python by its syntax tree, SQL by its CREATE statements, shell by its function
   openers, TypeScript and JavaScript by their top-level functions), and with `--text` prints which
-  open pull request already changes a function or code file the text names, by number. A session
+  open pull request already changes a function or code file the text names, by number. A text that
+  names a file and a function of it (`--text "src/pkg/dispatch.py spawn_helpers"`) is answered for
+  the function, and the pull requests that change other parts of the file are one line. A session
   about to build on a brief, a work item or a thing it claims asks this first, so two sessions do
   not build the same thing. A pull request git could not read (its branch is not fetched, or the
   folder is no git repository) is listed as unread with the reason, never as one that changes
