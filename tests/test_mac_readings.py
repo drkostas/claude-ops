@@ -1,6 +1,7 @@
 """What a Mac does not say about itself: how large every program is, and what its own search knows."""
 from __future__ import annotations
 
+import datetime as dt
 import os
 import subprocess
 import sys
@@ -84,6 +85,49 @@ def test_the_folders_are_asked_at_the_same_time(tmp_path):
 
 def test_a_search_that_hangs_is_left_and_is_unknown(tmp_path):
     assert spotlight.count("/", program=_program(tmp_path / "hangs", "exec sleep 600"), timeout=0.5) is None
+
+
+def _searcher(tmp_path, knows):
+    """A search that knows the first `knows` of the files it is asked for, and no more than it is asked for."""
+    return _program(tmp_path / "search", f'n=$(printf "%s" "$4" | grep -o kMDItemFSName | wc -l); '
+                                         f'[ "$n" -gt {knows} ] && n={knows}; echo $n')
+
+
+def _after(tmp_path, hours, knows):
+    """behind_hours, `hours` after the first call."""
+    at = dt.datetime(2030, 5, 1, 8, tzinfo=dt.timezone.utc) + dt.timedelta(hours=hours)
+    return spotlight.behind_hours(str(tmp_path / "proof"), now=at, program=_searcher(tmp_path, knows))
+
+
+def test_a_search_that_learns_of_new_files_is_not_behind(tmp_path):
+    assert _after(tmp_path, 0, 99) is None, "nothing was left to ask for yet"
+    assert [_after(tmp_path, h, 99) for h in (1, 2, 3)] == [0.0, 0.0, 0.0]
+
+
+def test_a_search_that_stands_still_is_behind_by_the_oldest_file_it_does_not_know(tmp_path):
+    for h in range(5):
+        _after(tmp_path, h, 99)
+    assert _after(tmp_path, 5, 4) == 1.0, "it knows the files of hours 0 to 3, and the one of hour 4 is an hour old"
+    assert _after(tmp_path, 9, 4) == 5.0
+    assert _after(tmp_path, 9.5, 0) == 9.5, "a search that lost everything is behind by all of them"
+    assert _after(tmp_path, 10, 99) == 0.0, "and it is level again once it knows them"
+
+
+def test_the_proof_files_do_not_pile_up_and_nothing_else_is_removed(tmp_path):
+    (tmp_path / "proof").mkdir()
+    (tmp_path / "proof" / "mine.txt").write_text("x")
+    for h in range(0, 200, 10):
+        behind = _after(tmp_path, h, 0)
+    names = sorted(p.name for p in (tmp_path / "proof").iterdir())
+    assert "mine.txt" in names and len(names) == 1 + 8 and behind == 80.0, (names, behind)
+
+
+def test_a_search_that_gives_no_answer_is_unknown_and_never_level(tmp_path):
+    _after(tmp_path, 0, 99)
+    fails = _program(tmp_path / "fails", "exit 1")
+    assert spotlight.behind_hours(str(tmp_path / "proof"), program=fails) is None
+    (tmp_path / "a-file").write_text("x")
+    assert spotlight.behind_hours(str(tmp_path / "a-file" / "proof"), program=fails) is None
 
 
 def test_the_question_names_the_folder_and_a_home_folder_is_written_out(tmp_path):
