@@ -175,6 +175,9 @@ def test_the_link_itself_and_what_lies_beside_it_go(home, command):
     "DB=production; psql \"$DB\" -c 'DROP TABLE event'",
     "psql production <<'X'\nSELECT 1;\n-- a word WHERE in a comment\nDELETE FROM event;\nX",
     "echo 'DROP TABLE event' | psql production",
+    "psql trial <<'X'\n\\c production\nDROP TABLE event;\nX",
+    "psql trial <<'X'\nSELECT 1; \\connect \"production\" me\nTRUNCATE event;\nX",
+    "psql trial -c '\\c dbname=production' -c 'DROP TABLE event'",
     "psql production < {h}/drop.sql",
     "psql production -f {h}/drop.sql",
     "cat {h}/drop.sql | psql production",
@@ -230,6 +233,9 @@ def test_emptying_a_kept_database_is_refused(home, command):
     "dropdb --maintenance-db=production production_test",
     "pg_dump production > x.sql && psql trial -c 'DROP TABLE event'",
     "grep -rn 'DROP TABLE' production",
+    "psql production <<'X'\n\\c trial\nDROP TABLE event;\nX",
+    "psql trial <<'X'\nSELECT '\\c production';\nDROP TABLE event;\nX",
+    "psql trial <<'X'\n\\copy a from 'production'\n\\conninfo\nDROP TABLE event;\nX",
 ])
 def test_other_sql_goes_through(home, command):
     assert run(home, command) is None
@@ -257,6 +263,14 @@ MAIN, FORCE = "Open a pull request.", "Push a new branch."
     ("git push -f", "code/onfeature", FORCE),
     ("git push origin +feat/x", "code/service", FORCE),
     ("git push --force-with-lease --force origin feat/x", "code/service", FORCE),
+    # a repository that the line makes is judged by the remotes that the line names
+    (f"git init x && cd x && git remote add origin {URL} && git push --force origin main", "tmp", FORCE),
+    (f"git init x && git -C x remote add -f up {URL} && git -C x push up +feat/x", "tmp", FORCE),
+    (f"git init x && cd x && git push {URL} main", "tmp", MAIN),
+    (f"git init x && cd x && git remote add origin {URL} && git pull origin main && git push origin main", "tmp", MAIN),
+    (f"git clone {URL} x && cd x && git commit -am a && git push", "tmp", MAIN),
+    (f"git clone --depth 1 {URL} && cd service && git push origin HEAD", "tmp", MAIN),
+    (f"git clone -b feat/x {URL} x && cd x && git push -f", "tmp", FORCE),
 ])
 def test_a_direct_and_a_forced_push_are_refused(home, command, cwd, way):
     why = run(home, command, cwd=cwd)
@@ -284,6 +298,12 @@ def test_a_direct_and_a_forced_push_are_refused(home, command, cwd, way):
     ("gh repo create example-org/new --private && git remote add origin git@example.org:example-org/new.git; git push -u origin main", "tmp/x"),
     ("git init -q -b main && git add a && git remote add origin git@example.org:a/new.git && git push -u origin main", "tmp/around/outer/inner"),
     ("git init {h}/tmp/around/outer/inner; git -C {h}/tmp/around/outer/inner push -u origin main", "tmp"),
+    ("git init --bare b.git && git init x && cd x && git remote add origin ../b.git && git push --force origin main", "tmp"),
+    ("git init --bare {h}/tmp/b.git && git clone {h}/tmp/b.git x && cd x && git push --force origin main", "tmp"),
+    (f"git clone {URL} x && cd x && git checkout -b fix/y && git commit -am a && git push -u origin HEAD", "tmp"),
+    (f"git clone {URL} x && cd x && git switch feat/x && git push", "tmp"),
+    (f"git clone -q --branch feat/x {URL} x && cd x && git push", "tmp"),
+    (f"git init x && cd x && git remote add origin {URL} && git push origin feat/x", "tmp"),
     ("git fetch origin main && git log origin/main", "code/service"),
     ("git commit -m 'git push --force origin main'", "code/service"),
 ])
