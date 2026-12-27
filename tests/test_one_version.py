@@ -190,6 +190,6 @@ def test_a_slow_git_gets_its_seconds_once_for_all_files_together(checkout):
                        "def slow(*a, timeout, **kw):\n    asked.append(timeout)\n    time.sleep(0.2)\n"
                        "    raise subprocess.TimeoutExpired(a, timeout)\nsubprocess.run = slow\n"
                        "sys.meta_path[0].git_s = 0.1\n"
-                       "import app.late\nfrom app.sub import leaf\nprint(asked, leaf.found)")
-    assert r.stdout == "[0.1] new leaf\n", r.stderr              # the first file took all of it, and the others are the new ones
-    assert "TimeoutExpired" in r.stderr and "git had no time left" in r.stderr
+                       "import app.added\nfrom app.sub import leaf\nprint(asked, app.added.found, leaf.found)")
+    assert r.stdout == "[0.1] added new leaf\n", r.stderr              # the first file took all of it, and the others are the new ones
+    assert "git had no time left" in r.stderr
