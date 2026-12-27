@@ -63,8 +63,8 @@ def serve(conn):
         except (ValueError, OSError, AttributeError):
             pass                        # a limit this job may not have stays as launchd set it
     os.umask(asked["umask"])
-    if asked["nice"] > 0:
-        os.nice(asked["nice"])
+    if asked["nice"] > os.nice(0):      # launchd starts this at 0, and it can only become worse
+        os.nice(asked["nice"] - os.nice(0))
     try:
         child = subprocess.Popen(asked["argv"], cwd=asked["cwd"], env=asked["env"], stdin=files[0], stdout=files[1],
                                  stderr=files[2], start_new_session=True)
