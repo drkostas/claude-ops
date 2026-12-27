@@ -419,9 +419,22 @@ def _protection(repo: str, branch: str, run) -> dict | None:
     return {} if got.get("message") == "Branch not protected" else None
 
 
+def open_ways(protection: dict) -> list[str]:
+    """What the protection of a branch, as GitHub's API gives it ({} for a branch without any), leaves open, in words.
+    Nothing is open when a pull request stands in front of the branch for everybody."""
+    def says(rule: str) -> bool:
+        return bool((protection.get(rule) or {}).get("enabled"))
+    stands = bool(protection)
+    return [words for words, closed in (
+        ("a change needs no pull request", bool(protection.get("required_pull_request_reviews"))),
+        ("an administrator may push past it", says("enforce_admins")),
+        ("its history can be rewritten", stands and not says("allow_force_pushes")),
+        ("it can be deleted", stands and not says("allow_deletions"))) if not closed]
+
+
 def branch_guard(repo: str, branch: str | None = None, run=sh) -> dict | None:
     """Whether a pull request stands in front of the default branch of `repo`: {"branch", "on", "missing"}, where
-    `missing` says in words what is open. None when GitHub did not say, which is no answer and never "off".
+    `missing` says in words what is open (`open_ways`). None when GitHub did not say, which is no answer and never "off".
     It reads the branch's protection and not a ruleset, so a branch that only a ruleset guards reads as open."""
     if branch is None:
         r = run(["gh", "api", f"repos/{repo}", "--jq", ".default_branch"], check=False)
@@ -431,14 +444,7 @@ def branch_guard(repo: str, branch: str | None = None, run=sh) -> dict | None:
     got = _protection(repo, branch, run)
     if got is None:
         return None
-
-    def says(rule: str) -> bool:
-        return bool((got.get(rule) or {}).get("enabled"))
-    missing = [words for words, stands in (
-        ("a change needs no pull request", bool(got.get("required_pull_request_reviews"))),
-        ("an administrator may push past it", says("enforce_admins")),
-        ("its history can be rewritten", bool(got) and not says("allow_force_pushes")),
-        ("it can be deleted", bool(got) and not says("allow_deletions"))) if not stands]
+    missing = open_ways(got)
     return {"branch": branch, "on": not missing, "missing": missing}
 
 
