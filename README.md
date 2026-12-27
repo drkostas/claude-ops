@@ -1150,6 +1150,25 @@ A script can run `python3 -m claude_ops.clone_tree SRC DST`, which exits 1 with 
 
 The destination must not exist. Links stay links, and modes and the times of files are kept. Folders get the time of the copy. On a file system that cannot clone, the entries are copied. A failure raises `OSError` and removes the part that was made.
 
+## New worktrees that take no space
+
+Every git worktree holds its own copy of every file, though most are the same in all of them. `share-files` lets a new one share those with a checkout that stays, on APFS. A program that changes a file later gives that folder its own copy, and the others stay as they are.
+
+```bash
+claude-ops share-files ~/work/app-new-idea ~/work/app
+# 2155 files share their place now (54.6 MB), 1 stay their own
+```
+
+Afterwards git reads every shared file and compares it with the commit. One that differs, because somebody changed it in the other checkout meanwhile, is written again by git.
+
+Use it before anything works in the new folder. git's `post-checkout` hook is the right place, because `git worktree add` waits for it. With `--hook` the command prints nothing and always exits 0, so a folder that cannot share is a normal folder.
+
+```sh
+#!/bin/sh
+case "$1" in *[!0]*) exit 0 ;; esac    # only a new worktree comes with a first word of zeros
+python3 -m claude_ops.share_files --hook "$HOME/work/app" --under "$HOME/work"; exit 0
+```
+
 ## Write a log line only when its state changes
 
 A job that runs every minute writes the same "still waiting" line every minute. `state_log` reads the log back and writes such a line only when what it says changes.
