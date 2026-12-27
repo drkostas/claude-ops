@@ -60,6 +60,23 @@ def test_a_job_ended_by_a_signal_is_not_lost(tmp_path):
     assert _until(lambda: jobs.pending() == [])
 
 
+def test_a_stop_right_after_the_start_leaves_an_end_line(tmp_path, monkeypatch):
+    """The stop is sent as soon as the process exists, before the supervisor's Python has started."""
+    log, before, real = tmp_path / "log", signal.pthread_sigmask(signal.SIG_BLOCK, []), subprocess.Popen
+
+    def popen(argv, **k):
+        proc = real(argv, **k)
+        if detach.SUPERVISOR in argv:
+            proc.send_signal(signal.SIGTERM)
+        return proc
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    pid = detach.detach(["/bin/sleep", "60"], str(log))
+    assert signal.pthread_sigmask(signal.SIG_BLOCK, []) == before, "the caller's own signals are as they were"
+    assert _until(lambda: "detach end: " in log.read_text() or not proclist.alive(pid))
+    assert "detach end: signal SIGTERM" in log.read_text(), "the supervisor itself was ended"
+    assert _until(lambda: jobs.pending() == [])
+
+
 @pytest.mark.parametrize("moment", ["its pid is in the file", "its command starts"])
 def test_a_stop_before_the_command_runs_reaches_it(tmp_path, moment):
     """The stop is sent by the supervisor itself at the named moment, so no busy machine is needed to hit it."""
