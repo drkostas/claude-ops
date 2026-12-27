@@ -1,5 +1,7 @@
 """A program that keeps the version it began with, run against a real checkout that moves while it runs."""
+import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -121,3 +123,61 @@ def test_a_module_that_git_gave_is_loaded_without_a_word(checkout):
     live, new = checkout
     r = run(live, new, "import app.late, app.gone, app.same\nfrom app.sub import leaf")
     assert (r.returncode, r.stderr) == (0, "")
+
+
+def write_new_files(live, new):
+    """The first half of a move: the files are new, and the commit is the old one still."""
+    for name in ("app/words.py", "app/late.py"):
+        (live / name).write_text(git(live, "show", f"{new}:{name}") + "\n")
+
+
+def start(live, ask):
+    return subprocess.run([sys.executable, "-c", f"import app, {ask}"], cwd=live, env=ENV, capture_output=True, text=True,
+                          timeout=60, check=False)
+
+
+def test_a_program_that_starts_in_the_middle_of_a_move_has_the_old_version_whole(checkout):
+    live, new = checkout
+    lock = Path(git(live, "rev-parse", "--path-format=absolute", "--git-path", "index.lock"))
+    lock.touch()                                                  # git takes it before it writes a file
+    write_new_files(live, new)
+    r = start(live, "app.words; print(app.words.old_name)")
+    assert (r.stdout, r.stderr) == ("old\n", "")
+    lock.unlink()                                                 # the same files with no move under way are what stands there
+    r = start(live, "app.words; print(app.words.new_name)")
+    assert (r.stdout, r.stderr) == ("new\n", "")
+
+
+def test_a_lock_that_a_dead_git_left_says_nothing(checkout):
+    live, new = checkout
+    lock = Path(git(live, "rev-parse", "--path-format=absolute", "--git-path", "index.lock"))
+    lock.touch()
+    os.utime(lock, (1_700_000_000, 1_700_000_000))
+    write_new_files(live, new)
+    r = start(live, "app.words; print(app.words.new_name)")
+    assert (r.stdout, r.stderr) == ("new\n", "")
+
+
+def test_the_hook_chain_keeps_every_step_at_the_version_it_began_with(tmp_path):
+    """A step moves the checkout, as a deployment does while the chain runs, and the next step needs a name of the old one."""
+    live = tmp_path / "live"
+    shutil.copytree(SRC, live / "src", ignore=shutil.ignore_patterns("__pycache__", "*.egg-info"))
+    git(live, "init", "-q", "-b", "main")
+    hooks = "src/claude_ops/hooks"
+    first = ("import json, subprocess\nfrom . import zz_words\n\n\ndef main():\n"
+             f"    subprocess.run(['git', '-C', {str(live)!r}, 'checkout', '-q', '--detach', 'main'], check=True)\n    return 0\n")
+    second = "import sys\nfrom .zz_words import {0}\n\n\ndef main():\n    print('Blocked: {0}', file=sys.stderr)\n    return 2\n"
+    old = commit(live, {f"{hooks}/zz_words.py": "old_name = 1\n", f"{hooks}/zz_first.py": first,
+                        f"{hooks}/zz_second.py": second.format("old_name")}, "old")
+    commit(live, {f"{hooks}/zz_words.py": "new_name = 1\n", f"{hooks}/zz_second.py": second.format("new_name")}, "new")
+    git(live, "checkout", "-q", "--detach", old)
+    (tmp_path / "chain.json").write_text(json.dumps({"steps": [{"module": "claude_ops.hooks.zz_first"},
+                                                               {"module": "claude_ops.hooks.zz_second"}]}))
+
+    def call():
+        return subprocess.run([sys.executable, "-m", "claude_ops.hooks.chain", "--config", str(tmp_path / "chain.json"),
+                               "--state", str(tmp_path / "state")], input='{"tool_name": "Bash", "tool_input": {}}', cwd=tmp_path,
+                              env={**ENV, "PYTHONPATH": str(live / "src")}, capture_output=True, text=True, timeout=60, check=False)
+    during, after = call(), call()
+    assert (during.returncode, during.stderr.strip()) == (2, "Blocked: old_name")
+    assert (after.returncode, after.stderr.strip()) == (2, "Blocked: new_name")

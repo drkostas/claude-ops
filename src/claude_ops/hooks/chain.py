@@ -77,6 +77,9 @@ The session's transcript has it, under that id. A call without a session or an i
 The folder keeps the newest two files of 1 MB. `--refusals` prints the lines, and `--since` leaves out what came
 before a time, in seconds since 1970. `refusals(folder, since)` returns them.
 
+The steps load one after the other. When this package runs from a git checkout that a deployment moves meanwhile, a call
+that began before the move keeps the old version of every step (`claude_ops.one_version`), so it never meets half of each.
+
 When the config file cannot be read, the chain runs the last copy it could read, which it keeps in the same
 folder, and leaves a note under the name `config`. Without such a copy nothing is checked. To switch the
 chain off, give it an empty list of `steps` or take it out of settings.json.
@@ -670,4 +673,9 @@ def main(argv: list[str] | None = None, age: float | None = 0.0) -> int:
 
 
 if __name__ == "__main__":
+    # The steps load one by one, so a checkout that moves in between would give this call old modules and new ones, and
+    # every step that meets both would be broken for it (claude_ops.one_version).
+    with contextlib.suppress(Exception):                       # the chain runs without it as it did before
+        from claude_ops import one_version
+        one_version.keep("claude_ops", env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
     sys.exit(main(age=None))
