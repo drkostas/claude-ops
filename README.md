@@ -553,6 +553,14 @@ few third party actions that act on the repository through their own inputs (`ac
 `go_public.add_fork_guard` installs this workflow into a repository through a merged pull request,
 the way `go_public` installs the private-terms check.
 
+`go_public.guard_branch` asks GitHub for a pull request in front of the default branch, for administrators too, and refuses a rewritten history and a deleted branch. It asks for no second person, and the checks and rules that stood on the branch stay. `go_public.branch_guard` says whether that stands and what is open, and answers `None` when GitHub did not say.
+
+```python
+from claude_ops import go_public
+go_public.branch_guard("owner/name")   # {"branch": "main", "on": False, "missing": ["a change needs no pull request", ...]}
+go_public.guard_branch("owner/name")
+```
+
 ## Keep a project using what its own packages offer
 
 A project built over packages of its own drifts from them quietly. A package gains a function the

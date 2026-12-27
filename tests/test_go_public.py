@@ -510,3 +510,72 @@ def test_public_repos_lists_the_public_unarchived_ones():
     assert "isFork | not" not in seen[0][-1]
     g.public_repos("example", run=run, forks=False)
     assert seen[1][-1] == ".[] | select((.isArchived | not) and (.isFork | not)) | .nameWithOwner"
+
+
+class BranchWorld:
+    """GitHub's answers about one branch, and every setting that is sent to it."""
+
+    def __init__(self, protection=None, *, error=None, keeps=True):
+        self.protection, self.error, self.keeps, self.sent = protection, error, keeps, []
+
+    def __call__(self, args, *, stdin=None, cwd=None, check=True):
+        def done(rc, out):
+            return subprocess.CompletedProcess(args, rc, out, "")
+        if args[-2:] == ["--jq", ".default_branch"]:
+            return done(0, "main\n")
+        if "PUT" in args:
+            sent = json.loads(stdin)
+            self.sent.append((args[4], sent))
+            if self.keeps:
+                flags = ("enforce_admins", "allow_force_pushes", "allow_deletions", *g.KEPT_BRANCH_RULES)
+                self.protection = {k: {"enabled": v} if k in flags else v for k, v in sent.items() if v is not None}
+            return done(0, "{}")
+        if self.error is not None:
+            return done(1, self.error)
+        if self.protection is None:
+            return done(1, '{"message": "Branch not protected", "status": "404"}')
+        return done(0, json.dumps(self.protection))
+
+
+def test_a_branch_without_a_guard_gets_one_and_no_second_person_is_asked_for():
+    world = BranchWorld()
+    before = g.branch_guard("example/app", run=world)
+    assert not before["on"] and len(before["missing"]) == 4
+    assert g.guard_branch("example/app", run=world) == {"branch": "main", "on": True, "missing": [], "changed": True}
+    [(path, sent)] = world.sent
+    assert path == "repos/example/app/branches/main/protection"
+    assert sent["required_pull_request_reviews"] == {"required_approving_review_count": 0}
+    assert sent["enforce_admins"] is True and sent["restrictions"] is None and sent["required_status_checks"] is None
+    assert g.guard_branch("example/app", run=world)["changed"] is False and len(world.sent) == 1
+
+
+def test_the_rules_that_stood_on_the_branch_stay():
+    world = BranchWorld({"required_status_checks": {"strict": True, "checks": [{"context": "tests", "app_id": None}]},
+                         "required_pull_request_reviews": {"url": "x", "dismiss_stale_reviews": True,
+                                                           "required_approving_review_count": 1},
+                         "enforce_admins": {"enabled": False}, "allow_force_pushes": {"enabled": True},
+                         "allow_deletions": {"enabled": False}, "required_linear_history": {"enabled": True}})
+    assert g.branch_guard("example/app", run=world)["missing"] == ["an administrator may push past it",
+                                                                   "its history can be rewritten"]
+    g.guard_branch("example/app", run=world)
+    [(_, sent)] = world.sent
+    assert sent["required_status_checks"] == {"strict": True, "checks": [{"context": "tests", "app_id": -1}]}
+    assert sent["required_pull_request_reviews"] == {"dismiss_stale_reviews": True, "required_approving_review_count": 1}
+    assert sent["required_linear_history"] is True and sent["allow_force_pushes"] is False
+
+
+@pytest.mark.parametrize("world", [
+    BranchWorld(error='{"message": "Upgrade to GitHub Pro or make this repository public", "status": "403"}'),
+    BranchWorld(error=""), BranchWorld(error="<html>bad gateway</html>"),
+    BranchWorld({"restrictions": {"users": ["someone"]}})])
+def test_nothing_is_sent_when_github_does_not_say_or_the_branch_names_who_may_push(world):
+    if world.error is not None:
+        assert g.branch_guard("example/app", run=world) is None
+    with pytest.raises(g.Refused, match="nothing was changed"):
+        g.guard_branch("example/app", run=world)
+    assert world.sent == []
+
+
+def test_a_guard_that_does_not_stand_afterwards_is_refused():
+    with pytest.raises(g.Refused, match="does not stand"):
+        g.guard_branch("example/app", run=BranchWorld(keeps=False))
