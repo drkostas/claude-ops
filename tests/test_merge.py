@@ -504,6 +504,25 @@ def test_a_single_pull_request_behind_its_base_is_brought_up_to_date_and_merged(
     code, said_, _ = one(gh)
     assert code == 0 and gh.prs["1"].merged and len(updates(gh)) == 1, said_
     assert gh.prs["1"].oid[:12] in said_, "it merges the commit the update made"
+    assert "It was asked for oid1, and oid1u is that commit brought up to date" in said_, said_
+
+
+def test_a_base_that_moves_twice_still_names_the_commit_it_was_asked_for():
+    class MovesAgain(FakeRepo):
+        def __call__(self, args):
+            got = super().__call__(args)
+            if args[:2] == ["pr", "update-branch"] and len(updates(self)) == 1:
+                self.prs["1"].status = "BEHIND"
+            return got
+    gh = MovesAgain([PR(1, status="BEHIND")])
+    code, said_, _ = one(gh)
+    assert code == 0 and len(updates(gh)) == 2, said_
+    assert "merged oid1uu" in said_ and "It was asked for oid1, and oid1uu" in said_, said_
+
+
+def test_a_merge_without_an_update_names_one_commit():
+    code, said_, _ = one(FakeRepo([PR(1)]))
+    assert code == 0 and "asked for" not in said_, said_
 
 
 def test_a_caller_that_does_not_ask_for_it_gets_no_write_to_the_branch():
