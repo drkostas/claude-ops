@@ -83,7 +83,8 @@ def test_without_an_answer_about_the_clones_a_wrong_one_is_still_written_again(r
     git(repo, "worktree", "add", "-q", "--detach", str(new))
     before = held(new)
     (repo / "changed.txt").write_text("two\n")
-    monkeypatch.setattr(sf, "_paths", lambda cwd, env: None)
+    answers = [set(), None, None]                                    # nothing unsaved, and then git says no more
+    monkeypatch.setattr(sf, "_paths", lambda cwd, env: answers.pop(0))
     assert sf.share(new, repo)["shared"] == 0
     assert held(new) == before and git(new, "status", "--porcelain") == ""
 
@@ -93,6 +94,62 @@ def test_git_reads_the_clones_also_when_it_is_set_to_trust_the_time(repo, tmp_pa
     git(repo, "config", "core.checkStat", "minimal")
     git(repo, "config", "core.trustctime", "false")
     test_a_file_that_changes_in_the_other_checkout_meanwhile_is_written_again(repo, tmp_path, monkeypatch)
+
+
+@mac
+def test_unsaved_work_in_the_folder_stays(repo, tmp_path):
+    new = tmp_path / "new"
+    git(repo, "worktree", "add", "-q", "--detach", str(new))
+    (new / "changed.txt").write_text("an hour of work\n")
+    git(new, "update-index", "--assume-unchanged", "run.sh")          # and work that git was told not to look at
+    (new / "run.sh").write_text("#!/bin/zsh")
+    assert sf.share(new, repo) == {"shared": 1, "own": 4, "bytes": 15000}
+    assert (new / "changed.txt").read_text() == "an hour of work\n" and (new / "run.sh").read_text() == "#!/bin/zsh"
+
+
+@mac
+def test_a_file_saved_between_the_clone_and_its_place_stays(repo, tmp_path, monkeypatch):
+    new = tmp_path / "new"
+    git(repo, "worktree", "add", "-q", "--detach", str(new))
+    swap = sf._swap
+
+    def saved_first(part, to):
+        if to.name == "changed.txt" and to.read_text() == "one\n" and part.read_text() == "one\n":
+            to.write_text("two\n")                                    # of the same size
+        swap(part, to)
+
+    monkeypatch.setattr(sf, "_swap", saved_first)
+    assert sf.share(new, repo)["shared"] == 2
+    assert (new / "changed.txt").read_text() == "two\n"
+    assert git(new, "status", "--porcelain").split() == ["M", "changed.txt"]
+
+
+@mac
+def test_a_file_saved_before_git_has_checked_stays(repo, tmp_path, monkeypatch):
+    new = tmp_path / "new"
+    git(repo, "worktree", "add", "-q", "--detach", str(new))
+    asked, times = sf._paths, []
+
+    def saved_first(cwd, env):
+        if cwd == new.resolve():
+            times.append(1)
+            if len(times) == 2:                                      # the clones are in place, and git checks them now
+                (new / "changed.txt").write_text("two\n")
+        return asked(cwd, env)
+
+    monkeypatch.setattr(sf, "_paths", saved_first)
+    assert sf.share(new, repo)["shared"] == 2
+    assert (new / "changed.txt").read_text() == "two\n"
+
+
+@mac
+def test_nothing_is_shared_while_git_cannot_say_what_is_unsaved(repo, tmp_path, monkeypatch):
+    new = tmp_path / "new"
+    git(repo, "worktree", "add", "-q", "--detach", str(new))
+    (new / "changed.txt").write_text("two\n")
+    monkeypatch.setattr(sf, "_paths", lambda cwd, env: None)
+    assert sf.share(new, repo) == {"shared": 0, "own": 0, "bytes": 0}
+    assert (new / "changed.txt").read_text() == "two\n"
 
 
 @mac

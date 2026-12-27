@@ -12,8 +12,9 @@ somebody changed it in the other checkout meanwhile, is written again by git. So
 written, and the first `git status` is as fast as usual. Two checkouts whose `.gitattributes` differ share nothing, because
 the same version of a file can be written with other line ends there.
 
-⚠️ For a folder that nothing works in yet. An editor or a build that holds a file open would go on with the old one. The
-right moment is git's `post-checkout` hook, which `git worktree add` waits for, and `--hook` is made for it:
+Unsaved work stays. A file of the new folder that differs from what git holds is left alone, and one that is saved while
+this runs keeps what was saved. ⚠️ Still use it before anything works in the folder: a program that holds a file open goes
+on with the old one, and what it writes there is lost. The right moment is git's `post-checkout` hook, which `git worktree add` waits for, and `--hook` is made for it:
 
     #!/bin/sh
     case "$1" in *[!0]*) exit 0 ;; esac                        # only a new worktree comes with a first word of zeros
@@ -39,6 +40,28 @@ from claude_ops.clone_tree import CLONE_NOFOLLOW, _clonefile
 GIT = "git"
 
 
+#: change two files for each other in one step (sys/stdio.h, renamex_np)
+SWAP = 0x00000002
+
+
+def _swap(a: Path, b: Path) -> None:
+    if ctypes.CDLL(None, use_errno=True).renamex_np(os.fsencode(a), os.fsencode(b), ctypes.c_uint(SWAP)) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(b))
+
+
+def _same(a: os.stat_result, b: os.stat_result) -> bool:
+    """Whether nobody saved a file between two looks at it."""
+    return (a.st_ino, a.st_size, a.st_mtime_ns, a.st_mode) == (b.st_ino, b.st_size, b.st_mtime_ns, b.st_mode)
+
+
+def _still(path: Path, was: os.stat_result) -> bool:
+    try:
+        return _same(os.lstat(path), was)
+    except OSError:
+        return False
+
+
 def _env(env: Mapping[str, str] | None) -> dict[str, str]:
     """`env` without git's own variables: a hook gets some that name the folder it runs in, and they would win over `-C`."""
     return {k: v for k, v in (os.environ if env is None else env).items() if not k.startswith("GIT_")}
@@ -55,8 +78,9 @@ def _git(cwd: Path, *args: str, env: Mapping[str, str], said: str = "") -> str |
 
 
 def _held(cwd: Path, env: Mapping[str, str]) -> dict[str, str] | None:
-    """{path: "<mode> <version>"} of the files git holds in a checkout, or None when git does not answer."""
-    said = _git(cwd, "ls-files", "-s", "-z", env=env)
+    """{path: "<letter> <mode> <version>"} of the files git holds in a checkout, or None when git does not answer. The letter
+    is H for an ordinary file. Any other is one whose changes git was told not to look at."""
+    said = _git(cwd, "ls-files", "-v", "-s", "-z", env=env)
     if said is None:
         return None
     rows = (row.partition("\t") for row in filter(None, said.split("\0")))
@@ -84,11 +108,16 @@ def share(folder: str | os.PathLike, donor: str | os.PathLike, *, limit_s: float
     if mine is None or theirs is None or git_dir is None:
         return done
     rules = [{p: v for p, v in held.items() if p.rsplit("/", 1)[-1] == ".gitattributes"} for held in (mine, theirs)]
-    changed = _paths(other, env) or set()                          # unanswered costs only work: git reads each clone below
+    work = _paths(new, env)
+    if work is None:
+        return done
+    changed = work | (_paths(other, env) or set())                 # that one unanswered costs only work: git reads each clone
     same = [] if rules[0] != rules[1] else [p for p, about in mine.items()
-                                            if about.startswith("100") and theirs.get(p) == about and p not in changed]
+                                            if about.startswith("H 100") and theirs.get(p) == about and p not in changed]
     # a clone waits in git's own folder for this worktree, so a run that is killed leaves nothing among the files
     wait = Path(git_dir.rstrip("\n"))
+
+    placed: dict[str, os.stat_result] = {}
 
     def one(numbered: tuple[int, str]) -> tuple[str, int]:
         nonlocal able
@@ -105,10 +134,14 @@ def share(folder: str | os.PathLike, donor: str | os.PathLike, *, limit_s: float
                 return name, 0
             try:
                 os.utime(part, ns=(was.st_atime_ns, was.st_mtime_ns), follow_symlinks=False)
-                os.replace(part, to)
-            except OSError:
+                mine_now = os.lstat(part)
+                _swap(part, to)
+                if not _same(os.lstat(part), was):                 # somebody saved it meanwhile, so theirs goes back
+                    _swap(part, to)
+                    return name, 0
+                placed[name] = mine_now
+            finally:
                 part.unlink(missing_ok=True)
-                raise
             return name, was.st_size
         except OSError:
             return name, 0
@@ -119,7 +152,9 @@ def share(folder: str | os.PathLike, donor: str | os.PathLike, *, limit_s: float
         _git(new, "update-index", "-q", "--refresh", env=env)
         differs = _paths(new, env)
         again = sizes.keys() if differs is None else differs & sizes.keys()
-        _git(new, "checkout-index", "-f", "-u", "-z", "--stdin", env=env, said="\0".join(again))
+        # only the clones: a file that somebody saved since is theirs
+        _git(new, "checkout-index", "-f", "-u", "-z", "--stdin", env=env,
+             said="\0".join(name for name in again if _still(new / name, placed[name])))
         sizes = {name: size for name, size in sizes.items() if name not in again}
     done.update(shared=len(sizes), own=len(mine) - len(sizes), bytes=sum(sizes.values()))
     return done

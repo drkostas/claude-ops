@@ -1159,7 +1159,7 @@ claude-ops share-files ~/work/app-new-idea ~/work/app
 # 2155 files share their place now (54.6 MB), 1 stay their own
 ```
 
-Afterwards git reads every shared file and compares it with the commit. One that differs, because somebody changed it in the other checkout meanwhile, is written again by git.
+Afterwards git reads every shared file and compares it with the commit. One that differs, because somebody changed it in the other checkout meanwhile, is written again by git. Unsaved work in the new folder stays as it is.
 
 Use it before anything works in the new folder. git's `post-checkout` hook is the right place, because `git worktree add` waits for it. With `--hook` the command prints nothing and always exits 0, so a folder that cannot share is a normal folder.
 
