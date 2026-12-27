@@ -96,6 +96,7 @@ CASES = {
     "merge_gate": lambda tmp, w: (bash(f"gh pr merge 3 -R example-org/{w}"), {"repositories": [f"example-org/{w}"]}),
     "no_restore": no_restore,
     "no_session_links": lambda tmp, w: (bash(f"git commit -m '{w} {LINK}'"), None),
+    "no_way_back": lambda tmp, w: (bash(f"dropdb {w}"), {"databases": [{"names": [w], "way": "Try it on a copy."}]}),
     "plain_voice": lambda tmp, w: (bash(f"gh pr comment 1 --body 'One {w} two.'"),
                                    {"patterns": [{"regex": w, "why": "a word"}]}),
     "protected_checkouts": lambda tmp, w: (write(f"/x/{w}-live/a", w), {"patterns": ["-live(/|$)"]}),

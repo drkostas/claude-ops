@@ -1,0 +1,295 @@
+"""The no-way-back hook: an act nobody can undo is refused with the way that can be, and near misses go through.
+
+Everything here is invented. No command is run, the folders live in the test's own place, and the repositories have a
+remote nobody ever calls: a branch is known to be there by the note that git keeps of it."""
+import json
+import subprocess
+import sys
+
+import pytest
+
+from claude_ops.hooks import no_way_back as hook
+
+URL = "https://github.com/example-org/service.git"
+
+
+def git(folder, *args):
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.org", *args], cwd=folder, check=True, capture_output=True)
+
+
+def repo(folder, url=URL, known=("main", "feat/x")):
+    """A repository on main. `known` are the branches git has seen on its remote."""
+    folder.mkdir(parents=True)
+    git(folder, "init", "-q", "-b", "main")
+    git(folder, "commit", "-q", "--allow-empty", "-m", "a")
+    git(folder, "branch", "feat/x")
+    git(folder, "remote", "add", "origin", url)
+    for b in known:
+        git(folder, "update-ref", f"refs/remotes/origin/{b}", "HEAD")
+        git(folder, "config", f"branch.{b}.remote", "origin")
+        git(folder, "config", f"branch.{b}.merge", f"refs/heads/{b}")
+    return folder
+
+
+@pytest.fixture(scope="module")
+def home(tmp_path_factory):
+    h = tmp_path_factory.mktemp("home").resolve()
+    for d in ("papers/tax/2024", "saved/monday", "code/site/build", "code/site/.git", "trees/fix-1", "trees/plain", "talks/a/notes", "tmp/x"):
+        (h / d).mkdir(parents=True)
+    (h / "trees/fix-1/.git").write_text("gitdir: /elsewhere\n")
+    for f in ("papers/lease.pdf", "talks/a/one.jsonl", "talks/a/notes/n.md", "code/site/a.txt", "drop.sql"):
+        (h / f).write_text("DROP TABLE event;\n" if f == "drop.sql" else "x\n")
+    (h / "link").symlink_to(h / "papers")
+    (h / "tmp/to-papers").symlink_to(h / "papers")
+    repo(h / "code/service")
+    repo(h / "code/new", known=())
+    repo(h / "tmp/trial", url=str(h / "tmp/bare.git"))
+    git(repo(h / "code/onfeature"), "checkout", "-q", "feat/x")
+    return h
+
+
+def settings(h):
+    return {"kept": [{"path": f"{h}/papers", "keep": "all", "files": ["*"], "way": "Use the bin."},
+                     {"path": f"{h}/saved", "keep": "all", "way": "Use the bin."},
+                     {"path": f"{h}/code", "keep": "children", "way": "Use the bin."},
+                     {"path": f"{h}/talks", "keep": "all", "files": ["*.jsonl"], "way": "Use the bin."},
+                     {"path": f"{h}/trees", "keep": "checkouts", "way": "Use the program for worktrees."}],
+            "databases": [{"names": ["production"], "way": "Try it on a copy."}],
+            "main": {"branches": ["main", "master"], "way": "Open a pull request."},
+            "force": {"way": "Push a new branch."}, "public": {"way": "Check the words first."}, "delete_repository": {"way": "Archive it."}}
+
+
+def run(h, command, cwd=None, cfg=None, monkeypatch=None):
+    command = command.replace("{h}", str(h))
+    return hook.check({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(h / (cwd or "tmp"))}, cfg or settings(h))
+
+
+@pytest.mark.parametrize("command, way", [
+    ("rm -rf {h}/papers", "Use the bin."),
+    ("rm -rf {h}", "Use the bin."),
+    ("rm -fr {h}/papers/tax", "Use the bin."),
+    ("rm --recursive --force -- {h}/papers/tax/2024/", "Use the bin."),
+    ("rm {h}/papers/lease.pdf", "Use the bin."),
+    ("rm -rf {h}/papers/*", "Use the bin."),
+    ("cd {h} && rm -rf papers", "Use the bin."),
+    ("cd {h}/papers; rm -rf tax", "Use the bin."),
+    ("rm -rf ../papers", "Use the bin."),
+    ("rm -rf {h}/tmp/to-papers/tax", "Use the bin."),
+    ("D={h}/saved; rm -rf \"$D\"", "Use the bin."),
+    ("rm -rf {h}/saved/$NOBODY_SET_THIS", "Use the bin."),
+    ("for d in papers saved; do rm -rf {h}/$d; done", "Use the bin."),
+    ("rm -rf {h}/{tmp/none,saved}", "Use the bin."),
+    ("sudo rm -rf {h}/saved/monday", "Use the bin."),
+    ("bash -c 'rm -rf {h}/saved'", "Use the bin."),
+    ("bash <<'X'\nrm -rf {h}/saved\nX", "Use the bin."),
+    ("out=$(rm -rf {h}/saved)", "Use the bin."),
+    ("rm -rf {h}/code/site", "Use the bin."),
+    ("rm -rf {h}/code/site/.git", "Use the bin."),
+    ("rm -rf {h}/code/*", "Use the bin."),
+    ("rm {h}/talks/a/one.jsonl", "Use the bin."),
+    ("rm -rf {h}/trees/fix-1", "Use the program for worktrees."),
+    ("rm -rf {h}/trees", "Use the program for worktrees."),
+    ("cd $NOBODY_SET_THIS && rm -rf {h}/saved", "Use the bin."),
+    ("find {h}/saved -mtime +30 -delete", "Use the bin."),
+    ("find {h} -name '*.pdf' -exec rm {} +", "Use the bin."),
+    ("find {h}/code -delete", "Use the bin."),
+])
+def test_deleting_what_is_kept_is_refused(home, command, way):
+    why = run(home, command)
+    assert why and why.endswith(way)
+
+
+@pytest.mark.parametrize("command", [
+    "rm -rf {h}/tmp/x",
+    "rm -rf {h}/papersandmore",
+    "rm -rf {h}/papers/nothing-of-that-name",
+    "rm -rf {h}/code/site/build",
+    "rm {h}/code/site/a.txt",
+    "rm {h}/talks/a/notes/n.md",
+    "rm -rf {h}/trees/plain",
+    "rm {h}/link",
+    "rm -rf {h}/link",
+    "rm -rf \"$NOBODY_SET_THIS\"",
+    "rm -rf $NOBODY_SET_THIS/papers",
+    "cd \"$(mktemp -d)\" && rm -rf papers",
+    "D=$(mktemp -d); cd $D; rm -rf saved",
+    "find {h}/papers -name '*.pdf'",
+    "find {h}/code -name __pycache__ -delete",
+    "find {h}/tmp -delete",
+    "echo 'rm -rf {h}/papers'",
+    "git commit -m 'never rm -rf {h}/papers'",
+    "cat > {h}/tmp/clean.sh <<'X'\nrm -rf {h}/papers\nX",
+    "ls {h}/papers # rm -rf {h}/papers",
+    "trash {h}/papers/tax",
+    "git -C {h}/code/site worktree remove {h}/trees/fix-1",
+])
+def test_other_deletes_go_through(home, command):
+    assert run(home, command, cwd="") is None
+
+
+@pytest.mark.parametrize("command", [
+    "psql production -c 'DROP TABLE event'",
+    "psql -d production -c 'drop table if exists event cascade'",
+    "psql -dproduction -c 'TRUNCATE event'",
+    "psql --dbname=production --command='DELETE FROM event'",
+    "psql 'postgresql://me@192.0.2.5:5432/production?sslmode=require' -c 'DELETE FROM event;'",
+    "psql 'host=192.0.2.5 dbname=production' -c 'DROP SCHEMA public CASCADE'",
+    "PGDATABASE=production psql -c 'DROP TABLE event'",
+    "export PGDATABASE=production; psql -c 'DROP TABLE event'",
+    "DB=production; psql \"$DB\" -c 'DROP TABLE event'",
+    "psql production <<'X'\nSELECT 1;\n-- a word WHERE in a comment\nDELETE FROM event;\nX",
+    "echo 'DROP TABLE event' | psql production",
+    "psql production < {h}/drop.sql",
+    "psql production -f {h}/drop.sql",
+    "cat {h}/drop.sql | psql production",
+    "psql postgres -c 'DROP DATABASE production'",
+    "dropdb --if-exists production",
+    "pg_restore --clean -d production x.dump",
+])
+def test_emptying_a_kept_database_is_refused(home, command):
+    why = run(home, command)
+    assert why and why.endswith("Try it on a copy.")
+
+
+@pytest.mark.parametrize("command", [
+    "psql production -c 'SELECT count(*) FROM event'",
+    "psql production -c \"DELETE FROM event WHERE id = 3\"",
+    "psql production -c \"SELECT 'DROP TABLE event'\"",
+    "psql production -c 'DROP VIEW recent'",
+    "psql production -c 'ALTER TABLE event DROP COLUMN x'",
+    "psql production -c 'CREATE TEMP TABLE t AS SELECT 1; DROP TABLE t'",
+    "psql production -c 'DROP DATABASE production_test'",
+    "psql production_test -c 'DROP TABLE event'",
+    "psql copy_of_production -c 'DROP TABLE event'",
+    "dropdb production_test",
+    "createdb production",
+    "pg_restore -d production_test --clean x.dump",
+    "pg_dump production > x.sql && psql trial -c 'DROP TABLE event'",
+    "grep -rn 'DROP TABLE' production",
+])
+def test_other_sql_goes_through(home, command):
+    assert run(home, command) is None
+
+
+MAIN, FORCE = "Open a pull request.", "Push a new branch."
+
+
+@pytest.mark.parametrize("command, cwd, way", [
+    ("git push origin main", "code/service", MAIN),
+    ("git push", "code/service", MAIN),
+    ("git push origin HEAD", "code/service", MAIN),
+    ("git push origin feat/x:main", "code/service", MAIN),
+    ("git push origin HEAD:refs/heads/main", "code/onfeature", MAIN),
+    ("git push origin --delete main", "code/service", MAIN),
+    ("git push origin :main", "code/service", MAIN),
+    ("git push --force-with-lease origin main", "code/service", MAIN),
+    (f"git push {URL} HEAD:main", "code/onfeature", MAIN),
+    ("git push --all origin", "code/onfeature", MAIN),
+    ("git -C {h}/code/service push -q", "tmp", MAIN),
+    ("cd {h}/code/onfeature && git checkout main && git push", "tmp", MAIN),
+    ("make && git push origin main && echo sent", "code/service", MAIN),
+    ("git push --force origin feat/x", "code/service", FORCE),
+    ("git push -fu origin feat/x", "code/service", FORCE),
+    ("git push -f", "code/onfeature", FORCE),
+    ("git push origin +feat/x", "code/service", FORCE),
+    ("git push --force-with-lease --force origin feat/x", "code/service", FORCE),
+])
+def test_a_direct_and_a_forced_push_are_refused(home, command, cwd, way):
+    why = run(home, command, cwd=cwd)
+    assert why and why.endswith(way)
+
+
+@pytest.mark.parametrize("command, cwd", [
+    ("git push", "code/onfeature"),
+    ("git push -u origin feat/x", "code/service"),
+    ("git push origin HEAD", "code/onfeature"),
+    ("git push origin HEAD:feat/main", "code/service"),
+    ("git push --force-with-lease origin feat/x", "code/service"),
+    ("git push --force-with-lease", "code/onfeature"),
+    ("git push origin v1.0", "code/service"),
+    ("git push --tags", "code/service"),
+    ("git push --dry-run origin main", "code/service"),
+    ("git push -u origin main", "code/new"),
+    ("git push origin main", "tmp/trial"),
+    ("git push --force origin main", "tmp/trial"),
+    ("git checkout -b fix/y && git commit -m a && git push -u origin HEAD", "code/service"),
+    ("git switch -c fix/z; git push origin HEAD", "code/service"),
+    ("D=$(mktemp -d); cd $D && git init && git push origin main", "code/service"),
+    ("git -C $NOBODY_SET_THIS push origin main", "code/service"),
+    ("git fetch origin main && git log origin/main", "code/service"),
+    ("git commit -m 'git push --force origin main'", "code/service"),
+])
+def test_other_pushes_go_through(home, command, cwd):
+    assert run(home, command, cwd=cwd) is None
+
+
+@pytest.mark.parametrize("command, way", [
+    ("gh repo edit example-org/service --visibility public --accept-visibility-change-consequences", "words first."),
+    ("gh repo edit --visibility=public", "words first."),
+    ("gh repo create example-org/new --public --source .", "words first."),
+    ("gh api -X PATCH repos/example-org/service -f private=false", "words first."),
+    ("gh api --method PATCH /repos/example-org/service -F visibility=public", "words first."),
+    ("gh api repos/example-org/service -XPATCH --input - <<'X'\n{\"private\": false}\nX", "words first."),
+    ("gh api user/repos -f name=new", "words first."),
+    ("gh repo delete example-org/service --yes", "Archive it."),
+    ("gh api -X DELETE repos/example-org/service", "Archive it."),
+    ("gh api -X PUT repos/example-org/service/contents/a.md -f message=a -f content=eA==", MAIN),
+    ("gh api -X PUT repos/example-org/service/contents/a.md -f branch=main -f content=eA==", MAIN),
+    ("gh api -X PATCH repos/example-org/service/git/refs/heads/main -f sha=0", MAIN),
+    ("gh api repos/example-org/service/merges -f base=main -f head=feat/x", MAIN),
+])
+def test_githubs_own_calls_are_refused(home, command, way):
+    why = run(home, command)
+    assert why and why.endswith(way)
+
+
+@pytest.mark.parametrize("command", [
+    "gh repo view example-org/service --json visibility",
+    "gh repo edit example-org/service --description 'now public'",
+    "gh repo edit example-org/service --visibility private",
+    "gh repo create example-org/new --private",
+    "gh repo list --visibility public",
+    "gh repo delete --help",
+    "gh api repos/example-org/service",
+    "gh api -X PATCH repos/example-org/service -f description=x",
+    "gh api user/repos -f name=new -F private=true",
+    "gh api -X DELETE repos/example-org/service/issues/comments/5",
+    "gh api repos/example-org/service/contents/a.md",
+    "gh api -X PUT repos/example-org/service/contents/a.md -f branch=feat/x -f content=eA==",
+    "gh api -X DELETE repos/example-org/service/git/refs/heads/feat/x",
+    "gh pr create --title 'Make it public' --body x",
+    "gh pr merge 5 --merge",
+])
+def test_githubs_other_calls_go_through(home, command):
+    assert run(home, command) is None
+
+
+@pytest.mark.parametrize("tool, given, refused", [
+    ("mcp__github__push_files", {"branch": "main", "files": []}, True),
+    ("mcp__github__delete_file", {"branch": "master", "path": "a"}, True),
+    ("mcp__github__create_or_update_file", {"branch": "feat/x", "path": "a"}, False),
+    ("mcp__github__create_repository", {"name": "new", "private": False}, True),
+    ("mcp__github__create_repository", {"name": "new"}, True),
+    ("mcp__github__create_repository", {"name": "new", "private": True}, False),
+    ("mcp__github__create_branch", {"branch": "main"}, False),
+])
+def test_the_github_tools(home, tool, given, refused):
+    assert bool(hook.check({"tool_name": tool, "tool_input": given}, settings(home))) is refused
+
+
+def test_only_what_the_settings_name_is_guarded(home):
+    acts = ["rm -rf {h}/papers", "dropdb production", "gh repo delete a/b", "gh repo create a/b --public"]
+    assert not [a for a in acts if run(home, a, cfg={"kept": []})]
+    assert not hook.check({"tool_name": "Bash", "tool_input": {"command": "git push -f origin main"}, "cwd": str(home / "code/service")}, {"kept": []})
+
+
+def test_the_program_refuses_and_lets_go(home, tmp_path):
+    (tmp_path / "c.json").write_text(json.dumps(settings(home)))
+
+    def ends(command):
+        call = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(home)})
+        return subprocess.run([sys.executable, "-m", "claude_ops.hooks.no_way_back", "--config", str(tmp_path / "c.json")],
+                              input=call, capture_output=True, text=True, check=False)
+    got = ends(f"rm -rf {home}/papers")
+    assert got.returncode == 2 and got.stderr.startswith("Blocked: ") and (home / "papers/tax").is_dir()
+    assert ends("ls").returncode == 0
