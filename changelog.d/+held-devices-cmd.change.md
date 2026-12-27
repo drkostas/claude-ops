@@ -1,0 +1,1 @@
+`claude_ops.hooks.held_devices` also refuses the long form of a device command, such as `cmd input tap`, `cmd activity start-activity`, `cmd package clear` and `cmd power set-mode`. The words of these services that only read go through.

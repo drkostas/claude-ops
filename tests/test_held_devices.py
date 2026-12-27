@@ -29,6 +29,13 @@ def run(command, cfg=CFG, cwd="/", **more):
     f"adb -s {PHONE} shell monkey -p org.example.app 1",
     f"adb -s {PHONE} shell svc power stayon true",
     f"adb -s {PHONE} shell cmd statusbar expand-notifications",
+    f"adb -s {PHONE} shell cmd input tap 1 2",
+    f"adb -s {PHONE} shell cmd -w input keyevent 224",
+    f"adb -s {PHONE} shell 'cmd activity start-activity -n org.example.app/.Main'",
+    f"adb -s {PHONE} shell cmd package clear org.example.app",
+    f"adb -s {PHONE} shell cmd window dismiss-keyguard",
+    f"adb -s {PHONE} shell cmd power set-mode 1",
+    f"python3 -c \"import os; os.system('adb -s {PHONE} shell cmd activity start -n org.example.app/.Main')\"",
     f"adb -s {PHONE} install -r app.apk",
     f"adb -s {PHONE} reboot",
     "adb -s 192.0.2.10 shell input text hello",
@@ -61,6 +68,10 @@ def test_taking_the_phone_over_is_refused(command):
     assert said and "the phone" in said and said.endswith("Use the emulator.")
 
 
+def test_a_long_form_is_named_as_it_was_typed():
+    assert "cmd activity start-activity" in run(f"adb -s {PHONE} shell cmd activity start-activity -n org.example.app/.Main")
+
+
 @pytest.mark.parametrize("command", [
     # reading it
     f"adb connect {PHONE}",
@@ -71,6 +82,12 @@ def test_taking_the_phone_over_is_refused(command):
     f"adb -s {PHONE} shell wm size",
     f"adb -s {PHONE} shell pm path org.example.app",
     f"adb -s {PHONE} shell cmd package list packages",
+    f"adb -s {PHONE} shell cmd package path org.example.app",
+    f"adb -s {PHONE} shell cmd activity get-current-user",
+    f"adb -s {PHONE} shell cmd window size",
+    f"adb -s {PHONE} shell cmd power list-ambient-display-suppression-tokens",
+    f"adb -s {PHONE} shell cmd -l",
+    "adb -s emulator-5554 shell cmd input tap 1 2",
     f"adb -s {PHONE} shell dumpsys input",
     f"adb -s {PHONE} shell am broadcast -a org.example.app.LISTEN",
     f"adb -s {PHONE} shell settings get system screen_off_timeout",

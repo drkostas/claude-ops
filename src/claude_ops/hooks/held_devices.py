@@ -49,6 +49,7 @@ With no device in it nothing is refused.
 from __future__ import annotations
 
 import ast
+import itertools
 import json
 import os
 import re
@@ -71,6 +72,10 @@ ON_DEVICE: dict[str, set[str] | None] = {
     "svc": {"power"}, "wm": {"dismiss-keyguard", "size", "density"},
     "cmd": {"statusbar"},
 }
+#: what `cmd <service>` is the long way of saying (`cmd input tap 1 2` is `input tap 1 2`)
+SERVICES = {"input": "input", "activity": "am", "package": "pm", "window": "wm"}
+#: the words of `cmd power` that only read. Every other one changes how the device runs or whether it sleeps
+POWER_READS = ("get-", "list-", "ambient-display-available", "help", "-h")
 #: `cmd` and `wm` words that only read
 READS = {("wm", "size"): 2, ("wm", "density"): 2}        # with no value behind them they print the value
 #: adb's own verbs that take the device over
@@ -85,7 +90,7 @@ SOURCES = {"source", "."}
 #: programs that hand their standard input on as it is
 PASS_ON = {"cat", "tee"}
 #: a word that must stand in a text before it is worth reading as a script
-WORTH = re.compile(r"\b(?:input|monkey|am|pm|svc|wm|statusbar|install|uninstall|reboot|tap|launch|pinch|type)\b")
+WORTH = re.compile(r"\b(?:input|monkey|am|pm|svc|wm|cmd|statusbar|install|uninstall|reboot|tap|launch|pinch|type)\b")
 #: the app a command names: after `-p`, `-n`, `--package` or `force-stop`
 APP = re.compile(r"(?:(?<=\s)-[pn]|--package|\bforce-stop)[=\s]+['\"]?([A-Za-z]\w*(?:\.\w+)+)")
 MAX_DEPTH = 4
@@ -142,17 +147,24 @@ def on_device(line: str, depth: int = 0) -> str | None:
             found = on_device(inner, depth + 1)
             if found:
                 return found
+        typed = ""
+        if os.path.basename(words[0]) == "cmd":
+            service = [words[0], *itertools.dropwhile(lambda w: w == "-w", words[1:])]
+            if service[1:2] == ["power"] and len(service) > 2 and not service[2].startswith(POWER_READS):
+                return f"cmd power {service[2]}"
+            if service[1:] and service[1] in SERVICES:
+                typed, words = f"cmd {service[1]}", [SERVICES[service[1]], *service[2:]]
         program, verb = os.path.basename(words[0]), words[1] if len(words) > 1 else ""
         verbs = ON_DEVICE.get(program, set())
         if verbs is None:
-            return program
+            return typed or program
         if program == "input" and verb in ("touchscreen", "keyboard", "mouse", "trackball", "dpad", "stylus") and len(words) > 2:
             verb = words[2]
         if not verbs or not (verb in verbs or (program == "input" and verb.startswith("$"))):
             continue
         if len(words) <= READS.get((program, verb), 0):
             continue
-        return f"{program} {verb}"
+        return f"{typed or program} {verb}"
     return None
 
 
