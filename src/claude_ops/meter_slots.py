@@ -136,7 +136,7 @@ def count(since: float, until: float, *, db: "Path | str | None" = None, items: 
     if items:
         named: dict[str, tuple] = {}
         for sid in {sid for (sid, _model), answers in found.items() if sid and any(since <= a["at"] < until for a in answers)}:
-            for r in meter.assignments(sid, since=since, until=until, key=key, db=db):
+            for r in meter.assignments(sid, since=since, until=until, key=key, db=db, tools=False):
                 named[r["message_id"]] = tuple(r["items"])
         for answers in found.values():
             for a in answers:

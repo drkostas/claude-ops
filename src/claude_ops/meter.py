@@ -1396,7 +1396,10 @@ class _Turns:
         # a skipped window starts a turn of its own, so what follows it is not read as the turn before it
         self.starts = sorted({r[0] for r in conn.execute("SELECT at FROM prompts WHERE session_id = ?", (session_id,))}
                              | {start for start, _end in self.skips})
-        first = dict(conn.execute("SELECT message_id, at FROM responses WHERE session_id = ? AND at IS NOT NULL", (session_id,)))
+        # only the responses a mark names, which are a few of a long conversation's
+        first = dict(conn.execute("SELECT r.message_id, r.at FROM responses r WHERE r.message_id IN "
+                                  "(SELECT message_id FROM marks WHERE session_id = ? AND message_id IS NOT NULL) "
+                                  "AND r.session_id = ? AND r.at IS NOT NULL", (session_id, session_id)))
         self.started: dict[str, float] = {}
         self.notices: dict[int, list[str]] = {}
         named: dict[int, dict[float, set]] = {}
@@ -1457,7 +1460,7 @@ def _window(since, until, now) -> tuple[float, float]:
 
 
 def assignments(session_id: str, *, since: "float | None" = None, until: "float | None" = None, key=None,
-                db: "Path | str | None" = None, now: "float | None" = None) -> list[dict]:
+                db: "Path | str | None" = None, now: "float | None" = None, tools: bool = True) -> list[dict]:
     """Which work items each of a chat's responses in a window was for, by what its turns name (see `marks_of`). A
     turn is the responses from one prompt to the next. When the turn names one item, each response is for it
     (`measured`). When it names several, each response is for the last item named at or before it, and the first
@@ -1468,7 +1471,8 @@ def assignments(session_id: str, *, since: "float | None" = None, until: "float 
     call that started it was made. `key` maps a matched id to the one it stands for, for a scheme
     with short forms, and is the identity by default. Each answer gives the response's time, its turn (the prompt's
     time, None before the first), model, effort level (None when its record named none), the four counts, whether a
-    subagent made it, its items, its kind and the tools it called, each as [name, label] (`tools_of`)."""
+    subagent made it, its items, its kind and the tools it called, each as [name, label] (`tools_of`). `tools` False
+    leaves those out, which saves reading every call of the conversation."""
     since, until = _window(since, until, now)
     key = key or (lambda tag: tag)
     conn = connect(db)
@@ -1485,7 +1489,7 @@ def assignments(session_id: str, *, since: "float | None" = None, until: "float 
                                    "GROUP BY agent", (session_id,)))
         called: dict[str, list] = {}
         for mid, name, label in conn.execute("SELECT message_id, name, label FROM tools WHERE session_id = ? "
-                                             "ORDER BY rowid", (session_id,)):
+                                             "ORDER BY rowid", (session_id,)) if tools else ():
             called.setdefault(mid, []).append([name, label])
     finally:
         conn.close()

@@ -88,6 +88,18 @@ def test_an_answer_carries_the_work_items_of_its_turn(db):
     assert {r["items"] for r in ms.count(T0, T0 + Q, db=db, items=False)} == {""}
 
 
+def test_the_work_items_are_the_same_with_and_without_the_tools(db):
+    answer(db, "m1", T0 + 10)
+    with meter.connect(db) as c:
+        c.execute("INSERT INTO prompts(session_id, at) VALUES ('s-1', ?)", (T0 + 1,))
+        # a call is written a little after the first line of the response that made it, and belongs to that response
+        c.execute("INSERT INTO marks(session_id, at, place, tag, message_id) VALUES ('s-1', ?, 'call', 'item-a', 'm1')", (T0 + 12,))
+        c.execute("INSERT INTO tools(tool_use_id, message_id, session_id, name, label) VALUES ('t1', 'm1', 's-1', 'Bash', 'ls')")
+    c.close()
+    (full,), (less,) = (meter.assignments("s-1", since=T0, until=T0 + Q, db=db, tools=t) for t in (True, False))
+    assert full.pop("tools") == [["Bash", "ls"]] and less.pop("tools") == [] and full == less and full["items"] == ["item-a"]
+
+
 def test_a_quarter_nobody_counted_is_named_and_never_reads_as_zero(db):
     answer(db, "m1", T0 + 10)
     answer(db, "m2", T0 + 2 * Q + 10)
