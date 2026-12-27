@@ -893,6 +893,9 @@ release that a chat starts therefore crawls whatever its priority says. `own-sha
 command as an Interactive job, which is a group of its own. With 800 programs in the terminal's group and a
 load of 310, a busy program got 4 percent of a core when a chat started it and 56 to 60 percent this way.
 
+Give work that somebody waits for `--nice 0`. zsh starts every job behind a `&` at nice 5, and the command would keep
+that. A test run of a release did, at a load of 280. It ended 5 tests a minute, and about 150 from the moment it had nice 0.
+
 The command keeps the folder, environment, limits, input and output of the caller, gets the caller's
 SIGTERM, SIGINT and SIGHUP, and is stopped when the caller is killed. Its share is taken from everything else,
 so it is for the one thing somebody waits for. Without launchd (on Linux, say) the command runs in the

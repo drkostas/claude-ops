@@ -1,0 +1,1 @@
+`claude-ops own-share --nice N` gives the command that priority and not the caller's. A job started with `&` in zsh has nice 5, and a test run that carried it into its own group got about a thirtieth of its speed on a busy Mac.
