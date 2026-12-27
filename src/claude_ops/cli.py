@@ -382,6 +382,19 @@ def cmd_meter(a) -> int:
         from . import meter_fit
         print(json.dumps(meter_fit.report(), indent=1))
         return 0
+    if a.what in ("keep", "spent"):
+        from . import meter_slots
+        now = time.time()
+        since = now - (a.days or 1.0) * 86400
+        if a.what == "keep":
+            print(json.dumps(meter_slots.keep(since, now, seconds=a.seconds)))
+            return 0
+        by = [k for k in a.by.split(",") if k]
+        try:
+            print(json.dumps(meter_slots.totals([since, now + meter_slots.SLOT_S], by=by), indent=1))
+        except ValueError as e:
+            raise SystemExit(f"meter spent: {e}")
+        return 0
     if a.what == "items":
         if not a.session:
             raise SystemExit("meter items needs --session <id>")
@@ -621,11 +634,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("meter", help="what each chat spends: keep the status line, read the transcripts, "
                                      "collect telemetry, report")
-    s.add_argument("what", choices=["statusline", "serve", "read", "env", "on", "prune", "report", "standing", "items", "fit"])
+    s.add_argument("what", choices=["statusline", "serve", "read", "env", "on", "prune", "report", "standing", "items", "fit",
+                                     "keep", "spent"])
     s.add_argument("--session", help="items: the conversation whose spend is split by the work items its turns name")
     s.add_argument("--folder", help="standing: read what a chat started in this folder loads (default: this folder)")
     s.add_argument("--days", type=float, default=1.0, help="report over this many days, or read only files written "
                                                            "in them (0 reads every file)")
+    s.add_argument("--by", default="model", help="spent: how to add up, one or more of session_id, account, model, effort, "
+                                                 "items and own, with commas between them")
+    s.add_argument("--seconds", type=float, help="keep: stop after the piece in which this much time has passed, and let "
+                                                 "the next run go on")
     s.add_argument("--port", type=int, default=4318)
     s.set_defaults(func=cmd_meter)
 

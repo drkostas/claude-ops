@@ -1,0 +1,1 @@
+`claude-ops meter keep` stores what each quarter of an hour cost by chat, account, model, effort level and work item, and `claude-ops meter spent` adds those up over any days in a moment. A quarter nobody counted is named and never reads as zero.
