@@ -44,6 +44,7 @@ The configuration (all keys optional; a missing file means no terms, so nothing 
       "allow": ["github\\\\.com/jane/[A-Za-z0-9_.-]+"],
       "term_files": [{"path": "~/.config/me/more-terms.json", "key": "terms"},
                      {"path": "~/.config/me/more-terms.json", "key": "home", "except_personal": true}],
+      "hidden_terms": ["\\\\b1990-01-31\\\\b"],
       "visibility_cache": "~/.cache/claude-ops/public-voice-visibility.json",
       "message": "Write for a reader who has never seen the private projects."
     }
@@ -53,6 +54,12 @@ in the `personal_repositories`, which are about the person and carry their name 
 `allow` patterns are removed from the text before the terms are matched. `term_files` adds the list
 under `key` in another JSON file, read on each run, so a list another program keeps current needs
 no change here. Matching ignores case. `message` is added to every refusal.
+
+`hidden_terms` are facts that must not even stand in the refusal, such as a birth date or a government
+number. A refusal is read by a model and kept in its transcript, so for these it names the place and
+not the words. They are refused in every public repository, the personal ones too, also inside a text that `allow` lets through, and no list this
+program prints holds them, so a CI check of a public repository never gets a copy. A term file with
+`"hidden": true` adds its terms to them.
 
     python3 -P -m claude_ops.hooks.public_voice [--config FILE]     # reads the tool call on stdin
     python3 -P -m claude_ops.hooks.public_voice [--config FILE] --terms | --terms-for OWNER/REPO | --allow
@@ -103,6 +110,20 @@ GITHUB_TARGET_KEYS = {"owner", "repo", "path", "sha"}
 GITHUB_READS = ("get_", "list_", "search_")
 
 
+class HiddenTerm(str):
+    """A term whose match is never shown."""
+
+
+class Unshown(str):
+    """A match of a hidden term. Every refusal quotes its match with repr, so this is what it says. It never holds
+    the words themselves, and it is not empty, since an empty match reads as none."""
+
+    def __repr__(self) -> str:
+        return "a private fact, which is not repeated here,"
+
+    __str__ = __repr__
+
+
 class Config:
     """The lists from the configuration file."""
 
@@ -119,6 +140,7 @@ class Config:
         self.terms_except_personal = strs("terms_except_personal")
         self.personal = {s.lower() for s in strs("personal_repositories")}
         self.allow = strs("allow")
+        self.hidden_terms = strs("hidden_terms")
         files = data.get("term_files") or []
         self.term_files = [f for f in files if isinstance(f, dict) and isinstance(f.get("path"), str)] \
             if isinstance(files, list) else []
@@ -127,10 +149,10 @@ class Config:
         message = data.get("message")
         self.message = message if isinstance(message, str) else ""
 
-    def file_terms(self, except_personal: bool) -> list[str]:
+    def file_terms(self, except_personal: bool, hidden: bool = False) -> list[str]:
         out: list[str] = []
         for f in self.term_files:
-            if bool(f.get("except_personal")) != except_personal:
+            if bool(f.get("hidden")) != hidden or not hidden and bool(f.get("except_personal")) != except_personal:
                 continue
             try:
                 with open(os.path.expanduser(f["path"])) as fh:
@@ -147,6 +169,19 @@ class Config:
         if not personal:
             out += self.file_terms(True) + self.terms_except_personal
         return out
+
+    def checked_for(self, personal: bool) -> list[str]:
+        """What a text for a public repository is checked against: the facts that are never shown first, so a
+        text that holds one of them is not quoted for another term, then `terms_for`."""
+        hidden = self.hidden_terms + self.file_terms(False, hidden=True)
+        return [HiddenTerm(t) for t in hidden] + self.terms_for(personal)
+
+    def unsaid(self, text: str | None) -> str | None:
+        """A refusal's own words without any hidden fact, since the name of a file may hold one too."""
+        for t in self.hidden_terms + self.file_terms(False, hidden=True) if text else ():
+            pat = _pattern(t)
+            text = pat.sub("[not shown]", text) if pat else text
+        return text
 
     def is_personal(self, slug: str | None) -> bool:
         return bool(slug) and slug.lower() in self.personal
@@ -181,19 +216,20 @@ def _pattern(p: str) -> re.Pattern | None:
 
 
 def offending(text: str, terms: list[str], allow: list[str]) -> str | None:
-    """The first text in TEXT that a term matches, after the allowed text is removed, or None."""
+    """The first text in TEXT that a term matches, after the allowed text is removed, or None. No allowed text
+    covers a hidden term: it is looked for in the text as it is."""
     if not text:
         return None
-    clean = unescape(text)
+    whole = clean = unescape(text)
     for a in allow:
         pat = _pattern(a)
         if pat:
             clean = pat.sub("", clean)
     for t in terms:
         pat = _pattern(t)
-        m = pat.search(clean) if pat else None
+        m = pat.search(whole if isinstance(t, HiddenTerm) else clean) if pat else None
         if m:
-            return m.group(0)
+            return Unshown("hidden") if isinstance(t, HiddenTerm) else m.group(0)
     return None
 
 
@@ -295,14 +331,14 @@ def _hit(texts: list[str], slug: str | None, cfg: Config, path: str | None = Non
     """The first term TEXTS carry when SLUG is a public repository, else None. Visibility is asked
     only when some term matched, so clean text costs no call to GitHub. A PATH that is never
     published (inside .git, or ignored) carries nothing."""
-    widest = cfg.terms_for(personal=False)
+    widest = cfg.checked_for(personal=False)
     if not any(offending(t, widest, cfg.allow) for t in texts if t):
         return None
     if path and not_published(path):
         return None
     if not known_public and not is_public(slug, cfg):
         return None
-    terms = cfg.terms_for(cfg.is_personal(slug))
+    terms = cfg.checked_for(cfg.is_personal(slug))
     for t in texts:
         hit = offending(t, terms, cfg.allow)
         if hit:
@@ -318,7 +354,7 @@ def _commit_hit(command: str, cwd: str, cfg: Config) -> str | None:
         # would take in the folder it runs in are read anyway
         reads = {top: ("git commit -a", here) for here in hidden_commit_dirs(command, cwd)
                  for top in commit_repos("git commit -a", here)}
-    widest = cfg.terms_for(personal=False)
+    widest = cfg.checked_for(personal=False)
     for top, (read, here) in sorted(reads.items()):
         rows, paths = recorded(read, here, top)
         # a recorded line, seen through UTF-16 (a NUL beside each letter), and each file name
@@ -328,7 +364,7 @@ def _commit_hit(command: str, cwd: str, cfg: Config) -> str | None:
         slug = slug_of(top)
         if not is_public(slug, cfg):
             continue
-        terms = cfg.terms_for(cfg.is_personal(slug))
+        terms = cfg.checked_for(cfg.is_personal(slug))
         hits = [(p, n, h) for p, n, t in sorted(items) for h in [offending(t, terms, cfg.allow)] if h]
         if hits:
             path, line, hit = hits[0]
@@ -341,7 +377,7 @@ def _commit_hit(command: str, cwd: str, cfg: Config) -> str | None:
 def _push_hit(command: str, cwd: str, cfg: Config) -> str | None:
     """A term in what a `git push` on this line would publish to a public repository: the lines,
     file names and messages of the commits no remote has yet, however they were made."""
-    widest = cfg.terms_for(personal=False)
+    widest = cfg.checked_for(personal=False)
     for plan in push_plans(command, cwd):
         rows, names, messages = pushed(plan)
         items = ([(p, n, t.replace("\x00", "")) for p, n, t in rows] + [(p, 0, p) for p in names]
@@ -351,7 +387,7 @@ def _push_hit(command: str, cwd: str, cfg: Config) -> str | None:
         slug = github_remote.slug(push_url(plan))
         if not is_public(slug, cfg):
             continue
-        terms = cfg.terms_for(cfg.is_personal(slug))
+        terms = cfg.checked_for(cfg.is_personal(slug))
         for path, line, text in items:
             hit = offending(text, terms, cfg.allow)
             if hit:
@@ -431,11 +467,12 @@ def review(payload: dict, cfg: Config) -> tuple[str | None, str]:
     """(why this tool call is refused, or None, and what to do about a text read from a file the
     command names, or "")."""
     why = _why(payload, cfg)
-    return (why[0], why[1]) if isinstance(why, tuple) else (why, "")
+    said, note = why if isinstance(why, tuple) else (why, "")
+    return cfg.unsaid(said), cfg.unsaid(note) or ""
 
 
 def _why(payload: dict, cfg: Config) -> str | tuple[str, str] | None:
-    if not cfg.terms and not cfg.terms_except_personal and not cfg.term_files:
+    if not (cfg.terms or cfg.terms_except_personal or cfg.term_files or cfg.hidden_terms):
         return None
     tool = payload.get("tool_name", "")
     ti = payload.get("tool_input") or {}

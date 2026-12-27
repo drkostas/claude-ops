@@ -134,6 +134,74 @@ def test_the_config_comes_from_the_environment_or_the_default(monkeypatch, tmp_p
     assert pv.config_path().endswith("/.config/claude-ops/public-voice.json")
 
 
+# --- facts that are never shown -------------------------------------------------------------------
+
+@pytest.fixture
+def facts(cfg, tmp_path):
+    """The same configuration with an invented birth date and an invented number that no refusal may repeat."""
+    more = tmp_path / "facts.json"
+    more.write_text(json.dumps({"facts": [r"\b77-1234-88\b"]}))
+    data = json.loads(open(cfg.path).read())
+    data["term_files"] = data["term_files"][:2] + [{"path": str(more), "key": "facts", "hidden": True}]
+    open(cfg.path, "w").write(json.dumps({**data, "hidden_terms": [r"\b1990-01-31\b"]}))
+    c = pv.load(cfg.path)
+    c.path = cfg.path
+    return c
+
+
+def test_a_refusal_never_repeats_a_hidden_fact(facts, public, monkeypatch, capsys):
+    fact = "1990-01-31"
+    (public / "b.txt").write_text(f"fine\nborn zorblax {fact}\n")
+    git(public, "add", "b.txt")
+    calls = [bash("git commit -m ok", public), bash(f"git commit --allow-empty -m 'born {fact}'", public),
+             bash(f"gh pr create -R example-owner/thing --body 'born {fact}'", public),
+             bash(f"echo born {fact} > n.md", public), write(public / "n.md", f"born {fact}"),
+             write(public / "n.md", "the number is 77-1234-88"),
+             {"tool_name": "mcp__github__create_issue", "tool_input": {"owner": "example-owner", "repo": "thing", "body": fact}}]
+    for call in calls:
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(call)))
+        assert pv.main(["--config", facts.path]) == 2, call
+        said = "".join(capsys.readouterr())
+        assert "a private fact, which is not repeated here," in said and fact not in said and "77-1234" not in said
+    assert "b.txt:2" in pv.check(calls[0], facts)                 # the place is named
+
+
+def test_a_hidden_fact_in_a_file_name_is_not_shown_either(facts, public):
+    (public / "notes").mkdir()
+    (public / "notes" / "born-1990-01-31.md").write_text("plain\n")
+    git(public, "add", "notes")
+    said = pv.check(bash("git commit -m ok", public), facts)
+    assert "the file name notes/born-[not shown].md" in said and "1990" not in said
+    said = pv.check(write(public / "born-1990-01-31.md", "born 1990-01-31"), facts)
+    assert said and "1990" not in said
+
+
+def test_an_allowed_text_does_not_cover_a_hidden_fact(facts, public):
+    facts.allow = [r"github\.com/jane/[A-Za-z0-9_.-]+"]
+    said = pv.check(write(public / "n.md", "see github.com/jane/1990-01-31 here"), facts)
+    assert said and "1990" not in said
+    assert pv.check(write(public / "n.md", "see github.com/jane/zorblax-1990 here"), facts) is None
+
+
+def test_a_push_does_not_repeat_a_hidden_fact(facts, tmp_path):
+    repo = remote_repo(tmp_path, "pushed")
+    (repo / "b.txt").write_text("born 1990-01-31\n")
+    git(repo, "add", "b.txt")
+    git(repo, "commit", "-q", "-m", "x")
+    said = pv.check(bash("git push", repo), facts)
+    assert "b.txt:1" in said and "1990" not in said
+
+
+def test_hidden_facts_hold_in_personal_repositories_and_are_never_printed(facts, personal, private, public, capsys):
+    assert pv.check(write(personal / "n.md", "born 1990-01-31"), facts)
+    assert pv.check(write(private / "n.md", "born 1990-01-31"), facts) is None
+    for near in ("born 1991-01-31", "born 1990-01-30", "version 1990.01.31.2"):
+        assert pv.check(write(public / "n.md", near), facts) is None
+    for ask in (["--terms"], ["--terms-for", "janedoe/janedoe.github.io"], ["--allow"]):
+        assert pv.main(["--config", facts.path, *ask]) == 0
+        assert "1990" not in (said := capsys.readouterr().out) and "77-1234" not in said
+
+
 # --- which repository is public ------------------------------------------------------------------
 
 def test_visibility_is_cached_and_an_unknown_answer_is_not_public(cfg, public, monkeypatch):
