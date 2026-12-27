@@ -419,6 +419,78 @@ def split_substitutions(command: str) -> tuple[str, list[str]]:
     return "".join(out), subs
 
 
+#: a word that gives a variable its value, `NAME=value`, `NAME+=value` or one place of an array
+_GIVES = re.compile(r"([A-Za-z_]\w*)(?:\[[^\]]*\])?\+?=(.*)", re.S)
+_NAME = re.compile(r"\$\{?([A-Za-z_]\w*)")
+#: what can set a variable that no `NAME=value` on the line shows. `declare`, `typeset` and `local` do with an option, since
+#: `-i` reads the value as arithmetic, where a bare word is a variable, and `-n` makes the name stand for another one
+_SETS_UNSEEN = {"eval", "source", ".", "let", "integer"}
+_SETS_WITH_OPTION = {"declare", "typeset", "local"}
+_ARITHMETIC = re.compile(r"(?<!\$)\(\(")
+_SINGLE_QUOTED = re.compile(r"'[^']*'")
+#: a file the line writes, by a redirection or by `tee`
+_INTO_FILE = re.compile(r"(?:(?<![<&\d])[12&]?>>?\|?|\btee\b(?:[ \t]+-\S+)*)[ \t]*[\"']?([^\s\"';|&()<>]+)")
+
+
+def _named_inside(sub: str, written: set[str]) -> str | None:
+    """What of the substitution `sub` can carry the output of another one: its text without what stands in single quotes
+    and without the `$(` of one inside it, whose own text is here. None when it takes its text from somewhere this does
+    not follow, a here-document or a file that the line writes (one of `written`)."""
+    if re.search(r"<<(?!<)", sub.replace("<<<", " ")) or _ARITHMETIC.search(sub):
+        return None
+    steps = commandline.parse(sub)
+    for step in steps:
+        words = commandline.unwrap(step["words"])
+        if any(os.path.basename(w) in _SETS_UNSEEN for w in words[:1]) or written & {*step["reads"], *step["words"]}:
+            return None
+    return _SINGLE_QUOTED.sub("", sub).replace("$(", "(")
+
+
+def flows(steps: list[dict], targets: list[str], subs: list[str] = (), command: str = "") -> set[int] | None:
+    """The numbers of the substitutions whose output can reach the kill targets `targets` through the variables of
+    the line, or None when the line does not show where a variable of theirs gets its value (a loop, a `read`, an
+    array, arithmetic, `eval`, or a name that nothing here sets), so any output may be the one. A variable that stands
+    inside a substitution (`subs`) reaches what that one gives, so `P=$(echo "$X" | head -9)` carries X on."""
+    if not targets:
+        return set()
+    if _ARITHMETIC.search(commandline.without_heredoc_bodies(command)):
+        return None
+    written = {m.group(1) for m in _INTO_FILE.finditer(command)} - {"/dev/null"}
+    given: dict[str, list[str]] = {}
+    plain: set[str] = set()
+    for step in steps:
+        words = step["words"]
+        first = os.path.basename((commandline.unwrap(words) or [""])[0])
+        if first in _SETS_UNSEEN or first in _SETS_WITH_OPTION and any(w[:1] in "-+" for w in words[1:]):
+            return None
+        for w in words:
+            if m := _GIVES.fullmatch(w):
+                given.setdefault(m.group(1), []).append(m.group(2))
+            else:
+                plain.add(w)
+    found: set[int] = set()
+    seen: set[str] = set()
+    todo = [t for t in targets if t != "-$!"]
+    while todo:
+        text = todo.pop()
+        for n in {int(n) for n in re.findall(r"__sub(\d+)__", text)} - found:
+            found.add(n)
+            if n < len(subs):
+                inside = _named_inside(subs[n], written)
+                if inside is None:
+                    return None
+                todo.append(inside)
+        if "$" in _NAME.sub("", text):             # $1, $@, ${!name}: what it holds is not on the line
+            return None
+        for name in set(_NAME.findall(text)) - seen:
+            seen.add(name)
+            # a bare word of that name is `read NAME`, `for NAME in` or `printf -v NAME`; an empty value is an array's
+            if name in plain or not all(given.get(name) or [""]):
+                return None
+            todo += given[name]
+    return found
+
+
 def shell_script(words: list[str]) -> str | None:
     """The script given to `bash -c`, `sh -c`, `zsh -c` or `eval`, or None."""
     if not words:
@@ -443,7 +515,7 @@ def check_command(command: str, cfg: dict, resolve: Resolver, depth: int = 0,
     steps = commandline.parse(text)
     kills = False
     direct: set[int] = set()
-    var_target = False
+    by_name: list[str] = []                    # the kill targets that stand in a variable
     for i, step in enumerate(steps):
         words = commandline.unwrap(step["words"])
         if not words:
@@ -455,7 +527,7 @@ def check_command(command: str, cfg: dict, resolve: Resolver, depth: int = 0,
             kills = True
             why = check_kill(args, cfg, owns=owns)
             direct.update(int(m) for t in args for m in re.findall(r"__sub(\d+)__", t))
-            var_target = var_target or any("$" in t and t != "-$!" for t in kill_targets(args))
+            by_name += [t for t in kill_targets(args) if "$" in t and t != "-$!"]
         elif prog == "pkill":
             why = pattern_kill(args, "pkill", cfg, resolve, signal_too=True)
         elif prog == "xargs":
@@ -479,13 +551,14 @@ def check_command(command: str, cfg: dict, resolve: Resolver, depth: int = 0,
             why = check_command(script, cfg, resolve, depth + 1, owns) if script else None
         if why:
             return why
+    reached = flows(steps, by_name, subs, command)
     for n, sub in enumerate(subs):
         why = check_command(sub, cfg, resolve, depth + 1, owns)
         if why:
             return why
         if kills:
             why = producers([st["words"] for st in commandline.parse(split_substitutions(sub)[0])],
-                             cfg, resolve, strict=n in direct or var_target, direct=n in direct)
+                             cfg, resolve, strict=n in direct or reached is None or n in reached, direct=n in direct)
             if why:
                 return why
     return None
