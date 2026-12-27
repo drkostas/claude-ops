@@ -64,6 +64,13 @@ _SMALL = (r"(?:longer|new|now|open|still|currently|yet|right|here|left|of|from|m
           r"for your (?:answer|reply|decision))")
 _DENIED = re.compile(rf"\b(?:no|nothing|none)(?:[ \t]+{_SMALL})*[ \t]*$", re.I)
 _ONLY_SMALL = re.compile(rf"(?:[ \t]+{_SMALL})*[ \t]*", re.I)
+#: a question that comes to the person on a later day, as in "On Monday the question comes back to your phone". Both must hold,
+#: a verb of coming right before the "to your phone", and a day named before it in the same sentence. Without a day it may
+#: be there already, and "is back on your phone" says that it is.
+_COMES = re.compile(r"\b(?:comes?|goes?|returns?)(?:[ \t]+(?:back|again|out|over))*[ \t]+$", re.I)
+_LATER_DAY = re.compile(r"\b(?:(?:mon|tues|wednes|thurs|fri|satur|sun)day|tomorrow|next week|\d{1,2} (?:jan|feb|mar|apr|may|jun|jul|aug|"
+                        r"sep|oct|nov|dec)[a-z]*)\b", re.I)
+_SENTENCE_END = re.compile(r"[.!?][ \t\n]|\n")
 ID_TOKEN = re.compile(r"(?<![0-9A-Za-z])(?=[0-9a-f]*[0-9])[0-9a-f]{8}(?![0-9A-Za-z])")
 OPEN_COMMAND_SECONDS = 10
 
@@ -95,10 +102,17 @@ def open_ids(command: str | None = None) -> set[str] | None:
     return ids or None
 
 
+def _comes_later(before: str) -> bool:
+    """Whether the sentence so far says that something comes to the person on a named day."""
+    return bool(_COMES.search(before) and _LATER_DAY.search(_SENTENCE_END.split(before)[-1]))
+
+
 def says_waiting(body: str, pattern: re.Pattern) -> bool:
-    """Whether `body` says that a question waits: `pattern` is in it at least once where the sentence does not deny it."""
+    """Whether `body` says that a question waits: `pattern` is in it at least once where the sentence neither denies it nor names a later day for it."""
     denied_to = None
     for m in pattern.finditer(body):
+        if m.group(0).lower().startswith("to ") and _comes_later(body[:m.start()]):
+            continue
         if (_DENIED.search(body[:m.start()])
                 or denied_to is not None and _ONLY_SMALL.fullmatch(body[denied_to:m.start()])):
             denied_to = m.end()
