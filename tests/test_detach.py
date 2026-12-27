@@ -12,6 +12,11 @@ import pytest
 from claude_ops import cli, detach
 
 
+@pytest.fixture(autouse=True)
+def own_state(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_OPS_STATE_DIR", str(tmp_path / "state"))
+
+
 def _wait_for(path, text, seconds=10.0):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
@@ -163,14 +168,14 @@ def test_a_failure_to_record_never_stops_the_command(monkeypatch, tmp_path):
 
 def test_ps_shows_a_short_command_line(tmp_path):
     log = tmp_path / "job.log"
-    pid = detach.detach([sys.executable, "-c", "import time; print('up', flush=True); time.sleep(30)"],
+    pid = detach.detach([sys.executable, "-c", "import time; print('up', flush=True); time.sleep(900)"],
                         str(log))
     try:
         assert _wait_for(log, "up")
         line = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True,
                               text=True).stdout.strip()
         assert line.endswith(f"-I {detach.SUPERVISOR} {log} {sys.executable} -c "
-                             "import time; print('up', flush=True); time.sleep(30)")
+                             "import time; print('up', flush=True); time.sleep(900)")
         assert "\n" not in line and "import os" not in line
         assert os.getpgid(pid) == pid
     finally:
@@ -195,7 +200,7 @@ def test_the_supervisor_file_is_in_the_package_and_imports_only_the_standard_lib
     tree = ast.parse(open(detach.SUPERVISOR).read())
     names = {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
     names |= {n.module.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module}
-    assert names <= {"os", "signal", "subprocess", "sys", "time"}
+    assert names <= {"json", "os", "signal", "subprocess", "sys", "time"}
 
 
 def test_without_a_log_the_job_gets_a_new_one_in_the_logs_folder(tmp_path, monkeypatch, capsys):

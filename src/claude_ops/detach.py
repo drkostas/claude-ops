@@ -17,7 +17,8 @@ appended to a log file, waits for it, and then appends one end line to the same 
 So a waiter waits for the job by its log (`until grep -q '^detach end:' LOG; do sleep 5; done`)
 instead of a pid, which a restarted chat no longer knows. The line is written whatever ended the
 command, a signal included: the supervisor passes SIGTERM, SIGINT and SIGHUP on to the command and
-writes the line once it has ended. Only a SIGKILL of the supervisor itself leaves no line.
+writes the line once it has ended. Only a SIGKILL of the supervisor itself, or a stop of the machine,
+leaves no line, and `claude-ops jobs --lost` names each job that went that way (jobs.py).
 
 To stop the job later, signal the group: `kill -TERM -<pid>`. The group is recorded for the session
 that started it (killguard.recorded_groups), so the wide-kill hook lets that kill through.
@@ -46,7 +47,7 @@ import sys
 import time
 from collections.abc import Mapping, Sequence
 
-from . import killguard
+from . import jobs, killguard
 
 #: what every end line starts with, at the start of a line of the log
 END = "detach end:"
@@ -118,11 +119,19 @@ def detach(argv: Sequence[str], log: str, *, cwd: str | None = None,
     os.makedirs(os.path.dirname(log), exist_ok=True)
     with open(log, "ab"):
         pass
-    proc = subprocess.Popen([sys.executable, "-I", SUPERVISOR, log, *argv],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, cwd=cwd,
-                            env=None if env is None else dict(env),
-                            start_new_session=True, close_fds=True)
+    # written before the start, so a job that ends in its first instant leaves no file behind
+    kept = jobs.remember(argv, log, cwd=cwd, env=env)
+    run_env = {k: v for k, v in (os.environ if env is None else env).items() if k != jobs.FILE_ENV}
+    try:
+        proc = subprocess.Popen([sys.executable, "-I", SUPERVISOR, log, *argv],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, cwd=cwd,
+                                env={**run_env, jobs.FILE_ENV: kept} if kept else run_env,
+                                start_new_session=True, close_fds=True)
+    except OSError:
+        if kept:
+            os.unlink(kept)
+        raise
     # remember the group for this session, so a later kill of it is known to be the session's own
     # (killguard.recorded_groups); a failure here never stops the command
     try:
