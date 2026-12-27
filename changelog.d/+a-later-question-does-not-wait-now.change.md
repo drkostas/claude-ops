@@ -1,0 +1,1 @@
+`ask-what-you-need` lets two more true sentences through. One names a later day for a question ("On Monday the question comes back to your phone"), the other speaks of a thing that is not there yet ("I write to you when the box works on your phone"). "The question is back on your phone", a coming question with no day and "The restart is on your phone" are held as before.

@@ -177,6 +177,35 @@ def test_a_line_that_starts_with_no_and_announces_a_question_is_held(monkeypatch
     assert "names no question id" in ask.check(turn(nothing_report("Nothing. " + line)))
 
 
+@pytest.mark.parametrize("line, held", [
+    ("On Monday 4 March at 10:00 the paint question comes back to your phone.", False),
+    ("Tomorrow the paint question goes to your phone.", False),
+    ("The paint question is back on your phone.", True),
+    ("The paint question comes to your phone.", True),
+    ("The shop opens on Monday. The paint question comes back to your phone.", True),
+    ("On Monday the paint question went to your phone.", True),
+    ("On Monday the plan comes back to your phone. The paint question waits on your phone.", True),
+])
+def test_a_question_that_comes_on_a_named_later_day_does_not_wait_now(monkeypatch, line, held):
+    monkeypatch.delenv("CLAUDE_OPS_ASK_OPEN_COMMAND", raising=False)
+    assert bool(ask.check(turn(nothing_report("Nothing. " + line)))) is held
+
+
+@pytest.mark.parametrize("line, held", [
+    ("I write to you when the box works on your phone.", False),
+    ("You hear from me once the new app is on your phone.", False),
+    ("Nothing more happens until the mail appears on your phone.", False),
+    ("The restart is on your phone.", True),
+    ("The question waits until Monday on your phone.", True),
+    ("I asked once and the plan is on your phone.", True),
+    ("When you have a minute, the plan is on your phone.", True),
+    ("I go on when the answer to the question is on your phone.", True),
+])
+def test_a_thing_that_is_not_there_yet_is_no_waiting_question(monkeypatch, line, held):
+    monkeypatch.delenv("CLAUDE_OPS_ASK_OPEN_COMMAND", raising=False)
+    assert bool(ask.check(turn(nothing_report("Nothing. " + line)))) is held
+
+
 def test_near_misses_that_say_nothing_is_waiting_stay_untouched(monkeypatch):
     monkeypatch.delenv("CLAUDE_OPS_ASK_OPEN_COMMAND", raising=False)
     for line in ("Nothing new. The team will put the plan to you.",
