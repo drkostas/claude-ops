@@ -1,0 +1,1 @@
+The stale-status hook lets a command through when the pipe it found sets no status that anybody reads, which is a pipe inside `<(...)`, inside a `$(...)` that is only an argument, or in a here-document no shell runs. `commandline.read` gives a line level by level, with the parts that run inside it.

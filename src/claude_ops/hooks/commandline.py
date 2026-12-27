@@ -630,6 +630,199 @@ def walk(command: str, cwd: str):
         yield cmd["words"], here
 
 
+# --- one reading of a whole line, with what runs inside it -------------------------------------------
+
+#: programs that take a here-document as a text or as code of their own, never as shell commands
+TAKES_TEXT = {"cat", "tee", "git", "gh", "psql", "sqlite3", "mysql", "node", "ruby", "perl", "curl", "patch", "pbcopy", "bc",
+              "grep", "egrep", "fgrep", "rg", "sed", "awk", "jq", "head", "tail", "wc", "sort", "uniq", "cut", "tr", "diff"}
+#: the endings of a file's name that say a shell runs it, and what a first line says about it
+_SHELL_FILE = re.compile(r"\.(?:sh|bash|zsh|ksh|command)$")
+_SHELL_FIRST_LINE = re.compile(r"\s*#!.*\b(?:ba|z|k|da)?sh\b")
+#: the name in front of a substitution that is the whole or a part of an assigned value
+_ASSIGNED = re.compile(r"(?:^|[\s;&|({])([A-Za-z_][A-Za-z0-9_]*)\+?=[^\s;&|()<>]*$")
+#: a `case`, the `)` of whose patterns closes nothing
+_CASE = re.compile(r"(?:^|[\s;&|(])case\s")
+
+
+def _inner_end(text: str, i: int) -> int | None:
+    """Where the `)` stands that closes what opened just before `i`, or None. Quotes and further openings inside are
+    stepped over, each by the rules of its own level."""
+    quoted = False
+    while i < len(text):
+        c = text[i]
+        end: int | None = i
+        if c == "\\":
+            end = i + 1
+        elif text.startswith("$(", i):
+            end = _inner_end(text, i + 2)
+        elif c == "`":
+            end = _backquote_end(text, i + 1)
+        elif c == '"':
+            quoted = not quoted
+        elif not quoted and c == "'":
+            end = _single_end(text, i)
+        elif not quoted and c == "(":
+            end = _inner_end(text, i + 1)
+        elif not quoted and c == ")":
+            return i
+        if end is None:
+            return None
+        i = end + 1
+    return None
+
+
+def _backquote_end(text: str, i: int) -> int | None:
+    while i < len(text) and text[i] != "`":
+        i += 2 if text[i] == "\\" else 1
+    return i if i < len(text) else None
+
+
+def _single_end(text: str, i: int) -> int | None:
+    """The end of the single quotes that open at `i`. A backslash keeps a quote in `$'...'` alone."""
+    if i and text[i - 1] == "$":
+        end = _ANSI_END.match(text, i + 1).end()
+        return end if end < len(text) else None
+    end = text.find("'", i + 1)
+    return end if end >= 0 else None
+
+
+def read(command: str) -> dict:
+    """What a line says about itself, level by level:
+
+    - `text`: the line's own level, as long as the line, so a place in one is the same place in the other. Comments,
+      here-documents and what stands inside `$(...)`, backquotes, `<(...)` and `>(...)` are blank;
+    - `inside`: each of those, in order, as {"kind": `$(`, "`", `<(` or `>(`, "start" and "end" of its place in the
+      line, "variable": the name its output is assigned to or None, "text", "read": that text read in the same way};
+    - `documents`: each here-document of this level, as {"text", "runs", "inside"}. `runs` is True when a shell reads
+      it as commands, here or from a file or a pipe it goes to, False when it is a text, and None when the line does
+      not say. `inside` is what the shell runs in it while it makes the text (none for a quoted delimiter);
+    - `unclear`: what this reading could not tell, in words that hold nothing of the line. A caller that finds one, at
+      any level (see `unclear_in`), judges the line as it would without this reading.
+
+    This says more than `parse` and replaces nothing in it."""
+    bare = without_heredoc_bodies(command)
+    out, inside, unclear = _level(bare, command)
+    found = [m for m in HEREDOC_PARTS.finditer(command)       # one inside a part is given by that part's own reading
+             if not any(p["start"] <= m.start() < p["end"] for p in inside)]
+    for m in found:
+        _blank(out, m.end(4), m.end())                        # with the word that ends it, which is no command either
+    text = "".join(out)
+    return {"text": text, "inside": inside, "documents": _documents(command, text, found, unclear), "unclear": unclear}
+
+
+def _blank(out: list[str], a: int, b: int) -> None:
+    for k in range(a, b):
+        if out[k] != "\n":
+            out[k] = " "
+
+
+def _level(bare: str, command: str, document: bool = False) -> tuple[list[str], list[dict], list[str]]:
+    """(the characters of one level with everything inside it blank, what is inside, what is unclear). In the text of
+    a `document` a quote is a letter like any other."""
+    out, inside, unclear = list(bare), [], []
+    i, n = 0, len(bare)
+    double = document
+    while i < n:
+        c = bare[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == '"' and not document:
+            double = not double
+        elif c == "'" and not double:
+            end = _single_end(bare, i)
+            if end is None:
+                unclear.append("a quote without an end")
+                break
+            i = end
+        elif bare.startswith("$((", i) and (end := _inner_end(bare, i + 2)) and bare[end - 1] == ")":
+            i += 3                              # arithmetic: its own words are no commands, a `$(...)` in it is read
+            continue
+        elif bare.startswith("$(", i) or c == "`" or (not double and c in "<>" and bare.startswith("(", i + 1)):
+            kind = "`" if c == "`" else c + "("
+            start = i + len(kind)
+            end = _backquote_end(bare, start) if c == "`" else _inner_end(bare, start)
+            if end is None:
+                unclear.append("a command inside the line without an end")
+                break
+            if _CASE.search(bare[start:end]):
+                unclear.append("a case inside a substitution")
+            body = command[start:end]
+            before = "".join(out[max(0, i - 200):i]).replace('"', "")
+            name = _ASSIGNED.search(before) if kind in ("$(", "`") else None
+            body = body.replace("\\`", "`") if c == "`" else body
+            inside.append({"kind": kind, "start": start, "end": end, "variable": name.group(1) if name else None,
+                           "text": body, "read": read(body)})
+            _blank(out, start, end)
+            i = end
+        elif c == "#" and not double and (i == 0 or bare[i - 1] in " \t\n;&|()"):
+            end = bare.find("\n", i)
+            end = n if end < 0 else end
+            _blank(out, i, end)
+            i = end
+            continue
+        i += 1
+    if double and not document:
+        unclear.append("a quote without an end")
+    return out, inside, unclear
+
+
+def _documents(command: str, text: str, found: list[re.Match], unclear: list[str]) -> list[dict]:
+    """The here-documents of one level (`found`), each with who reads it."""
+    line = list(text)
+    for m in found:                             # parse needs the bodies, and the words that end them, where they stood
+        line[m.end(4):m.end()] = command[m.end(4):m.end()]
+    cmds = parse("".join(line)) if found else []
+    out, k = [], 0
+    for m in found:
+        body = m.group(5) or ""
+        while k < len(cmds) and cmds[k]["heredoc"] != body:
+            k += 1
+        known = k < len(cmds)
+        if not known:
+            unclear.append("a here-document whose command is not clear")
+        parts: list[dict] = []
+        if not m.group(2) and "\\" not in command[m.end(1):m.start(3)]:
+            _, parts, more = _level(body, body, document=True)
+            unclear += more
+        out.append({"text": body, "runs": _runs(cmds, k, body) if known else None, "inside": parts})
+        k += 1
+    return out
+
+
+def _runs(cmds: list[dict], k: int, body: str) -> bool | None:
+    """Whether the text that command `k` is given runs as shell commands: in it, behind a pipe, or from a file it is
+    written to. None when the line does not say."""
+    words = unwrap(cmds[k]["words"])
+    names = [os.path.basename(w) for w in words]
+    if set(names[:1]) & {"source", "."} or SHELLS & set(names):
+        return True                             # a shell, or a program told to start one (`docker exec -i x sh`)
+    if not names or not (names[0] in TAKES_TEXT or PYTHON.match(names[0])):
+        return None
+    answers: list[bool | None] = [False]
+    if names[0] in PRINTS_ITS_FILES or names[0] == "tee":      # what it is given goes on
+        if cmds[k]["after"] == "|" and k + 1 < len(cmds):
+            answers.append(_runs(cmds, k + 1, body))
+        targets = [w for w in cmds[k]["writes"] if w not in NOT_FILES]
+        targets += [w for w in words[1:] if not w.startswith("-")] if names[0] == "tee" else []
+        started = set()                         # the names of what the rest of the line starts, or hands to a shell
+        for cmd in cmds[k + 1:]:
+            later = [os.path.basename(w) for w in unwrap(cmd["words"])]
+            started.update(later if set(later[:1]) & (SHELLS | {"source", "."}) else later[:1])
+        for name in map(os.path.basename, targets):
+            if _SHELL_FILE.search(name) or _SHELL_FIRST_LINE.match(body) or name in started:
+                answers.append(True)
+            elif "$" in name or "." not in name:
+                answers.append(None)            # the name does not say what the file is for
+    return True if True in answers else None if None in answers else False
+
+
+def unclear_in(reading: dict) -> list[str]:
+    """Everything a reading could not tell, at every level of it."""
+    parts = [*reading["inside"], *(p for d in reading["documents"] for p in d["inside"])]
+    return reading["unclear"] + [u for p in parts for u in unclear_in(p["read"])]
+
+
 def writes(command: str, cwd: str, edits: bool = True) -> list[tuple[str, str]]:
     """(file, text) for the text the line writes into files, as absolute paths: a here-document
     given to a command whose output goes to a file or to `tee`, the words of `echo` or `printf`

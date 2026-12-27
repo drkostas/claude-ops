@@ -507,3 +507,19 @@ def test_refusals_of_many_processes_at_once_are_all_there(hooks, tmp_path):
     out = subprocess.run([*argv, "--refusals", "--since", "5"], capture_output=True, text=True, env=env)
     assert out.returncode == 0 and len(out.stdout.splitlines()) == 6 and json.loads(out.stdout.splitlines()[0])["step"] == "h_refuse"
     assert subprocess.run([*argv, "--refusals", "--since", "noon"], capture_output=True, text=True, env=env).returncode == 1
+
+
+def test_a_closer_reading_that_failed_leaves_a_note_and_the_refusal_stands(monkeypatch, tmp_path):
+    from claude_ops.hooks import commandline
+    state = str(tmp_path / "state")
+    steps = [{"module": "claude_ops.hooks.stale_status"}]
+    wrong, looks = "ls | wc -l; rc=$?", "diff <(ls | cat) b; rc=$?"
+    assert chain.chain(call(wrong), steps, state)[0] == 2 and chain.broken(state) == []
+    assert chain.chain(call(looks), steps, state)[0] == 0
+    monkeypatch.setattr(commandline, "read", lambda c: 1 / 0)
+    rc, _, err = chain.chain(call(looks), steps, state)
+    assert rc == 2 and err.startswith("Blocked:")
+    [got] = chain.broken(state)
+    assert (got["step"], got["why"], got["broken"]) == ("claude_ops.hooks.stale_status-reading", "ZeroDivisionError", True)
+    monkeypatch.undo()
+    assert chain.chain(call(looks), steps, state)[0] == 0 and not chain.broken(state)[0]["broken"]

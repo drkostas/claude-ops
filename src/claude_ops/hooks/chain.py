@@ -604,6 +604,11 @@ class _Run:
             return None
         works(self.state, name, self.noted)
         rc, out, err = got
+        closer = getattr(rc, "aside", None)                     # it judged the call, and only its closer reading failed
+        if closer:
+            note(self.state, f"{name}-reading", closer)
+        else:
+            works(self.state, f"{name}-reading", self.noted)
         if rc == 2:
             refused(self.state, self.payload, name, "judged", err)
             return 2, "", err

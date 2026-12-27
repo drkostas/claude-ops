@@ -49,8 +49,13 @@ an `exit $?` straight after it. Several watches may each save their own status a
 comparison or `&&` can be 0 when a watch failed, so it carries nothing), or with tests joined by `&&` that each
 pass only on 0 (`[ $r1 -eq 0 ] && [ $r2 -eq 0 ]`). A watch in the body of a for, while or until loop is refused unless
 `|| exit 1` after it or `set -e` before it ends the loop at the first failure, since a loop gives only
-its last round's status. A command in the foreground is not read, since its output and status are read
-when it ends.
+its last round's status. A command in the foreground is not read for this, since its output and status are
+read when it ends.
+
+The exception above is a foreground command line whose `$?` is the status of a pipe's last program
+(`cmd | grep x; rc=$?`). It is refused when the pipe and the read stand at one level of the line. A pipe
+inside `<(...)`, or inside a `$(...)` that is only an argument, sets no status anybody reads, and a
+here-document counts only when a shell runs it (`commandline.read`).
 
     claude-ops hook stale-status      # reads the tool call on stdin
     python3 -P -m claude_ops.hooks.stale_status
@@ -655,6 +660,79 @@ def _masked(text: str) -> str:
 
 
 def piped_status(command: str) -> str | None:
+    """`_piped_status_flat`, the SHAPE of a status read after a pipe or None, unless the closer reading of the line
+    shows that no such status is read. The flat reading takes the line as one level, so it also finds a pipe inside
+    `<(...)`, whose status nobody reads, and the lines of a here-document that is only a text. It refuses nothing on
+    its own word any more: the closer reading (`commandline.read`) is asked about each line it would refuse, never
+    about another one, so no line is refused that was let through before. When that reading fails or meets something
+    it cannot tell, the flat answer stands."""
+    shape = _piped_status_flat(command)
+    if shape is None:
+        return None
+    try:
+        reading = commandline.read(command)
+        return shape if commandline.unclear_in(reading) else _piped_status_in(command, reading)
+    except Exception as e:  # noqa: BLE001 - an error of the closer reading must take no refusal away
+        ending.aside(type(e).__name__)
+        return shape
+
+
+#: what ends a statement, whose status the next one reads
+_STATEMENT_END = re.compile(r";|\n|&&|\|\|")
+SAME, NEXT = "a pipeline, and then $? used in the same statement", "a pipeline, and then $? used in the statement after it"
+
+
+def _shown(text: str, command: str, parts: list[dict], only_first: bool = False) -> str:
+    """The text of one level with these parts of it as they were written, or the first statement of each alone: its
+    `$?` is still the status of what ran before the part."""
+    out = list(text)
+    for p in parts:
+        inner = command[p["start"]:p["end"]]
+        if only_first:
+            end = _STATEMENT_END.search(_masked(inner))
+            inner = inner[:end.start()] if end else inner
+        out[p["start"]:p["start"] + len(inner)] = inner
+    return "".join(out)
+
+
+def _alone(text: str, part: dict) -> bool:
+    """Whether a `$(...)` is all its statement holds, so that its status is the statement's."""
+    before = text[:part["start"] - len(part["kind"])].rstrip(" \t\"")
+    after = text[part["end"] + 1:].lstrip(" \t\"")
+    return before[-1:] in ("", *";&|\n({") and after[:1] in ("", *";&|\n)")
+
+
+def _piped_status_in(command: str, reading: dict) -> str | None:
+    """The shape of a status read after a pipe, found at the level where that status is made. `$?` after a statement is
+    the pipe's when the pipe stands in the statement itself, or in a `$(...)` whose status goes on, which is one that
+    an assignment takes or that is the whole statement."""
+    inside = reading["inside"]
+    taken = [p for p in inside if p["kind"] in ("$(", "`")]
+    own = _masked(_shown(reading["text"], command, [p for p in taken if p["variable"] or _alone(reading["text"], p)]))
+    whole = _masked(_shown(reading["text"], command, taken))       # in one statement the last `$(...)` counts, used or not
+    used = _masked(_shown(reading["text"], command, inside, only_first=True))
+    level = _masked(reading["text"])
+    starts = [0, *(m.end() for m in _STATEMENT_END.finditer(level))]
+    ends = [*(m.start() for m in _STATEMENT_END.finditer(level)), len(level)]
+    spans = [(a, b) for a, b in zip(starts, ends) if level[a:b].strip()]
+    for i, (a, b) in enumerate(spans):
+        m = _PIPE.search(whole, a, b)
+        if m and _STATUS_USED.search(used[m.end():b]):
+            return SAME
+        if _PIPE.search(own, a, b) and i + 1 < len(spans) and _STATUS_USED.search(used[slice(*spans[i + 1])]):
+            return NEXT
+    for p in [*inside, *(p for d in reading["documents"] for p in d["inside"])]:
+        shape = _piped_status_in(p["text"], p["read"])
+        if shape:
+            return shape
+    for d in reading["documents"]:
+        shape = _piped_status_flat(d["text"]) if d["runs"] is not False else None
+        if shape:
+            return shape
+    return None
+
+
+def _piped_status_flat(command: str) -> str | None:
     """The SHAPE of a status read after a pipe in `command`, or None. ⛔ NEVER any text from `command`.
 
     ⛔⛔ THE RETURN VALUE IS A SHAPE AND NEVER A LINE, AND THAT IS A SAFETY PROPERTY RATHER THAN A STYLE.
@@ -684,9 +762,9 @@ def piped_status(command: str) -> str | None:
         if not (m := _PIPE.search(stmt)):
             continue
         if _STATUS_USED.search(stmt[m.end():]):
-            return "a pipeline, and then $? used in the same statement"
+            return SAME
         if i + 1 < len(stmts) and _STATUS_USED.search(stmts[i + 1]):
-            return "a pipeline, and then $? used in the statement after it"
+            return NEXT
     return None
 
 

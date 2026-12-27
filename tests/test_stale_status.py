@@ -459,3 +459,71 @@ def test_a_hidden_claude_ops_checks_wait_is_refused_like_gh_pr_checks():
                     'claude-ops checks 7; echo done',
                     'claude-ops merge 7; echo done'):
         assert ss.check(background(command)) is None, command
+
+
+#: refused by the flat reading, although nobody reads the status of a pipe in them
+ONLY_LOOKS_WRONG = [
+    "diff <(sort a | uniq) <(sort b | uniq); rc=$?",                          # the status is diff's
+    "tee >(grep x | wc -l) < a.log\necho \"rc $?\"",                          # the status is tee's
+    'echo "$(date)" $(ls | wc -l); rc=$?',                                    # the status is echo's
+    "cat > notes.txt <<'EOF'\nls /tmp | wc -l\necho \"rc $?\"\nEOF",          # a text that nobody runs
+    "python3 - <<'EOF'\nt = a | b\nrc=$?\nEOF",     # a program of another language
+    "git commit -F - <<'EOF'\nRead make | tail\nand then echo $? on a new line\nEOF",
+    "x=$(cat <<'EOF'\nmake | tail\nrc=$?\nEOF\n)",
+    "tee -a notes.md <<'EOF' | head -3\nmake | tail\nrc=$?\nEOF",
+]
+#: beside them, lines that really read the status of a pipe's last program
+STILL_WRONG = [
+    "diff a b | head; rc=$?",
+    "diff <(sort a) <(sort b) | head; rc=$?",
+    "x=$(sort a | head); rc=$?",
+    "x=`sort a | head`; rc=$?",
+    "$(sort a | head); rc=$?",                                                # nothing but the part
+    "x=pre$(sort a | head)post\nif [ $? -ne 0 ]; then echo no; fi",
+    "diff <(make | tail; echo $?) b",                                         # inside the part itself
+    "make | tail; diff <(echo $?) b",                                         # the part begins with the pipe's status
+    "make | tail; echo \"$(echo $?) then\"",
+    "ls /tmp | wc -l\necho \"rc $?\"",
+    "bash <<'EOF'\nls /tmp | wc -l\necho \"rc $?\"\nEOF",
+    "sudo bash -s <<'EOF'\nls /tmp | wc -l\necho \"rc $?\"\nEOF",
+    "ssh host <<'EOF'\nls /tmp | wc -l\necho \"rc $?\"\nEOF",
+    "docker exec -i box sh <<'EOF'\nls /tmp | wc -l\necho \"rc $?\"\nEOF",
+    "cat <<'EOF' | bash\nls /tmp | wc -l\necho \"rc $?\"\nEOF",
+    "cat <<'EOF' | sed s/a/b/ | sh\nls /tmp | wc -l\necho \"rc $?\"\nEOF",
+    "cat > run.sh <<'EOF'\nls /tmp | wc -l\nrc=$?\nEOF",                       # a script by its name
+    "cat > run.txt <<'EOF'\n#!/bin/bash\nls /tmp | wc -l\nrc=$?\nEOF",         # by its first line
+    "cat > steps.txt <<'EOF'\nls /tmp | wc -l\nrc=$?\nEOF\nbash steps.txt",    # by what the line does with it
+    "cat > steps.txt <<'EOF'\nls /tmp | wc -l\nrc=$?\nEOF\n. ./steps.txt",
+    "cat > ~/bin/step <<'EOF'\nls /tmp | wc -l\nrc=$?\nEOF",                   # nobody can tell from this name
+    "newprogram <<'EOF'\nls /tmp | wc -l\nrc=$?\nEOF",                         # nor from this program
+    "cat > notes.txt <<EOF\n$(make | tail; echo $?)\nEOF",                    # run while the text is made
+    "cat > notes.txt <<EOF\n$(make | tail; echo $?\nEOF",                    # and one whose end is not there
+    "cat > notes.txt <<'EOF'\nls | wc\nrc=$?\nEOF\nmake | tail\nrc=$?",        # beside a text, for real
+    "diff <(case $y in a) cat a;; esac; sort c | uniq) b; rc=$?",             # the reading cannot follow a case
+]
+
+
+@pytest.mark.parametrize("command", ONLY_LOOKS_WRONG)
+def test_a_pipe_whose_status_nobody_reads_goes_through(command):
+    assert ss._piped_status_flat(command) is not None, "the flat reading refuses it, or this line proves nothing"
+    assert ss.check(_bash(command)) is None
+
+
+@pytest.mark.parametrize("command", STILL_WRONG)
+def test_a_pipe_whose_status_is_read_is_refused_at_its_own_level(command):
+    assert "LAST program of a pipeline" in (ss.check(_bash(command)) or "")
+
+
+def test_the_closer_reading_is_asked_only_about_a_line_that_would_be_refused(monkeypatch):
+    monkeypatch.setattr(ss.commandline, "read", lambda c: pytest.fail("asked about a line nobody refuses"))
+    for command in PIPED_RIGHT:
+        assert ss.check(_bash(command)) is None
+
+
+def test_an_error_of_the_closer_reading_takes_no_refusal_away(monkeypatch, capsys):
+    def breaks(command):
+        raise KeyError("x")
+    monkeypatch.setattr(ss.commandline, "read", breaks)
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(_bash(ONLY_LOOKS_WRONG[0]))))
+    rc = ss.main()
+    assert rc == 2 and rc.aside == "KeyError" and capsys.readouterr().err.startswith("Blocked:")

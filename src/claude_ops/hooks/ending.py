@@ -14,6 +14,9 @@ An error nobody expected gives an `Unjudged`, which is the exit code 0 for a hoo
 `fault` is for something the hook can go on without, a rule whose pattern does not compile for example. The hook
 judges the call with all it has. When that refuses nothing, the call counts as not judged.
 
+`aside` is for a second, closer reading that failed after the first one had found a reason to refuse. The refusal
+stands, and the exit code is a `Refused` that carries what failed, so the chain can leave a note about it.
+
 Some of these programs also answer a person or a script (`plain_voice --file`, `public_voice --terms`). There
 nobody reads a note, and 0 would mean "checked" or "this is the whole list". `ends(by_hand=...)` names the words
 that ask for such an answer. An error then leaves the program as it is, and a `fault` is printed and exits 1."""
@@ -25,6 +28,17 @@ import sys
 from collections.abc import Callable
 
 _fault: str | None = None
+_aside: str | None = None
+
+
+class Refused(int):
+    """The exit code of a hook that refused the call by its first reading, since the closer one failed (`aside`)."""
+    aside: str
+
+    def __new__(cls, rc: int, aside: str) -> Refused:
+        self = super().__new__(cls, rc)
+        self.aside = aside
+        return self
 
 
 class Unjudged(int):
@@ -41,6 +55,12 @@ def fault(why: str) -> None:
     """Something of the hook's own is missing for this call. Only the first is kept. `why` must hold no text of the call."""
     global _fault
     _fault = _fault or why
+
+
+def aside(why: str) -> None:
+    """The closer reading of a call that is about to be refused failed. `why` must hold no text of the call."""
+    global _aside
+    _aside = _aside or why
 
 
 def unread(error: Exception, path: str, default: str | None = None) -> None:
@@ -67,8 +87,8 @@ def ends(main: Callable[..., int] | None = None, *, by_hand: tuple[str, ...] = (
 
     @functools.wraps(main)
     def ended(*args, **kwargs) -> int:
-        global _fault
-        _fault = None
+        global _fault, _aside
+        _fault = _aside = None
         words = args[0] if args and args[0] is not None else sys.argv[1:]
         if by_hand and any(w in by_hand for w in words):
             rc = main(*args, **kwargs)
@@ -80,5 +100,7 @@ def ends(main: Callable[..., int] | None = None, *, by_hand: tuple[str, ...] = (
             rc = main(*args, **kwargs)
         except Exception as e:  # noqa: BLE001 - the one place where a judging hook catches what it did not expect
             return Unjudged(type(e).__name__)
+        if rc and _aside:
+            return Refused(rc, _aside)
         return Unjudged(_fault) if _fault and not rc else rc
     return ended
