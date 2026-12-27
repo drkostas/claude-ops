@@ -59,7 +59,43 @@ def test_every_key_at_its_limit_is_said_with_when_one_comes_back(tmp_path):
     with pytest.raises(tavily.Exhausted):
         tavily.call(ks, "POST", "/search", {"query": "x"}, send)
     text, err = tavily.run_tool(ks, "tavily_search", {"query": "x"}, send)
-    assert err and "every Tavily key is at its limit" in text
+    assert err and "every Tavily key is at its limit" in text and "until its next month begins" in text
+
+
+def test_usage_says_what_each_key_has_left():
+    answers = {
+        "plan": (200, {"key": {"usage": 10, "limit": None}, "account": {"plan_usage": 940, "plan_limit": 1000}}),
+        "over": (200, {"key": {"usage": 1006, "limit": None}, "account": {"plan_usage": 1006, "plan_limit": 1000}}),
+        "own": (200, {"key": {"usage": 45, "limit": 50}, "account": {"plan_usage": 100, "plan_limit": 1000}}),
+        "free": (200, {"key": {"usage": 3, "limit": None}, "account": {"plan_usage": 3, "plan_limit": None}}),
+        "bad": (401, {"detail": "no"}),
+        "away": (0, {"error": "Tavily did not answer: timeout"}),
+    }
+    asked = []
+
+    def send(method, url, key, body):
+        asked.append((method, url, body))
+        return answers[key]
+
+    rows = tavily.usage(list(answers), send)
+    assert set(asked) == {("GET", "https://api.tavily.com/usage", None)} and len(asked) == len(answers)
+    assert [(r["used"], r["limit"], r["left"]) for r in rows] == [
+        (940, 1000, 60), (1006, 1000, 0), (45, 50, 5), (None,) * 3, (None,) * 3, (None,) * 3]
+    assert [r["error"] for r in rows] == [
+        None, None, None, "Tavily named no limit", "HTTP 401", "Tavily did not answer: timeout"]
+    assert rows[0]["key"] == tavily.fingerprint("plan") and "plan" not in json.dumps(rows[0])
+
+
+def test_usage_is_printed_and_says_when_no_key_answered(monkeypatch, capsys):
+    monkeypatch.setenv("TAVILY_API_KEYS", "secret-one")
+    row = {"key": "h", "used": 1, "limit": 2, "left": 1, "error": None}
+    monkeypatch.setattr(tavily, "usage", lambda keys: [row])
+    assert tavily.main(["--usage"]) == 0 and json.loads(capsys.readouterr().out) == [row]
+    monkeypatch.setattr(tavily, "usage", lambda keys: [{**row, "error": "HTTP 401"}])
+    assert tavily.main(["--usage"]) == 1
+    monkeypatch.delenv("TAVILY_API_KEYS")
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    assert tavily.main(["--usage"]) == 2
 
 
 def test_an_invalid_key_rests_a_day_and_other_errors_are_answered(tmp_path):
