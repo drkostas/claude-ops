@@ -367,6 +367,18 @@ PIPED_WRONG = [
 # ⛔ EACH OF THESE MUST GO THROUGH. A status thrown away decides nothing, and refusing it would be noise:
 # over a large corpus of real sessions the shapes that USE a piped status outnumber the ones that discard it
 # by about fifty to one, so the discarding ones are the whole false-positive set and they stay silent.
+#: beside the forms that go through, the near ones that must not
+PIPED_WRONG += [
+    "bash <<'E'\nmake | tail -1\nrc=$?\nE",                   # a here-document a shell runs
+    "ssh host <<'E'\nmake | tail -1\nrc=$?\nE",
+    "cat > run.sh <<'E'\nmake | tail -1\nrc=$?\nE",           # one that is written into a script
+    "cat > run <<'E'\n#!/bin/bash\nmake | tail -1\nrc=$?\nE",
+    "cat > n.txt <<'E'\nhello\nE\nmake | tail -1; rc=$?",     # a pipeline after the text
+    "diff <(sort a) <(sort b) | head -3; rc=$?",             # a pipe beside the <(...)
+    "diff <(make | tail -1; echo $?) b",                     # a status read inside one
+    "x=$(make | tail -1); rc=$?",                            # $(...) has the status of its last program
+]
+
 PIPED_RIGHT = [
     "make check\nrc=$?\necho $rc",                           # ⭐ the form the refusal recommends
     "cmd | grep ok\nsomething_else",                         # a pipe with no status read
@@ -379,6 +391,10 @@ PIPED_RIGHT = [
     "cmd | grep ok > /dev/null",                             # a redirection, no read
     "tool diff A B | wc -l",                                 # a plain piped count, which is correct
     "echo one | tr a b | tr b c",                            # a longer pipeline, no read
+    "cat > notes.txt <<'E'\nls | wc -l\necho $?\nE",          # a here-document that is text for a file
+    "python3 - <<'E'\nprint('a | b')\nrc = '$?'\nE\nls",       # and one that is text for a program
+    "diff <(sort a | uniq) <(sort b | uniq); rc=$?",         # pipes inside <(...), so the status is diff's
+    "comm -3 <(a | sort) <(b | sort)\nrc=$?",
 ]
 
 

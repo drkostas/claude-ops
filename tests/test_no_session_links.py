@@ -990,3 +990,36 @@ def test_a_named_pipe_is_not_opened(repo, tmp_path):
 
 def test_a_name_the_line_does_not_show_stops_nothing(repo):
     assert nsl.check(bash("F=$(mktemp); date > $F; gh pr comment 5 -R o/r -F $F", repo)) is None
+
+
+@pytest.mark.parametrize("reads", [
+    "gh pr checks 604 --repo example-owner/thing", "gh pr view 7", "gh --repo example-owner/thing pr list",
+    "gh release view v1", "gh api repos/example-owner/thing/pulls/7",
+])
+def test_an_id_beside_a_gh_call_that_only_reads_goes_through(reads, tmp_path):
+    """The output file of a background job stands in a folder named after the session, and a chat reads it beside the
+    check it waits for, with whatever program."""
+    assert nsl.check(bash(f"{reads}; cat /tmp/x/{FAKE_ID}/tasks/a.output; psql -c 'select 1'", str(tmp_path))) is None
+
+
+@pytest.mark.parametrize("line", [
+    "gh pr view 7; gh pr comment 7 --body {id}",
+    "gh pr view 7; bash -c 'gh pr comment 7 --body {id}'",
+    "gh pr view 7; ./gh-helper gh issue create --body {id}",
+    "gh api repos/a/b/issues -f body={id}",
+    "gh pr view 7; echo 'gh pr comment 7 --body {id}' | sh",
+    "gh pr checks 7; git commit --allow-empty -m {id}",
+])
+def test_an_id_a_writing_call_can_send_is_still_refused(line, tmp_path):
+    assert nsl.check(bash(line.format(id=FAKE_ID), str(tmp_path)))
+
+
+@pytest.mark.parametrize("line, reads", [
+    ("gh pr view 7; gh api repos/a/b/pulls/7", True),
+    ("gh api repos/a/b/issues -f body=x", False),            # a field makes the call a write
+    ("gh api -X DELETE repos/a/b/issues/7", False),
+    ("gh pr view 7; gh pr comment 7 --body x", False),
+    ("gh pr view 7; echo 'gh pr comment 7' | sh", False),    # one that stands in a text is no command of the line
+])
+def test_a_line_only_reads_when_each_gh_call_in_it_does(line, reads):
+    assert commandline.gh_only_reads(line, "/") is reads

@@ -654,6 +654,39 @@ def _masked(text: str) -> str:
     return "".join(out)
 
 
+#: `<(` and `>(` open a command whose output or input stands as a file. Its pipes end inside it
+_AS_A_FILE = re.compile(r"[<>]\(")
+
+
+def _apart(masked: str) -> tuple[str, list[str]]:
+    """(`masked` with the inside of each `<(...)` and `>(...)` blanked, those insides). The status after
+    `diff <(sort a | uniq) <(sort b | uniq)` is diff's, since each of the two pipelines ends in a process of its
+    own. `$(...)` stays, because `x=$(a | b)` has the status of the last program in it."""
+    out, insides, i = list(masked), [], 0
+    while m := _AS_A_FILE.search(masked, i):
+        depth, j = 1, m.end()
+        while j < len(masked) and depth:
+            depth += (masked[j] == "(") - (masked[j] == ")")
+            j += 1
+        if depth:                                  # never closed: read it as it stands
+            break
+        insides.append(masked[m.end():j - 1])
+        out[m.end():j - 1] = " " * (j - 1 - m.end())
+        i = j
+    return "".join(out), insides
+
+
+def _bodies_that_run(command: str) -> list[str]:
+    """The here-document bodies of `command` that are shell commands: one given to a shell (or to ssh), and one
+    written into a shell script. Any other body is text for the program it is given to."""
+    out = []
+    for cmd in commandline.parse(command) if "<<" in command else ():
+        if cmd["heredoc"] and (any(os.path.basename(w) in commandline.SHELLS for w in cmd["words"])
+                               or any(is_shell(t, cmd["heredoc"]) for t in cmd["writes"] + cmd["appends"])):
+            out.append(cmd["heredoc"])
+    return out
+
+
 def piped_status(command: str) -> str | None:
     """The SHAPE of a status read after a pipe in `command`, or None. ⛔ NEVER any text from `command`.
 
@@ -671,10 +704,17 @@ def piped_status(command: str) -> str | None:
     Only a status that is USED is refused. One thrown away decides nothing, and refusing it would be noise:
     in a corpus of 20,885 transcripts the ratio is 2,059 used against 39 discarded, 53 to 1.
     """
-    masked = _masked(command)
+    for body in _bodies_that_run(command):
+        if shape := piped_status(body):
+            return shape
+    masked = _masked(commandline.without_heredoc_bodies(command))
     # ⛔ COMMENTS ARE NOT COMMANDS. A `#` outside quotes runs to the end of its line, so `# rc=$?` reads a
     # status nowhere. Masking quotes first is what makes this safe to do by position.
     masked = re.sub(r"#[^\n]*", "", masked)
+    masked, insides = _apart(masked)
+    for inside in insides:
+        if shape := piped_status(inside):
+            return shape
     # ⛔ A SEMICOLON IS A STATEMENT BREAK AND NOT A PIPELINE BREAK, which is the distinction that matters.
     # In `make test | tail -5; echo "rc $?"` the `$?` after the `;` is still the PIPELINE's status, so it is
     # tail's and not make's: the fault, on one line, with no newline anywhere. So the statements are ordered

@@ -1784,6 +1784,8 @@ def _gh_api_sources(words: list[str], here: str, written: dict,
                 slug = UNREAD_TARGET + a
             elif m:
                 slug = f"{m.group(1)}/{m.group(2)}"
+                if slug == ":owner/:repo":         # gh's older way to say the same
+                    slug = _THIS_REPO
         i += 1
     if slug is None or not texts or method == "GET":
         return None, []
@@ -2100,7 +2102,8 @@ def without_sent_files(command: str, cwd: str) -> str:
 # --- which part of a line can reach what is published ---------------------------------------------
 
 #: a gh command that may publish text, seen in a text that is not read as words
-GH_PUBLISHING = re.compile(r"\bgh\s+(pr|issue|release|api)\b")
+GH_PUBLISHING_NAMES = ("pr", "issue", "release", "api")
+GH_PUBLISHING = re.compile(r"\bgh\s+(" + "|".join(GH_PUBLISHING_NAMES) + r")\b")
 #: programs that only read or print, so what their words name stays on this machine unless a pipe, a file, a
 #: variable or a `$(...)` carries it on. Every program that can run another one is left out (awk and find are
 #: read closer below)
@@ -2158,6 +2161,22 @@ def _sends(words: list[str]) -> str | None:
         (b for a, b in zip(words, words[1:]) if a in ("-X", "--method")), None) or next(
         (w[2:] for w in words if w.startswith("-X") and len(w) > 2), None)
     return "gh" if gives or (method or "GET").upper() != "GET" else None
+
+
+def gh_only_reads(command: str, cwd: str) -> bool:
+    """Whether every `gh pr|issue|release|api` that stands anywhere in the text of `command` is a command of the line
+    itself that only reads (`gh pr checks`, `gh pr view`, `gh api` with no field). One that stands in a quoted
+    script, a here-document or a file the line writes is no command `steps` gives, so the two counts differ and the
+    answer is no."""
+    seen = 0
+    for cmd, _here in steps(command, cwd):
+        words = cmd["words"]
+        if os.path.basename(words[0]) == "gh" and words[1:2] and words[1] in GH_PUBLISHING_NAMES:
+            what = _gh_words(words)[0]
+            if _sends(words) or (what[1] != "api" and not (what[2:3] and what[2] in GH_READS)):
+                return False
+            seen += 1
+    return seen == len(GH_PUBLISHING.findall(command))
 
 
 def _fed(feeders: list[tuple[dict, str]]) -> list[tuple[str, bool]]:

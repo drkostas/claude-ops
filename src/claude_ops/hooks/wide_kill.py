@@ -419,6 +419,47 @@ def split_substitutions(command: str) -> tuple[str, list[str]]:
     return "".join(out), subs
 
 
+#: a word that gives a variable its value, `NAME=value`, `NAME+=value` or one place of an array
+_GIVES = re.compile(r"([A-Za-z_]\w*)(?:\[[^\]]*\])?\+?=(.*)", re.S)
+_NAME = re.compile(r"\$\{?([A-Za-z_]\w*)")
+#: what can set a variable that no `NAME=value` on the line shows
+_SETS_UNSEEN = {"eval", "source", "."}
+
+
+def flows(steps: list[dict], targets: list[str]) -> set[int] | None:
+    """The numbers of the substitutions whose output can reach the kill targets `targets` through the variables of
+    the line, or None when the line does not show where a variable of theirs gets its value (a loop, a `read`, an
+    array, `eval`, or a name that nothing here sets), so any output may be the one."""
+    if not targets:
+        return set()
+    given: dict[str, list[str]] = {}
+    plain: set[str] = set()
+    for step in steps:
+        words = step["words"]
+        if any(os.path.basename(w) in _SETS_UNSEEN for w in commandline.unwrap(words)[:1]):
+            return None
+        for w in words:
+            if m := _GIVES.fullmatch(w):
+                given.setdefault(m.group(1), []).append(m.group(2))
+            else:
+                plain.add(w)
+    found: set[int] = set()
+    seen: set[str] = set()
+    todo = [t for t in targets if t != "-$!"]
+    while todo:
+        text = todo.pop()
+        found |= {int(n) for n in re.findall(r"__sub(\d+)__", text)}
+        if "$" in _NAME.sub("", text):             # $1, $@, ${!name}: what it holds is not on the line
+            return None
+        for name in set(_NAME.findall(text)) - seen:
+            seen.add(name)
+            # a bare word of that name is `read NAME`, `for NAME in` or `printf -v NAME`; an empty value is an array's
+            if name in plain or not all(given.get(name) or [""]):
+                return None
+            todo += given[name]
+    return found
+
+
 def shell_script(words: list[str]) -> str | None:
     """The script given to `bash -c`, `sh -c`, `zsh -c` or `eval`, or None."""
     if not words:
@@ -443,7 +484,7 @@ def check_command(command: str, cfg: dict, resolve: Resolver, depth: int = 0,
     steps = commandline.parse(text)
     kills = False
     direct: set[int] = set()
-    var_target = False
+    by_name: list[str] = []                    # the kill targets that stand in a variable
     for i, step in enumerate(steps):
         words = commandline.unwrap(step["words"])
         if not words:
@@ -455,7 +496,7 @@ def check_command(command: str, cfg: dict, resolve: Resolver, depth: int = 0,
             kills = True
             why = check_kill(args, cfg, owns=owns)
             direct.update(int(m) for t in args for m in re.findall(r"__sub(\d+)__", t))
-            var_target = var_target or any("$" in t and t != "-$!" for t in kill_targets(args))
+            by_name += [t for t in kill_targets(args) if "$" in t and t != "-$!"]
         elif prog == "pkill":
             why = pattern_kill(args, "pkill", cfg, resolve, signal_too=True)
         elif prog == "xargs":
@@ -479,13 +520,14 @@ def check_command(command: str, cfg: dict, resolve: Resolver, depth: int = 0,
             why = check_command(script, cfg, resolve, depth + 1, owns) if script else None
         if why:
             return why
+    reached = flows(steps, by_name)
     for n, sub in enumerate(subs):
         why = check_command(sub, cfg, resolve, depth + 1, owns)
         if why:
             return why
         if kills:
             why = producers([st["words"] for st in commandline.parse(split_substitutions(sub)[0])],
-                             cfg, resolve, strict=n in direct or var_target, direct=n in direct)
+                             cfg, resolve, strict=n in direct or reached is None or n in reached, direct=n in direct)
             if why:
                 return why
     return None

@@ -300,3 +300,33 @@ def test_a_kill_of_a_recorded_detached_group_is_allowed_and_any_other_group_is_n
     assert own == {9001}
     assert hook.check_kill(["-TERM", "-9001"], {}, owns=lambda: own) is None
     assert hook.check_kill(["-TERM", "-9002"], {}, owns=lambda: own)
+
+
+LISTING = "ps -Ao pid,command | grep server | awk '{print $1}'"
+
+
+@pytest.mark.parametrize("command", [
+    f'X=$({LISTING}); echo "$X"; P=$(lsof -ti:4321 | head -1); kill $P',
+    f'X=$({LISTING}); P=$(cat app.pid); Q=$P; kill -TERM "$Q"',
+    f'echo "$({LISTING})"; P=4242; kill $P',
+])
+def test_a_listing_that_only_prints_does_not_count_for_a_kill_of_another_variable(command):
+    assert run(command, lines=list("123456")) is None
+
+
+@pytest.mark.parametrize("command", [
+    f"P=$({LISTING}); kill $P",
+    f"X=$({LISTING}); P=$X; kill $P",                       # through a second variable
+    f"P=4242; P=$({LISTING}); kill $P",                      # one of two values
+    f"P=4242; P+=\" $({LISTING})\"; kill $P",
+    f"P=($({LISTING})); kill ${{P[@]}}",                     # an array
+    f"for p in $({LISTING}); do kill $p; done",
+    f"X=$({LISTING}); for p in $X; do kill $p; done",
+    f"X=$({LISTING}); read P <<< \"$X\"; kill $P",
+    f"X=$({LISTING}); eval P=\\$X; kill $P",
+    f'P=4242; X=$({LISTING}); eval "echo; P=$X"; kill $P',      # a value that only the eval gives
+    f"X=$({LISTING}); kill $P",                             # nothing here says what P holds
+    f"X=$({LISTING}); set -- $X; kill $1",
+])
+def test_a_listing_that_can_reach_the_kill_still_counts(command):
+    assert run(command, lines=list("123456"))
