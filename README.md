@@ -1400,6 +1400,20 @@ It checks once a minute and prints one line when it ends.
 
 Run it as a background command next to the work, and the end of that command tells the session that started it. A stall line says what the session was waiting on, for example a tool call with no result. In Python it is `claude_ops.watch.stall(...)`, which takes the clock and the sleep as arguments, and `stall_check(...)` looks once.
 
+## What each chat, model and piece of work cost, by the hour
+
+```
+claude-ops meter keep --days 7
+claude-ops meter spent --days 7 --by session_id,model,effort
+```
+
+`keep` adds up every quarter of an hour once and stores the sums beside the raw rows, so a question about a month is
+answered in a moment. Run it about every hour. It counts each quarter half an hour after its end and once more a day
+later, and an interrupted run goes on where it stopped. `spent` adds the quarters up by chat, account, model, effort
+level or work item, in dollars at list price and in tokens, and counts the youngest time fresh. A quarter that nobody
+counted is named under `uncounted` and never read as zero. In Python, `claude_ops.meter_slots.totals(cuts, by=...)`
+takes any moments to cut at, for example the midnights of a week.
+
 ## What each kind of token costs your weekly limit
 
 ```
