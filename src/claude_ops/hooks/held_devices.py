@@ -38,7 +38,8 @@ which is why a tool that drives a device should ask it first as well.
      "verify": ["/path/to/did-they-allow-it"],
      "message": "Use the emulator."}
 
-`serials` are what adb calls the device, and an address counts with any port. `code` names other ways a
+`serials` are what adb calls the device, and an address counts with any port. A tunnel on this machine
+(`localhost:15555`) counts with its own port only. `code` names other ways a
 program may name it. `message` ends the refusal, so say there what to do instead.
 
 The file is `--config`, else `CLAUDE_OPS_HELD_DEVICES_CONFIG`, else `~/.config/claude-ops/held-devices.json`.
@@ -93,6 +94,10 @@ PASS_ON = {"cat", "tee"}
 WORTH = re.compile(r"\b(?:input|monkey|am|pm|svc|wm|cmd|statusbar|install|uninstall|reboot|tap|launch|pinch|type)\b")
 #: the app a command names: after `-p`, `-n`, `--package` or `force-stop`
 APP = re.compile(r"(?:(?<=\s)-[pn]|--package|\bforce-stop)[=\s]+['\"]?([A-Za-z]\w*(?:\.\w+)+)")
+#: this machine's own address, where a device behind a tunnel answers
+LOOPBACK = re.compile(r"(?:localhost|127(?:\.\d+){3}|\[::1\]):\d+$")
+#: the name adb gives a device it found over wireless debugging
+WIRELESS = re.compile(r"adb-(.+)-\w+\._adb-tls-connect\._tcp\.?$")
 MAX_DEPTH = 4
 MAX_SCRIPT = 400_000
 
@@ -119,8 +124,14 @@ def devices(cfg: dict) -> list[dict]:
 
 
 def host(serial: str) -> str:
-    """An address without its port, and any other serial as it is."""
-    return re.sub(r":\d+$", "", serial.strip().strip("'\""))
+    """An address without its port, and any other serial as it is. On this machine's own address the port stays,
+    since a tunnel's port is what tells one device from the next there. A device found over wireless debugging is
+    called `adb-<serial>-<letters>._adb-tls-connect._tcp`, and that is the serial inside it."""
+    said = serial.strip().strip("'\"")
+    if LOOPBACK.match(said):
+        return said
+    wireless = WIRELESS.match(said)
+    return wireless.group(1) if wireless else re.sub(r":\d+$", "", said)
 
 
 def named(serial: str, held: list[dict]) -> dict | None:

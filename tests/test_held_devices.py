@@ -251,6 +251,14 @@ def test_a_question_without_an_answer_refuses_and_does_not_say_that_the_person_s
     assert "could not be read" in why and "Try again" in why and "nothing allows it now" not in why
 
 
+def test_a_tunnel_is_known_by_its_port_and_a_wireless_name_by_its_serial():
+    cfg = {"devices": [{"name": "the phone", "serials": [PHONE, "localhost:15555", "R5CT10ABCDE"]}]}
+    for serial in ("localhost:15555", "R5CT10ABCDE", "adb-R5CT10ABCDE-x7Kq2p._adb-tls-connect._tcp"):
+        assert "takes over the phone" in run(f"adb -s {serial} shell input tap 1 2", cfg), serial
+    for serial in ("localhost:16666", "localhost:5555", "adb-R5CT10ABCDF-x7Kq2p._adb-tls-connect._tcp", "R5CT10ABCDEF"):
+        assert run(f"adb -s {serial} shell input tap 1 2", cfg) is None, serial
+
+
 def test_without_a_device_in_the_settings_nothing_is_refused():
     for cfg in ({}, {"devices": []}, {"devices": "x"}, {"devices": [{"name": "x"}]}):
         assert run(f"adb -s {PHONE} shell input tap 1 2", cfg) is None
