@@ -1,0 +1,1 @@
+`claude-ops heavy` takes `--max-wait <seconds>` for a job, which then ends with 75 without running when its turn has not come by then (0 looks once). A line it refuses now says what was wrong with it before the usage.

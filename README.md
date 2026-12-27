@@ -1188,6 +1188,7 @@ claude-ops heavy my-chat "android build" -- ./gradlew assembleDebug   # waits it
 claude-ops heavy my-chat "render" --max-hold 30 --notify -- ./render.sh
 claude-ops heavy status                                              # the machine, the slot, the queue
 claude-ops heavy status --json                                       # the same as data, with each waiter's reason kinds
+claude-ops heavy my-chat "scores" --max-wait 0 -- ./scores.sh        # now or not at all; exit 75 when it did not run
 claude-ops heavy hold ci "tests" --pid $$ --max-wait 300             # a CI step's slot; exit 3 gate, 4 another job
 ```
 

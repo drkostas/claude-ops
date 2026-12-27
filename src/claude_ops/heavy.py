@@ -5,6 +5,7 @@ memory or disk is short.
     claude-ops heavy <chat> <what> --max-hold <minutes> -- <command...>   the same, ended after that long
     claude-ops heavy <chat> <what> --notify -- <command...>   the same, and the result goes to <chat>
     claude-ops heavy <chat> <what> --need-gb <GB> -- <command...>   the same, for a job that needs that much
+    claude-ops heavy <chat> <what> --max-wait <s> -- <command...>   the same, or exit 75 without running it after that long
     claude-ops heavy hold <chat> <what> --pid <pid>   take the slot for a process that already runs
     claude-ops heavy release --pid <pid>              give a held slot back
     claude-ops heavy hold <chat> <what> --pid <pid> --max-wait <s>   the same, but give up after that long
@@ -135,6 +136,11 @@ Such a caller says so with `--runs-without gate` (it runs without the slot when 
 `--runs-without any` (it runs without the slot whatever held it). The line then says "stopped waiting after N s
 and runs without the slot", so a reader of the log does not take the job for one that failed. A give-up the
 caller does not run after still says "gave up after N s", and the exit codes are the same either way.
+
+A JOB MAY GIVE UP TOO. A job without a deadline can say `--max-wait <seconds>` in front of its command. When its
+turn has not come by then, it leaves the queue, says what held it, and ends with 75 (the code for "try again
+later"), so it is not taken for an exit code of the command, which never ran. `--max-wait 0` looks once, and runs
+the job now or not at all.
 
 STATUS AS DATA. `status --json` prints what `status` prints as one JSON object. `machine` is the reading the
 gate used (free_gb, swap_gb, disk_free_pct, disk_free_gb, pressure), `short` the kinds of reason and words
@@ -1111,6 +1117,9 @@ EXIT_GAVE_UP_HOLDER = 4
 #: the machine is not short of room for ordinary work, so a caller should not take it as a busy machine,
 #: and --again is the way past it.
 EXIT_WAITING_TO_FINISH = 5
+#: what a job given --max-wait ends with when its turn did not come (EX_TEMPFAIL of sysexits.h). One code for every
+#: reason, away from the small numbers, because any other code here is the command's own
+EXIT_NOT_RUN = 75
 #: what `hold --runs-without` takes: the caller runs without the slot after a give-up on the gate, or after any
 RUNS_WITHOUT = ("gate", "any")
 
@@ -1701,9 +1710,10 @@ def job_env(chat: str, what: str, held: int | None = None) -> dict[str, str]:
 
 
 def run(chat: str, what: str, cmd: list[str], max_hold: float | None = None, again: bool = False,
-        notify_chat: bool = False, need_gb: str | None = None) -> int:
+        notify_chat: bool = False, need_gb: str | None = None, max_wait: float | None = None) -> int:
     """Run `cmd` as a heavy job: wait for the turn and for room, run it under the memory cap, and say what it
-    took. `need_gb` is --need-gb's value; without it HEAVY_NEED_GB is read (declared_need)."""
+    took. With `max_wait` (seconds) a job whose turn has not come by then is not run (EXIT_NOT_RUN). `need_gb` is
+    --need-gb's value; without it HEAVY_NEED_GB is read (declared_need)."""
     # A heavy job inside a heavy job runs at once. A job that calls the queue again (a script that
     # wraps its own steps) would wait for the slot its own parent holds, and nothing could give it
     # back. Inside another heavy job (HEAVY_HELD names the holder) it runs in the outer job's process
@@ -1732,7 +1742,11 @@ def run(chat: str, what: str, cmd: list[str], max_hold: float | None = None, aga
             return 2
     need, declared = declared_need(need_gb)
     if inside is None:
-        wait_turn(chat, what, os.getpid(), need, declared, again=again, max_hold=max_hold)
+        try:
+            wait_turn(chat, what, os.getpid(), need, declared, again=again, max_hold=max_hold, max_wait=max_wait)
+        except GaveUp as g:
+            say(gave_up_line(what, g) + ". The job was not run")
+            return EXIT_NOT_RUN
         slot_pid, held = os.getpid(), None
         say(f"running {what} for {chat} (memory cap {MAX_GB:g} GB"
             + (f", declared need {need:g} GB)" if need is not None else ")"))
@@ -2054,9 +2068,26 @@ def status(as_json: bool = False) -> int:
     return 0
 
 
-USAGE = ("usage: claude-ops heavy <chat> <what> [--max-hold <minutes>] [--notify] [--again] [--need-gb <GB>] -- <command...> |"
+USAGE = ("usage: claude-ops heavy <chat> <what> [--max-hold <minutes>] [--max-wait <seconds>] [--notify] [--again]"
+         " [--need-gb <GB>] -- <command...> |"
          " claude-ops heavy hold <chat> <what> --pid <pid> [--max-wait <seconds> [--runs-without gate|any]] |"
          " claude-ops heavy release --pid <pid> | claude-ops heavy status [--json]")
+
+
+def usage(wanted: str) -> int:
+    """Refuse a command line: what it wanted first, then the whole usage. Every part of a line can be right and only
+    its place wrong, and a usage line alone does not say that."""
+    print(f"claude-ops heavy: {wanted}\n{USAGE}", file=sys.stderr)
+    return 2
+
+
+def _amount(text: str) -> float | None:
+    """The number of a time option, or None for a text that is none."""
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    return value if value == value else None
 
 
 _hook_said = [False]
@@ -2123,8 +2154,8 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError:
             wait = -1.0
         if (wait is not None and wait < 0) or (runs_without is not None and runs_without not in RUNS_WITHOUT):
-            print(USAGE, file=sys.stderr)
-            return 2
+            return usage("--pid takes a process number, --max-wait a number of seconds from 0, and --runs-without "
+                         + " or ".join(RUNS_WITHOUT))
         try:
             return 0 if wait_turn(argv[1], argv[2], pid, *declared_need(), max_wait=wait) else 1
         except GaveUp as g:
@@ -2135,38 +2166,41 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["release"] and len(argv) == 3 and argv[1] == "--pid":
         release(int(argv[2]))
         return 0
+    if argv[:1] in ([], ["hold"], ["release"], ["status"]):
+        return usage(f"{argv[0]} is not written like that" if argv else "nothing was asked")
     early = next((w for w in argv[:2] if w.startswith("--") and w != "--"), None)
     if early is not None:
-        say(f"the chat name and the description come first, then the options. I read {early} where one of them "
-            f"belongs")
-        print(USAGE, file=sys.stderr)
-        return 2
-    if len(argv) >= 4 and "--" in argv[2:]:
-        cut = argv.index("--", 2)
-        opts, cmd, minutes, tell, need = argv[2:cut], argv[cut + 1:], None, False, None
-        again = False
-        while opts and cmd:
-            if opts[0] == "--notify":
-                tell, opts = True, opts[1:]
-            elif opts[0] == "--again":
-                again, opts = True, opts[1:]
-            elif opts[0] == "--need-gb" and len(opts) >= 2:
-                need, opts = opts[1], opts[2:]
-            elif opts[0] == "--max-hold" and len(opts) >= 2:
-                try:
-                    minutes = float(opts[1])
-                except ValueError:
-                    minutes = -1.0
-                if minutes <= 0:
-                    break
-                opts = opts[2:]
-            else:
-                break
-        if not opts and cmd:
-            return run(argv[0], argv[1], cmd, max_hold=minutes, notify_chat=tell, need_gb=need,
-                       again=again)
-    print(USAGE, file=sys.stderr)
-    return 2
+        return usage(f"the chat name and the description come first, then the options. I read {early} where one of them "
+                     "belongs")
+    if "--" not in argv[2:]:
+        return usage("the command comes after a --, and there is none after the chat name and the description")
+    cut = argv.index("--", 2)
+    opts, cmd, minutes, tell, need = argv[2:cut], argv[cut + 1:], None, False, None
+    again, wait = False, None
+    if not cmd:
+        return usage("there is no command after the --")
+    while opts:
+        if opts[0] == "--notify":
+            tell, opts = True, opts[1:]
+        elif opts[0] == "--again":
+            again, opts = True, opts[1:]
+        elif opts[0] == "--need-gb" and len(opts) >= 2:
+            need, opts = opts[1], opts[2:]
+        elif opts[0] == "--max-hold" and len(opts) >= 2:
+            minutes = _amount(opts[1])
+            if minutes is None or minutes <= 0:
+                return usage(f"--max-hold takes a number of minutes over 0, not {opts[1]}")
+            opts = opts[2:]
+        elif opts[0] == "--max-wait" and len(opts) >= 2:
+            wait = _amount(opts[1])
+            if wait is None or wait < 0:
+                return usage(f"--max-wait takes a number of seconds from 0, not {opts[1]}")
+            opts = opts[2:]
+        elif opts[0] in ("--need-gb", "--max-hold", "--max-wait"):
+            return usage(f"{opts[0]} takes a value")
+        else:
+            return usage(f"{opts[0]} is not an option of a job")
+    return run(argv[0], argv[1], cmd, max_hold=minutes, notify_chat=tell, need_gb=need, again=again, max_wait=wait)
 
 
 if __name__ == "__main__":
