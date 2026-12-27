@@ -312,6 +312,10 @@ LISTING = "ps -Ao pid,command | grep server | awk '{print $1}'"
     f"X=$({LISTING}); P=$(lsof -ti:4321 | awk '{{print $1}}'); kill $P",     # $1 in single quotes is awk's own
     f'X=$({LISTING}); N=4321; P=$(lsof -ti:$N); kill $P',
     f'X=$({LISTING}); echo "$X" > all.txt; P=$(cat app.pid 2>/dev/null); kill $P',
+    f'X=$({LISTING}); echo "$X" | sort | head -3; P=$(python3 give.py); kill $P',     # shown, and never kept
+    f'X=$({LISTING}); D=$(date); python3 note.py "$D"; echo "$X"; P=$(cat app.pid); kill $P',   # another value goes to the program
+    f"X=$({LISTING}); P=$(lsof -ti:4321 | grep -v '$X'); kill $P",       # single quotes: no variable
+    f'f() {{ date; }}; f; echo "$({LISTING})"; P=$(cat app.pid); kill $P',      # a function that does not give the target
 ])
 def test_a_listing_that_only_prints_does_not_count_for_a_kill_of_another_variable(command):
     assert run(command, lines=list("123456")) is None
@@ -344,6 +348,17 @@ def test_a_listing_that_only_prints_does_not_count_for_a_kill_of_another_variabl
     f"X=$({LISTING}); declare -i P=X; kill $P",
     f"X=$({LISTING}); typeset -n P=X; kill $P",
     f"X=$({LISTING}); P=$((X)); kill $P",
+    f'f() {{ echo "$({LISTING})"; }}; P=$(f); kill $P',         # a function gives it, called later
+    f'f() {{\n  echo "$({LISTING})"\n}}\nP=$(f); kill $P',
+    f'function f {{ echo "$({LISTING})"; }}; P=$(f | head -9); kill $P',
+    f'function f {{\n  echo "$({LISTING})"\n}}\nP=$(f); kill $P',
+    f"""X=$({LISTING}); P=$(echo "'$X'"); kill $P""",
+    f'X=$({LISTING}); python3 keep.py "$X"; P=$(python3 give.py); kill $P',      # one program keeps it, another gives it
+    f'X=$({LISTING}); Y="$X"; echo "$Y" | python3 keep.py; P=$(cat app.pid); kill $P',
+    f'X=$({LISTING}); python3 keep.py <<< "$X"; P=$(cat app.pid); kill $P',
+    f'X=$({LISTING}); Y=$(python3 keep.py "$X"); P=$(cat app.pid); kill $P',
+    f'X=$({LISTING}); echo "$X" > all.txt; P=$(python3 give.py); kill $P',       # a file that a program may read unseen
+    f"X=$({LISTING}); P=$(python3 -c \"print('$X')\"); kill $P",    # a single quote between double quotes closes nothing
 ])
 def test_a_listing_that_can_reach_the_kill_still_counts(command):
     assert run(command, lines=list("123456"))

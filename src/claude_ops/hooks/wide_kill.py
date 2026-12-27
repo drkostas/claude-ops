@@ -427,9 +427,38 @@ _NAME = re.compile(r"\$\{?([A-Za-z_]\w*)")
 _SETS_UNSEEN = {"eval", "source", ".", "let", "integer"}
 _SETS_WITH_OPTION = {"declare", "typeset", "local"}
 _ARITHMETIC = re.compile(r"(?<!\$)\(\(")
-_SINGLE_QUOTED = re.compile(r"'[^']*'")
+#: a function that the line itself defines, in both ways to write it
+_DEFINES = re.compile(r"(?:^|[\s;&|({])(?:function\s+([\w.-]+)|([\w.-]+)\s*\(\s*\))")
+#: programs that only show the words they are given or pass a text along. Any other one can keep a listing for later
+_SHOWS = {"echo", "printf", "test", "[", "[[", ":", "true", "false", "cat", "column", "cut", "fold", "grep", "egrep", "fgrep", "rg",
+          "head", "less", "nl", "paste", "rev", "sort", "tail", "tr", "uniq", "wc"}
+#: programs that read only what their words name, so they give no pid of a file that somebody else wrote
+_READS_NAMED = _SHOWS | {"awk", "basename", "date", "dirname", "docker", "find", "id", "jq", "launchctl", "ls", "lsof", "pgrep", "pidof",
+                         "ps", "sed", "stat", "systemctl", "tmux"}
 #: a file the line writes, by a redirection or by `tee`
 _INTO_FILE = re.compile(r"(?:(?<![<&\d])[12&]?>>?\|?|\btee\b(?:[ \t]+-\S+)*)[ \t]*[\"']?([^\s\"';|&()<>]+)")
+
+
+def _without_single_quoted(text: str) -> str:
+    """`text` without what a single quote closes. Between double quotes a single quote is a letter like any other, and the
+    shell still fills in a variable there (`python3 -c "print('$X')"`)."""
+    out, i, double = [], 0, False
+    while i < len(text):
+        c = text[i]
+        if c == "'" and not double:
+            end = text.find("'", i + 1)
+            if end >= 0:
+                i = end + 1
+                continue
+        elif c == "\\":
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        elif c == '"':
+            double = not double
+        out.append(c)
+        i += 1
+    return "".join(out)
 
 
 def _named_inside(sub: str, written: set[str]) -> str | None:
@@ -443,18 +472,56 @@ def _named_inside(sub: str, written: set[str]) -> str | None:
         words = commandline.unwrap(step["words"])
         if any(os.path.basename(w) in _SETS_UNSEEN for w in words[:1]) or written & {*step["reads"], *step["words"]}:
             return None
-    return _SINGLE_QUOTED.sub("", sub).replace("$(", "(")
+    return _without_single_quoted(sub).replace("$(", "(")
+
+
+def _handed_on(n: int, steps: list[dict], subs: list[str], given: dict[str, list[str]], unseen: bool) -> bool:
+    """Whether the output of substitution `n`, or of a variable that holds it, goes to a program that can keep it for a
+    later one. A program that only shows it does not, and a file counts when `unseen` says that what gives the target
+    may read a file the line does not name there."""
+    marks, names = {f"__sub{n}__"}, set()
+
+    def carries(text: str) -> bool:
+        return any(m in text for m in marks) or bool(names & set(_NAME.findall(text)))
+
+    inner = [_without_single_quoted(sub) for sub in subs]
+    more = True
+    while more:
+        new = {k for k, values in given.items() if k not in names and any(map(carries, values))}
+        also = {f"__sub{k}__" for k, sub in enumerate(inner) if f"__sub{k}__" not in marks and names & set(_NAME.findall(sub))}
+        more = bool(new or also)
+        names |= new
+        marks |= also
+    for line in [steps, *(commandline.parse(sub) for sub in subs)]:
+        for i, step in enumerate(line):
+            words = commandline.unwrap(step["words"])
+            if not words or not any(map(carries, [*step["words"], *step["reads"], step["heredoc"] or ""])):
+                continue
+            j = i
+            while True:                                        # the program, and each one a pipe hands its output to
+                first = (commandline.unwrap(line[j]["words"]) or [""])[0]
+                if not _GIVES.fullmatch(first) and os.path.basename(first) not in _SHOWS:
+                    return True
+                if unseen and set(line[j]["writes"] + line[j]["appends"]) - commandline.NOT_FILES:
+                    return True
+                j += 1
+                if j >= len(line) or not line[j]["piped"]:
+                    break
+    return False
 
 
 def flows(steps: list[dict], targets: list[str], subs: list[str] = (), command: str = "") -> set[int] | None:
     """The numbers of the substitutions whose output can reach the kill targets `targets` through the variables of
     the line, or None when the line does not show where a variable of theirs gets its value (a loop, a `read`, an
     array, arithmetic, `eval`, or a name that nothing here sets), so any output may be the one. A variable that stands
-    inside a substitution (`subs`) reaches what that one gives, so `P=$(echo "$X" | head -9)` carries X on."""
+    inside a substitution (`subs`) reaches what that one gives, so `P=$(echo "$X" | head -9)` carries X on. One whose
+    output goes to a program that can keep it (`python3 keep.py "$X"`) counts too, since a later one may give it back."""
     if not targets:
         return set()
     if _ARITHMETIC.search(commandline.without_heredoc_bodies(command)):
         return None
+    defined = {a or b for a, b in _DEFINES.findall(_without_single_quoted(commandline.without_heredoc_bodies(command)))}
+    unseen = False                             # whether something that gives a target may read a file not named there
     written = {m.group(1) for m in _INTO_FILE.finditer(command)} - {"/dev/null"}
     given: dict[str, list[str]] = {}
     plain: set[str] = set()
@@ -477,8 +544,10 @@ def flows(steps: list[dict], targets: list[str], subs: list[str] = (), command: 
             found.add(n)
             if n < len(subs):
                 inside = _named_inside(subs[n], written)
-                if inside is None:
+                if inside is None or defined & set(re.findall(r"[\w.-]+", inside)):   # what a function gives stands elsewhere
                     return None
+                unseen = unseen or any(os.path.basename(w[0]) not in _READS_NAMED for step in commandline.parse(subs[n])
+                                       if (w := commandline.unwrap(step["words"])))
                 todo.append(inside)
         if "$" in _NAME.sub("", text):             # $1, $@, ${!name}: what it holds is not on the line
             return None
@@ -488,7 +557,7 @@ def flows(steps: list[dict], targets: list[str], subs: list[str] = (), command: 
             if name in plain or not all(given.get(name) or [""]):
                 return None
             todo += given[name]
-    return found
+    return found | {n for n in range(len(subs)) if n not in found and _handed_on(n, steps, subs, given, unseen)}
 
 
 def shell_script(words: list[str]) -> str | None:

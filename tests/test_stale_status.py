@@ -353,6 +353,15 @@ def _bash(command, background=False):
 
 
 PIPED_WRONG = [
+    "make | tail\ndiff <(echo $?) b",                         # the first command of a <( ) reads the statement before
+    "make | tail; diff <(sort a) <(echo $?; sort b)",
+    "cat > steps.txt <<'E'\nls | wc -l\nrc=$?\nE\nbash steps.txt",      # a file the line itself hands to a shell
+    "cat > steps.txt <<'E'\nls | wc -l\nrc=$?\nE\nchmod +x steps.txt; ./steps.txt",
+    "cat > ~/bin/step <<'E'\nls | wc -l\nrc=$?\nE",           # a name that does not say what the file is for
+    'cat > "$F.txt" <<\'E\'\nls | wc -l\nrc=$?\nE',
+    "newprogram <<'E'\nls | wc -l\nrc=$?\nE",                 # a program that is not known here
+    "cat > notes.txt <<E\nDon't wait: $(make | tail; echo $?)\nE",      # the shell runs it while it makes the text
+    "git commit -F - <<E\n`make | tail; echo $?`\nE",
     "cmd | grep -q ok\nrc=$?\necho $rc",                     # the next line, assigned
     "cmd | grep ok\nif [ $? -eq 0 ]; then echo yes; fi",     # the next line, tested
     'make check | tail -5; echo "rc $?"',                    # one line, after a semicolon, double quoted
@@ -386,6 +395,11 @@ PIPED_WRONG += [
 ]
 
 PIPED_RIGHT = [
+    "make | tail\ndiff <(sort a; echo $?) b",                 # sort's own status
+    "cat > notes.txt <<'E'\n$(make | tail; echo $?)\nE",      # a quoted delimiter: nothing in it runs
+    "cat > notes.txt <<E\nmake | tail, then echo \\$? there\nE",
+    "cat > notes.txt <<E\nWrite \\$(make | tail; echo $?) there\nE",
+    "cat > steps.txt <<'E'\nls | wc -l\nrc=$?\nE\nwc -l steps.txt; bash other.txt",
     "make check\nrc=$?\necho $rc",                           # ⭐ the form the refusal recommends
     "cmd | grep ok\nsomething_else",                         # a pipe with no status read
     "cmd | grep ok; echo done",                              # a pipe and no $? at all
@@ -487,9 +501,9 @@ def test_a_hidden_claude_ops_checks_wait_is_refused_like_gh_pr_checks():
 
 def test_a_named_pipe_is_not_opened(tmp_path):
     """Opening one waits for whoever writes to it, so the hook would use up its whole time."""
-    os.mkfifo(tmp_path / "pipe")
+    os.mkfifo(tmp_path / "pipe.txt")
     found = []
-    reader = threading.Thread(target=lambda: found.append(ss.piped_status(f"tee {tmp_path}/pipe <<'E'\nmake | tail -1\nrc=$?\nE")), daemon=True)
+    reader = threading.Thread(target=lambda: found.append(ss.piped_status(f"tee {tmp_path}/pipe.txt <<'E'\nmake | tail -1\nrc=$?\nE")), daemon=True)
     reader.start()
     reader.join(5)
     assert found == [None]
