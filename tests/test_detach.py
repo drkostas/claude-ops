@@ -12,6 +12,11 @@ import pytest
 from claude_ops import cli, detach
 
 
+@pytest.fixture(autouse=True)
+def own_state(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_OPS_STATE_DIR", str(tmp_path / "state"))
+
+
 def _wait_for(path, text, seconds=10.0):
     end = time.monotonic() + seconds
     while time.monotonic() < end:

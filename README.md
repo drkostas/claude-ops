@@ -823,7 +823,19 @@ and prints the session's pid, which is also its group id. When the command ends,
 to the log, such as `detach end: exit 0 at 2026-11-14T13:30:01+0200 (pid 4242)` or
 `detach end: signal SIGTERM (15) at ...`, so a waiter that cannot know the pid (a chat that was
 restarted, say) waits for that line instead. A signal sent to the session is passed on to the
-command, and the line is still written. Only a SIGKILL of the session's leader leaves no line.
+command, and the line is still written. Only a SIGKILL of the session's leader, or a stop of the
+machine, leaves no line.
+
+```bash
+claude-ops jobs                  # every detached job that has not ended, and the command that starts it again
+claude-ops jobs --lost --json    # the ones a restart of the machine ended, with the chat that started each
+claude-ops jobs --forget <id>    # one of them is dealt with
+```
+
+`detach` keeps one small file for each job until it has ended, with its command, folder, log and the
+Claude Code conversation that started it. After a restart of the machine the files that are left name
+the jobs that were lost, also the ones nobody was waiting for. The files are readable by the user
+alone, since a command line can hold anything, and a lost job is forgotten after 30 days.
 
 ## A command that gets its own share of the processor
 
