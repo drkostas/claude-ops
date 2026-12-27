@@ -1,7 +1,10 @@
 """The protected-checkouts hook: a production checkout is changed only by its deploy step."""
 import io
 import json
+import os
 import re
+import subprocess
+import sys
 
 import pytest
 
@@ -241,6 +244,7 @@ def run(home, monkeypatch, capsys):
 @pytest.mark.parametrize("command", [
     "bash ~/tidy.sh", "bash -eu ~/tidy.sh now", "bash -o pipefail ~/tidy.sh", "zsh -- ~/tidy.sh", "source ~/tidy.sh",
     ". ~/tidy.sh", "~/tidy.sh", "cd ~ && ./tidy.sh | tail -2", "T=~; nohup sh $T/tidy.sh", "echo a; bash ~/plain",
+    "claude-ops detach -- bash ~/tidy.sh", "claude-ops detach --log ~/a.log -- env A=1 /bin/bash ~/tidy.sh", "/x/claude-ops detach -- ~/tidy.sh",
 ])
 def test_a_script_is_read_as_if_it_had_been_typed(home, run, command):
     (home / "tidy.sh").write_text(PULL)
@@ -287,12 +291,24 @@ def test_a_script_that_cannot_be_read_goes_through_and_says_so(home, run, monkey
     for mode in ("count", "refuse"):
         rc, said, lines = run("bash ~/none.sh", mode)
         assert (rc, said) == (0, "") and [(r["script"], r["unread"]) for r in lines] == [(str(home / "none.sh"), "FileNotFoundError")]
+    assert run("claude-ops detach bash ~/none.sh", "refuse")[2] == [], "near miss, without -- there is no command to read"
     monkeypatch.setattr(pc, "SCRIPT_BYTES", len(PULL))
     (home / "tidy.sh").write_text(PULL)
     assert run("bash ~/tidy.sh", "refuse")[0] == 2, "a script of exactly the limit is read"
     (home / "tidy.sh").write_text(PULL + "\n")
     rc, _said, lines = run("bash ~/tidy.sh", "refuse")
     assert rc == 0 and lines[0]["unread"] == f"over {len(PULL)} bytes"
+
+
+def test_a_named_pipe_is_not_opened(home, tmp_path):
+    """Opening one waits for whoever writes to it, and the checks behind this one would lose their time."""
+    os.mkfifo(home / "pipe")
+    log, settings = tmp_path / "s.jsonl", tmp_path / "s.json"
+    settings.write_text(json.dumps({"patterns": [PATTERNS[0].pattern], "scripts": {"mode": "refuse", "log": str(log)}}))
+    call = {"tool_name": "Bash", "tool_input": {"command": f"bash {home}/pipe"}, "cwd": str(home)}
+    got = subprocess.run([sys.executable, "-m", "claude_ops.hooks.protected_checkouts", "--config", str(settings)], input=json.dumps(call),
+                         text=True, capture_output=True, timeout=10, env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}, check=False)
+    assert got.returncode == 0 and json.loads(log.read_text())["unread"] == "not a regular file", got.stderr
 
 
 def test_a_script_with_its_own_first_line_needs_no_ending(home, run):

@@ -33,16 +33,17 @@ The protected folders are regular expressions matched against absolute paths, fr
       "message": "Build in your own worktree: git worktree add ~/worktrees/<topic> origin/main."
     }
 
-A command that starts a shell script from a file (`bash FILE`, `source FILE`, or the file's own path) runs what
-stands in the file, and by itself the hook reads the line alone. With `scripts` in the file it reads that script too,
-as if its lines had been typed, up to 64 KB and one level deep:
+A command that starts a shell script from a file (`bash FILE`, `source FILE`, or the file's own path, also behind
+`claude-ops detach --`) runs what stands in the file, and by itself the hook reads the line alone. With `scripts` in
+the file it reads that script too, as if its lines had been typed, up to 64 KB and one level deep:
 
     "scripts": {"mode": "count", "log": "~/.local/state/claude-ops/scripts.jsonl"}
 
 `"count"` refuses nothing and writes one line for each script that would be refused (the time, this check's name and
 the script's path, never a line out of it, since a script can hold a key). `"refuse"` refuses it. In both, a script
 that cannot be read lets the call go through and leaves a line that says so. A script that lies in a protected folder
-itself is not read, because the deploy step is one. A Python file is not read either.
+itself is not read, because the deploy step is one. A Python file is not read either, and neither is a script that
+`xargs` starts.
 
 The file is `--config`, else `CLAUDE_OPS_PROTECTED_CHECKOUTS_CONFIG`, else
 `~/.config/claude-ops/protected-checkouts.json`. With no patterns nothing is refused. On anything

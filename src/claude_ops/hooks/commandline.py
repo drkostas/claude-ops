@@ -1596,6 +1596,8 @@ def shell_scripts(command: str, cwd: str, limit: int) -> list[dict]:
     written = None
     for cmd, here in steps(command, cwd):
         words = cmd["words"]
+        if os.path.basename(words[0]) == "claude-ops" and words[1:2] == ["detach"] and "--" in words:
+            words = unwrap(words[words.index("--") + 1:])          # the command that goes on by itself
         name = script_file(words)
         if not name:
             continue
@@ -1606,11 +1608,15 @@ def shell_scripts(command: str, cwd: str, limit: int) -> list[dict]:
                 written[f] = None if f in written else text       # written twice on the line: what stands in it is not known
         text, unread = written.get(path), None
         if text is None:
+            raw = b""
             try:
-                with open(path, "rb") as f:
-                    raw = f.read(limit + 1)
+                if os.path.exists(path) and not os.path.isfile(path):   # opening a named pipe waits for whoever writes to it
+                    unread = "not a regular file"
+                else:
+                    with open(path, "rb") as f:
+                        raw = f.read(limit + 1)
             except OSError as e:
-                raw, unread = b"", type(e).__name__
+                unread = type(e).__name__
             by_path = words[0] == name
             if by_path and (unread or not (_SHELL_SHEBANG.match(raw) or path.endswith((".sh", ".bash", ".zsh")))):
                 continue                                           # another program, or one that is not there
