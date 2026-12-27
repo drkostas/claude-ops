@@ -1,0 +1,1 @@
+`footprint.every_size()` says for every process how much of it macOS has compressed, from the same one run of `top`, and `footprint.packed_by_nobody_gb()` says how much compressed memory belongs to no process at all.
