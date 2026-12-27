@@ -10,6 +10,7 @@ import sys
 import pytest
 
 from claude_ops.hooks import held_devices as hook
+from claude_ops.hooks import permission_request
 
 PHONE = "192.0.2.10:5555"
 CFG = {"devices": [{"name": "the phone", "serials": [PHONE], "code": ["phone_link.SERIAL"]}], "message": "Use the emulator."}
@@ -236,9 +237,18 @@ def test_what_the_person_allowed_goes_through_and_the_question_says_who_asks(tmp
     assert json.loads((tmp_path / "asked").read_text())["apps"] == []
 
 
-@pytest.mark.parametrize("answer", ["print('no session is open'); sys.exit(1)", "print('perhaps')", "raise SystemExit(3)", "1/0"])
+@pytest.mark.parametrize("answer", ["print('no session is open'); sys.exit(1)", "print('perhaps')"])
 def test_any_other_answer_refuses(tmp_path, answer):
-    assert "nothing allows it now" in run(f"adb -s {PHONE} shell input tap 1 2", asker(tmp_path, answer))
+    why = run(f"adb -s {PHONE} shell input tap 1 2", asker(tmp_path, answer))
+    assert "nothing allows it now" in why and "could not be read" not in why
+
+
+@pytest.mark.parametrize("answer", ["raise SystemExit(3)", "1/0", "import time; time.sleep(30)"])
+def test_a_question_without_an_answer_refuses_and_does_not_say_that_the_person_said_no(tmp_path, answer, monkeypatch):
+    if "sleep" in answer:
+        monkeypatch.setattr(permission_request, "VERIFY_S", 0.5)
+    why = run(f"adb -s {PHONE} shell input tap 1 2", asker(tmp_path, answer))
+    assert "could not be read" in why and "Try again" in why and "nothing allows it now" not in why
 
 
 def test_without_a_device_in_the_settings_nothing_is_refused():

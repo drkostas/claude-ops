@@ -1,0 +1,1 @@
+When `verify` is asked and gives no answer (it ends without a word, does not start or takes too long), `claude_ops.hooks.held_devices` says that the answer could not be read and that the call can be tried again. Before, it said that nothing allows the call, as if the person had said no.

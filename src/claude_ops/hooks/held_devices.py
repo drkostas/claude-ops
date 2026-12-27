@@ -58,7 +58,7 @@ import subprocess
 import sys
 
 from . import commandline, ending
-from .permission_request import verified
+from .permission_request import SAID_NO, verified
 
 DEFAULT_CONFIG = "~/.config/claude-ops/held-devices.json"
 CONFIG_ENV = "CLAUDE_OPS_HELD_DEVICES_CONFIG"
@@ -413,7 +413,9 @@ def check(payload: dict, cfg: dict) -> str | None:
                                   "act": act, "apps": sorted(set(APP.findall(command)))})
         if ok:
             return None
-        why += f", and nothing allows it now ({said})" if said else ", and nothing allows it now"
+        # a question that got no answer is said as such, or the session would believe that the person said no
+        why += (f", and nothing allows it now ({said})" if said.startswith(SAID_NO) else
+                f". Whether somebody allowed it could not be read, so it waits ({said}). Try again in a moment")
     return f"{why}. {more}".rstrip()
 
 
