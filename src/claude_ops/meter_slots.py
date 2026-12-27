@@ -11,6 +11,9 @@ report adds up quarters, which also fits any time zone and any hour at which a l
            stored yet, is counted fresh. A quarter that nobody counted is named, and never taken for zero
   count    the rows of a window straight from the raw data
 
+Telemetry older than `meter.KEEP_DAYS` is deleted, so an older quarter cannot be counted again with its cost. One that has a
+sum keeps it for good, also when the way of counting changes, and `totals` names it under `older`.
+
 A quarter is counted twice. The first time is half an hour after it ended, when its transcripts and its telemetry have
 been read. The second is a day later, since a chat can still name the work item of a long turn, and that count is final.
 
@@ -31,7 +34,7 @@ from pathlib import Path
 from . import meter
 
 SLOT_S = 900
-#: raised when the way of counting changes. A quarter kept by another version reads as not counted, and `keep` counts it again
+#: raised when the way of counting changes. `keep` then counts each quarter again whose telemetry still exists
 VERSION = 1
 FINAL_AFTER_S = 86400.0
 FIRST_AFTER_S = 1800.0
@@ -149,7 +152,8 @@ def count(since: float, until: float, *, db: "Path | str | None" = None, items: 
 
 def missing(since: float, until: float, *, db: "Path | str | None" = None, now: "float | None" = None) -> list[int]:
     """The quarters of a window that `keep` has to count now: ended half an hour ago and never counted (or counted by
-    another version), or ended a day ago and not counted since."""
+    another version), or ended a day ago and not counted since. A quarter that has a sum and whose telemetry is deleted
+    is never named, because counting it again would lose its cost."""
     now = time.time() if now is None else now
     conn = _connect(db)
     try:
@@ -160,6 +164,8 @@ def missing(since: float, until: float, *, db: "Path | str | None" = None, now: 
     out = []
     for s in range(slot_of(since), int(min(until, now - FIRST_AFTER_S - SLOT_S + 1)), SLOT_S):
         at, version = made.get(s, (0.0, None))
+        if version is not None and s < now - meter.KEEP_DAYS * 86400 + LATE_S:
+            continue
         final = s + SLOT_S + FINAL_AFTER_S
         if version != VERSION or at < final <= now:
             out.append(s)
@@ -207,7 +213,8 @@ def totals(cuts, *, by=("model",), fresh: "bool | None" = None, db: "Path | str 
 
     The time since the last stored quarter is counted from the raw data, up to FRESH_S back, so the answer holds the
     present hour too. That is left out when `fresh` is False, and by default when `by` names the work items, whose
-    count is slow. `until` says how far the answer reaches, and `uncounted` names the quarters before it with no sum."""
+    count is slow. `until` says how far the answer reaches, `uncounted` names the quarters before it with no sum, and
+    `older` those whose sum was made by an earlier way of counting."""
     now = time.time() if now is None else now
     by = tuple(by)
     if not set(by) <= set(KEY[1:]):
@@ -215,18 +222,18 @@ def totals(cuts, *, by=("model",), fresh: "bool | None" = None, db: "Path | str 
     fresh = "items" not in by if fresh is None else fresh
     starts = sorted({slot_of(c) for c in cuts})
     if len(starts) < 2:
-        return {"rows": [], "until": starts[0] if starts else None, "uncounted": []}
+        return {"rows": [], "until": starts[0] if starts else None, "uncounted": [], "older": []}
     first, end = starts[0], min(starts[-1], int(now) + 1)
     conn = _connect(db)
     try:
-        made = {s for (s,) in conn.execute("SELECT slot FROM slots_made WHERE slot >= ? AND slot < ? AND version = ?", (first, end, VERSION))}
+        made = dict(conn.execute("SELECT slot, version FROM slots_made WHERE slot >= ? AND slot < ?", (first, end)))
         conn.execute("CREATE TEMP TABLE cuts(since INTEGER PRIMARY KEY, until INTEGER NOT NULL)")
         conn.executemany("INSERT INTO cuts VALUES (?, ?)", list(zip(starts, starts[1:])))
         names = "".join(f"s.{k}, " for k in by)
         got = conn.execute(
             f"SELECT c.since, {names}sum(s.responses), sum(s.cost), {', '.join(f'sum(s.{k})' for k in meter.COUNTS)}, "  # noqa: S608 - fixed names
             "sum(CASE WHEN s.cost IS NULL THEN s.responses ELSE 0 END) FROM cuts c JOIN slots s ON s.slot >= c.since AND s.slot < c.until "
-            f"JOIN slots_made m ON m.slot = s.slot AND m.version = ? GROUP BY c.since{''.join(f', s.{k}' for k in by)}", (VERSION,)).fetchall()
+            f"GROUP BY c.since{''.join(f', s.{k}' for k in by)}").fetchall()
     finally:
         conn.close()
     fields = ("since", *by, *SUMS, "unpriced")
@@ -244,4 +251,5 @@ def totals(cuts, *, by=("model",), fresh: "bool | None" = None, db: "Path | str 
                 row["cost"] = (row["cost"] or 0.0) + r["cost"]
         until = end
     return {"rows": sorted(rows.values(), key=lambda r: tuple(r[k] for k in fields[:1 + len(by)])), "until": until,
-            "uncounted": [s for s in range(first, slot_of(until), SLOT_S) if s not in made and not (fresh and s >= max(made, default=first))]}
+            "uncounted": [s for s in range(first, slot_of(until), SLOT_S) if s not in made and not (fresh and s >= max(made, default=first))],
+            "older": sorted(s for s, version in made.items() if version != VERSION)}

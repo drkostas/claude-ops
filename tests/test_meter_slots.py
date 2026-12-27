@@ -168,13 +168,29 @@ def test_only_the_quarters_that_are_due_are_counted(db):
     assert ms.missing(T0, T0 + 9 * Q, db=db, now=now + Q) == [T0 + 2 * Q]
 
 
-def test_a_quarter_kept_by_another_version_reads_as_not_counted_and_is_counted_again(db, monkeypatch):
+def test_a_new_way_of_counting_counts_again_and_the_old_sum_stands_until_then(db, monkeypatch):
     answer(db, "m1", T0 + 10)
-    ms.keep(T0, T0 + Q, db=db, now=T0 + 3 * DAY)
+    cost(db, T0 + 60, 2.0)
+    now = T0 + 3 * DAY
+    ms.keep(T0, T0 + Q, db=db, now=now)
     monkeypatch.setattr(ms, "VERSION", ms.VERSION + 1)
-    got = ms.totals([T0, T0 + Q], db=db, now=T0 + 3 * DAY, fresh=False)
-    assert got["rows"] == [] and got["until"] == T0
-    assert ms.missing(T0, T0 + Q, db=db, now=T0 + 3 * DAY) == [T0]
+    got = ms.totals([T0, T0 + Q], db=db, now=now)
+    assert got["older"] == [T0] and total(got["rows"]) == pytest.approx(2.0) and got["uncounted"] == []
+    assert ms.keep(T0, T0 + Q, db=db, now=now) == {"counted": 1, "left": 0}
+    assert ms.totals([T0, T0 + Q], db=db, now=now)["older"] == []
+
+
+def test_a_new_way_of_counting_never_erases_a_cost_whose_telemetry_is_deleted(db, monkeypatch):
+    answer(db, "m1", T0 + 10)
+    cost(db, T0 + 60, 2.0)
+    ms.keep(T0, T0 + Q, db=db, now=T0 + 3 * DAY)
+    late = T0 + (meter.KEEP_DAYS + 1) * DAY
+    meter.prune(db=db, now=late)
+    monkeypatch.setattr(ms, "VERSION", ms.VERSION + 1)
+    assert ms.keep(T0, T0 + Q, db=db, now=late) == {"counted": 0, "left": 0}
+    got = ms.totals([T0, T0 + Q], db=db, now=late)
+    assert total(got["rows"]) == pytest.approx(2.0) and got["older"] == [T0]
+    assert ms.missing(T0 + Q, T0 + 2 * Q, db=db, now=late) == [T0 + Q]      # one that never had a sum is still counted
 
 
 def test_a_run_that_is_out_of_time_keeps_the_newest_and_the_next_one_goes_on(db):
