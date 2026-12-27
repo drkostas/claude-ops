@@ -1093,7 +1093,9 @@ Each Tavily API key has its own usage limit. One MCP server per key means one pr
                            "env": {"TAVILY_API_KEYS": "tvly-one,tvly-two,tvly-three"}}}}
 ```
 
-A refused key rests for an hour (a day when it is invalid or the plan's limit is reached), and the next request starts with the next key. Which keys rest is kept in `~/.local/state/claude-ops/tavily-keys.json` (`CLAUDE_OPS_TAVILY_STATE` names another), as a hash of each key and the time it may be used again, so the servers of several chats skip the same spent key. When every key rests, the tool says so and when the first comes back.
+A refused key rests for an hour (a day when it is invalid or the plan's limit is reached), and the next request starts with the next key. Which keys rest is kept in `~/.local/state/claude-ops/tavily-keys.json` (`CLAUDE_OPS_TAVILY_STATE` names another), as a hash of each key and the time it may be used again, so the servers of several chats skip the same spent key. When every key rests, the tool says so and when the first is tried again.
+
+A plan's credits are for a month, so a key that has spent them is refused after each rest until its next month begins. `python3 -m claude_ops.tavily --usage` prints what each key has used, its limit and what is left, as JSON with a hash of each key. `tavily.usage(keys)` returns the same rows. Asking costs no credit, so a job can warn before the last key is empty.
 
 ## An Android device back on adb after a restart
 
