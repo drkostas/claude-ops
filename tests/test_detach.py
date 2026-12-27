@@ -1,6 +1,7 @@
 """detach starts a command in its own session that outlives its parent's process group."""
 from __future__ import annotations
 
+import concurrent.futures
 import os
 import signal
 import subprocess
@@ -212,6 +213,30 @@ def test_without_a_log_the_job_gets_a_new_one_in_the_logs_folder(tmp_path, monke
     log = line.removeprefix("detach log ")
     assert log.startswith(str(tmp_path / "logs" / "claude-ops" / "detach-")) and log.endswith(".log")
     assert _wait_for(log, "nolog")
+
+
+def test_two_jobs_of_one_second_get_a_log_each(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(detach, "default_log_dir", lambda env=None: str(tmp_path / "logs"))
+    monkeypatch.setattr(detach.time, "strftime", lambda *a: "20260101T000000Z")
+    with concurrent.futures.ThreadPoolExecutor(12) as pool:
+        logs = list(pool.map(detach.default_log, ["/bin/job"] * 12))
+    assert len(set(logs)) == 12 and all(os.path.getsize(p) == 0 for p in logs)
+    assert {os.path.basename(p) for p in logs} >= {"detach-20260101T000000Z-job.log", "detach-20260101T000000Z-job-2.log"}
+    # through the command: the first job's end line is not in the log of the second
+    for word in ("one", "two"):
+        assert cli.main(["detach", "--", sys.executable, "-c", f"print({word!r})"]) == 0
+    named = [x.removeprefix("detach log ") for x in capsys.readouterr().err.splitlines() if x.startswith("detach log ")]
+    assert len(set(named)) == 2
+    for log, word in zip(named, ("one", "two")):
+        assert _wait_for(log, detach.END)
+        text = open(log).read()
+        assert text.count(detach.END) == 1 and word in text
+
+
+def test_a_command_that_never_starts_leaves_no_log(tmp_path, monkeypatch):
+    monkeypatch.setattr(detach, "default_log_dir", lambda env=None: str(tmp_path / "logs"))
+    assert cli.main(["detach", "--", "no-such-program-here"]) == 2
+    assert os.listdir(tmp_path / "logs") == []
 
 
 def test_the_default_log_dir_is_the_usual_logs_folder(monkeypatch):

@@ -40,6 +40,7 @@ something later waits on a file it can never read. Unset, nothing is limited.
 from __future__ import annotations
 
 import argparse
+import itertools
 import os
 import shutil
 import signal
@@ -81,10 +82,23 @@ def default_log_dir(env: Mapping[str, str] | None = None) -> str:
 
 
 def default_log(argv0: str, env: Mapping[str, str] | None = None) -> str:
-    """A new log path for the program `argv0`, named for the time and the program."""
+    """Make a new, empty log for the program `argv0`, named for the time and the program, and return its path.
+
+    Two jobs of one program can start within one second, and then the name alone is the same for both.
+    So the file is made here, only when it is not there yet, and the next free number goes behind the
+    name otherwise. Raises OSError when the folder cannot be made or written."""
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     name = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in os.path.basename(argv0))[:40]
-    return os.path.join(default_log_dir(env), f"detach-{stamp}-{name or 'job'}.log")
+    folder = default_log_dir(env)
+    os.makedirs(folder, exist_ok=True)
+    for n in itertools.count(1):
+        path = os.path.join(folder, f"detach-{stamp}-{name or 'job'}{'' if n == 1 else f'-{n}'}.log")
+        try:
+            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666))
+        except FileExistsError:
+            continue
+        return path
+    raise AssertionError("unreachable")
 
 
 def check_log_root(log: str, env: Mapping[str, str] | None = None) -> None:
@@ -158,13 +172,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("command", nargs=argparse.REMAINDER, help="-- COMMAND [ARGS...]")
     a = p.parse_args(argv)
     cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
-    log = a.log or (default_log(cmd[0]) if cmd else None)
-    if log is None:
+    if not cmd:
         print("claude-ops detach: no command to start", file=sys.stderr)
         return 2
+    log, made = a.log, None
     try:
+        if not log:
+            log = made = default_log(cmd[0])
         pid = detach(cmd, log, cwd=a.cwd)
     except (ValueError, OSError) as e:
+        if made:                      # nothing was started, so its empty log goes again
+            os.unlink(made)
         print(f"claude-ops detach: {e}", file=sys.stderr)
         return 2
     if not a.log:
