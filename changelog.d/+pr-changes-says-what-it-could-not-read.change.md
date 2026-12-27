@@ -1,0 +1,1 @@
+`pr-changes --text` with a file and a function says when it could not read the file's functions, where it used to answer by the file alone without a word. A branch that is older than the function no longer reads as if it had removed it. A name that begins with an underscore, such as `_take_lock`, is taken as a function.

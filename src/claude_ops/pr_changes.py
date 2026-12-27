@@ -703,7 +703,9 @@ DOTTED_HEAD = re.compile(r"\b([A-Z][A-Za-z0-9_]*)\.[A-Za-z_]")
 CALLED = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
 BACKTICKED = re.compile(r"`([A-Za-z_]\w*)`")
 DOTTED = re.compile(r"\b[A-Za-z_]\w*\.([A-Za-z_]\w*)\b")
-UNDERSCORED = re.compile(r"\b([A-Za-z]\w*_\w+)\b")
+#: a name with an underscore inside, or one that begins with it and does not end with it (`_take_lock`, never `__init__` or an
+#: emphasised `_word_`)
+UNDERSCORED = re.compile(r"\b([A-Za-z]\w*_\w+|_+[A-Za-z]\w*[A-Za-z0-9])\b")
 
 
 def names_in(text: str) -> dict[str, set[str]]:
@@ -730,33 +732,42 @@ def _listed(listing: list[dict], exclude=()) -> list[dict]:
 
 #: the time the look at the named files themselves may take, after the read of the pull requests (`functions_held`)
 HELD_S = 10.0
+#: the third part of a `functions_held` key for a file as it stood where the branch began
+START = "start"
 
 
 def functions_held(listing: list[dict], text: str, *, git_dir: str = ".", exclude=(), ref_prefix: str = "origin/",
-                   run=subprocess.run, env: dict | None = None) -> dict[tuple[str, str], frozenset | None] | None:
+                   run=subprocess.run, env: dict | None = None) -> dict[tuple, frozenset | None] | None:
     """{(branch, path): the functions the file holds there} for each file the text names, on the branch and on the base of
-    every pull request that changes it. A file that is not there holds none, and one whose functions cannot be told (a
+    every pull request that changes it, and under (branch, path, START) where the branch began, so that a branch older
+    than the function is told from one that removed it. A file that is not there holds none, and one whose functions cannot be told (a
     syntax error, or no definition in it) is None. {} when the text names no file together with a function, which reads
     nothing, and None when git could not answer. `overlaps` needs it to say that a pull request changes the file and NOT
     the function the text names."""
     named = names_in(text)
     if not named["files"] or not named["functions"]:
         return {}
-    where = {(ref, path) for pr in _listed(listing, exclude) for path in (pr.get("files") or {})
-             if _named_path(path, named["files"]) for ref in (pr.get("branch") or "", pr.get("base") or "main")}
-    if not where:
+    rows = [(pr.get("branch") or "", pr.get("base") or "main", path) for pr in _listed(listing, exclude)
+            for path in (pr.get("files") or {}) if _named_path(path, named["files"])]
+    if not rows:
         return {}
     bounded, _left = within(with_env(run, env), HELD_S)
+    where = {(ref, path): f"{ref_prefix}{ref}:{path}" for branch, base, path in rows for ref in (branch, base)}
     try:
-        got = definitions_at(git_dir, [f"{ref_prefix}{ref}:{path}" for ref, path in sorted(where)], run=bounded)
+        oids = ref_oids(git_dir, run=bounded)
+        pairs = {b: (oids[f"{ref_prefix}{base}"], oids[f"{ref_prefix}{b}"]) for b, base, _ in rows
+                 if f"{ref_prefix}{base}" in oids and f"{ref_prefix}{b}" in oids}
+        starts = merge_bases(git_dir, pairs, run=bounded)
+        where.update({(b, path, START): f"{starts[b]}:{path}" for b, _, path in rows if b in starts})
+        got = definitions_at(git_dir, sorted(set(where.values())), run=bounded)
     except (OSError, subprocess.SubprocessError):
         got = None
     if got is None:
         return None
-    out: dict[tuple[str, str], frozenset | None] = {}
-    for ref, path in where:
-        defs = got.get(f"{ref_prefix}{ref}:{path}")
-        out[(ref, path)] = frozenset() if defs is None else (frozenset(d[0] for d in defs) or None)
+    out: dict[tuple, frozenset | None] = {}
+    for key, spec in where.items():
+        defs = got.get(spec)
+        out[key] = frozenset() if defs is None else (frozenset(d[0] for d in defs) or None)
     return out
 
 
@@ -767,7 +778,7 @@ def overlaps(listing: list[dict], text: str, *, exclude=(), held: dict | None = 
 
     `held` (from `functions_held`) lets the answer be about the function when the text names a file and a function of it.
     A pull request whose branch no longer has that function carries `gone` True beside its name, and one that changes only
-    other parts of the file has the function "" with `not`, the named functions it leaves alone, and `changes`, the
+    other parts of the file, or whose branch began before the function was there, has the function "" with `not`, the named functions it leaves alone, and `changes`, the
     functions it changes there. Without `held` both are a change of the file."""
     named = names_in(text)
     out: list[dict] = []
@@ -782,8 +793,10 @@ def overlaps(listing: list[dict], text: str, *, exclude=(), held: dict | None = 
             mine = (held or {}).get((pr.get("branch") or "", path))
             if not asked or mine is None:
                 out.append({**row, "function": ""})
-            elif asked - mine:
-                out += [{**row, "function": fn, "gone": True} for fn in asked - mine]
+                continue
+            began = (held or {}).get((pr.get("branch") or "", path, START))
+            if gone := (asked - mine if began is None else (asked - mine) & began):
+                out += [{**row, "function": fn, "gone": True} for fn in gone]
             else:
                 out.append({**row, "function": "", "not": sorted(asked), "changes": list(fns)})
     seen: set[tuple] = set()
@@ -803,7 +816,8 @@ REST_PRS, REST_FNS = 10, 3
 def overlap_lines(found: list[dict], text: str, held: dict | None = None) -> list[str]:
     """`overlaps`' answer as lines: one for each change of what the text names, then one for each file whose other parts
     are changed ("2 open pull requests change src/a.py but not spawn_helpers: #12 (move, keep), #13 (no function)"). When the
-    text names one file and a function that is not found in it, the last line says so, and that the answer is about the file."""
+    text names one file and a function that is not found in it, the last line says so, and that the answer is about the file.
+    With `held` None (`functions_held` got no answer) the last line says that the functions could not be read."""
     out, rest = [], {}
     for o in found:
         title = f" ({o['title']})" if o["title"] else ""
@@ -823,7 +837,10 @@ def overlap_lines(found: list[dict], text: str, held: dict | None = None) -> lis
     named = names_in(text)
     paths = {o["path"] for o in found if not o["function"]}
     missing = sorted(named["functions"] - {o["function"] for o in found} - {fn for o in found for fn in o.get("not", ())})
-    if held != {} and len(named["files"]) == 1 and len(paths) == 1 and missing:
+    if held is None and paths and named["functions"]:
+        out.append(f"the functions of {', '.join(sorted(paths))} could not be read, so for each pull request named by the file alone "
+                   "nothing is said about its functions")
+    elif held and len(named["files"]) == 1 and len(paths) == 1 and missing:
         names = ", ".join(missing[:REST_FNS]) + (f" and {len(missing) - REST_FNS} more" if len(missing) > REST_FNS else "")
         out.append(f"nothing is said about {names}, which could not be found among the functions of {next(iter(paths))}" if rest else
                    f"this answers for the whole of {next(iter(paths))}, because {names} could not be found among its functions")

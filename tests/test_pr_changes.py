@@ -427,6 +427,8 @@ def test_names_in_finds_paths_and_function_names_and_leaves_everyday_words():
     assert pc.names_in("touch chain.sh and Dispatcher.move")["functions"] == {"Dispatcher", "move"}
     assert named["functions"] == {"kept_by_owner", "settle_taken", "spawn_helpers"}
     assert pc.names_in("")["functions"] == set()
+    assert pc.names_in("chain.sh _settle_taken, _settle and __init__ or _word_")["functions"] == {"_settle_taken", "_settle"}, \
+        "a private function is a name too, and an emphasised word is not"
 
 
 def test_overlaps_and_warnings_name_the_pull_request_function_and_file(repo):
@@ -517,7 +519,33 @@ def test_functions_held_reads_nothing_without_a_file_and_a_function_and_says_whe
     assert held is None and calls and all(0 < s <= pc.HELD_S for s in calls)
     assert pc.overlap_lines(pc.overlaps(rows, text, held=held), text, held) == [
         "open pull request #12 (Keep open questions) already changes chain.sh",
-        "this answers for the whole of chain.sh, because tell could not be found among its functions"]
+        "the functions of chain.sh could not be read, so for each pull request named by the file alone nothing is said about its functions"]
+    both = "chain.sh tell() settle_taken()"                 # one pull request changes a named function, which hid the silence
+    more = rows + [{**rows[0], "number": 21, "title": "Other", "files": {"chain.sh": []}}]
+    assert pc.overlap_lines(pc.overlaps(more, both, held=None), both, None)[-1].startswith("the functions of chain.sh could not be read")
+    assert pc.overlap_lines(pc.overlaps(rows, "chain.sh", held={}), "chain.sh", {}) == [
+        "open pull request #12 (Keep open questions) already changes chain.sh"], "a text with no function misses nothing"
+
+
+def test_a_branch_older_than_the_function_did_not_remove_it(repo):
+    git(repo, "checkout", "-q", "-b", "feat/older")
+    (repo / "src" / "dispatch.py").write_text(PY + "LIMIT = 3\n")
+    git(repo, "commit", "-q", "-am", "older")
+    git(repo, "checkout", "-q", "main")
+    (repo / "src" / "dispatch.py").write_text(PY + "\n\ndef brand_new():\n    return 4\n")
+    git(repo, "commit", "-q", "-am", "main goes on")
+    git(repo, "checkout", "-q", "-b", "fix/removes")
+    (repo / "src" / "dispatch.py").write_text(PY)
+    git(repo, "commit", "-q", "-am", "removes it")
+    git(repo, "checkout", "-q", "main")
+    prs = [{"number": 31, "branch": "feat/older", "base": "main", "title": "Older"},
+           {"number": 32, "branch": "fix/removes", "base": "main", "title": "Removes"}]
+    rows = pc.changes(None, str(repo), prs=prs, cache=None, ref_prefix="")
+    text = "src/dispatch.py brand_new"
+    held = pc.functions_held(rows, text, git_dir=str(repo), ref_prefix="")
+    assert pc.overlap_lines(pc.overlaps(rows, text, held=held), text, held) == [
+        "open pull request #32 (Removes) already changes src/dispatch.py, and its branch has no brand_new there",
+        "1 open pull request changes src/dispatch.py but not brand_new: #31 (no function)"]
 
 
 def test_warnings_read_the_named_files_too_when_they_read_the_pull_requests(repo, monkeypatch):
