@@ -104,3 +104,20 @@ def test_a_missing_module_stays_missing(checkout):
     live, new = checkout
     r = run(live, new, "import app.nowhere")
     assert "ModuleNotFoundError: No module named 'app.nowhere'" in r.stderr
+
+
+def test_a_git_that_gives_no_text_is_said_in_one_line_and_the_new_file_is_loaded(checkout):
+    live, new = checkout
+    r = run(live, new, "import app.added\n"                       # on the disk now, and in no commit the program began with
+                       "def gone(*a, **kw):\n    raise FileNotFoundError('git')\nsubprocess.run = gone\n"
+                       "from app.sub import leaf\nprint(app.added.found, leaf.found)")
+    lines = r.stderr.splitlines()
+    assert r.stdout == "added new leaf\n" and len(lines) == 3, r.stderr       # app.added, app.sub and app.sub.leaf
+    assert "app.added was written after this program began" in lines[0] and "app/added.py" in lines[0]
+    assert "app.sub.leaf was written after this program began" in lines[2] and "FileNotFoundError" in lines[2]
+
+
+def test_a_module_that_git_gave_is_loaded_without_a_word(checkout):
+    live, new = checkout
+    r = run(live, new, "import app.late, app.gone, app.same\nfrom app.sub import leaf")
+    assert (r.returncode, r.stderr) == (0, "")

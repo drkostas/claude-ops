@@ -7,7 +7,7 @@ at a place where neither version has a fault. The next run is whole again, which
 `keep("mypackage")`, called first in the package's own `__init__.py`, closes that. Each module of the package that loads
 afterwards is looked at once. A file that was written after the program began is not taken as it stands on the disk. Its
 text comes from git, at the commit the checkout was on when the program began. A file that did not change costs one look
-at its time.
+at its time. When git cannot give the text, the new file is loaded and one line on standard error says so.
 
 It does nothing unless the checkout is on a detached commit, the usual state of a checkout that a deployment moves. A
 branch is where somebody edits, and an edit is meant to be loaded.
@@ -78,23 +78,31 @@ class Keeper(importlib.abc.MetaPathFinder):
                     return spec
             except OSError:
                 pass                                   # taken away between the two looks
-        last = fullname.rpartition(".")[2]
+        last, silent = fullname.rpartition(".")[2], ""
         for folder in path or ():
             for file, inside in ((Path(folder, last, "__init__.py"), [str(Path(folder, last))]), (Path(folder, f"{last}.py"), None)):
-                text = self._at_commit(file)
+                text, why = self._at_commit(file)
                 if text is not None:
                     return importlib.util.spec_from_file_location(
                         fullname, file, loader=_Text(fullname, str(file), text), submodule_search_locations=inside)
+                if spec is not None and str(file) == spec.origin:
+                    silent = why
+        if spec is not None:                           # one line, because what fails next would name neither version
+            print(f"one_version: {fullname} was written after this program began, and git did not give its text at "
+                  f"{self.commit[:12]} ({silent or 'no such file'}), so the new file is loaded", file=sys.stderr)
         return spec
 
-    def _at_commit(self, file: Path) -> bytes | None:
+    def _at_commit(self, file: Path) -> tuple[bytes | None, str]:
+        """(the file's text at the commit, "") or (None, why git did not give it)."""
         try:
             inside = file.relative_to(self.root).as_posix()
             r = subprocess.run(["git", "-C", str(self.root), "show", f"{self.commit}:{inside}"], capture_output=True,
                                timeout=GIT_TIMEOUT_S, check=False, env=self.env)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            return None
-        return r.stdout if r.returncode == 0 else None
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            return None, type(e).__name__
+        if r.returncode != 0:
+            return None, (r.stderr.decode(errors="replace").strip().splitlines() or [f"git exited {r.returncode}"])[0]
+        return r.stdout, ""
 
 
 def keep(*packages: str, began: float | None = None, env: dict | None = None) -> list[str]:
