@@ -1643,17 +1643,32 @@ def self_queued() -> list[str]:
     return [n for n in re.split(r"[\s,]+", os.environ.get("HEAVY_SELF_QUEUED", "")) if n]
 
 
+#: a file is read for those names only when the command can run it (_is_run). A data file that only mentions one
+#: is read by the job and runs nothing.
+_SCRIPT_ENDS = (".sh", ".bash", ".zsh", ".py")
+_INTERPRETERS = re.compile(r"(?:ba|z|da)?sh|python[\d.]*|source|\.")
+
+
+def _is_run(cmd: list[str], at: int, head: bytes) -> bool:
+    """Whether the file named by cmd[at] is one the command runs: the program itself, the word after a shell or
+    Python (past its flags), a file that starts with #!, an executable one, or one with a script's ending."""
+    before = next((w for w in reversed(cmd[:at]) if not w.startswith("-")), None)
+    return (at == 0 or (before is not None and _INTERPRETERS.fullmatch(os.path.basename(before)) is not None)
+            or head.startswith(b"#!") or os.access(cmd[at], os.X_OK) or cmd[at].endswith(_SCRIPT_ENDS))
+
+
 def queues_itself(cmd: list[str], names: list[str] | None = None) -> str | None:
     """The first of `names` (HEAVY_SELF_QUEUED) that `cmd` runs, or None. A name counts as a word of the
     command (its last path part), inside one word that holds an inline script, and in the text of each word
-    that names a file (the first SELF_QUEUED_READ bytes, one level down, and not a binary), leaving out its
+    that names a file the command runs (_is_run; the first SELF_QUEUED_READ bytes, one level down, and not a
+    binary), leaving out its
     comment lines (the first non-space character is #). A name only counts whole: queue.sh is not in
     my-queue.sh or queue.sh.bak."""
     names = self_queued() if names is None else names
     if not names:
         return None
     pat = re.compile(r"(?<![\w.-])(" + "|".join(re.escape(n) for n in names) + r")(?![\w.-])")
-    for word in cmd:
+    for at, word in enumerate(cmd):
         if os.path.basename(word) in names:
             return os.path.basename(word)
         found = pat.search(word)
@@ -1666,8 +1681,8 @@ def queues_itself(cmd: list[str], names: list[str] | None = None) -> str | None:
                 head = f.read(SELF_QUEUED_READ)
         except OSError:
             continue
-        if b"\0" in head[:1024]:
-            continue                        # a program, not a script
+        if b"\0" in head[:1024] or not _is_run(cmd, at, head):
+            continue                        # a program, or a file the command only reads
         # a comment that names a runner runs nothing: a line whose first non-space character is # is left out
         code = "\n".join(ln for ln in head.decode("utf-8", "replace").splitlines() if not ln.lstrip().startswith("#"))
         found = pat.search(code)
@@ -2120,6 +2135,12 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["release"] and len(argv) == 3 and argv[1] == "--pid":
         release(int(argv[2]))
         return 0
+    early = next((w for w in argv[:2] if w.startswith("--") and w != "--"), None)
+    if early is not None:
+        say(f"the chat name and the description come first, then the options. I read {early} where one of them "
+            f"belongs")
+        print(USAGE, file=sys.stderr)
+        return 2
     if len(argv) >= 4 and "--" in argv[2:]:
         cut = argv.index("--", 2)
         opts, cmd, minutes, tell, need = argv[2:cut], argv[cut + 1:], None, False, None
