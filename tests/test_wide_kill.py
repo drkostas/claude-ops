@@ -341,6 +341,8 @@ def test_a_listing_that_only_prints_does_not_count_for_a_kill_of_another_variabl
     f"X=$({LISTING}); let P=X; kill $P",                    # arithmetic, where a bare word is a variable
     f"X=$({LISTING}); ((P=X)); kill $P",
     f"X=$({LISTING}); declare -i P; P=X; kill $P",
+    f"X=$({LISTING}); declare -i P=X; kill $P",
+    f"X=$({LISTING}); typeset -n P=X; kill $P",
     f"X=$({LISTING}); P=$((X)); kill $P",
 ])
 def test_a_listing_that_can_reach_the_kill_still_counts(command):
