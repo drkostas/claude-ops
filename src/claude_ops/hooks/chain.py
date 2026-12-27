@@ -65,6 +65,12 @@ and the reason, takes it away again, and lists the steps:
     claude-ops chain-step off held_devices --why "it refuses a call the person allowed"
     claude-ops chain-step on held_devices
 
+`--broken` names each step that is out too, not as broken, with `out` holding since when and why, so whatever reads
+it can say that a check was forgotten. `taken_out(argv)` returns the same. A step with `keep` in it, a sentence that
+says who may lift it, is one that `chain-step off` refuses with that sentence:
+
+      {"module": "claude_ops.hooks.mail_guard", "tools": "mcp__gmail__.*", "keep": "Only the person takes this out."}
+
 Claude Code ends a hook that runs past the `timeout` in settings.json, and the call then goes on with nothing
 checked. So the chain keeps its own time. It stops by itself `limit_s` seconds after its process began (24 when
 the file does not say, for a hook timeout of 30; keep it some seconds below yours), which counts the time a busy
@@ -93,6 +99,7 @@ chain off, give it an empty list of `steps` or take it out of settings.json.
 from __future__ import annotations
 
 import contextlib
+import datetime
 import fcntl
 import importlib
 import io
@@ -204,11 +211,45 @@ def state_dir(argv: list[str]) -> str:
     return os.path.expanduser(os.path.join(base, "claude-ops", "hook-chain", f"{name}-{zlib.crc32(path.encode()):08x}"))
 
 
-def _steps(text: str) -> list[dict]:
+def _every_step(text: str) -> list[dict]:
     steps = json.loads(text)["steps"]
     if not isinstance(steps, list):
         raise TypeError("steps is not a list")
-    return [s for s in steps if isinstance(s, dict) and not s.get("off")]
+    return [s for s in steps if isinstance(s, dict)]
+
+
+def _steps(text: str) -> list[dict]:
+    """The steps that run."""
+    return [s for s in _every_step(text) if not s.get("off")]
+
+
+def _kept(state: str, path: str) -> str:
+    """Where the last readable text of the config file `path` is kept."""
+    return os.path.join(state, f"config-{zlib.crc32(path.encode()):08x}.json")
+
+
+def taken_out(argv: list[str]) -> list[dict]:
+    """The steps the config file holds that do not run, because `off` is in them: each one's `step` name, `since` when,
+    in seconds since 1970, and `why`. A time or a reason that the file does not say is None. A file that cannot be read
+    is answered from its last readable text, as the chain itself runs."""
+    path = config_path(argv)
+    for p in (path, _kept(state_dir(argv), path)):
+        try:
+            with open(p) as f:
+                steps = _every_step(f.read())
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+        return [{"step": step_name(s), **_off(s["off"])} for s in steps if s.get("off")]
+    return []
+
+
+def _off(off: object) -> dict:
+    said = off if isinstance(off, dict) else {"why": off}
+    since = None
+    with contextlib.suppress(ValueError, TypeError):
+        since = int(datetime.datetime.fromisoformat(said["since"]).timestamp()) if "since" in said else None
+    why = said.get("why")
+    return {"since": since, "why": why if isinstance(why, str) else None}
 
 
 def _limit(text: str) -> float:
@@ -225,7 +266,7 @@ def settings(argv: list[str], state: str | None = None) -> tuple[list[dict], flo
     """(the steps, how many seconds they may take), from `--config`, the environment or the default file; [] when none is readable. With `state`
     the last readable text is kept there, and a file that cannot be read is answered from it, with a note."""
     path = config_path(argv)
-    kept = state and os.path.join(state, f"config-{zlib.crc32(path.encode()):08x}.json")
+    kept = state and _kept(state, path)
     try:
         with open(path) as f:
             text = f.read()
@@ -652,7 +693,10 @@ def main(argv: list[str] | None = None, age: float | None = 0.0) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     state = state_dir(args)
     if "--broken" in args:
-        print(json.dumps(broken(state)))
+        out = {t["step"]: {"since": t["since"], "why": t["why"]} for t in taken_out(args)}
+        said = [b if b["step"] not in out else {**b, "broken": False, "out": out.pop(b["step"])} for b in broken(state)]
+        print(json.dumps(said + [{"step": n, "why": o["why"], "broken": False, "since": o["since"], "last": None,
+                                  "skipped": 0, "hour": 0, "out": o} for n, o in out.items()]))
         return 0
     if "--refusals" in args:
         try:

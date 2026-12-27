@@ -11,11 +11,15 @@ no other step is touched:
 
 STEP is the last part of a module's name (`held_devices`), the whole name, or the file name of a command
 step's program. `off` wants a reason, because a check that is out looks the same as one that found nothing,
-and `list` shows it with the time. A chain reads its file at every call, so both count from the next one.
+and `list` and the chain's own `--broken` show it with the time. A chain reads its file at every call, so both
+count from the next one.
+
+A step can hold `keep`, a sentence that says who may take it out. `off` then refuses with that sentence and
+changes nothing. It is for the checks a session must not switch off by itself, however wrong they seem to it.
 
 The file is the one the chain itself would read: `--config`, else `CLAUDE_OPS_HOOK_CHAIN_CONFIG`, else
 `~/.config/claude-ops/hook-chain.json`. Exit 0 says that the step is now as asked, also when it was before,
-2 a wrong command line, a name that fits no step or several, or a file that could not be read or written. The
+2 a wrong command line, a name that fits no step or several, a step with `keep`, or a file that could not be read or written. The
 file is then as it was.
 """
 from __future__ import annotations
@@ -88,6 +92,8 @@ def switch(path: str, name: str, why: str | None) -> tuple[dict, bool]:
     if bool(step.get("off")) == bool(why):
         return step, False
     if why:
+        if step.get("keep"):
+            raise Refused(f"{chain.step_name(step)} stays on. {kept(step)}")
         step["off"] = {"since": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "why": why}
     else:
         del step["off"]
@@ -95,10 +101,15 @@ def switch(path: str, name: str, why: str | None) -> tuple[dict, bool]:
     return step, True
 
 
+def kept(step: dict) -> str:
+    """The sentence a step with `keep` holds."""
+    return step["keep"] if isinstance(step["keep"], str) else "Its settings do not say who may take it out."
+
+
 def line(step: dict) -> str:
     off = step.get("off")
     if not off:
-        return f"on   {chain.step_name(step)}"
+        return f"on   {chain.step_name(step)}" + (f" (stays on: {kept(step)})" if step.get("keep") else "")
     said = off if isinstance(off, dict) else {}
     return f"off  {chain.step_name(step)}, since {said.get('since', 'an unknown time')}: {said.get('why', 'no reason given')}"
 
