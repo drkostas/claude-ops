@@ -1179,6 +1179,17 @@ footprint.packed_by_nobody_gb(both, kernel_memory.read_compressor().pages)   # 5
 
 Four things that go wrong on a Mac that runs for weeks, each without a message. The kernel numbers processes in a signed 32-bit number that only a restart sets back, and a Mac that runs tests all day can use it up within weeks. `starts()` reads how far it is, in about 2 milliseconds and with no program started. Spotlight can lose a folder and still say that indexing is enabled, so `known()` counts what it finds. It can also keep the old files and learn of no new one, so `behind_hours()`, called once an hour, leaves a small file each time and asks whether the search knows the earlier ones. And a background program of macOS can grow by gigabytes, which `footprint_gb` cannot read because it belongs to another user. `every_gb()` asks `top` once for all of them, and `largest_of_macos()` finds that program behind a browser that is larger still. `every_size()` also says how much of each program macOS has compressed, and `packed_by_nobody_gb()` what is left over, compressed memory that belongs to no program any more and that no list of programs shows. Each answers None when it could not look.
 
+## Notice a Mac that stands still
+
+```python
+from claude_ops import standstill
+standstill.watch(lambda still: print(still.asks, standstill.picture("~/Library/Logs/standstill")))
+standstill.held_up("~/Library/Logs/standstill/standstill-20260101T120000Z.txt")
+# [('turnstile waiting for editor [1710], kernel mutex owned by kernel_task [0]', 10), ...]
+```
+
+When a Mac answers nobody for about a minute and a half, its kernel ends it on purpose, and the report shows only what happened to run at that moment. A standstill that passes says more. `watch()` asks three small things every 10 seconds (a file made safe on the disk, a program started, a user's name looked up), and calls you once when one of them has had no answer for 30 seconds, or when the watcher itself got no turn for that long. `picture()` then lets macOS's `spindump` write down what every program waits for. It needs root, and by default asks `sudo -n`. `held_up()` reads the owners of the locks out of it. A picture holds the paths of running programs, so keep it private.
+
 ## The adb server's log under a size
 
 ```bash
