@@ -1,0 +1,1 @@
+`claude-ops research` keeps a research that many helpers do as a tree in a folder of plain files. The session types the questions, where they came from and what became of each new one. The model, the time, the steps and the tokens of each helper are read from its transcript.
