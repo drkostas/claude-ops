@@ -567,7 +567,9 @@ def test_the_rules_that_stood_on_the_branch_stay():
 @pytest.mark.parametrize("world", [
     BranchWorld(error='{"message": "Upgrade to GitHub Pro or make this repository public", "status": "403"}'),
     BranchWorld(error=""), BranchWorld(error="<html>bad gateway</html>"),
-    BranchWorld({"restrictions": {"users": ["someone"]}})])
+    BranchWorld({"restrictions": {"users": ["someone"]}}),
+    BranchWorld({"required_pull_request_reviews": {"dismissal_restrictions": {"users": ["someone"]}}}),
+    BranchWorld({"required_pull_request_reviews": {"bypass_pull_request_allowances": {"apps": ["some-app"]}}})])
 def test_nothing_is_sent_when_github_does_not_say_or_the_branch_names_who_may_push(world):
     if world.error is not None:
         assert g.branch_guard("example/app", run=world) is None
