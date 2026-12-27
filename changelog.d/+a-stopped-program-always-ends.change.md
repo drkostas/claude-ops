@@ -1,0 +1,1 @@
+`claude_ops.stopping.exit_on_stop` turns SIGTERM into an exit whose clean-up has a time limit. A program that was stopped while it held the lock its own clean-up needs no longer waits for ever. It says where it stood and ends.

@@ -669,6 +669,8 @@ When something on the machine "works but misbehaves", or before saying a service
 
 ## End a group of database reads after a time
 
+When a program must clean up after SIGTERM, call `claude_ops.stopping.exit_on_stop(within=60)` at the start of its main, and write no `signal.signal(SIGTERM, lambda *_: sys.exit(143))` by hand. That handler can raise while the main thread holds a lock the clean-up needs, a database connection's for example, and the program then waits for ever. With the limit it says where it stood and ends.
+
 When one group of reads on a shared Postgres connection must end after a few seconds, wrap it in `claude_ops.bounded.bounded(conn, seconds)` and do not set `statement_timeout` by hand. The helper keeps the smaller of its limit and the one the connection holds, writes the old limit back before the block ends, and runs inside a savepoint, so a cancelled read leaves the caller's transaction usable. Catch `QueryCanceled` outside the block, never inside it.
 
 ## Traps
