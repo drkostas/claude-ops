@@ -134,6 +134,20 @@ def test_processes_and_running_version_carry_the_env(monkeypatch):
     assert seen == [env, env]
 
 
+def test_running_version_asks_the_kernel_and_starts_no_program(monkeypatch):
+    started = []
+    monkeypatch.setattr(subprocess, "run", lambda argv, **k: started.append(argv) or
+                        subprocess.CompletedProcess(argv, 0, "p9\nn/Users/x/.local/share/claude/versions/2.1.290\n", ""))
+    binary = "/Users/x/.local/share/claude/versions/bundles/2.1.351@0a1b/claude.app/Contents/MacOS/claude"
+    monkeypatch.setattr(cc.proclist, "path", {7: binary, 8: "/usr/bin/vim"}.get)
+    assert cc.running_version(7) == "2.1.351"
+    assert cc.running_version(8) is None
+    assert started == []
+    # a process the kernel does not name, such as one whose binary an update deleted, is still asked of lsof
+    assert cc.running_version(9) == "2.1.290"
+    assert len(started) == 1
+
+
 @pytest.mark.usefixtures("ps_only")
 def test_an_unread_ps_is_none_never_an_empty_table(monkeypatch):
     def slow(argv, **k):

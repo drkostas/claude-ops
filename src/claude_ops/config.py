@@ -530,7 +530,12 @@ def is_claude(proc: dict | None) -> bool:
 
 
 def running_version(pid: int, *, env: Mapping[str, str] | None = None) -> str | None:
-    """The version a claude process runs: the binary it was started from (lsof's txt entry)."""
+    """The version a claude process runs: the binary it was started from. The kernel says which one, and lsof is
+    started only where it does not, for example off macOS or for a binary that was deleted since. One lsof takes a
+    second or more on a loaded machine, so a caller that asks about every open session waited a minute for them."""
+    binary = proclist.path(pid)
+    if binary is not None:
+        return version_of_binary(binary)
     out = _run(["/usr/sbin/lsof", "-a", "-p", str(pid), "-d", "txt", "-Fn"], env) or ""
     for line in out.splitlines():
         v = version_of_binary(line[1:] if line.startswith("n") else line)
