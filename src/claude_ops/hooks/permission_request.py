@@ -113,6 +113,10 @@ def _words(cmd) -> list[str] | None:
     return [os.path.expanduser(cmd[0]), *cmd[1:]]
 
 
+#: how `verified` begins when the command printed an answer and it was no. Every other refusal is a question that got no answer
+SAID_NO = "verify said no"
+
+
 def verified(cfg: dict, req: dict) -> tuple[bool, str]:
     """(whether `verify` said yes, what it said). Yes only on exit 0 with `allow` as the first line."""
     cmd = _words(cfg.get("verify"))
@@ -128,9 +132,11 @@ def verified(cfg: dict, req: dict) -> tuple[bool, str]:
     first = (out.stdout or "").strip().splitlines()[:1]
     if out.returncode == 0 and first == ["allow"]:
         return True, "verify said allow"
+    if first:
+        return False, f"{SAID_NO} (exit {out.returncode}, {first[0][:200]})"
+    # a command that ended without a word has not answered, it broke
     err = (out.stderr or "").strip().splitlines()
-    said = first[0] if first else (err[-1] if err else "")
-    return False, f"verify said no (exit {out.returncode}{', ' + said[:200] if said else ''})"
+    return False, f"verify gave no answer (exit {out.returncode}{', ' + err[-1][:200] if err else ''})"
 
 
 def request_of(payload: dict, now: datetime) -> dict:
