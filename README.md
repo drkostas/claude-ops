@@ -432,6 +432,24 @@ print(answer.status, answer.objective, answer.values, answer.solver)
 
 The status is `optimal`, `feasible` (a solution that is not proved best), `infeasible`, `unbounded` or `time_limit`. Read the status before the values, because a model with no solution is a status and not an error. Install it with `pip install 'claude-ops[solve]'`.
 
+## Keep a research as a tree
+
+A question that is too large for one helper is cut into paths, one helper for each. Every helper comes back with an answer and with new questions, and some of those become the next layer. `claude-ops research` keeps that tree in a folder of plain files, so that another session can go on with it and a person can read why each question was asked or dropped.
+
+```bash
+claude-ops research new ./which-queue "Which job queue fits us?" --decides "what we build next" --layers 2
+claude-ops research path ./which-queue 1 "What has been measured?" --view Scientist
+claude-ops research helper ./which-queue 1 a1b2c3d4e5        # the id the Agent tool gave back
+claude-ops research end ./which-queue 1 "Two of five lose jobs after a crash."
+claude-ops research lead ./which-queue 1 "Does ours lose jobs too?"
+claude-ops research path ./which-queue 2 "Does ours lose jobs after a crash?" --leads L1
+claude-ops research show ./which-queue                       # --json for a program
+```
+
+The session types only the questions, where they came from, what became of each lead and why. The model, the time, the steps, the tokens and how a helper ended are read from its transcript. `end` saves the helper's whole answer in `notes/` and keeps its figures, because Claude Code deletes old transcripts. A transcript that is gone before that is shown as unknown.
+
+`cut` ends a path that leads nowhere, and what it found stays. It does not stop the helper, and the tree says so while it still runs. `tree.md` is written again after each command. A `tree.md` that this command did not write is never touched.
+
 ## Save a free copy of a paper
 
 Many papers behind a paywall also have a copy that anyone may read, in arXiv, in Europe PMC or in a university repository. `claude-ops paper` asks OpenAlex and Europe PMC where those copies are, tries them in order and saves the first one that really is a PDF. It takes a DOI, an arXiv id, or an address at doi.org or arxiv.org.
