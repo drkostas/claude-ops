@@ -92,8 +92,10 @@ class _Text(importlib.machinery.SourceFileLoader):
 class Keeper:
     """Finds the modules of one package at one commit of its checkout (a finder for sys.meta_path)."""
 
-    def __init__(self, package: str, root: str, commit: str, began: float, env: dict | None = None):
+    def __init__(self, package: str, root: str, commit: str, began: float, env: dict | None = None,
+                 git_s: float = GIT_TIMEOUT_S):
         self.package, self.root, self.commit, self.began, self.env = package, root, commit, began, env
+        self.git_s = git_s                             # what is left of the seconds git may take for all files together
 
     def find_spec(self, fullname, path=None, target=None):
         if fullname.partition(".")[0] != self.package:
@@ -122,21 +124,28 @@ class Keeper:
 
     def _at_commit(self, file: str) -> tuple[bytes | None, str]:
         """(the file's text at the commit, "") or (None, why git did not give it)."""
+        if self.git_s <= 0:
+            return None, "git had no time left"
+        asked = time.monotonic()
         try:
             inside = os.path.relpath(file, self.root).replace(os.sep, "/")
             r = subprocess.run(["git", "-C", self.root, "show", f"{self.commit}:{inside}"], capture_output=True,
-                               timeout=GIT_TIMEOUT_S, check=False, env=self.env)
+                               timeout=self.git_s, check=False, env=self.env)
         except (OSError, ValueError, subprocess.SubprocessError) as e:
             return None, type(e).__name__
+        finally:
+            self.git_s -= time.monotonic() - asked
         if r.returncode != 0:
             return None, (r.stderr.decode(errors="replace").strip().splitlines() or [f"git exited {r.returncode}"])[0]
         return r.stdout, ""
 
 
-def keep(*packages: str, began: float | None = None, env: dict | None = None) -> list[str]:
+def keep(*packages: str, began: float | None = None, env: dict | None = None,
+         git_s: float = GIT_TIMEOUT_S) -> list[str]:
     """Keep each of these packages at the version its checkout has now. Returns the ones it keeps: a package that is not in a
     git checkout, or whose checkout is on a branch, is left as it is, and so is one that is kept already. git gets `env`, or this
-    program's own environment."""
+    program's own environment, and at most `git_s` seconds for all the files of a package together. A file it has no time left
+    for is loaded as it stands on the disk, with the line that says so."""
     began = time.time() if began is None else began
     kept = []
     for package in packages:
@@ -148,6 +157,7 @@ def keep(*packages: str, began: float | None = None, env: dict | None = None) ->
         moving = moving_since(root) if root else None          # before the commit, which git writes after the files
         commit = detached_commit(root) if root else None
         if commit:
-            sys.meta_path.insert(0, Keeper(package, root, commit, began if moving is None else min(began, moving), env))
+            sys.meta_path.insert(0, Keeper(package, root, commit, began if moving is None else min(began, moving), env,
+                                           git_s))
             kept.append(package)
     return kept

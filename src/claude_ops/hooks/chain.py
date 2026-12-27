@@ -120,6 +120,7 @@ PLAIN_WORDS = re.compile(r"(?:\(?[^\W\d_]+(?:['\u2019-][^\W\d_]+)*[.,;:!?)]*(?:\
 
 LIMIT_S = 24.0                       # how long the steps may take, some seconds below a hook timeout of 30
 STARTED = time.time()
+GIT_S = 5.0                          # and how much of it git may take to give the steps their old version, all together
 
 
 class OutOfTime(BaseException):
@@ -677,5 +678,5 @@ if __name__ == "__main__":
     # every step that meets both would be broken for it (claude_ops.one_version).
     with contextlib.suppress(Exception):                       # the chain runs without it as it did before
         from claude_ops import one_version
-        one_version.keep("claude_ops", env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
+        one_version.keep("claude_ops", env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, git_s=GIT_S)
     sys.exit(main(age=None))

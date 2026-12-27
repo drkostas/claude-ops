@@ -10,6 +10,7 @@ import pytest
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 ENV = {"PATH": os.environ["PATH"], "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1", "PYTHONPATH": str(SRC),
+       "PYTHONDONTWRITEBYTECODE": "1",   # a compiled copy is taken for two versions of one size, written in one second
        "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@example.org", "GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@example.org"}
 
 
@@ -181,3 +182,14 @@ def test_the_hook_chain_keeps_every_step_at_the_version_it_began_with(tmp_path):
     during, after = call(), call()
     assert (during.returncode, during.stderr.strip()) == (2, "Blocked: old_name")
     assert (after.returncode, after.stderr.strip()) == (2, "Blocked: new_name")
+
+
+def test_a_slow_git_gets_its_seconds_once_for_all_files_together(checkout):
+    live, new = checkout
+    r = run(live, new, "import time\nasked = []\n"
+                       "def slow(*a, timeout, **kw):\n    asked.append(timeout)\n    time.sleep(0.2)\n"
+                       "    raise subprocess.TimeoutExpired(a, timeout)\nsubprocess.run = slow\n"
+                       "sys.meta_path[0].git_s = 0.1\n"
+                       "import app.late\nfrom app.sub import leaf\nprint(asked, leaf.found)")
+    assert r.stdout == "[0.1] new leaf\n", r.stderr              # the first file took all of it, and the others are the new ones
+    assert "TimeoutExpired" in r.stderr and "git had no time left" in r.stderr
