@@ -173,12 +173,13 @@ def missing(since: float, until: float, *, db: "Path | str | None" = None, now: 
 
 
 def keep(since: float, until: float, *, db: "Path | str | None" = None, now: "float | None" = None, key=None,
-         at_once_s: float = 86400.0, seconds: "float | None" = None) -> dict:
-    """Count what `missing` names in a window and store it, newest first, in pieces of at most `at_once_s`, so a reader sees
-    each piece as it is done and an interrupted run goes on where it stopped. `seconds` stops after the piece in which
-    that much time has passed. Gives how many quarters were counted and how many are left."""
+         at_once_s: "float | None" = None, seconds: "float | None" = None) -> dict:
+    """Count what `missing` names in a window and store it, newest first, in pieces of at most `at_once_s` (a day, or an hour
+    when `seconds` is given), so a reader sees each piece as it is done and an interrupted run goes on where it stopped.
+    `seconds` stops after the piece in which that much time has passed. Gives how many quarters were counted and how many are left."""
     now = time.time() if now is None else now
     began = time.monotonic()
+    at_once_s = at_once_s or (3600.0 if seconds is not None else 86400.0)
     todo = missing(since, until, db=db, now=now)
     done = 0
     while todo and (seconds is None or not done or time.monotonic() - began < seconds):

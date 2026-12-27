@@ -239,3 +239,11 @@ def test_the_command_counts_and_reads(db, monkeypatch, capsys):
 def test_the_sums_hold_no_text_of_a_message(db):
     ms.keep(T0, T0 + Q, db=db, now=T0 + 3 * DAY)
     assert not re.search("text|prompt|content", ms.SCHEMA)
+
+
+def test_a_run_with_a_time_limit_works_in_hours_so_a_long_gap_closes_bit_by_bit(db):
+    answer(db, "m1", T0 + 10)
+    now = T0 + 5 * 3600 + ms.FIRST_AFTER_S
+    first = ms.keep(T0, T0 + 5 * 3600, db=db, now=now, seconds=0.0)
+    assert first == {"counted": 4, "left": 16}
+    assert ms.keep(T0, T0 + 5 * 3600, db=db, now=now) == {"counted": 16, "left": 0}
