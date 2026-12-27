@@ -1,7 +1,10 @@
 """The protected-checkouts hook: a production checkout is changed only by its deploy step."""
 import io
 import json
+import os
 import re
+import subprocess
+import sys
 
 import pytest
 
@@ -79,7 +82,7 @@ def test_an_edit_inside_one_is_refused_and_outside_is_not(home):
 
 def test_with_no_patterns_nothing_is_refused(home, monkeypatch, tmp_path):
     monkeypatch.setenv("CLAUDE_OPS_PROTECTED_CHECKOUTS_CONFIG", str(tmp_path / "none.json"))
-    patterns, _ = pc.config([])
+    patterns, _, _ = pc.config([])
     call = {"tool_name": "Bash", "tool_input": {"command": "git checkout x"},
             "cwd": str(home / "worktrees" / "app-live")}
     assert patterns == [] and pc.check(call, patterns) is None
@@ -88,7 +91,7 @@ def test_with_no_patterns_nothing_is_refused(home, monkeypatch, tmp_path):
 def test_the_patterns_come_from_the_file_or_the_command_line(tmp_path):
     f = tmp_path / "p.json"
     f.write_text(json.dumps({"patterns": ["-live(/|$)"], "message": "Use the deploy."}))
-    pats, msg = pc.config(["--config", str(f)])
+    pats, msg, _ = pc.config(["--config", str(f)])
     assert [p.pattern for p in pats] == ["-live(/|$)"] and msg == "Use the deploy."
     assert [p.pattern for p in pc.config(["--pattern", "x-prod/"])[0]] == ["x-prod/"]
 
@@ -214,6 +217,104 @@ def test_code_too_deep_for_the_parser_is_read_the_plain_way(home, unset):
     # read the plain way, a literal still counts only inside a write call's own parentheses
     reads = f"python3 - <<'PY'\nx = {deep}\nprint(open('~/worktrees/app-live/x').read())\nPY"
     assert bash(reads, home) is None
+
+
+PULL = "git -C ~/worktrees/app-live pull\n"
+
+
+@pytest.fixture()
+def run(home, monkeypatch, capsys):
+    """run(command, mode) -> (exit code, what it says, the lines of the log)."""
+    log = home / "log" / "scripts.jsonl"
+    settings = home / "settings.json"
+
+    def go(command, mode="count", cwd=home):
+        log.unlink(missing_ok=True)
+        scripts = {} if mode is None else {"scripts": {"mode": mode, "log": str(log)}}
+        settings.write_text(json.dumps({"patterns": [PATTERNS[0].pattern], **scripts}))
+        call = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(cwd)}
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(call)))
+        rc = pc.main(["--config", str(settings)])
+        assert not getattr(rc, "why", None), rc.why
+        lines = [json.loads(row) for row in log.read_text().splitlines()] if log.exists() else []
+        return int(rc), capsys.readouterr().err, lines
+    return go
+
+
+@pytest.mark.parametrize("command", [
+    "bash ~/tidy.sh", "bash -eu ~/tidy.sh now", "bash -o pipefail ~/tidy.sh", "zsh -- ~/tidy.sh", "source ~/tidy.sh",
+    ". ~/tidy.sh", "~/tidy.sh", "cd ~ && ./tidy.sh | tail -2", "T=~; nohup sh $T/tidy.sh", "echo a; bash ~/plain",
+    "claude-ops detach -- bash ~/tidy.sh", "claude-ops detach --log ~/a.log -- env A=1 /bin/bash ~/tidy.sh", "/x/claude-ops detach -- ~/tidy.sh",
+])
+def test_a_script_is_read_as_if_it_had_been_typed(home, run, command):
+    (home / "tidy.sh").write_text(PULL)
+    (home / "plain").write_text(PULL)
+    assert run(command, None)[0] == 0 and run(command, None)[2] == [], "without the setting only the line is read"
+    assert run(command, "off") == (0, "", []), "and with any other word there, too"
+    rc, said, lines = run(command)
+    assert (rc, said, len(lines)) == (0, "", 1) and lines[0]["would_refuse"] is True, command
+    assert set(lines[0]) == {"at", "check", "script", "would_refuse"} and "pull" not in json.dumps(lines), "never a line out of it"
+    rc, said, lines = run(command, "refuse")
+    assert rc == 2 and lines == [] and said.startswith("Blocked: `git pull` in ") and "in the script " in said
+
+
+def test_a_script_runs_where_the_line_is_and_with_what_the_line_hands_it(home, run):
+    (home / "here.sh").write_text("git pull\n")
+    assert run("cd ~/worktrees/app-live && bash ~/here.sh", "refuse")[0] == 2
+    assert run("cd ~/worktrees/app-topic && bash ~/here.sh", "refuse")[0] == 0
+    (home / "at.sh").write_text('git -C "$AT" pull\n')
+    assert run("AT=~/worktrees/app-live bash ~/at.sh", "refuse")[0] == 2
+    assert run("AT=~/worktrees/app-live; source ~/at.sh", "refuse")[0] == 2
+    assert run("AT=~/worktrees/app-live; bash ~/at.sh", "refuse")[0] == 0, "a variable that is not exported stays behind"
+
+
+def test_a_script_the_same_line_writes_is_read_from_the_line(home, run):
+    line = f"cat > ~/new.sh <<'E'\n{PULL}E\nbash ~/new.sh"
+    assert run(line, "refuse")[0] == 2
+    (home / "new.sh").write_text(PULL)
+    assert run("cat > ~/new.sh <<'E'\necho fine\nE\nbash ~/new.sh", "refuse")[0] == 0, "what the line writes replaces the file"
+
+
+def test_what_is_no_script_or_belongs_to_the_deploy_is_left_alone(home, run):
+    (home / "worktrees" / "app-live" / "deploy.sh").write_text("git pull\n")
+    (home / "tool.py").write_text("#!/usr/bin/env python3\n" + PULL)
+    (home / "tool").write_text("#!/usr/bin/env python3\n" + PULL)
+    (home / "reads.sh").write_text("git -C ~/worktrees/app-live log -1\n")
+    (home / "inner.sh").write_text("bash ~/tidy.sh\n")
+    (home / "tidy.sh").write_text(PULL)
+    for command in ("bash ~/worktrees/app-live/deploy.sh", "cd ~/worktrees/app-live && bash deploy.sh", "~/tool", "python3 ~/tool.py",
+                    "bash ~/reads.sh", "cat ~/tidy.sh", "bash -c 'echo ~/tidy.sh'", "bash ~/inner.sh", "~/bin/none --help"):
+        assert run(command) == (0, "", []), command
+
+
+def test_a_script_that_cannot_be_read_goes_through_and_says_so(home, run, monkeypatch):
+    for mode in ("count", "refuse"):
+        rc, said, lines = run("bash ~/none.sh", mode)
+        assert (rc, said) == (0, "") and [(r["script"], r["unread"]) for r in lines] == [(str(home / "none.sh"), "FileNotFoundError")]
+    assert run("claude-ops detach bash ~/none.sh", "refuse")[2] == [], "near miss, without -- there is no command to read"
+    monkeypatch.setattr(pc, "SCRIPT_BYTES", len(PULL))
+    (home / "tidy.sh").write_text(PULL)
+    assert run("bash ~/tidy.sh", "refuse")[0] == 2, "a script of exactly the limit is read"
+    (home / "tidy.sh").write_text(PULL + "\n")
+    rc, _said, lines = run("bash ~/tidy.sh", "refuse")
+    assert rc == 0 and lines[0]["unread"] == f"over {len(PULL)} bytes"
+
+
+def test_a_named_pipe_is_not_opened(home, tmp_path):
+    """Opening one waits for whoever writes to it, and the checks behind this one would lose their time."""
+    os.mkfifo(home / "pipe")
+    log, settings = tmp_path / "s.jsonl", tmp_path / "s.json"
+    settings.write_text(json.dumps({"patterns": [PATTERNS[0].pattern], "scripts": {"mode": "refuse", "log": str(log)}}))
+    call = {"tool_name": "Bash", "tool_input": {"command": f"bash {home}/pipe"}, "cwd": str(home)}
+    got = subprocess.run([sys.executable, "-m", "claude_ops.hooks.protected_checkouts", "--config", str(settings)], input=json.dumps(call),
+                         text=True, capture_output=True, timeout=10, env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}, check=False)
+    assert got.returncode == 0 and json.loads(log.read_text())["unread"] == "not a regular file", got.stderr
+
+
+def test_a_script_with_its_own_first_line_needs_no_ending(home, run):
+    for first in ("#!/bin/bash", "#!/usr/bin/env bash", "#!/usr/bin/env -S bash -e", "#! /opt/homebrew/bin/zsh -f"):
+        (home / "tidy").write_text(f"{first}\n{PULL}")
+        assert run("~/tidy", "refuse")[0] == 2, first
 
 
 def test_an_unresolved_start_is_named_in_the_refusal(home, unset):
