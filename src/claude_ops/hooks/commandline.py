@@ -1712,6 +1712,34 @@ def _with_cat(text: str, here: str, written: dict | None, names: dict | None = N
                           for m in CAT_SUBST.finditer(text))
 
 
+#: a target whose repository the line names in a way nothing here can read, with that name after it
+UNREAD_TARGET = "unread:"
+#: what `gh api` fills in with the repository of the folder it runs in
+_THIS_REPO = "{owner}/{repo}"
+
+
+def _as_the_shell_reads(name: str, names: dict | None) -> str:
+    """`name` with the line's own variables and the environment's read. What is not known stays as it is written."""
+    if ":-" in name or ":=" in name:
+        name = _DEFAULTED.sub(lambda m: (names or {}).get(m.group(1)) or os.environ.get(m.group(1)) or m.group(2), name)
+    return filled(name, names or {}, "")[0]
+
+
+def _named_repo(name: str, names: dict | None) -> str:
+    """The target for a repository as a command names it. A name with a variable or an output nobody can read here is
+    `unread:`, never a repository of that spelling. `$R` is no repository, so a check that asks whether it is public
+    would get no answer and let the text through."""
+    said = _as_the_shell_reads(name, names)
+    return UNREAD_TARGET + name if re.search(r"[$`]", said) else "slug:" + said
+
+
+def _api_target(slug: str, here: str, env: dict | None = None) -> str:
+    """The target of a `gh api` call from the repository `_gh_api_sources` read in its path."""
+    if slug == _THIS_REPO:
+        return "slug:" + env["GH_REPO"] if env and env.get("GH_REPO") else here
+    return slug if slug.startswith(UNREAD_TARGET) else "slug:" + slug
+
+
 def _gh_api(words: list[str], here: str, written: dict, heredoc: str | None = None,
             names: dict | None = None) -> tuple[str | None, list[str]]:
     """The repository a `gh api` call writes to (from its `repos/OWNER/REPO/...` path) and the text
@@ -1750,8 +1778,11 @@ def _gh_api_sources(words: list[str], here: str, written: dict,
             texts.append(_given(heredoc, stdin, here, written, names) if nxt in STDIN_NAMES else _read_from(os.path.join(here, expand(nxt, names)), written))
             i += 1
         elif not a.startswith("-") and slug is None:
-            m = re.match(r"/?repos/([^/\s]+)/([^/?#\s]+)", a)
-            if m:
+            said = _as_the_shell_reads(a, names)
+            m = re.match(r"/?repos/([^/\s]+)/([^/?#\s]+)", said)
+            if re.search(r"[$`]", m.group(0) if m else said) and re.match(r"/?repos/|[$`]", said):
+                slug = UNREAD_TARGET + a
+            elif m:
                 slug = f"{m.group(1)}/{m.group(2)}"
         i += 1
     if slug is None or not texts or method == "GET":
@@ -1792,24 +1823,26 @@ def _values_apart(words: list[str]) -> list[str]:
     return out
 
 
-def _gh_target(words: list[str], here: str, env: dict | None = None, repo: str | None = None) -> str:
+def _gh_target(words: list[str], here: str, env: dict | None = None, repo: str | None = None,
+               names: dict | None = None) -> str:
     """The repository a gh command names: -R/--repo, GH_REPO in front of it, the OWNER/REPO a
-    `gh repo` command takes (as `public:` when it creates a public one), else the folder it runs in."""
+    `gh repo` command takes (as `public:` when it creates a public one), else the folder it runs in.
+    A name in a variable is read as `_named_repo` says."""
     for i, a in enumerate(words):
         if a in ("-R", "--repo") and i + 1 < len(words):
-            return "slug:" + words[i + 1]
+            return _named_repo(words[i + 1], names)
         if a.startswith("--repo="):
-            return "slug:" + a.split("=", 1)[1]
+            return _named_repo(a.split("=", 1)[1], names)
     if words[1:2] == ["repo"]:
-        named = next((w for w in words[3:] if not w.startswith("-") and "/" in w), None)
+        named = next((w for w in words[3:] if not w.startswith("-") and ("/" in w or VARIABLE.search(w))), None)
         if named and words[2] == "create" and "--public" in words:
             return "public:" + named
         if named:
-            return "slug:" + named
+            return _named_repo(named, names)
     if repo:
-        return "slug:" + repo
+        return _named_repo(repo, names)
     if env and env.get("GH_REPO"):
-        return "slug:" + env["GH_REPO"]
+        return _named_repo(env["GH_REPO"], names)
     return here
 
 
@@ -1825,7 +1858,8 @@ def _gh_file(name: str, cmd: dict, here: str, written: dict, files: list | None 
 
 def published(command: str, cwd: str) -> list[tuple[str, str, str]]:
     """(where, target, text) for every message a git or gh command on the line would publish.
-    The target is a folder, or `slug:owner/repo` when the command names its repository."""
+    The target is a folder, `slug:owner/repo` when the command names its repository, or `unread:NAME` when it names it
+    through a variable or an output that nothing here can read."""
     return [(where, target, text) for where, target, text, _source in published_from(command, cwd)]
 
 
@@ -2003,11 +2037,11 @@ def _published_as_written(command: str, cwd: str, files: list | None = None) -> 
         if words[1] == "api":
             slug, sources = _gh_api_sources(words, here, written, cmd.get("heredoc"), files, cmd.get("names"),
                                             cmd["stdin"])
-            found += [("the gh api call", "slug:" + slug, t, s) for t, s in sources] if slug else []
+            found += [("the gh api call", _api_target(slug, here, cmd.get("env")), t, s) for t, s in sources] if slug else []
             continue
         if len(words) < 3 or words[2] not in GH_WRITES.get(words[1], ()):
             continue
-        target = _gh_target(words, here, cmd.get("env"), repo)
+        target = _gh_target(words, here, cmd.get("env"), repo, cmd.get("names"))
         where = f"the gh {words[1]} text"
         flags = GH_REPO_TEXT_FLAGS if words[1] == "repo" else GH_TEXT_FLAGS
         for i, a in enumerate(words):
@@ -2027,7 +2061,7 @@ def _published_as_written(command: str, cwd: str, files: list | None = None) -> 
 
 
 def publish_targets(command: str, cwd: str) -> list[str]:
-    """Every repository the line publishes text to (a folder, or `slug:owner/repo`): git commands
+    """Every repository the line publishes text to (a folder, `slug:owner/repo`, or `unread:NAME`): git commands
     that record a message, gh commands that write, and the folder a commit runs in when it hides
     behind a shell given a string (the folder a `cd` earlier on the line left the shell in)."""
     targets = [inv["dir"] for inv in git_invocations(command, cwd) if inv["sub"] in MESSAGE_SUBCOMMANDS]
@@ -2036,11 +2070,11 @@ def publish_targets(command: str, cwd: str) -> list[str]:
         if os.path.basename(words[0]) != "gh" or len(words) < 2:
             continue
         if words[1] == "api":
-            slug, _ = _gh_api(words, here, {})
+            slug, _ = _gh_api(words, here, {}, names=cmd.get("names"))
             if slug:
-                targets.append("slug:" + slug)
+                targets.append(_api_target(slug, here, cmd.get("env")))
         elif len(words) >= 3 and words[2] in GH_WRITES.get(words[1], ()):
-            targets.append(_gh_target(words, here, cmd.get("env"), repo))
+            targets.append(_gh_target(words, here, cmd.get("env"), repo, cmd.get("names")))
     targets += hidden_commit_dirs(command, cwd)
     return list(dict.fromkeys(targets))
 

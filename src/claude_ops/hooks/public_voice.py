@@ -15,7 +15,9 @@ cached), and it checks:
   including `-F -` with a here-document, a file written earlier on the same line, and
   `"$(cat <<EOF ...)"` or `"$(cat FILE)"`), and the text of a `gh pr`, `gh issue`, `gh release` or
   `gh repo` command that writes (title, body, notes, subject, description, and their files), a
-  `gh api` call to `repos/OWNER/REPO/...` and its fields, with `-R`, `--repo` or `GH_REPO`;
+  `gh api` call to `repos/OWNER/REPO/...` and its fields, with `-R`, `--repo` or `GH_REPO`. A
+  repository named through a variable the line sets is read, and one that cannot be read counts as
+  public, since nobody can say that it is private;
 - what a `git commit` would record: the staged changes, the tracked changes for `-a`, what a
   `git add` on the same line would stage and the paths the commit names, with the file names
   (read through `commandline`, which follows `git -C`, `cd`, line continuations, here-documents,
@@ -87,7 +89,7 @@ import time
 from . import ending
 from .. import github_remote
 from .commandline import (
-    GIT_TIMEOUT_S, PATH_WORD, READ_LIMIT, commit_plan, commit_repos, expand, git_invocations, hidden_commit,
+    GIT_TIMEOUT_S, PATH_WORD, READ_LIMIT, UNREAD_TARGET, commit_plan, commit_repos, expand, git_invocations, hidden_commit,
     hidden_commit_dirs, push_plans, push_url, pushed, read_note, recorded, steps, unescape, without_sent_files,
     writes,
 )
@@ -301,7 +303,21 @@ def strings(obj) -> list[str]:
     return []
 
 
+def _known_public(target: str) -> bool:
+    """A target that counts as public without asking GitHub: a repository the command creates as public, and one whose
+    name cannot be read from the line, because nobody can say that it is private."""
+    return target.startswith(("public:", UNREAD_TARGET))
+
+
+def _unread(target: str) -> str:
+    """What a refusal adds when the repository's name could not be read."""
+    return (f" ({target.removeprefix(UNREAD_TARGET)} names a repository that this check cannot read, so it counts as public. "
+            f"Write owner/repo out)" if target.startswith(UNREAD_TARGET) else "")
+
+
 def _slug(target: str) -> str | None:
+    if target.startswith(UNREAD_TARGET):
+        return None
     if target.startswith(("slug:", "public:")):
         return target.split(":", 1)[1]
     return slug_of(target)
@@ -451,10 +467,10 @@ def _command_hit(command: str, cwd: str, cfg: Config) -> str | None:
         return None
     text = command_text(command, cwd)
     for target in targets:
-        hit = _hit([text], _slug(target), cfg, known_public=target.startswith("public:"))
+        hit = _hit([text], _slug(target), cfg, known_public=_known_public(target))
         if hit:
             return (f"{hit!r} in the command, which publishes to a public repository (if the term is "
-                    f"only in a step that publishes nothing, run that step in a Bash call of its own)")
+                    f"only in a step that publishes nothing, run that step in a Bash call of its own){_unread(target)}")
     return None
 
 
@@ -480,9 +496,9 @@ def _why(payload: dict, cfg: Config) -> str | tuple[str, str] | None:
     if tool == "Bash":
         cmd = str(ti.get("command", ""))
         for where, target, text, source in published_from(cmd, cwd):
-            hit = _hit([text], _slug(target), cfg, known_public=target.startswith("public:"))
+            hit = _hit([text], _slug(target), cfg, known_public=_known_public(target))
             if hit:
-                return f"{hit!r} in {where}", (read_note(source, cmd, cwd) if source else "")
+                return f"{hit!r} in {where}{_unread(target)}", (read_note(source, cmd, cwd) if source else "")
         for path, text in writes(cmd, cwd):
             hit = _hit([text], slug_of(os.path.dirname(path)), cfg, path)
             if hit:

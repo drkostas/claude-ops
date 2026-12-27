@@ -593,6 +593,58 @@ def test_the_email_git_is_configured_with_may_be_given_for_one_command(cfg, publ
         "'zorblax' in the commit message"
 
 
+THROUGH_A_VARIABLE = (
+    "R={}; gh issue create --title t --repo $R --body zorblax",
+    "R={}\ngh issue create --title t --repo \"$R\" --body zorblax",
+    "export R={} && gh pr comment 5 -R ${{R}} --body zorblax",
+    "R={}; gh issue create --title t --repo=$R --body zorblax",
+    "R={}; gh -R $R pr create --title t --body zorblax",
+    "R={}; GH_REPO=$R gh issue create --title t --body zorblax",
+    "R={}; gh repo edit $R --description zorblax",
+    "R={}; gh api repos/$R/issues -f title=t -f body=zorblax",
+    "gh issue create --title t --repo ${{NOBODY_SET_THIS:-{}}} --body zorblax",
+)
+
+
+@pytest.mark.parametrize("line", THROUGH_A_VARIABLE)
+def test_a_repository_in_a_variable_of_the_line_is_read(line, cfg, public, private):
+    # the folder is private for the public repository and public for the private one, so the name decides
+    said = pv.check(bash(line.format("example-owner/thing"), private), cfg)
+    assert said and "zorblax" in said and "cannot read" not in said
+    assert pv.check(bash(line.format("example-owner/secret"), public), cfg) is None
+    assert pv.check(bash(line.format("example-owner/thing").replace("zorblax", "a plain text"), private), cfg) is None
+
+
+@pytest.mark.parametrize("line", (
+    "gh issue create --title t --repo $NOBODY_SET_THIS --body zorblax",
+    "gh issue create --title t --repo example-owner/$NOBODY_SET_THIS --body zorblax",
+    "gh issue create --title t --repo $(cat name.txt) --body zorblax",
+    "gh issue create --title t --repo `cat name.txt` --body zorblax",
+    "gh issue create --title t --repo $1 --body zorblax",
+    "gh repo edit $NOBODY_SET_THIS --description zorblax",
+    "gh api repos/$NOBODY_SET_THIS/issues -f title=t -f body=zorblax",
+    "gh api $NOBODY_SET_THIS/issues -f title=t -f body=zorblax",
+))
+def test_a_repository_nobody_can_read_counts_as_public(line, cfg, private, monkeypatch):
+    monkeypatch.delenv("NOBODY_SET_THIS", raising=False)
+    said = pv.check(bash(line, private), cfg)
+    assert said and "zorblax" in said and "Write owner/repo out" in said
+    assert pv.check(bash(line.replace("zorblax", "a plain text"), private), cfg) is None
+
+
+def test_a_variable_that_is_not_the_repository_changes_nothing(cfg, public, private):
+    assert pv.check(bash("N=5; gh api repos/example-owner/secret/issues/$N/comments -f body=zorblax", public), cfg) is None
+    assert pv.check(bash("gh api repos/example-owner/secret/issues/$NOBODY_SET_THIS/comments -f body=zorblax", public), cfg) is None
+    assert pv.check(bash("gh issue view 5 --repo $NOBODY_SET_THIS --json body -q .zorblax", public), cfg) is None
+
+
+def test_gh_api_fills_in_the_repository_of_its_folder(cfg, public, private):
+    line = "gh api 'repos/{owner}/{repo}/issues' -f title=t -f body=zorblax"
+    assert pv.check(bash(line, public), cfg) is not None
+    assert pv.check(bash(line, private), cfg) is None
+    assert pv.check(bash("GH_REPO=example-owner/thing " + line, private), cfg) is not None
+
+
 def test_more_gh_forms(cfg, public, private):
     assert pv.check(bash("gh -R example-owner/thing pr create --title t --body zorblax", private), cfg) is not None
     assert pv.check(bash("gh pr -R example-owner/thing create --title t --body zorblax", private), cfg) is not None
