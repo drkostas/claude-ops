@@ -1,0 +1,1 @@
+`config.running_version` asks the macOS kernel which program a session runs and no longer starts `lsof` for each one. For 46 sessions on a loaded Mac that took 0.004 seconds, where one `lsof` for each took more than a minute.

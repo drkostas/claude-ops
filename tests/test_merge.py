@@ -21,13 +21,40 @@ BOT_PR = {"title": "chore(deps): bump next from 16.3.8 to 16.4.1 in /web", "body
           "url": "https://github.com/owner/repo/pull/7"}
 
 
+HEAD = "abc123def4567"
+
+
+def as_rest(view, words=None):
+    """A look's rollup entries as GitHub's REST API lists them: (check runs, commit statuses). A check
+    run carries the words `words` holds for its name, the way a run reports its own title."""
+    words = words or {}
+    runs, statuses = [], []
+    for e in view:
+        if "state" in e and "conclusion" not in e:
+            statuses.append({"context": e.get("context"), "state": e["state"].lower()})
+        else:
+            runs.append({"id": merge._run_id(e), "name": e.get("name"), "status": e["status"].lower(),
+                         "conclusion": (e.get("conclusion") or "").lower() or None,
+                         "details_url": e.get("detailsUrl") or "", "output": words.get(e.get("name")) or {}})
+    return runs, statuses
+
+
+def rest_pr(head=HEAD, merged=False, merge_sha="fedcba9876543", base="main", state="CLEAN"):
+    """A pull request as the REST API returns it, with `state` as its merge state."""
+    return {"mergeable": state != "DIRTY", "mergeable_state": state.lower(),
+            "state": "closed" if merged else "open", "merged": merged, "head": {"sha": head},
+            "base": {"ref": base}, "merge_commit_sha": merge_sha}
+
+
 class FakeGh:
-    """gh with a pull request whose checks move through `views`, one per look. `pr` is what the
-    dependency gate reads; `allowed` what `repo view` says the repository permits."""
+    """gh with a pull request whose checks move through `views`, one per look at the pull request.
+    The pull request and its checks are read over the REST API, the way merge reads them. `pr` is what
+    the dependency gate reads with gh pr view; `allowed` what `repo view` says the repository permits."""
 
     def __init__(self, views, merge_code=0, pr=None, allowed=("merge", "squash", "rebase"), diff=None,
                  check_runs=None, runs=None, required=None):
         self.views, self.calls, self.merge_code, self.merged = list(views), [], merge_code, False
+        self.now = self.views[0] if self.views else []
         self.pr, self.allowed, self.diff = pr or BOT_PR, allowed, BOT_DIFF if diff is None else diff
         self.check_runs = check_runs
         # one entry per look, like `views`, so a run can appear after the first read
@@ -36,10 +63,18 @@ class FakeGh:
 
     def __call__(self, args):
         self.calls.append(args)
+        if args[0] == "api" and "/pulls/" in args[1]:
+            if self.merged:
+                return run(out=json.dumps(rest_pr(merged=True)))
+            self.now = self.views.pop(0) if len(self.views) > 1 else self.views[0]
+            return run(out=json.dumps(rest_pr(merge_sha="0000test0merge")))
         if args[0] == "api" and "check-runs" in args[1]:
-            if self.check_runs is None:
-                return run(1, err="not found")
-            return run(out=json.dumps({"check_runs": self.check_runs}))
+            words = {r.get("name"): r.get("output") for r in self.check_runs or []}
+            runs, _ = as_rest(self.now, words)
+            return run(out=json.dumps({"check_runs": runs or list(self.check_runs or [])}))
+        if args[0] == "api" and "/commits/" in args[1] and args[1].split("?")[0].endswith("/status"):
+            _, statuses = as_rest(self.now)
+            return run(out=json.dumps({"state": "pending", "statuses": statuses, "total_count": len(statuses)}))
         if args[0] == "api" and "actions/runs" in args[1]:
             now = self.runs.pop(0) if len(self.runs) > 1 else self.runs[0]
             return run(out=json.dumps({"workflow_runs": now}))
@@ -58,13 +93,20 @@ class FakeGh:
             return run(out=json.dumps({"mergeCommitAllowed": "merge" in self.allowed,
                                        "squashMergeAllowed": "squash" in self.allowed,
                                        "rebaseMergeAllowed": "rebase" in self.allowed}))
-        if self.merged:
-            return run(out=json.dumps({"state": "MERGED", "headRefOid": "abc123def4567",
-                                       "mergeCommit": {"oid": "fedcba9876543"}}))
-        rollup = self.views.pop(0) if len(self.views) > 1 else self.views[0]
-        return run(out=json.dumps({"state": "OPEN", "headRefOid": "abc123def4567",
-                                   "baseRefName": "main",
-                                   "statusCheckRollup": rollup, **self.pr}))
+        if args[:2] == ["pr", "view"]:          # only the dependency gate and pull_request still ask gh
+            return run(out=json.dumps({"state": "OPEN", "headRefOid": HEAD, "baseRefName": "main",
+                                       "statusCheckRollup": self.now, **self.pr}))
+        return run(1, err="unexpected: " + " ".join(args))
+
+
+class NoApi(FakeGh):
+    """gh whose API calls all fail."""
+
+    def __call__(self, args):
+        if args[0] == "api":
+            self.calls.append(args)
+            return run(1, err="no")
+        return super().__call__(args)
 
 
 def go(gh, **kw):
@@ -191,7 +233,7 @@ class FakeRepo:
 
     def __init__(self, prs, *, strict=False, checks="success", deployment="success"):
         self.prs = {p.n: p for p in prs}
-        self.strict, self.checks, self.deployment = strict, checks, deployment
+        self.strict, self.checks, self.deployment, self.runs = strict, checks, deployment, []
         self.calls = []
 
     def __call__(self, args):
@@ -245,12 +287,28 @@ class FakeRepo:
         return run(0)
 
     def _api(self, path):
+        if "/pulls/" in path:                  # the single merge reads the pull request over REST
+            p = self.prs[path.rsplit("/", 1)[-1]]
+            return run(out=json.dumps(rest_pr(head=p.oid, merged=p.merged, merge_sha=p.merge_oid, state=p.status)))
         if "/commits/" in path and path.rsplit("/", 2)[-2] == "commits":
             sha = path.rsplit("/", 1)[-1]      # update-branch's commit sits on the head it updated
             return run(out=(sha[:-1] if sha.endswith("u") else "") + "\n")
+        if "/commits/" in path and path.split("?")[0].endswith("/status"):
+            return run(out=json.dumps({"state": "pending", "statuses": [], "total_count": 0}))
         if "check-runs" in path:
+            sha = path.split("/commits/", 1)[1].split("/", 1)[0]
+            head_of = [p for p in self.prs.values() if p.oid == sha and not p.merged]
+            if head_of:                        # a pull request's head: green once it is clean
+                done = head_of[0].status == "CLEAN"
+                return run(out=json.dumps({"check_runs": [
+                    {"id": None, "name": "ci", "status": "completed" if done else "in_progress",
+                     "conclusion": "success" if done else None}]}))
+            if self.checks is None:            # the repository runs nothing on a merge commit
+                return run(out=json.dumps({"check_runs": []}))
             return run(out=json.dumps({"check_runs": [{"name": "ci", "status": "completed",
                                                        "conclusion": self.checks}]}))
+        if "actions/runs" in path:
+            return run(out=json.dumps({"workflow_runs": self.runs}))
         if "/statuses" in path:
             return run(out=json.dumps([{"state": self.deployment}]))
         if "deployments" in path:
@@ -305,11 +363,11 @@ def test_a_head_that_moves_while_it_waits_is_not_merged():
 
         def __call__(self, args):
             out = super().__call__(args)
-            if args[:2] == ["pr", "view"] and out.returncode == 0:
+            if args[0] == "api" and "/pulls/" in args[1] and out.returncode == 0:
                 self.looks += 1
                 if self.looks >= 2:
                     pr = json.loads(out.stdout)
-                    pr["headRefOid"] = "fff000fff0001"
+                    pr["head"]["sha"] = "fff000fff0001"
                     return run(out=json.dumps(pr))
             return out
     running = [check_run("ci", status="IN_PROGRESS", conclusion="")]
@@ -421,6 +479,97 @@ def test_confirm_production_needs_both_checks_and_the_deployment():
     assert not ok and "did not pass" in msg
 
 
+def one(gh, number="1", **kw):
+    """merge_when_green on a set of pull requests, on a clock that moves only when it sleeps."""
+    t = [0.0]
+    kw.setdefault("update_behind", True)
+    code, said_ = merge.merge_when_green(number, "owner/repo", gh=gh, poll_s=10, settle_s=30, timeout_s=600,
+                                         sleep=lambda s: t.__setitem__(0, t[0] + s), clock=lambda: t[0], **kw)
+    return code, said_, t[0]
+
+
+def updates(gh):
+    return [c for c in gh.calls if c[:2] == ["pr", "update-branch"]]
+
+
+def test_a_conflict_ends_a_single_merge_before_any_waiting():
+    gh = FakeRepo([PR(1, status="DIRTY")])
+    code, said_, waited = one(gh)
+    assert code == 9 and "conflicts with main" in said_ and not merges_of(gh, "1"), said_
+    assert waited == 10, "one more look, since the first may be of a moment before a push"
+
+
+def test_a_single_pull_request_behind_its_base_is_brought_up_to_date_and_merged():
+    gh = FakeRepo([PR(1, status="BEHIND")])
+    code, said_, _ = one(gh)
+    assert code == 0 and gh.prs["1"].merged and len(updates(gh)) == 1, said_
+    assert gh.prs["1"].oid[:12] in said_, "it merges the commit the update made"
+    assert "It was asked for oid1, and oid1u is that commit brought up to date" in said_, said_
+
+
+def test_a_base_that_moves_twice_still_names_the_commit_it_was_asked_for():
+    class MovesAgain(FakeRepo):
+        def __call__(self, args):
+            got = super().__call__(args)
+            if args[:2] == ["pr", "update-branch"] and len(updates(self)) == 1:
+                self.prs["1"].status = "BEHIND"
+            return got
+    gh = MovesAgain([PR(1, status="BEHIND")])
+    code, said_, _ = one(gh)
+    assert code == 0 and len(updates(gh)) == 2, said_
+    assert "merged oid1uu" in said_ and "It was asked for oid1, and oid1uu" in said_, said_
+
+
+def test_a_merge_without_an_update_names_one_commit():
+    code, said_, _ = one(FakeRepo([PR(1)]))
+    assert code == 0 and "asked for" not in said_, said_
+
+
+def test_a_caller_that_does_not_ask_for_it_gets_no_write_to_the_branch():
+    gh = FakeRepo([PR(1, status="BEHIND")])
+    code, said_, _ = one(gh, update_behind=False)
+    assert code == 2 and not updates(gh) and not gh.prs["1"].merged, said_
+
+
+def test_a_push_during_the_update_is_not_merged():
+    class Pushed(FakeRepo):
+        def __call__(self, args):
+            got = super().__call__(args)
+            if args[:2] == ["pr", "update-branch"]:
+                self.prs["1"].oid = "somebodyelse"
+            return got
+    gh = Pushed([PR(1, status="BEHIND")])
+    code, said_, _ = one(gh)
+    assert code == 8 and not gh.prs["1"].merged, said_
+
+
+def test_an_update_github_refuses_is_said():
+    class Refused(FakeRepo):
+        def __call__(self, args):
+            return run(1, err="no write access") if args[:2] == ["pr", "update-branch"] else super().__call__(args)
+    code, said_, _ = one(Refused([PR(1, status="BEHIND")]))
+    assert code == 4 and "no write access" in said_, said_
+
+
+def confirm(gh, timeout_s=600):
+    t = [0.0]
+    ok, msg = merge.confirm_production("owner/repo", "abc", gh=gh, poll_s=10, settle_s=30, timeout_s=timeout_s,
+                                       sleep=lambda s: t.__setitem__(0, t[0] + s), clock=lambda: t[0])
+    return ok, msg, t[0]
+
+
+def test_a_good_deployment_of_a_commit_without_checks_is_confirmed():
+    ok, msg, waited = confirm(FakeRepo([], checks=None))
+    assert ok and "no check runs on that commit" in msg and waited == 30, msg
+
+
+def test_a_commit_whose_workflow_has_not_made_its_checks_yet_is_waited_for():
+    gh = FakeRepo([], checks=None)
+    gh.runs = [{"name": "Tests", "status": "queued"}]
+    ok, msg, _ = confirm(gh, timeout_s=100)
+    assert not ok and "timed out (checks none reported" in msg, msg
+
+
 def said(name, title, summary=""):
     """A check run as the commit's check-runs API returns it."""
     return {"name": name, "output": {"title": title, "summary": summary}}
@@ -434,18 +583,19 @@ def test_failed_names_and_still_running():
     assert merge.still_running(rollup) == ["slow"]
 
 
-def test_check_words_reads_what_each_check_said():
+def test_run_words_reads_what_each_check_said():
     gh = FakeGh([[]], check_runs=[said("scan", "1 secret uncovered!",
                                       "#### 1 secret was uncovered from the scan\n\nPlease look.\n"),
                                   said("other", "ignored, nobody asked for it")])
-    words = merge.check_words("owner/repo", "abc123", ["scan"], gh)
-    assert words == {"scan": "1 secret uncovered!. 1 secret was uncovered from the scan"}
+    words = merge.run_words("owner/repo", "abc123", [{"name": "scan"}, {"name": "silent"}], gh)
+    assert words == ["1 secret uncovered!. 1 secret was uncovered from the scan", ""]
 
 
-def test_check_words_is_empty_when_the_api_cannot_be_read():
+def test_run_words_are_empty_when_the_api_cannot_be_read():
     """The words only improve a message, so a failure to read them must not raise."""
-    assert merge.check_words("owner/repo", "abc123", ["scan"], FakeGh([[]])) == {}
-    assert merge.check_words("owner/repo", "", ["scan"], FakeGh([[]], check_runs=[])) == {}
+    assert merge.run_words("owner/repo", "abc123", [{"name": "scan"}], NoApi([[]])) == [""]
+    assert merge.run_words("owner/repo", "abc123", [{"name": "scan"}], FakeGh([[]], check_runs=[])) == [""]
+    assert merge.run_words("owner/repo", "abc123", [], NoApi([[]])) == []
 
 
 def test_a_stop_carries_the_check_own_words_and_names_what_was_still_running():
@@ -486,11 +636,6 @@ def test_runs_in_flight_names_unfinished_runs():
 
 
 def test_runs_in_flight_is_empty_when_it_cannot_be_read():
-    class NoApi(FakeGh):
-        def __call__(self, args):
-            if args[0] == "api":
-                return run(1, err="no")
-            return super().__call__(args)
     assert merge.runs_in_flight("owner/repo", "abc123", NoApi([[]])) == []
 
 
@@ -536,3 +681,222 @@ def test_it_merges_once_nothing_is_in_flight_and_the_picture_holds():
     assert code == 0, said_back
     assert gh.merged
     assert said_back.startswith("merged abc123def456 as fedcba987654 (merge)")
+
+
+def job(name, run_id, conclusion="SUCCESS"):
+    """A rollup entry for a GitHub Actions job, whose details address ends in its check run's id."""
+    return {**check_run(name, conclusion=conclusion),
+            "detailsUrl": f"https://github.com/owner/repo/actions/runs/9/job/{run_id}"}
+
+
+def ran(name, run_id, title, completed_at):
+    return {"id": run_id, "name": name, "completed_at": completed_at, "output": {"title": title, "summary": ""}}
+
+
+def test_a_failed_run_is_shown_with_its_own_words_when_its_name_ran_twice():
+    """A workflow that also runs when the pull request is edited runs twice on one head, under one
+    name. The rollup lists both runs. The failed one must be explained by its own words, never by
+    the words of the run that passed beside it, whichever order the API lists them in."""
+    rollup = [job("check", 11, conclusion="FAILURE"), job("check", 22)]
+    runs = [ran("check", 22, "nothing found", "2026-01-01T10:05:00Z"),
+            ran("check", 11, "2 problems found", "2026-01-01T10:00:00Z")]
+    message = merge.why_not_merged(rollup, "owner/repo", "abc123", FakeGh([[]], check_runs=runs))
+    assert message == "not every check passed: check: failure (2 problems found)", message
+    message = merge.why_not_merged(rollup, "owner/repo", "abc123", FakeGh([[]], check_runs=runs[::-1]))
+    assert message == "not every check passed: check: failure (2 problems found)", message
+
+
+def test_by_name_alone_the_newest_run_speaks():
+    runs = [ran("scan", 5, "old words", "2026-01-01T09:00:00Z"),
+            ran("scan", 6, "new words", "2026-01-01T11:00:00Z"),
+            ran("scan", 4, "middle words", "2026-01-01T10:00:00Z")]
+    assert merge.run_words("owner/repo", "abc123", [{"name": "scan"}], FakeGh([[]], check_runs=runs)) == ["new words"]
+
+
+def test_every_page_of_check_runs_is_read():
+    """gh api --paginate prints one object a page, back to back."""
+    class Paged(FakeGh):
+        def __call__(self, args):
+            if args[0] == "api" and "check-runs" in args[1]:
+                self.calls.append(args)
+                pages = [{"check_runs": [ran("a", 1, "first page", "x")]},
+                         {"check_runs": [ran("b", 2, "second page", "x")]}]
+                return run(out="".join(json.dumps(p) for p in pages))
+            return super().__call__(args)
+    assert merge.run_words("owner/repo", "abc123", [{"name": "b"}], Paged([[]])) == ["second page"]
+
+
+def test_an_entry_without_a_run_id_falls_back_to_its_name():
+    """Another app's details address is its own page, so the entry is matched by name."""
+    rollup = [{**check_run("Scanner", conclusion="NEUTRAL"), "detailsUrl": "https://scanner.example.org"}]
+    runs = [ran("Scanner", 7, "1 secret found", "2026-01-01T10:00:00Z")]
+    message = merge.why_not_merged(rollup, "owner/repo", "abc123", FakeGh([[]], check_runs=runs))
+    assert message == "not every check passed: Scanner: neutral (1 secret found)", message
+
+
+def test_decision_comment_says_the_outcome_and_the_reason():
+    assert merge.decision_comment(
+        True, "a bot's patch bump of ws, touching only lockfiles and manifests") == (
+        "Auto-merged, a bot's patch bump of ws, touching only lockfiles and manifests.")
+    assert merge.decision_comment(
+        False, "major move in web/package-lock.json: ws 7.5.13 to 8.23.1 (allowed up to minor)") == (
+        "Auto-merge held, major move in web/package-lock.json: ws 7.5.13 to 8.23.1 (allowed up to minor).")
+
+
+def test_decision_comment_without_a_reason_is_just_the_outcome():
+    assert merge.decision_comment(True, "") == "Auto-merged."
+    assert merge.decision_comment(False, "   ") == "Auto-merge held."
+
+
+def test_decision_comment_never_mentions_an_account():
+    """GitHub notifies the account named types for a bare @types/node."""
+    assert merge.decision_comment(False, "it adds @types/node 24.1.0, and @scope/pkg.js (new)") == (
+        "Auto-merge held, it adds `@types/node` 24.1.0, and `@scope/pkg.js` (new).")
+    assert merge.decision_comment(True, "@octocat") == "Auto-merged, `@octocat`."
+    # near misses: an address, a version after a name, and a name that stands in code already
+    for reason in ("sent by bot@example.org", "ws@8.23.1 replaces ws@7.5.13", "run `npm i @types/node` first"):
+        assert merge.decision_comment(True, reason) == f"Auto-merged, {reason}."
+    assert merge.decision_comment(True, "a sentence about @types/node.") == (
+        "Auto-merged, a sentence about `@types/node`.")
+
+
+def test_leave_decision_posts_one_comment_on_the_pull_request():
+    asked = []
+
+    def gh(args):
+        asked.append(args)
+        return run(out="https://github.com/owner/repo/pull/7#issuecomment-1\n")
+    assert merge.leave_decision("7", "owner/repo", False, "a major bump", gh=gh) == (
+        True, "https://github.com/owner/repo/pull/7#issuecomment-1")
+    assert asked == [["pr", "comment", "7", "--repo", "owner/repo", "--body", "Auto-merge held, a major bump."]]
+
+
+def test_leave_decision_says_why_it_could_not_post():
+    assert merge.leave_decision("7", None, True, "", gh=lambda a: run(code=1, err="HTTP 403: locked")) == (
+        False, "HTTP 403: locked")
+
+
+# --- the pull request and its checks are read over REST ---------------------
+
+RATE_LIMIT = run(1, out='{"message":"API rate limit exceeded for user ID 1.","status":"403"}',
+                 err="gh: API rate limit exceeded for user ID 1. (HTTP 403)")
+NOT_FOUND = run(1, out='{"message":"Not Found","status":"404"}', err="gh: Not Found (HTTP 404)")
+
+
+class Refusing(FakeGh):
+    """gh whose first `refusals` reads of the pull request answer with `refusal`."""
+
+    def __init__(self, *a, refusals=1, refusal=RATE_LIMIT, **kw):
+        super().__init__(*a, **kw)
+        self.refusals, self.refusal = refusals, refusal
+
+    def __call__(self, args):
+        if args[0] == "api" and "/pulls/" in args[1] and self.refusals > 0:
+            self.calls.append(args)
+            self.refusals -= 1
+            return self.refusal
+        return super().__call__(args)
+
+
+def pull_reads(gh):
+    return [c for c in gh.calls if c[0] == "api" and "/pulls/" in c[1]]
+
+
+def test_merge_reads_the_head_and_its_checks_over_rest():
+    gh = FakeGh([[check_run("tests")]])
+    code, said_back = go(gh)
+    assert code == 0 and gh.merged, said_back
+    assert not any(c[:2] == ["pr", "view"] for c in gh.calls), "the rollup is never read through gh pr view"
+    check_reads = [c[1] for c in gh.calls if c[0] == "api" and "/commits/" in c[1]]
+    assert check_reads and all(f"/commits/{HEAD}/" in p for p in check_reads), check_reads
+
+
+def test_merge_waits_out_a_rate_limit_instead_of_calling_it_a_failure():
+    gh = Refusing([[check_run("tests")]], refusals=2)
+    code, said_back = go(gh)
+    assert code == 0 and gh.merged, said_back
+    assert len(pull_reads(gh)) > 2
+
+
+def test_merge_ends_with_4_when_the_rate_limit_outlasts_the_timeout():
+    gh = Refusing([[check_run("tests")]], refusals=10**6)
+    code, said_back = go(gh, timeout_s=60)
+    assert code == 4 and "rate limit" in said_back and not gh.merged, said_back
+
+
+def test_merge_stops_at_once_on_a_refusal_no_later_read_can_change():
+    gh = Refusing([[check_run("tests")]], refusals=10**6, refusal=NOT_FOUND)
+    code, said_back = go(gh)
+    assert code == 4 and said_back.startswith("could not read the pull request") and not gh.merged
+    assert len(pull_reads(gh)) == 1
+
+
+def test_merge_refuses_a_red_check_read_over_rest():
+    gh = FakeGh([[check_run("lint"), check_run("tests", conclusion="FAILURE")]])
+    code, said_back = go(gh)
+    assert code == 3 and "tests: failure" in said_back and not gh.merged
+    assert not any(c[:2] == ["pr", "view"] for c in gh.calls)
+
+
+def test_merge_never_takes_the_checks_of_another_commit():
+    """The REST answer for an open pull request also names a merge commit GitHub made to test it, and
+    an older head has checks of its own. Only the head this reading returned is judged, so green checks
+    on any other commit never merge a head whose own check is still running."""
+    class PerCommit(FakeGh):
+        def __call__(self, args):
+            if args[0] == "api" and "check-runs" in args[1]:
+                self.calls.append(args)
+                mine = f"/commits/{HEAD}/" in args[1]
+                return run(out=json.dumps({"check_runs": [
+                    {"id": 5, "name": "tests", "status": "in_progress" if mine else "completed",
+                     "conclusion": None if mine else "success"}]}))
+            return super().__call__(args)
+    gh = PerCommit([[check_run("tests")]])
+    code, said_back = go(gh, timeout_s=60)
+    assert code == 2 and "tests" in said_back and not gh.merged, said_back
+
+
+def test_pull_request_commits_and_security_alerts_read_every_page_or_say_why_not():
+    calls = []
+
+    def gh(args):
+        calls.append(args)
+        if "/pulls/7/commits" in args[1]:
+            # gh api --paginate prints one JSON list a page, back to back
+            return run(out=json.dumps([{"sha": "a" * 40}]) + json.dumps([{"sha": "b" * 40}]))
+        if "/dependabot/alerts" in args[1]:
+            return run(out=json.dumps([{"number": 3, "state": "open"}]))
+        if "/pulls/8/commits" in args[1]:
+            return run(1, err="gh: Not Found (HTTP 404)")
+        if "/pulls/9/commits" in args[1]:
+            return run(out=json.dumps({"message": "something else"}))
+        return run(out=json.dumps([{"sha": "c" * 40}] * merge.COMMITS_LISTED))
+
+    got = merge.pull_request_commits("7", "owner/repo", gh=gh)
+    assert [c["sha"][0] for c in got] == ["a", "b"], got
+    assert calls[0] == ["api", "repos/owner/repo/pulls/7/commits?per_page=100", "--paginate"], calls[0]
+    assert merge.security_alerts("owner/repo", gh=gh) == [{"number": 3, "state": "open"}]
+    assert calls[1][1] == "repos/owner/repo/dependabot/alerts?state=open&per_page=100", calls[1]
+    gone = merge.pull_request_commits("8", "owner/repo", gh=gh)
+    assert isinstance(gone, merge.Unreadable) and not gone.retry and "commits of pull request 8" in gone.reason, gone
+    odd = merge.pull_request_commits("9", "owner/repo", gh=gh)
+    assert isinstance(odd, merge.Unreadable) and "was not a list" in odd.reason, odd
+    # GitHub lists a pull request's first commits only, so a full list may be missing some
+    full = merge.pull_request_commits("10", "owner/repo", gh=gh)
+    assert isinstance(full, merge.Unreadable) and not full.retry and "only the first 250" in full.reason, full
+
+
+def test_the_wider_reading_of_an_update_is_asked_for_by_the_caller(monkeypatch):
+    asked = []
+    real = merge.dependency_bump.review
+
+    def review(*a, **kw):
+        asked.append(kw["follow"])
+        return real(*a, **kw)
+
+    monkeypatch.setattr(merge.dependency_bump, "review", review)
+    for kw in ({}, {"dependency_follow": True}):
+        code, said = go(FakeGh([[check_run("tests")]], pr=BOT_PR), dependency_bump="minor", **kw)
+        assert code == 0, said
+    assert merge.dependency_bump_review(BOT_PR, "minor", "", follow=True).ok
+    assert asked == [False, True, True]

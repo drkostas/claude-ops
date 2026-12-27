@@ -3,12 +3,9 @@ name: claude-ops
 description: >
   Use when you work with other Claude Code chats on the same Mac. That covers finding an old chat
   in any project folder and resuming it, starting a named chat in tmux, sending a message into a
-  running chat, handing work to another chat, waiting for a chat to finish its turn or noticing
-  that a background agent stalled, bringing back
-  transcripts that disappeared, and sharing Playwright browser profiles between chats. It also
-  covers bringing open chats up to date after Claude Code or a CLAUDE.md changed, giving a chat its
-  own git worktree, and moving a conversation to another folder. Also use it when a send into
-  iTerm2 or tmux behaved strangely, or when a chat received half a message.
+  running chat, waiting for a chat to finish its turn, bringing open chats up to date after
+  Claude Code or a CLAUDE.md changed, and giving a chat its own git worktree. Also use it when a
+  send into iTerm2 or tmux behaved strangely.
 ---
 
 # claude-ops
@@ -17,6 +14,13 @@ Many Claude Code chats can run at once, each in its own project folder, and they
 reach each other. This skill is how to do that with the `claude-ops` command without losing a
 message, typing into the wrong window or losing a transcript. Every rule below came from a real
 failure.
+
+It also covers handing work to another chat, noticing that a background agent stalled, bringing
+back transcripts that disappeared, sharing Playwright browser profiles between chats, moving a
+conversation to another folder, and a chat that received half a message. Those are in the body
+rather than the description, because a long description costs every other skill its own place in
+the list a chat is shown, so load this skill for them even though the description does not name
+them.
 
 ```bash
 claude-ops sessions [query]          # every chat from every folder, newest first
@@ -339,8 +343,8 @@ last line starts a session and attaches the same tab to it.
 
 ```python
 from claude_ops import chat, update
-update.restart_into_tmux(pid, iterm_session_id, cwd, chat_id, title="vision")
-# (True, {"tmux": "claude-vision", "tab": "...", "shown": "plain tmux"}) or (False, {"step", "why"})
+update.restart_into_tmux(pid, iterm_session_id, cwd, chat_id, title="atlas")
+# (True, {"tmux": "claude-atlas", "tab": "...", "shown": "plain tmux"}) or (False, {"step", "why"})
 chat.in_tmux(pid, procs)          # is a process inside a tmux pane (from the process table)
 chat.server_context()             # "none", "iterm", "outside" or "unknown"
 ```
@@ -433,6 +437,20 @@ accounts.write_account(accounts.CLAUDE_JSON, block, backup="/path/to/claude.json
   screen: when `update.rc_menu(screen)` says the menu is open, `inject.press(target, "Escape")`
   closes it and Remote Control stays on.
 
+## Put a running chat on another model
+
+`/model <id>` typed into a chat answers with a box ("Switch model?") that holds the chat until somebody
+chooses, and it changes the default model of every new chat. Never type it by hand from a script. Use
+
+```python
+from claude_ops import model_switch
+model_switch.switch_model("claude-build", "claude-sonnet-5-6", ready=...)   # Switch(outcome, words, default_lost)
+```
+
+It confirms only a box that names that model, refuses paid credits, puts the default back, and says
+"unanswered" when it saw no answer. It works on chats in tmux, between turns, and never on the chat that
+calls it. Hold the chat's other messages back while it runs.
+
 ## Give a chat its own worktree
 
 Several chats in one checkout switch branches under each other. `claude_ops.worktree` gives each a
@@ -482,7 +500,10 @@ It merges only the head the pull request had when it started, so a push while it
 nothing (exit 8): look at the new head, then run it again. `--follow-head` merges whatever head is
 green at the end. Read its exit code: 0 merged, 2 still running or no checks, 3 a check failed (its
 names are printed), 4 the merge was refused, 5 not open, 6 not the dependency update asked for,
-8 the head moved while it waited.
+8 the head moved while it waited, 9 it conflicts with its base (merge the base in, then run it again). A pull request
+that is only behind its base is brought up to date by the command itself. Write the wait with its unit, `--timeout 40m`,
+since a bare number is minutes here and seconds for `claude-ops checks`, whose exit 9 means that no test ran because
+of a conflict.
 
 When a check that did not pass is a neutral run whose title says the app could not complete its scan
 (a scanner that timed out, say), it is no finding, and GitHub lets only the app run it again. A chat
@@ -530,10 +551,21 @@ whose environment name contains it.
   When the scanner flags a line that holds no secret, add its shape to the file with the fix that
   cleared it, so the next push is refused before the scanner sees it. Rewrite the commit that added
   the line; a later commit that removes it does not help.
+- **Before you publish a text, or when a check kept your file back**: `claude-ops secret-lines <file>`
+  names each line that shows a password or key, never the value. Take a real one out and write where it is
+  kept. For an example, write "example only" on the line, or on the line before its block of code. Never
+  print such a line to look at it, open the file in an editor or replace the value with a program.
 - **To prove a test can fail**: `claude-ops mutate <worktree> --run "<command with {copy}>"
   --function <file>:<name>`. Every mutation the command lets pass is a gap in the tests. `--list`
   shows the mutations without running anything; `--caught` names the exit codes that mean a test
   failed when the runner uses more than 1.
+- **To prove one particular test notices one particular break**, write the fault yourself instead of
+  generating them. `--mutations faults.json` maps a name to `{"file", "old", "new", "tests"}`, and
+  `--run "pytest -q {copy}/{tests}"` runs only that fault's tests, so many faults cost little more
+  than one. Read each line. Only RED is a proof. CRASHED means the break stopped the run before any
+  check (name the line a failed check prints with `--failed` to make that strict), and STAYED GREEN
+  means the test cannot see the break. Do not build this loop by hand, because a hand-built one
+  tends to leave its copy of the code behind when it is stopped.
 - **To execute a written plan's file steps**: `claude-ops plan-apply PLAN.md '<words from the step
   header>'`. Name steps by words rather than line numbers when the plan may still change.
 
@@ -573,6 +605,12 @@ In every iTerm2 window that holds two or more chats, each tab gets a color no ot
 A color the user set is kept. A supervisor that runs it on a schedule can pass `remembered` to
 `iterm.assign` (or `iterm.color_chat_tabs`) so a chat keeps its color after a restart or a move.
 
+- `iterm.arrange_tabs(names)` puts the tabs of the named tmux sessions first in one window, in that order, and brings
+  them over from other windows without detaching them. Ask with `apply=False` first to read what would move.
+  A tab from another window brings its new window to the front, on whatever desktop it stands. Pass
+  `other_windows=False` while a person is at the screen, and only the tabs inside that window are ordered.
+- `iterm.shorten_chat_titles()` takes "(tmux)" off the title of every tab that shows a chat, as that tab's own setting.
+  With many tabs iTerm2 cuts a title from the front, so that word was all that could be read. `apply=False` only asks.
 - A session object read through iTerm2's API belongs to that connection, and writing to it after
   the connection closed fails. `set_tab_color` finds the session by its id in a connection of its own.
 - iTerm2 reports colors as floats (234.4, 116.1, 103.6). Compare them rounded.
@@ -608,9 +646,35 @@ Before saying a change to a web app's pages works, look at the pages it touched:
 
 When something you run moves a checkout to a new commit (a deploy, an update of a tool), tell the person which pull requests arrived, not the two hashes: `claude-ops changelog <old> <new> --repo <checkout>`. It walks the first-parent history, so each pull request is one line ("#12 Retry on a timeout"), and a commit pushed straight to the branch is listed by its subject. Take `old` from before the move, never from the remote, or the list is empty.
 
+## Say what a change does in a file of its own
+
+In a repository with a `changelog.d` folder, never write in CHANGELOG.md. Add `changelog.d/+a-few-words.change.md` with the line a user reads, and run `claude-ops changelog-files origin/main` before the push. When open pull requests keep conflicting on a changelog, propose this to the person: `claude-ops changelog-files --setup` writes the folder's own files and prints the settings.
+
+## Read a paper from its free copy
+
+When a task needs the text of a scientific paper, run `claude-ops paper <doi> --out <folder> --json` before opening the publisher's page. It saves the first free copy that is a PDF. Exit 3 means that no free copy is known, so the publisher's page (`landing`) is what is left. Exit 4 means that a copy or an index could not be reached, so read `tried` and `unread` before saying that the paper is not free. A `bot_check` is a site asking for a person, so tell the person and never try to pass it.
+
+## See what recent work a change removes, before asking for its review
+
+A branch rebuilt from an older copy of a file takes away whatever was added to that file since, and when that work's test goes too, every test still passes. Before you ask for a review, and when you review, run `claude-ops removed-work origin/main` in the branch's checkout (or give the head as a second argument). It prints one sentence for each commit of the last 14 days that would lose most of its lines, and says `unknown` for what it could not read. For each commit it names, say in the review request why its lines go (a rewrite on purpose, or a mistake to repair). It only reports, so a quiet answer is no proof that the change is right.
+
+## See which lines of a change cannot be taken back
+
+When you review a change, run `claude-ops risky-lines origin/main` in the branch's checkout and read those lines first. It names each line that deletes something for good, each that decides who may publish and each that decides who signs in. For a line that deletes, ask what its target is when a name is empty, wrong or somebody else's. It follows a name inside one file only and does not see a deletion that another file does, so a quiet answer is no proof that nothing is lost.
+
+## Let a fresh Claude read a change before it goes live
+
+You are a poor judge of a change you wrote or watched being written. `claude-ops read-change origin/main --about "<what the program is and who uses it>"` starts a new Claude that knows only the change, in a closed folder without a network, and answers approve or hold with the case behind each fault. Check a fault it names before you act on it, because it cannot run your database or services and it can be wrong. Exit 3 means that there was no answer, and no answer is never an approval. It costs from about 0.20 to 3 dollars a change, so run it once the tests are green and not after every edit.
+
 ## Read the tracebacks a service logged
 
 When something on the machine "works but misbehaves", or before saying a service is healthy, read its log's tracebacks rather than the last few lines: `claude-ops tracebacks <log> --prefer "*/<your package>/*" --ignore BrokenPipeError`. The groups say which code fails and how often. A watcher that runs on a schedule keeps `read_new`'s next offset between passes and starts a new log at its end (the history is not news). Client disconnects (`BrokenPipeError`, `ConnectionResetError`) are a peer going away, not a bug in the service.
+
+## End a group of database reads after a time
+
+When a program must clean up after SIGTERM, call `claude_ops.stopping.exit_on_stop(within=60)` at the start of its main, and write no `signal.signal(SIGTERM, lambda *_: sys.exit(143))` by hand. That handler can raise while the main thread holds a lock the clean-up needs, a database connection's for example, and the program then waits for ever. With the limit it says where it stood and ends.
+
+When one group of reads on a shared Postgres connection must end after a few seconds, wrap it in `claude_ops.bounded.bounded(conn, seconds)` and do not set `statement_timeout` by hand. The helper keeps the smaller of its limit and the one the connection holds, writes the old limit back before the block ends, and runs inside a savepoint, so a cancelled read leaves the caller's transaction usable. Catch `QueryCanceled` outside the block, never inside it.
 
 ## Traps
 
@@ -656,7 +720,8 @@ claude-ops install hooks --write     # writes them, keeps a backup of settings.j
 ```
 
 `ask-what-you-need` (Stop) blocks the end of a turn when a "What I need from you" section asks for
-something and no AskUserQuestion was called. It lets the turn end on any unexpected input and never
+something and no AskUserQuestion was called, or when a paragraph opens with the words set in
+`CLAUDE_OPS_ASK_DECIDE`. It lets the turn end on any unexpected input and never
 blocks the same stop twice. `context-check` and `context-mark` (PostToolUse, PostCompact) warn a
 long chat before its context fills, so it writes its own summary before `/compact`.
 

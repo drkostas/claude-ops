@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from claude_ops import pr_gate as pg
+from claude_ops import waiting
 
 REPO = "someone/app"
 
@@ -216,10 +217,8 @@ def test_signals_let_the_lock_go_and_a_killed_gates_step_keeps_it_until_it_ends(
                "--path", str(world["bin"]), "--lock", f"echo held; cat > /dev/null; echo released >> {mark}",
                "--test", f"echo $$ > {child}; touch {started}; exec sleep 60"]
         p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        for _ in range(200):
-            if started.exists():
-                break
-            time.sleep(0.05)
+        # the step sleeps 60 s once it has started, and a gate that ended first will never start it
+        waiting.until(lambda p=p, started=started: started.exists() or p.poll() is not None, most=60)
         assert started.exists(), p.stdout.read() if p.poll() is not None else "the test never started"
         p.send_signal(sig)
         p.wait(timeout=30)
@@ -228,10 +227,9 @@ def test_signals_let_the_lock_go_and_a_killed_gates_step_keeps_it_until_it_ends(
             assert not mark.exists()                        # the gate is gone, its step runs: the lock is held
             assert len(trees(world)) == 1                   # and its worktree waits for the next run
             os.kill(int(child.read_text()), signal.SIGTERM)  # the step ends, so the last write end closes
-        for _ in range(100):
-            if mark.exists():
-                break
-            time.sleep(0.05)
+        # `echo released >> mark` creates the file before it writes the line, so a wait for the file alone can read it
+        # empty on a loaded machine: wait for the whole line
+        waiting.until(lambda mark=mark: mark.exists() and mark.read_text().endswith("\n"), most=30)
         assert mark.read_text() == "released\n", sig      # the holder let go
         if sig != signal.SIGKILL:
             assert p.returncode == pg.STOPPED and trees(world) == [], sig

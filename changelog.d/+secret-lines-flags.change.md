@@ -1,0 +1,1 @@
+`claude-ops secret-lines` also finds a password after a flag (`--password VALUE`), in a login of curl (`-u name:VALUE`) and in an `Authorization` header. Its help says that finding nothing is no proof, because a password of letters only reads like any other word.

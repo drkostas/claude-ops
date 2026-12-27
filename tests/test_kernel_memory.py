@@ -96,6 +96,91 @@ def test_queued_per_process_counts_each_port_once():
     assert km.parse_lsmp("") == []
 
 
+VM_STAT_COMPRESSOR = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                    12345.
+Pages wired down:                             131072.
+Pages stored in compressor:                  2440385.
+Pages occupied by compressor:                 562247.
+Decompressions:                            512226489.
+Compressions:                              545126436.
+"""
+
+SYSCTL_COMPRESSOR = """vm.compressor.pages_compressed_limit: 13060760
+vm.compressor.segment.total: 296167
+vm.compressor.segment.limit: 1632595
+"""
+
+
+def test_compressor_is_a_share_of_the_kernels_own_limit_not_of_memory():
+    c = km.parse_compressor(VM_STAT_COMPRESSOR, SYSCTL_COMPRESSOR)
+    assert c.pages == 2440385 and c.pages_limit == 13060760
+    assert c.segments == 296167 and c.segments_limit == 1632595
+    assert c.compressions == 545126436 and c.decompressions == 512226489
+    assert round(c.pages_pct, 1) == 18.7
+    assert round(c.segments_pct, 1) == 18.1
+    assert c.at_limit is False
+
+
+def test_either_count_reaching_its_own_limit_is_at_limit():
+    full_pages = km.Compressor(pages=100, pages_limit=100, segments=1, segments_limit=100,
+                               compressions=0, decompressions=0)
+    full_segs = km.Compressor(pages=1, pages_limit=100, segments=100, segments_limit=100,
+                              compressions=0, decompressions=0)
+    # ⭐ a near miss on each side: one short of the limit is NOT at it, so the check is not simply
+    # answering true for anything large
+    nearly = km.Compressor(pages=99, pages_limit=100, segments=99, segments_limit=100,
+                           compressions=0, decompressions=0)
+    assert full_pages.at_limit and full_segs.at_limit
+    assert not nearly.at_limit
+
+
+def test_a_missing_figure_answers_none_rather_than_a_zero_that_reads_as_empty():
+    # each text in turn loses one line it must carry
+    for drop in ("Pages stored in compressor", "Compressions:", "Decompressions:"):
+        text = "\n".join(l for l in VM_STAT_COMPRESSOR.splitlines() if drop not in l)
+        assert km.parse_compressor(text, SYSCTL_COMPRESSOR) is None, drop
+    for drop in ("pages_compressed_limit", "segment.total", "segment.limit"):
+        text = "\n".join(l for l in SYSCTL_COMPRESSOR.splitlines() if drop not in l)
+        assert km.parse_compressor(VM_STAT_COMPRESSOR, text) is None, drop
+    # ⭐ the must-match control: with both texts whole it DOES read, so the None above is the missing
+    # line and not the parser failing on this text in general
+    assert km.parse_compressor(VM_STAT_COMPRESSOR, SYSCTL_COMPRESSOR) is not None
+
+
+def test_the_two_counters_are_not_read_from_each_others_lines():
+    # ⛔ These two are the easiest pair in this text to swap, because one name contains the other
+    # and the numbers are the same length. The capital letter is what separates them, since
+    # "Decompressions" carries a lowercase c, so a pattern that ever became case-insensitive would
+    # read the first line for both. This check fixes which number belongs to which name, which is
+    # what a reader of a rate would otherwise have to take on trust.
+    c = km.parse_compressor(VM_STAT_COMPRESSOR, SYSCTL_COMPRESSOR)
+    assert c.compressions == 545126436
+    assert c.decompressions == 512226489
+
+
+def test_the_compressor_reader_needs_no_root_and_passes_the_callers_env():
+    seen = []
+
+    def run(cmd, timeout, env):
+        seen.append((list(cmd), timeout, env))
+        return VM_STAT_COMPRESSOR if cmd[0].endswith("vm_stat") else SYSCTL_COMPRESSOR
+
+    env = {"PATH": "/usr/bin:/bin"}
+    c = km.read_compressor(run=run, env=env, timeout=5)
+    assert round(c.pages_pct, 1) == 18.7
+    assert [cmd[0] for cmd, _, _ in seen] == ["/usr/bin/vm_stat", "/usr/sbin/sysctl"]
+    assert not any("sudo" in part for cmd, _, _ in seen for part in cmd)
+    assert all(t == 5 and e is env for _, t, e in seen)
+
+
+def test_the_compressor_reader_answers_none_when_either_tool_cannot_run():
+    assert km.read_compressor(run=lambda c, t, e: None) is None
+    only_vm = lambda c, t, e: VM_STAT_COMPRESSOR if c[0].endswith("vm_stat") else None
+    only_ctl = lambda c, t, e: None if c[0].endswith("vm_stat") else SYSCTL_COMPRESSOR
+    assert km.read_compressor(run=only_vm) is None
+    assert km.read_compressor(run=only_ctl) is None
+
+
 def test_readers_use_sudo_n_a_timeout_and_the_callers_env():
     run, asked = fake({"vm_stat": VM_STAT, "zprint": ZPRINT, "lsmp": LSMP})
     env = {"PATH": "/usr/bin:/bin"}

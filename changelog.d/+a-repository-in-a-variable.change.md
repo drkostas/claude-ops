@@ -1,0 +1,1 @@
+The `public_voice` hook reads a repository that a `gh` command names through a variable of the line (`R=owner/repo; gh issue create --repo $R`), and `{owner}/{repo}` in a `gh api` path. A repository that it cannot read counts as public, where the text went out unchecked before.

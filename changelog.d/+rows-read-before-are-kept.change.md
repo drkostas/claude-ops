@@ -1,0 +1,1 @@
+The table of `config.processes_asked` keeps the processes it had already read when the whole table then cannot be read, so a caller that asks again about its own process still gets its answer. `gh_token.read` says "in 1 try" when it asked once.

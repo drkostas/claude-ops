@@ -1,0 +1,1 @@
+`claude-ops read-change BASE [HEAD]` starts a fresh, headless Claude Code that reads one finished change in a closed folder and answers approve or hold, with the case behind each fault. An answer that is missing or incomplete is never an approval.

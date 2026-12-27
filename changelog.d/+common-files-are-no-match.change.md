@@ -1,0 +1,1 @@
+`pr_changes.same_work` leaves out an open pull request that shares only files more than half of the others change, such as a changelog, so its short list keeps to pull requests that say something. A shared function still counts, and with fewer than three others every shared file does.

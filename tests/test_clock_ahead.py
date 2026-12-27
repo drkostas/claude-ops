@@ -42,9 +42,27 @@ def bash(command, cwd="/"):
     ("worked 13:00 to 13:25 on it", ["13:25"]),
     ("on 9 Mar 13:30 it ran", ["13:30"]),
     ("2026-03-09T13:30 then", ["13:30"]),
+    # ⭐ a date AFTER the time, and it is today, so the time is still judged
+    ("13:30 on 9 Mar it ran", ["13:30"]),
+    ("13:30 on 2026-03-09 it ran", ["13:30"]),
+    ("13:30, 9 Mar 2026", ["13:30"]),
+    # ⛔ and a date in the NEXT sentence cannot reach back and exempt this one
+    ("it ran at 13:30. On 10 Mar the batch runs.", ["13:30"]),
+    ("it ran at 13:30; 10 Mar is the next one", ["13:30"]),
+    # the nearer date decides, and here it is the one before the time
+    ("on 9 Mar 13:30 ran, and 10 Mar is next", ["13:30"]),
+    # ⛔ THE LIMIT, NAMED ON PURPOSE. A date has to sit beside the time, with only a comma, "on" or "of"
+    # between them, on either side. A date further along the same sentence does not exempt it, because the
+    # patterns before a time are anchored the same way and widening both is a decision about what the guard
+    # stops refusing, not a repair of a pattern that looked one way
+    ("the 13:30 raise on 10 Mar was the last", ["13:30"]),
     ("it stopped at 13:20. Then at 13:31 it ran", ["13:20", "13:31"]),
     # a forward word far back names who or what, not a deadline
     ("the run (pid 34662) was ended by its pid at 13:25", ["13:25"]),
+    ("I ran the checks on the five branches by hand at 13:25", ["13:25"]),
+    ("I ran it by accident at 13:25", ["13:25"]),
+    ("it is the setting by default at 13:25", ["13:25"]),
+    ("the job is found by name at 13:25", ["13:25"]),
     ("the build was stopped by the user, who read the log at 13:25", ["13:25"]),
     # a sentence-wide word after the time marks nothing before it, so "by" far back still decides
     ("the run was ended by its pid at 13:25, and tomorrow it runs again", ["13:25"]),
@@ -53,6 +71,13 @@ def bash(command, cwd="/"):
     ("- 13:22: shipped", ["13:22"]),
     ("it stopped at 13:22:\nthe rest", ["13:22"]),
     ("the last line, 13:22:", ["13:22"]),
+    # the clock's own weekday (9 March 2026 is a Monday) names today, and a weekday further off names nothing
+    ("on Monday at 13:30 it ran", ["13:30"]),
+    ("the queue reads Mon 13:30", ["13:30"]),
+    ("13:30 on Monday it ran", ["13:30"]),
+    ("Friday was quiet. At 13:30 it ran", ["13:30"]),
+    ("it ran at 13:30. Friday is next", ["13:30"]),
+    ("the cat sat 13:30 there", ["13:30"]),
     ("the line 13:21:30 was written", ["13:21:30"]),
     ("UPDATE 13:21:30: queued", ["13:21:30"]),
 ])
@@ -71,6 +96,7 @@ def test_a_time_a_few_minutes_ahead_is_found(text, found):
     "the run was ended by its pid, and if it is still red at 13:25 it stops",
     "it waits at the earliest 13:25",
     "read it by 13:25",
+    "read it by about 13:25",
     "from 13:20 to 13:30 it waits",
     "it is due 13:25",
     "A check is set for 13:30.",
@@ -81,6 +107,21 @@ def test_a_time_a_few_minutes_ahead_is_found(text, found):
     "on 10 Mar 13:30 it runs",
     "Mar 8, 13:30 was the last",
     "2026-03-10T13:30 then",
+    # ⭐ the same date, written AFTER the time, which the patterns used to look past
+    "13:30 on 10 Mar it ran",
+    "13:30 on 10 Mar 2026 it ran",
+    "13:30, 10 Mar",
+    "13:30 on 2026-03-10 it ran",
+    "13:30, 2026-03-10",
+    "13:30 on Mar 10 it ran",
+    # the nearer date decides, and here the one before the time is another day
+    "on 10 Mar 13:30 ran, and 9 Mar was the one before",
+    # the name of another weekday is a date too
+    "the queue reads Tue 13:30",
+    "on Friday at 13:25 the batch runs",
+    "Friday, 13:25 is the slot",
+    "13:25 on Friday is the slot",
+    "it ran Sun 13:25",
     'the log says "13:40 waiting for the lock"',
     "the line `13:40 waiting` reads",
     "    13:25 an indented log line",
@@ -275,6 +316,34 @@ def test_what_a_bash_line_writes_into_a_watched_file(tmp_path):
                     now=NOW) is None
 
 
+def test_what_a_program_given_inline_code_may_write_into_a_watched_file(tmp_path):
+    notes = tmp_path / "memory"
+    notes.mkdir()
+    (notes / "state.md").write_text("The run ended at 13:10.\n")
+    c = cfg(files=[f"{notes}/*"])
+    note = f"{notes}/state.md"
+    py = f"python3 - <<'PY'\nopen('{note}', 'a').write('The queue was empty at 13:22.\\n')\nPY"
+    assert ca.check(bash(py, tmp_path), c, now=NOW).startswith("13:22 is 4 minutes ahead")
+    fstring = f"python3 - <<'PY'\nn = 3\nopen('{note}', 'a').write(f'read at 13:22, {{n}} left')\nPY"
+    assert ca.check(bash(fstring, tmp_path), c, now=NOW) is not None
+    inline = f"python3 -c \"open('{note}', 'a').write('seen at 13:22')\""
+    assert ca.check(bash(inline, tmp_path), c, now=NOW) is not None
+    node = f"node -e \"require('fs').appendFileSync('{note}', 'seen at 13:22')\""
+    assert ca.check(bash(node, tmp_path), c, now=NOW) is not None
+    # near misses: a file that is not watched, a time still to come, a line the note already holds,
+    # code that names no file, and a program that is not given its code inline
+    other = f"python3 - <<'PY'\nopen('{tmp_path}/other.md', 'a').write('seen at 13:22')\nPY"
+    assert ca.check(bash(other, tmp_path), c, now=NOW) is None
+    ahead = f"python3 - <<'PY'\nopen('{note}', 'a').write('it runs again after 13:22')\nPY"
+    assert ca.check(bash(ahead, tmp_path), c, now=NOW) is None
+    held = f"python3 - <<'PY'\nopen('{note}', 'w').write('The run ended at 13:10.')\nPY"
+    assert ca.check(bash(held, tmp_path), c, now=NOW) is None
+    nameless = "python3 - <<'PY'\nprint('seen at 13:22')\nPY"
+    assert ca.check(bash(nameless, tmp_path), c, now=NOW) is None
+    script = f"python3 tool.py {note} 'seen at 13:22'"
+    assert ca.check(bash(script, tmp_path), c, now=NOW) is None
+
+
 def test_a_note_line_that_starts_with_its_time_and_a_colon(tmp_path):
     notes = tmp_path / "memory"
     notes.mkdir()
@@ -325,6 +394,44 @@ def test_main_reads_the_config_and_says_blocked(config, monkeypatch, capsys):
     assert ca.main([]) == 2
 
 
+def test_a_text_built_in_a_variable_is_read_like_one_typed_after_the_flag(tmp_path):
+    c = cfg()
+    typed = ca.check(bash('notes.sh add --text "read at 13:22"'), c, NOW)
+    assert typed
+    for line in ('T="read at 13:22"; notes.sh add --text "$T"', 'T="read at 13:22" && notes.sh add --text="${T}"',
+                 'A="13:22"\nT="read at $A"\nnotes.sh add --text "Now $T."'):
+        assert ca.check(bash(line), c, NOW) == typed, line
+    (tmp_path / "n.txt").write_text("read at 13:22")
+    assert ca.check(bash('notes.sh add --text "$(cat n.txt)"', tmp_path), c, NOW) == typed
+    assert ca.check(bash('T="$(cat n.txt)"; notes.sh add --text "$T"', tmp_path), c, NOW) == typed
+    assert ca.check(bash("printf 'read at 13:22' > w.txt; notes.sh add --text \"$(cat w.txt)\"", tmp_path), c, NOW) == typed
+    # the near misses: another variable holds the time, or the time is one a reader may write
+    assert ca.check(bash('X="read at 13:22"; T="read at 13:01"; notes.sh add --text "$T"'), c, NOW) is None
+    assert ca.check(bash('T="after 13:22"; notes.sh add --text "$T"'), c, NOW) is None
+
+
+@pytest.mark.parametrize("line, parts", [
+    ('notes.sh add --text "$(tail -1 log)"', ["$(tail -1 log)"]),
+    ('notes.sh add --text "$NOT_SET_ANYWHERE_1 done"', ["$NOT_SET_ANYWHERE_1"]),
+    ('T=$(tail -1 log); notes.sh add --text "$T and $T"', ["$T"]),
+    ('T="x $(wc -l < log)"; notes.sh add --text "$T"', ["$(wc -l < log)"]),
+    # nothing is left unread in these
+    ('notes.sh add --text "read at $(date +%H:%M)"', []),
+    ("notes.sh add --text 'the `tail` of $5'", []),
+    ('notes.sh add --text "$HOME"', []),
+    ('echo "$(tail -1 log)"; notes.sh add --text plain', []),
+])
+def test_a_part_that_cannot_be_read_is_named_and_goes_through(line, parts, config, monkeypatch, capsys):
+    assert ca.unread(bash(line), cfg()) == parts
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(bash(line))))
+    assert ca.main(["--config", str(config)]) == 0
+    out = capsys.readouterr().out
+    assert bool(out) == bool(parts)
+    if parts:
+        note = json.loads(out)["hookSpecificOutput"]
+        assert parts[0] in note["additionalContext"] and "permissionDecision" not in note
+
+
 def test_the_cli_and_the_chain_offer_the_hook(config, monkeypatch):
     assert any(h.get("matcher") == "Bash|Write|Edit|MultiEdit|mcp__.*" and h["hooks"][0]["command"] == "claude-ops hook clock-ahead"
                for h in cli.HOOKS["PreToolUse"])
@@ -337,3 +444,23 @@ def test_the_cli_and_the_chain_offer_the_hook(config, monkeypatch):
     rc, out, err = chain.run_module("claude_ops.hooks.clock_ahead", ["--config", str(config)],
                                     json.dumps(mcp("nothing timed")))
     assert rc == 0 and err == ""
+
+
+@pytest.mark.parametrize("after, answer", [
+    (" on 2026-03-09 it ran", True),
+    (" on 2026-03-10 it ran", False),
+    (", 2026-03-10", False),
+    (" on 9 Mar", True),
+    (" on 10 Mar", False),
+    (" on 10 Mar 2026", False),
+    (" on Mar 10", False),
+    (" then it stopped", None),
+    (" to 13:30 it waits", None),
+    (". On 10 Mar the batch runs", None),
+    (" on 2026-02-30 it ran", False),
+])
+def test_a_date_after_a_time_is_read_the_same_way_as_one_before_it(after, answer):
+    """The three date patterns end in `$`, so they only ever saw a date immediately before a time. A
+    sentence that writes the date after it ("00:05 on 17 Nov") read as a bare time. Nothing decided that,
+    and `dated_after` reads the same shapes turned round, answering the same three values."""
+    assert ca.dated_after(after, NOW.date()) is answer

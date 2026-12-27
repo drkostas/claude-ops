@@ -1,0 +1,1 @@
+`claude_ops.tavily` says what each key has used of its month: `python3 -m claude_ops.tavily --usage` prints it as JSON and `tavily.usage(keys)` returns it, which costs no credit. When every key rests, the tool names the time as the next try and says that a key without credits is refused until its next month, where it said that the key could be used again then.

@@ -1,0 +1,1 @@
+`model_switch.switch_effort(session, level)` puts a running session on another effort level by typing `/effort`, in the middle of a turn too, reads the answer, and keeps the level saved as the default for new sessions. `update.effort_now(transcript)` says what level a session is on and the last change of it.

@@ -1,0 +1,1 @@
+`meter.carrying` and the prefixes in `meter.report` find a conversation's first response through the index. They used to read the whole history of every conversation for it, so on a store of a million responses `carrying` took half a minute on a busy machine, and now that part takes under a second. The answers are the same.

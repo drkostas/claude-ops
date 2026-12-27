@@ -1,0 +1,1 @@
+`claude_ops.live_server.run` takes `allow`, a function that can stop a running server from taking new versions, and `refused()` says since when new versions are refused. One server with a fault of its own no longer holds the others on the old version.

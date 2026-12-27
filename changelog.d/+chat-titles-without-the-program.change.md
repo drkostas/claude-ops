@@ -1,0 +1,1 @@
+`iterm.shorten_chat_titles()` takes the program's name off the title of every iTerm2 tab that shows a chat's tmux session, as that tab's own setting. With many tabs in one window iTerm2 cuts a title from the front, and "(tmux)" was all that was left of each name.

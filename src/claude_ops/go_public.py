@@ -27,6 +27,9 @@ Two steps are off unless asked for, so a caller that knows the sequence above se
 `private_reporting=True` turns on GitHub's private vulnerability reporting after step 5 when the
 repository's SECURITY.md sends reports there (`points_to_reporting`).
 
+`guard_branch` puts a pull request in front of the default branch, so that nobody pushes to it directly, rewrites
+it or deletes it, and `branch_guard` reads whether that stands.
+
 `survey` is the scan alone: the files, the commit messages and the GitHub text, read and reported,
 with nothing set, added or changed. Use it to see what a repository would carry into the open.
 
@@ -48,6 +51,8 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+
+from . import open_pr
 
 #: the check's files, in every repository that runs it, and in the reference copy
 FILES = (".github/workflows/private-terms.yml", ".github/scripts/check_terms.py")
@@ -393,6 +398,94 @@ def turn_on_reporting(repo: str, ref: str | None = None, run=sh) -> bool:
         return False
 
 
+#: what a branch may ask for beside the guard, and what `guard_branch` therefore carries over
+KEPT_BRANCH_RULES = ("required_linear_history", "required_conversation_resolution", "block_creations",
+                     "lock_branch", "allow_fork_syncing")
+KEPT_REVIEW_RULES = ("dismiss_stale_reviews", "require_code_owner_reviews", "require_last_push_approval",
+                     "required_approving_review_count")
+
+
+def _protection(repo: str, branch: str, run) -> dict | None:
+    """The branch's protection as GitHub gives it, {} for a branch without any, None when GitHub did not say."""
+    r = run(["gh", "api", f"repos/{repo}/branches/{branch}/protection"], check=False)
+    try:
+        got = json.loads(r.stdout or "null")
+    except ValueError:
+        return None
+    if not isinstance(got, dict):
+        return None
+    if r.returncode == 0:
+        return got
+    return {} if got.get("message") == "Branch not protected" else None
+
+
+def open_ways(protection: dict) -> list[str]:
+    """What the protection of a branch, as GitHub's API gives it ({} for a branch without any), leaves open, in words.
+    Nothing is open when a pull request stands in front of the branch for everybody."""
+    def says(rule: str) -> bool:
+        return bool((protection.get(rule) or {}).get("enabled"))
+    stands = bool(protection)
+    return [words for words, closed in (
+        ("a change needs no pull request", bool(protection.get("required_pull_request_reviews"))),
+        ("an administrator may push past it", says("enforce_admins")),
+        ("its history can be rewritten", stands and not says("allow_force_pushes")),
+        ("it can be deleted", stands and not says("allow_deletions"))) if not closed]
+
+
+def branch_guard(repo: str, branch: str | None = None, run=sh) -> dict | None:
+    """Whether a pull request stands in front of the default branch of `repo`: {"branch", "on", "missing"}, where
+    `missing` says in words what is open (`open_ways`). None when GitHub did not say, which is no answer and never "off".
+    It reads the branch's protection and not a ruleset, so a branch that only a ruleset guards reads as open."""
+    if branch is None:
+        r = run(["gh", "api", f"repos/{repo}", "--jq", ".default_branch"], check=False)
+        branch = (r.stdout or "").strip() if r.returncode == 0 else ""
+        if not branch:
+            return None
+    got = _protection(repo, branch, run)
+    if got is None:
+        return None
+    missing = open_ways(got)
+    return {"branch": branch, "on": not missing, "missing": missing}
+
+
+def guard_branch(repo: str, branch: str | None = None, *, run=sh) -> dict:
+    """Put a pull request in front of the default branch of `repo`, for administrators too, with no rewriting and no
+    deleting. No second person is asked for, so somebody who works alone can still merge. The checks, reviews and
+    other rules that stood on the branch stay as they are. Returns `branch_guard` read afterwards, with "changed".
+    Raises Refused when GitHub does not say what stands there, when the branch names who may push (that list is not
+    carried over), or when the guard does not stand afterwards."""
+    now = branch_guard(repo, branch, run)
+    if now is None:
+        raise Refused(f"GitHub did not say what guards the default branch of {repo}, so nothing was changed")
+    if now["on"]:
+        return {**now, "changed": False}
+    branch = now["branch"]
+    old = _protection(repo, branch, run)
+    if old is None:
+        raise Refused(f"GitHub did not say what guards {branch} of {repo}, so nothing was changed")
+    if old.get("restrictions"):
+        raise Refused(f"{branch} of {repo} names who may push, and that list would be lost, so nothing was changed")
+    checks, reviews = old.get("required_status_checks"), old.get("required_pull_request_reviews")
+    want = {
+        "required_status_checks": checks and {
+            "strict": checks["strict"],
+            "checks": [{"context": c["context"], "app_id": c.get("app_id") or -1} for c in checks["checks"]]},
+        "enforce_admins": True,
+        "required_pull_request_reviews": {k: reviews[k] for k in KEPT_REVIEW_RULES if k in reviews} if reviews
+        else {"required_approving_review_count": 0},
+        "restrictions": None,
+        "allow_force_pushes": False,
+        "allow_deletions": False,
+        **{k: old[k]["enabled"] for k in KEPT_BRANCH_RULES if k in old}}
+    run(["gh", "api", "-X", "PUT", f"repos/{repo}/branches/{branch}/protection", "--input", "-"],
+        stdin=json.dumps(want))
+    now = branch_guard(repo, branch, run)
+    if now is None or not now["on"]:
+        raise Refused(f"the guard of {branch} of {repo} does not stand after it was set: "
+                      + ("GitHub did not say" if now is None else ", ".join(now["missing"])))
+    return {**now, "changed": True}
+
+
 def add_files(repo: str, branch: str, reference: str, *, files: tuple[str, ...] = FILES,
               workflow: str = WORKFLOW, ci_branch: str = BRANCH, title: str = TITLE,
               body: str = BODY, message: str = MESSAGE, run=sh, wait=time.sleep) -> str:
@@ -412,9 +505,20 @@ def add_files(repo: str, branch: str, reference: str, *, files: tuple[str, ...] 
              "-f", f"message={message}",
              "-f", f"branch={ci_branch}",
              "-f", f"content={base64.b64encode(text.encode()).decode()}"])
-    url = run(["gh", "pr", "create", "-R", repo, "--base", branch, "--head", ci_branch,
-               "--title", title, "--body", body]).stdout.strip()
-    number = url.rstrip("/").rsplit("/", 1)[-1]
+    # through open_pr, so a refusal by the limit on CREATING things is waited out and named, and a
+    # pull request already open on this branch is used instead of a second one being opened
+    code, said = open_pr.open_pull_request(
+        repo=repo, base=branch, branch=ci_branch, title=title, body=body,
+        # env only when there is one, so a caller's own runner need not take the argument
+        gh=lambda args, env=None: run(["gh", *args], check=False,
+                                      **({"env": env} if env else {})), sleep=wait)
+    if code != 0:
+        raise Refused(f"could not open the pull request that installs the check: {said}")
+    url = open_pr.url_of(said)
+    if not url:
+        raise Refused(f"the pull request that installs the check was opened, but its address could "
+                      f"not be read, so its checks cannot be followed: {said}")
+    number = url.rsplit("/", 1)[-1]
     # the check registers a few seconds after the push, so "none yet" is waiting, never a pass
     for _ in range(60):
         r = run(["gh", "pr", "checks", number, "-R", repo, "--json", "workflow,bucket"], check=False)

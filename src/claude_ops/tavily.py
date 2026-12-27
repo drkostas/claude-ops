@@ -10,13 +10,33 @@ As an MCP server in a Claude Code configuration:
 
     {"command": "python3", "args": ["-m", "claude_ops.tavily"], "env": {"TAVILY_API_KEYS": "..."}}
 
-It speaks MCP over stdio (one JSON-RPC message a line) and offers the tools of the tavily-mcp package,
+It speaks MCP over stdio (one JSON-RPC message a line), or over HTTP when every chat on a machine
+should share one server instead of starting its own:
+
+    TAVILY_API_KEYS=... python3 -m claude_ops.tavily --http 127.0.0.1:8767
+
+    {"type": "http", "url": "http://127.0.0.1:8767/mcp"}
+
+Over HTTP a chat starts no process of its own for this server at all. The default is still stdio, so
+an existing configuration keeps working unchanged. The HTTP side keeps no session and offers no event
+stream, which the transport allows, and that is what lets one server answer every chat without
+telling them apart. It listens on the loopback address and refuses a request whose Origin is another
+site, since the keys live in that one process.
+
+It offers the tools of the tavily-mcp package,
 with the same names and arguments: tavily_search, tavily_extract, tavily_crawl, tavily_map and
 tavily_research. A key Tavily refuses for its limit (HTTP 429, 432, 433) rests for REST_S, and an
 invalid one (401) for a day; the request goes on with the next key. Which keys rest is kept in a small
 state file (STATE, a hash of each key and when it may be used again, never the key), so the servers of
-several chats skip the same spent key. When every key rests, the tool says so and when the first comes
-back. It needs no package beyond the standard library.
+several chats skip the same spent key. When every key rests, the tool says so and when the first is
+tried again. It needs no package beyond the standard library.
+
+A plan's credits are for a month, so a key that has spent them is refused again after each rest until
+its next month begins. `usage` asks Tavily what each key has used, which costs no credit, and
+
+    TAVILY_API_KEYS=... python3 -m claude_ops.tavily --usage
+
+prints it as JSON, for a warning before the last key is empty.
 """
 from __future__ import annotations
 
@@ -24,13 +44,14 @@ import hashlib
 import json
 import os
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Callable, Optional, Tuple
 
-from claude_ops import __version__
+from claude_ops import __version__, mcp_http
 
 API = "https://api.tavily.com"
 #: statuses that mean this key cannot be used now: invalid, or at its limit
@@ -61,6 +82,7 @@ class Keys:
 
     def __init__(self, keys: list[str], state: Path = STATE, clock: Callable[[], float] = time.time):
         self.keys, self.state, self.clock, self.at = list(keys), state, clock, 0
+        self._resting = threading.Lock()             # two calls may be refused in the same moment
 
     def _rests(self) -> dict[str, float]:
         try:
@@ -76,17 +98,18 @@ class Keys:
 
     def rest(self, key: str, status: int) -> None:
         """`key` was refused with `status`: it rests, and the next key is the one in use."""
-        rests = {k: v for k, v in self._rests().items() if v > self.clock()}
-        rests[fingerprint(key)] = self.clock() + REST_S.get(status, 3600)
-        try:
-            self.state.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.state.with_name(self.state.name + f".{os.getpid()}")
-            tmp.write_text(json.dumps(rests))
-            tmp.replace(self.state)
-        except OSError:
-            pass                                     # resting in this process only
-        if key in self.keys:
-            self.at = (self.keys.index(key) + 1) % len(self.keys)
+        with self._resting:
+            rests = {k: v for k, v in self._rests().items() if v > self.clock()}
+            rests[fingerprint(key)] = self.clock() + REST_S.get(status, 3600)
+            try:
+                self.state.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.state.with_name(self.state.name + f".{os.getpid()}")
+                tmp.write_text(json.dumps(rests))
+                tmp.replace(self.state)
+            except OSError:
+                pass                                 # resting in this process only
+            if key in self.keys:
+                self.at = (self.keys.index(key) + 1) % len(self.keys)
 
     def back_at(self) -> float | None:
         """When the first resting key may be used again."""
@@ -127,6 +150,38 @@ def call(keys: Keys, method: str, path: str, body: dict | None, send: Http = htt
             continue
         return key, status, out
     raise Exhausted()
+
+
+def _credits(row: dict, used: str, limit: str) -> tuple[int, int] | None:
+    """(used, limit) of one part of Tavily's usage answer, None when it names no limit or no number."""
+    got = row.get(used), row.get(limit)
+    return got if all(isinstance(n, int) and not isinstance(n, bool) for n in got) else None
+
+
+def usage(keys: list[str], send: Http = http) -> list[dict]:
+    """What each key has used of its credits this month, one row a key in the order given:
+    {"key": its fingerprint, "used", "limit", "left", "error"}. The numbers are the account's plan or
+    the key's own limit, whichever leaves less. A key Tavily does not answer for has None in all three
+    and the reason in `error`, and so has one with no limit. Pay-as-you-go credits are not counted.
+    Keys of one account share its plan, so their rows show the same credits and must not be added up."""
+    rows = []
+    for key in keys:
+        row = {"key": fingerprint(key), "used": None, "limit": None, "left": None, "error": None}
+        rows.append(row)
+        status, out = send("GET", f"{API}/usage", key, None)
+        out = out if isinstance(out, dict) else {}
+        if status != 200:
+            row["error"] = f"HTTP {status}" if status else str(out.get("error") or "no answer")
+            continue
+        parts = [_credits(out.get("account") or {}, "plan_usage", "plan_limit"),
+                 _credits(out.get("key") or {}, "usage", "limit")]
+        known = [p for p in parts if p]
+        if not known:
+            row["error"] = "Tavily named no limit"
+            continue
+        row["used"], row["limit"] = min(known, key=lambda p: p[1] - p[0])
+        row["left"] = max(0, row["limit"] - row["used"])
+    return rows
 
 
 def _str(desc: str) -> dict:
@@ -236,7 +291,8 @@ def run_tool(keys: Keys, name: str, args: dict, send: Http = http, sleep=time.sl
     except Exhausted:
         back = keys.back_at()
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(back)) if back else "unknown"
-        return f"every Tavily key is at its limit or invalid; the first may be used again at {when}", True
+        return (f"every Tavily key is at its limit or invalid; the first is tried again at {when}. A key that has spent "
+                "its plan's credits for the month is refused again until its next month begins"), True
 
 
 def handle(msg: dict, keys: Keys, send: Http = http) -> dict | None:
@@ -260,11 +316,43 @@ def handle(msg: dict, keys: Keys, send: Http = http) -> dict | None:
     return None if mid is None else {"jsonrpc": "2.0", "id": mid, "result": result}
 
 
-def serve(stdin=sys.stdin, stdout=sys.stdout, keys: Keys | None = None, send: Http = http) -> int:
+#: where a shared server listens unless --http names another. It is the loopback address on purpose:
+#: the keys live in this process, so nothing outside this machine may reach it.
+HOST, PORT = "127.0.0.1", 8767
+#: kept under their old names: who may use a shared server is one rule, in mcp_http
+OK_ORIGINS, origin_ok = mcp_http.OK_ORIGINS, mcp_http.origin_ok
+
+
+def serve_http(host: str = HOST, port: int = PORT, keys: "Keys | None" = None, send: Http = http,
+               ready: Callable[[int], None] | None = None) -> int:
+    """One server for every chat on this machine, over HTTP instead of one process per chat.
+
+    A chat reaches it with a configuration entry naming a URL rather than a command, so the chat
+    starts no process of its own for this server at all. `ready` is called with the port actually
+    bound, which matters when port is 0 and the operating system chooses one."""
     keys = keys or Keys(keys_from_env())
     if not keys.keys:
         print("set TAVILY_API_KEYS (keys separated by commas) or TAVILY_API_KEY", file=sys.stderr)
         return 2
+    return mcp_http.serve(lambda msg: handle(msg, keys, send), host, port, ready=ready)
+
+
+def serve(stdin=sys.stdin, stdout=sys.stdout, keys: Keys | None = None, send: Http = http) -> int:
+    """Answer the messages on `stdin` until it ends. Each tool call runs in a thread of its own, so a research task
+    that takes minutes holds up neither the next search nor a question whether this server is there."""
+    keys = keys or Keys(keys_from_env())
+    if not keys.keys:
+        print("set TAVILY_API_KEYS (keys separated by commas) or TAVILY_API_KEY", file=sys.stderr)
+        return 2
+    writing, running = threading.Lock(), []
+
+    def answer(msg: dict) -> None:
+        out = handle(msg, keys, send)
+        if out is not None:
+            with writing:
+                stdout.write(json.dumps(out) + "\n")
+                stdout.flush()
+
     for line in stdin:
         line = line.strip()
         if not line:
@@ -273,12 +361,41 @@ def serve(stdin=sys.stdin, stdout=sys.stdout, keys: Keys | None = None, send: Ht
             msg = json.loads(line)
         except ValueError:
             continue
-        out = handle(msg, keys, send) if isinstance(msg, dict) else None
-        if out is not None:
-            stdout.write(json.dumps(out) + "\n")
-            stdout.flush()
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("method") != "tools/call":
+            answer(msg)
+            continue
+        running = [each for each in running if each.is_alive()]
+        running.append(threading.Thread(target=answer, args=(msg,), daemon=True))
+        running[-1].start()
+    for each in running:                             # what was asked before the end is still answered
+        each.join()
     return 0
 
 
+def main(argv: "list[str] | None" = None) -> int:
+    """`python3 -m claude_ops.tavily` speaks over standard input, one server per chat, as before.
+    `--http [host:port]` listens instead, so every chat on the machine shares one server.
+    `--usage` prints what each key has used this month as JSON and ends, 1 when no key answered."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    if "--usage" in args:
+        keys = keys_from_env()
+        if not keys:
+            print("set TAVILY_API_KEYS (keys separated by commas) or TAVILY_API_KEY", file=sys.stderr)
+            return 2
+        rows = usage(keys)
+        print(json.dumps(rows, indent=2))
+        return 0 if any(row["error"] is None for row in rows) else 1
+    if "--http" not in args:
+        return serve()
+    where = args[args.index("--http") + 1:]
+    host, port = HOST, PORT
+    if where and not where[0].startswith("-"):
+        head, _, tail = where[0].rpartition(":")
+        host, port = (head or HOST), int(tail)
+    return serve_http(host, port)
+
+
 if __name__ == "__main__":
-    raise SystemExit(serve())
+    raise SystemExit(main())

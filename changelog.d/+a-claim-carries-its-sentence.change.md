@@ -1,0 +1,1 @@
+A claim of `claimed_times.claims` now carries its `sentence`, so a program that refuses a text can show which sentence it means. Two short sentences with only a comma between them ("I fixed the clock, it ends at 14:40") are no longer read as one.

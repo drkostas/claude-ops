@@ -161,3 +161,51 @@ def test_cli_command_takes_the_new_command_after_a_double_dash(tmp_path, capsys)
             mcp_park.main(base + wrong)
         assert e.value.code == 2, wrong
     assert mcp_park.parked(prk)["b"]["args"] == ["--tools", "x", "y"] and list(mcp_park.configured(cfg)) == ["a"]
+
+
+def _http(url="http://127.0.0.1:9000/mcp", token="t-1"):
+    return {"type": "http", "url": url, "headers": {"Authorization": f"Bearer {token}"}}
+
+
+def test_set_definition_moves_a_server_to_http_where_it_is_kept(tmp_path):
+    cfg, prk = _files(tmp_path, {"a": _def("a"), "b": _def("b")}, parked={"a": _def("a")})
+    bak = tmp_path / "claude.json.bak"
+    assert mcp_park.set_definition("a", _http(), config_path=cfg, parked_path=prk, backup=bak) == [
+        "configured", "parked"]
+    data = json.loads(cfg.read_text())
+    assert data["theme"] == "dark" and data["mcpServers"] == {"a": _http(), "b": _def("b")}
+    assert mcp_park.parked(prk)["a"] == _http()           # the whole definition, no stdio field left behind
+    assert json.loads(bak.read_text())["mcpServers"]["a"] == _def("a")
+    assert mcp_park.set_definition("a", _http(), config_path=cfg, parked_path=prk) == []
+    assert mcp_park.set_definition("a", _def("a"), config_path=cfg, parked_path=prk) == ["configured", "parked"]
+
+
+def test_set_definition_refuses_what_claude_code_cannot_start(tmp_path):
+    cfg, prk = _files(tmp_path, {"a": _def("a")})
+    with pytest.raises(KeyError):
+        mcp_park.set_definition("nope", _http(), config_path=cfg, parked_path=prk)
+    for wrong, said in (([], "JSON object"), ({"type": "ws", "url": "x"}, "is not one of"),
+                        ({"type": "http"}, "needs a url"), ({"command": ""}, "needs a command"),
+                        ({**_http(), "headers": {"Authorization": 5}}, "headers is an object of strings")):
+        with pytest.raises(ValueError, match=said):
+            mcp_park.set_definition("a", wrong, config_path=cfg, parked_path=prk)
+    assert not prk.exists() and mcp_park.configured(cfg) == {"a": _def("a")}
+
+
+def test_cli_define_reads_the_definition_from_stdin_and_never_prints_it(tmp_path, capsys, monkeypatch):
+    import io
+    cfg, prk = _files(tmp_path, {"a": _def("a")})
+    base = ["--config", str(cfg), "--parked", str(prk), "--no-backup"]
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(_http(token="secret-123"))))
+    assert mcp_park.main(base + ["define", "a"]) == 0
+    out = capsys.readouterr().out
+    assert json.loads(out) == {"server": "a", "type": "http", "changed": ["configured"], "backup": None}
+    assert "secret-123" not in out and mcp_park.configured(cfg)["a"] == _http(token="secret-123")
+    monkeypatch.setattr("sys.stdin", io.StringIO("{not json"))
+    assert mcp_park.main(base + ["define", "a"]) == 1 and "not JSON" in capsys.readouterr().err
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(_http())))
+    assert mcp_park.main(base + ["define", "nope"]) == 1 and "no server named 'nope'" in capsys.readouterr().err
+    for wrong in (["define"], ["define", "a", "b"], ["define", "a", "--", "x"]):
+        with pytest.raises(SystemExit) as e:
+            mcp_park.main(base + wrong)
+        assert e.value.code == 2, wrong

@@ -28,15 +28,19 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import NamedTuple
 
 from . import chat as _chat
 from . import config as _config
+from . import frame as _frame
 from . import inject as _inject
+from . import waiting as _waiting
 
 SHELLS = {"zsh", "bash", "sh", "fish"}
 #: after its last turn ended, a chat must have been quiet this long before it is touched
@@ -49,7 +53,10 @@ TYPING_WINDOW_S = 120
 AGENT_QUIET_S = 120
 #: a workflow with no final state whose journal was written this recently is still running
 WORKFLOW_QUIET_S = 1800
+from . import paths as _paths
+from . import proclist
 from .paths import PROJECTS  # noqa: E402
+from .transcript import lines_from_end as _lines_from_end  # noqa: E402
 
 
 def shell_children(pid: int, procs: dict[int, dict]) -> list[int]:
@@ -177,14 +184,42 @@ def waiting_shells(shells: list[int], procs: dict[int, dict], commands: Mapping[
     return out
 
 
+#: how Claude Code starts a helper of its own (it runs git this way): a shell that runs the program and ends it
+#: when Claude Code's end of its standard input closes. A command the chat runs is `<shell> -c source <snapshot>
+#: ... eval '<command>'`, never this, so this shape is never a command the chat started
+CLAUDE_CODE_HELPER = ('/bin/sh -c exec 3<&0; "$@" & watcher=$!; (read -r _ <&3; kill 0) & stopper=$!; '
+                      'wait $watcher; kill $stopper ')
+
+
+def own_helpers(shells: list[int], commands: Mapping[int, str]) -> list[int]:
+    """The shells among `shells` that Claude Code started for itself (`CLAUDE_CODE_HELPER`), not the chat.
+
+    Claude Code keeps one under every chat (a git it runs), so counting it as the chat's command made every
+    chat with one look as if it were running a command, and named it as a background command the chat had
+    forgotten. A shell whose command line is unknown is not one of these."""
+    return [s for s in shells if commands.get(s, "").startswith(CLAUDE_CODE_HELPER)]
+
+
 def command_lines(pids: list[int], *, run=subprocess.run,
                   env: Mapping[str, str] | None = None) -> dict[int, str]:
-    """{pid: its full command line} for the given processes, from one `ps`. `env` is the
-    environment ps runs with, for callers that build their child environment themselves."""
+    """{pid: its full command line} for the given processes, from the kernel on macOS (`proclist`, no
+    program started) and else from one `ps`. `env` is the environment ps runs with, for callers that build
+    their child environment themselves, and a caller that gives its own `run` always gets the ps.
+
+    A pid missing from the answer is unknown, and every caller reads it that way (`.get(pid)`). So
+    when ps cannot be read at all (it could not start, or a loaded machine kept it past its limit),
+    the answer is empty, every pid unknown, rather than an exception that ends the caller's whole
+    pass over all its other readings."""
     if not pids:
         return {}
-    r = run(["/bin/ps", "-o", "pid=,command=", "-p", ",".join(str(p) for p in pids)],
-            capture_output=True, text=True, timeout=10, env=env)
+    lines = proclist.command_lines(pids) if run is subprocess.run else None
+    if lines is not None:
+        return {pid: line.strip() for pid, line in lines.items()}
+    try:
+        r = run(["/bin/ps", "-o", "pid=,command=", "-p", ",".join(str(p) for p in pids)],
+                capture_output=True, text=True, timeout=10, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
     out = {}
     for line in (getattr(r, "stdout", "") or "").splitlines():
         head, _, rest = line.strip().partition(" ")
@@ -222,8 +257,14 @@ def forgotten_shells(pid: int, procs: dict[int, dict], screen: str | None, now: 
     if commands is None:
         commands = command_lines(shells)
     out = []
+    helpers = own_helpers(shells, commands)
     for s in shells:
-        if s in waiting_shells(shells, procs, commands):
+        # a shell whose command line could not be read is not known to be forgotten: it may be Claude
+        # Code's own helper (own_helpers can only tell from the line), and one that exited between the
+        # listing and ps is gone anyway
+        if s not in commands:
+            continue
+        if s in helpers or s in waiting_shells(shells, procs, commands):
             continue
         started = procs[s].get("started")
         if started is None:
@@ -325,7 +366,8 @@ def idle(pid: int, procs: dict[int, dict], transcript_at: dt.datetime | None,
     background ones. With no recorded end they still hold it, since nothing tells the two apart."""
     shells = shell_children(pid, procs)
     if commands is not None:
-        shells = [s for s in shells if s not in waiting_shells(shells, procs, commands)]
+        skip = set(waiting_shells(shells, procs, commands)) | set(own_helpers(shells, commands))
+        shells = [s for s in shells if s not in skip]
     if shells and background_ok and turn_ended_at is not None and transcript_at is not None \
             and turn_ended_at >= transcript_at - dt.timedelta(seconds=5) \
             and (now - transcript_at).total_seconds() >= quiet_s:
@@ -423,34 +465,47 @@ def remote_control_of(path: Path | None) -> bool:
     return False
 
 
-def _lines_from_end(path: Path, block: int = 1 << 20, limit: int | None = None):
-    """The file's lines, newest first, read backwards in blocks so a long transcript is not read
-    whole to find its last few records. With `limit`, only the last `limit` bytes are read, and a
-    line cut by that edge is not yielded."""
-    with open(path, "rb") as f:
-        f.seek(0, os.SEEK_END)
-        end, rest = f.tell(), b""
-        floor = 0 if limit is None else max(0, end - limit)
-        while end > floor:
-            start = max(floor, end - block)
-            f.seek(start)
-            chunk = f.read(end - start) + rest
-            lines = chunk.split(b"\n")
-            rest = lines.pop(0) if start > 0 else b""
-            for line in reversed(lines):
-                if line.strip():
-                    yield line.decode("utf-8", "replace")
-            end = start
-
-
 #: the states `remote_control_state` reads from a transcript's own system records
 REMOTE_CONTROL_STATES = ("active", "off", "disconnected", "unavailable")
 #: how far back a transcript is read for its newest Remote Control record; a session whose newest
 #: record is older than that reads as unknown rather than costing a read of the whole file
 REMOTE_CONTROL_SCAN = 64 << 20
+#: what `remote_control_state` answers when it was given `since_byte` and nothing after it says otherwise
+UNCHANGED = "unchanged"
 
 
-def remote_control_state(path: Path | None, limit: int = REMOTE_CONTROL_SCAN) -> str | None:
+def line_end(path: Path) -> int | None:
+    """The offset just after the file's last complete line, 0 when it has none, None when the file cannot be
+    read. It marks where a read of the file ended: everything written later starts at or after it."""
+    try:
+        with open(path, "rb") as f:
+            end = f.seek(0, os.SEEK_END)
+            while end > 0:
+                start = max(0, end - (1 << 16))
+                f.seek(start)
+                found = f.read(end - start).rfind(b"\n")
+                if found >= 0:
+                    return start + found + 1
+                end = start
+    except OSError:
+        return None
+    return 0
+
+
+def _starts_a_line(path: Path, offset: int) -> bool:
+    """Whether `offset` is still where a line starts in this file, which a mark from `line_end` is until the
+    file is written anew."""
+    if offset == 0:
+        return True
+    with open(path, "rb") as f:
+        if offset > f.seek(0, os.SEEK_END):
+            return False
+        f.seek(offset - 1)
+        return f.read(1) == b"\n"
+
+
+def remote_control_state(path: Path | None, limit: int = REMOTE_CONTROL_SCAN,
+                         since_byte: int | None = None) -> str | None:
     """What the conversation's newest system record says about Remote Control: "active" (the bridge
     started), "off" (switched off in the session), "disconnected" (lost, which happens when the
     login stops working), "unavailable" (/remote-control was refused because the session runs
@@ -461,11 +516,25 @@ def remote_control_state(path: Path | None, limit: int = REMOTE_CONTROL_SCAN) ->
     the bridge starts or is switched off, an `informational` record when it is lost, and the answer
     to /remote-control as a `local_command` record. The same words also appear in the text of a
     conversation that discusses them and in the output of a command that searched for them, and a
-    reader that counted those would read a session's own grep as its state."""
+    reader that counted those would read a session's own grep as its state.
+
+    A caller that reads the state again and again gives `since_byte`, the `line_end` of the file at a
+    read of this same running session whose answer it kept. Only what was written after it is then read,
+    and `UNCHANGED` ("unchanged") says that nothing there changes the answer. Without it, a long session
+    answers None once more than `limit` bytes follow its last such record, although nothing changed, and
+    every read costs all of them. A mark that no longer fits the file (it was written anew) is read as if
+    none were given. When more than `limit` bytes follow the mark and the last `limit` of them hold no
+    record, the answer is None. The mark is a byte and not a time because the records of a transcript do
+    not always stand in the order of their times."""
     if path is None:
         return None
     try:
-        for line in _lines_from_end(Path(path), limit=limit):
+        nothing, edges = None, {"limit": limit}
+        if since_byte is not None and _starts_a_line(Path(path), since_byte):
+            if os.path.getsize(path) - since_byte <= limit:
+                # from the newline before the mark, so the first line after it is read whole
+                nothing, edges = UNCHANGED, {"floor_at": max(0, since_byte - 1)}
+        for line in _lines_from_end(Path(path), **edges):
             if "emote" not in line or '"system"' not in line:
                 continue
             try:
@@ -485,7 +554,7 @@ def remote_control_state(path: Path | None, limit: int = REMOTE_CONTROL_SCAN) ->
                 return "off"
     except OSError:
         return None
-    return None
+    return nothing
 
 
 def model_of(path: Path | None) -> tuple[str | None, str | None]:
@@ -518,6 +587,133 @@ def model_of(path: Path | None) -> tuple[str | None, str | None]:
     except OSError:
         pass
     return None, None
+
+
+#: what /model prints when it put the session on another model, as the first words of a command's own output. The name
+#: that follows stands in backticks, in older versions in bold
+_MODEL_SAID = re.compile(r"^<local-command-stdout>\s*Set model to (.+?)(?: and saved| for this session| \(| with |</local-|$)", re.S)
+_STYLED = re.compile(r"\x1b\[[0-9;]*m|`")
+#: how many answers older than `since` in a row end `model_now`'s reading, as records do not always stand in time order
+_OLDER_IN_A_ROW = 200
+
+
+class ModelNow(NamedTuple):
+    """`model_now`'s answer. `model` is the model the session is on, from its newest answer or a `/model` after it.
+    `typed` is what the newest `/model` put it on, in Claude Code's words ("Sonnet 5.6"), and `typed_at` when. Each is
+    None when the transcript does not say. `accounts.same_model` compares either with a model's id."""
+    model: str | None = None
+    typed: str | None = None
+    typed_at: dt.datetime | None = None
+
+
+def model_now(path: Path | None, since: dt.datetime | None = None) -> ModelNow:
+    """The model a session is on now, and the newest `/model` that set one.
+
+    `model_of` reads the last answer alone, so right after a switch it still names the model before it, and a program
+    that switches sessions by it would switch the same one again at every look. `typed_at` tells a model that was
+    chosen in the session from one its start gave it. `since`, such as the start of the session's process, leaves out what
+    is older, since a restart can start the session on another model. A subagent's records (`isSidechain`) are skipped."""
+    if path is None:
+        return ModelNow()
+    model, older = None, 0
+    try:
+        for line in _lines_from_end(Path(path)):
+            if '"assistant"' not in line and "Set model to" not in line:
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(d, dict):
+                continue
+            try:
+                at = dt.datetime.fromisoformat(str(d.get("timestamp")).replace("Z", "+00:00"))
+            except ValueError:
+                at = None
+            if since is not None:
+                if at is None:
+                    continue
+                if at < since:
+                    older += 1
+                    if older >= _OLDER_IN_A_ROW:
+                        break
+                    continue
+                older = 0
+            if d.get("isSidechain"):
+                continue
+            message = d.get("message") or {}
+            if d.get("type") == "assistant" and model is None:
+                name = d.get("requestedModel") or message.get("model")
+                model = name if name and not name.startswith("<") else None
+            elif d.get("type") == "user" and isinstance(message.get("content"), str):
+                said = _MODEL_SAID.match(_STYLED.sub("", message["content"]))
+                if said:
+                    return ModelNow(model or said.group(1).strip(), said.group(1).strip(), at)
+    except OSError:
+        pass
+    return ModelNow(model)
+
+
+#: what /effort prints when it set a level, as the first words of a command's own output
+_EFFORT_SAID = re.compile(r"^<local-command-stdout>\s*Set effort level to (\w+)")
+
+
+class EffortNow(NamedTuple):
+    """`effort_now`'s answer. `effort` is the level the session is on, from its newest answer or an `/effort` after it.
+    `was` is the level of the answers before those that share it. `typed` is what the newest `/effort` between two turns
+    set, and `typed_at` when. Each is None when the transcript does not say, and of `was` and `typed` only the nearer
+    one is read."""
+    effort: str | None = None
+    was: str | None = None
+    typed: str | None = None
+    typed_at: dt.datetime | None = None
+
+
+def effort_now(path: Path | None, since: dt.datetime | None = None) -> EffortNow:
+    """The effort level a session is on now, and the last change of it.
+
+    An `/effort` typed in the middle of a turn leaves no line in the transcript and counts from the next turn on, so
+    there only a change between two answers (`was`) shows it. Reading stops at the first change it finds going back, or
+    at `since`. A subagent's records are skipped, since it can run at a level of its own."""
+    if path is None:
+        return EffortNow()
+    effort, older = None, 0
+    try:
+        for line in _lines_from_end(Path(path)):
+            if '"assistant"' not in line and "Set effort level to" not in line:
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(d, dict) or d.get("isSidechain"):
+                continue
+            try:
+                at = dt.datetime.fromisoformat(str(d.get("timestamp")).replace("Z", "+00:00"))
+            except ValueError:
+                at = None
+            if since is not None:
+                if at is None:
+                    continue
+                if at < since:
+                    older += 1
+                    if older >= _OLDER_IN_A_ROW:
+                        break
+                    continue
+                older = 0
+            content = (d.get("message") or {}).get("content")
+            if d.get("type") == "assistant" and d.get("effort"):
+                if effort is None:
+                    effort = d["effort"]
+                elif d["effort"] != effort:
+                    return EffortNow(effort, d["effort"])
+            elif d.get("type") == "user" and isinstance(content, str):
+                said = _EFFORT_SAID.match(_STYLED.sub("", content))
+                if said:
+                    return EffortNow(effort or said.group(1).lower(), None, said.group(1).lower(), at)
+    except OSError:
+        pass
+    return EffortNow(effort)
 
 
 #: what the /effort command prints when it turns ultracode on or off
@@ -714,7 +910,7 @@ DIALOG = ("enter to confirm", "esc to cancel", "esc to discard", "do you want", 
 
 ASKING = "Claude is asking something on its screen"
 #: a dialog's choice under its cursor ("❯ 1. Yes"), which is not the input line
-OPTION = re.compile(r"^❯\s*\d+\.\s")
+OPTION = _frame.OPTION
 TYPED = "something is typed in its input line"
 #: and when the screen itself could not be read, so nothing about it is known
 UNREAD = "its screen could not be read"
@@ -771,6 +967,49 @@ def plain_screen(styled: str) -> str:
     return "\n".join(out)
 
 
+#: the frame around the input line is read in one place, `frame`, and kept here under its old names
+RULE_CHARS = _frame.RULE_CHARS
+_rule_line = _frame.rule_line
+_top_rule = _frame.top_rule
+_input_box = _frame.input_line
+
+
+def _why_no_box(lines: list[str]) -> str:
+    """Why no input box was found, described by the kind of each line rather than by its text.
+
+    A refusal that quoted the screen would put a session's own words into whatever reads it, so
+    this names only shapes and counts. It still tells the next reader which rule was missing,
+    which is the difference between a session that is busy and one whose frame this reader cannot
+    follow.
+
+    The status area is counted by position, as the lines below the last rule, because the glyphs
+    drawn there are not a reliable mark of it: a screen listing background tasks draws them with a
+    circle that also begins Claude's own messages higher up, and draws no box-drawing branch at
+    all.
+    """
+    at = [i for i, ln in enumerate(lines)
+          if ln.strip().startswith("\u276f") and not OPTION.match(ln.strip())]
+    options = sum(1 for ln in lines if OPTION.match(ln.strip()))
+    rules = [i for i, ln in enumerate(lines) if _rule_line(ln)]
+    status = len(lines) - rules[-1] - 1 if rules else None
+    if not at:
+        what = f"no input line on {len(lines)} lines"
+        if options:
+            what += f", {options} option line(s)"
+    else:
+        i = at[-1]
+        above = i and _top_rule(lines[i - 1])
+        below = i + 1 < len(lines) and _rule_line(lines[i + 1])
+        frame = ("a rule above and none below" if above else
+                 "a rule below and none above" if below else "no rule on either side")
+        what = f"an input line {len(lines) - i} line(s) from the bottom with {frame}"
+    if status:
+        what += f", {status} line(s) below the last rule"
+    elif not rules:
+        what += ", no rule anywhere"
+    return f"Claude's input box is not on its screen ({what})"
+
+
 def empty_prompt(screen: str | None) -> tuple[bool, str]:
     """Is Claude showing its empty input line, with nothing asked on screen?
 
@@ -780,30 +1019,35 @@ def empty_prompt(screen: str | None) -> tuple[bool, str]:
     if not screen:
         return False, UNREAD
     lines = [ln.rstrip() for ln in screen.splitlines() if ln.strip()]
+    box = _input_box(lines)
     tail = lines[-15:]
     # A dialog's words count only while it is live. A live dialog takes the place of the input line,
     # so an input line below the words means they are text above it: the echo Claude Code leaves of
     # a question that was answered or cancelled ("⎿ · Where do you want to start?"), or its own
     # prose ("Do you want me to ship it?"). Read as a question, such a line held the session until
     # it scrolled away.
-    inputs = [i for i, ln in enumerate(tail) if ln.strip().startswith("❯") and not OPTION.match(ln.strip())]
+    inputs = [box] if box is not None else []
     # A turn the account's usage limit stopped goes on by itself when the limit resets, and says so
     # under the input line ("Continuing automatically at 1:30am · esc to cancel"). That is no
     # question, and the session is not idle either: a restart or a typed message would drop the
     # turn it is about to continue. Only the line under the input line counts; the same words above
     # it are the stopped turn's own message, which stays on screen after it continued.
-    below = tail[inputs[-1] + 1:] if inputs else []
+    below = lines[box + 1:] if box is not None else []
     waits = next((ln for ln in below if CONTINUES in ln.lower()), None)
     if waits is not None:
         return False, f"{LIMITED} ({' '.join(waits.split())})"
-    asked = [i for i, ln in enumerate(tail)
+    # Only the screen above the box can hold a live dialog, because a dialog takes the input
+    # line's place: if a box was found, the dialog is gone. Below the box's lower rule is the
+    # status area, where a background task's own label is free text and can carry a dialog's
+    # words ("waiting for the user to press enter") without anything being asked.
+    scanned = lines[:box] if box is not None else lines
+    asked = [i for i, ln in enumerate(scanned)
              if any(d in ln.lower() for d in DIALOG) and CONTINUES not in ln.lower()]
-    if asked and not (inputs and inputs[-1] > asked[-1]):
+    if asked and box is None:
         return False, ASKING
-    prompts = [ln.strip() for ln in lines[-8:] if ln.strip().startswith("❯")]
-    if not prompts:
-        return False, "Claude's input line is not on its screen"
-    if prompts[-1] != "❯":
+    if box is None:
+        return False, _why_no_box(lines)
+    if lines[box].strip() != "❯":
         return False, TYPED
     if paste_open(screen):
         return False, PASTE_OPEN
@@ -913,6 +1157,7 @@ RC_MENU_HINTS = (RC_MENU[1], "esc to close")
 #: "Esc to interrupt" is excluded, since that is a running turn's hint and never this menu's
 RC_MENU_HINT = re.compile(r"\besc to (?!interrupt\b)[a-z]+")
 #: a line drawn only of the box rule that frames the input line
+#: a line drawn only of the box rule that frames the input line
 _RULE = re.compile(r"^[\u2500-\u257f]{3,}$")
 
 
@@ -933,13 +1178,268 @@ def rc_menu(screen: str | None) -> bool:
     return bool(at) and not any(_RULE.match(ln) for ln in window[at[-1] + 1:])
 
 
+#: the menu Claude Code shows when a session started under one account is sent a message while another
+#: account is signed in. Its first choice, with the cursor on it, is "Exit Claude Code"
+ACCOUNT_MENU = "this session belongs to another account"
+#: the choice that copies the conversation to the account signed in now and goes on with it
+COPY_CHOICE = re.compile(r"^Copy to (\S+) and continue$")
+#: the screen that asks again after that choice. Its cursor starts on "Go Back"
+COPY_CONFIRM = re.compile(r"^Copy this session to (\S+)\?$")
+#: the choice on that screen that goes on with the copy
+COPY_GO = "Continue"
+#: the last line of both screens, read loosely, as "enter to confirm" with any word after
+_CONFIRM_HINT = re.compile(r"^enter to confirm\b")
+
+
+def _choices(raw: list[str], start: int) -> tuple[list[str], int | None, int]:
+    """(the choices listed below line `start`, which one the cursor is on, the line after them).
+
+    A choice is the line the cursor ("❯") stands on, or a line indented two more than the cursor's
+    own indent, which is where Claude Code puts the others. A line at the menu's own indent is its
+    text (a heading, an explanation that wraps), so it is never read as a choice."""
+    marks = [i for i in range(start, len(raw)) if raw[i].lstrip().startswith("❯")]
+    if not marks:
+        return [], None, start
+    indent = len(raw[marks[0]]) - len(raw[marks[0]].lstrip())
+    choices, cursor, i = [], None, start
+    for i in range(start, len(raw)):
+        ln = raw[i]
+        lead = len(ln) - len(ln.lstrip())
+        text = ln.strip()
+        if _CONFIRM_HINT.match(text.lower()):
+            break
+        if text.startswith("❯") and lead == indent:
+            cursor = len(choices)
+            choices.append(text[1:].strip())
+        elif lead == indent + 2 and text:
+            choices.append(text)
+    return choices, cursor, i
+
+
+def live_session(pid: int | str | None, *, folder: Path | None = None) -> str | None:
+    """The conversation id a running Claude Code process holds now, from the file Claude Code keeps for
+    that process (`paths.SESSIONS`/<pid>.json), or None when there is no such file or it names none.
+
+    A conversation copied to another account (`answer_account_menu`) goes on under a new id in the
+    same process, so an id taken before the copy names a transcript nothing writes any more. This file
+    is Claude Code's own statement of which conversation the process is on, and it changes with the
+    copy. It is read only, never written, and a process that has ended can leave its file behind, so a
+    caller checks the process is alive when that matters."""
+    if pid in (None, ""):
+        return None
+    from .paths import SESSIONS   # noqa: PLC0415
+    try:
+        data = json.loads(((folder or SESSIONS) / f"{int(pid)}.json").read_text())
+    except (OSError, ValueError, TypeError):
+        return None
+    sid = data.get("sessionId") if isinstance(data, dict) else None
+    return sid if isinstance(sid, str) and sid else None
+
+
+def _alive(pid: int) -> bool:
+    return proclist.alive(pid) is True
+
+
+def turns(*, folder: Path | None = None, alive=_alive) -> list[dict]:
+    """Every running Claude Code process's own reading of its turn, from the file Claude Code keeps
+    for it (`paths.SESSIONS`/<pid>.json): {pid, name, status}, where `status` is Claude Code's word,
+    "idle" at its prompt and "busy" or "shell" while a turn or a command runs. A file whose process
+    has ended is left out. A file that cannot be read, of a process still running, is kept with
+    status None, since what it is doing is then unknown."""
+    out = []
+    for f in sorted((folder or _paths.SESSIONS).glob("*.json")):
+        if not f.stem.isdigit() or not alive(int(f.stem)):
+            continue
+        try:
+            data = json.loads(f.read_text())
+        except (OSError, ValueError):
+            data = None
+        data = data if isinstance(data, dict) else {}
+        status = data.get("status")
+        out.append({"pid": int(f.stem), "name": data.get("name"),
+                    "status": status if isinstance(status, str) and status else None})
+    return out
+
+
+#: command-line flags of a claude process that is not a session and never runs a turn (the browser
+#: extension's message host)
+NOT_A_SESSION = ("--chrome-native-host",)
+
+
+def running_claude(*, env: Mapping[str, str] | None = None) -> dict[int, str] | None:
+    """Every running process whose program is claude, as {pid: its command line}, or None when the
+    process list cannot be read. On macOS the list comes from the kernel (`proclist`), and elsewhere from
+    one `ps`."""
+    rows = proclist.snapshot()
+    if rows is not None:
+        named = {pid: (proclist.program(pid, row, words), words) for pid, (row, words) in rows.items()}
+        return {pid: " ".join(words or [program]) for pid, (program, words) in named.items()
+                if Path(program).name == "claude"}
+    try:
+        r = subprocess.run(["/bin/ps", "-axo", "pid=,comm=,args="], capture_output=True, text=True,
+                           env=env, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    out = {}
+    for line in r.stdout.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) >= 2 and parts[0].isdigit() and Path(parts[1]).name == "claude":
+            out[int(parts[0])] = parts[2] if len(parts) > 2 else parts[1]
+    return out
+
+
+def _named(args: str) -> str | None:
+    """The name a claude command line gives its session (-n or --name), or None."""
+    words = args.split()
+    for i, w in enumerate(words[:-1]):
+        if w in ("-n", "--name"):
+            return words[i + 1]
+    return None
+
+
+def quiet(*, folder: Path | None = None, alive=_alive, running=running_claude) -> tuple[bool, str]:
+    """(no running Claude Code process is in a turn, why). Quiet only when every running process says
+    "idle"; any other word, or none, is a turn that may be running, and the answer names it.
+
+    A running claude process with no file of its own (an older Claude Code, a file not written yet) has
+    no reading at all, so it counts as not idle too, unless its command line says it is not a session
+    (NOT_A_SESSION). When the process list cannot be read, nothing is quiet."""
+    found = turns(folder=folder, alive=alive)
+    procs = running()
+    if procs is None:
+        return False, "the running claude processes could not be listed"
+    filed = {t["pid"] for t in found}
+    unfiled = [{"pid": pid, "name": _named(args), "status": "no session file"} for pid, args in sorted(procs.items())
+               if pid not in filed and not any(flag in args.split() for flag in NOT_A_SESSION)]
+    found = found + unfiled
+    working = [t for t in found if t["status"] != "idle"]
+    if working:
+        said = ", ".join(f"{t['name'] or 'pid ' + str(t['pid'])} ({t['status'] or 'unknown'})" for t in working)
+        return False, f"{len(working)} of {len(found)} Claude Code sessions are not idle: {said}"
+    return True, f"all {len(found)} Claude Code sessions are idle"
+
+
+def account_menu(screen: str | None) -> dict | None:
+    """The account dialog on a session's screen, or None when there is none.
+
+    Two screens are read. The menu ("This session belongs to another account") comes when a session
+    begun under one account is sent a message after another account signed in, and nothing is sent
+    until it is answered. Its choices are "Exit Claude Code" (with the cursor on it), "Change login",
+    "Copy to <account> and continue", and on some versions a "Continue, and don't ask again" line.
+    Choosing the copy brings a second screen ("Copy this session to <account>?") whose cursor starts
+    on "Go Back".
+
+    The answer is a dict: `screen` ("menu" or "confirm"), `choices` (their text, top to bottom),
+    `cursor` (the index the cursor is on, None when none was seen), `go` (the index of the choice
+    that goes on with the copy, None when the screen has none) and `to` (the account named).
+
+    A dialog counts only while it is live, the same rule as `dialog`: an input box drawn below its
+    words means they are the conversation's text, not a question."""
+    raw = [ln for ln in (screen or "").splitlines() if ln.strip()]
+    if not raw:
+        return None
+    tail = len(raw) - 20
+    heads = [i for i in range(max(0, tail), len(raw))
+             if raw[i].strip().lower() == ACCOUNT_MENU or COPY_CONFIRM.match(raw[i].strip())]
+    if not heads:
+        return None
+    head = heads[-1]
+    box = _frame.input_line([ln.strip() for ln in raw])
+    if box is not None and box > head:
+        return None
+    choices, cursor, end = _choices(raw, head + 1)
+    if not choices or end >= len(raw) or not _CONFIRM_HINT.match(raw[end].strip().lower()):
+        return None
+    confirm = COPY_CONFIRM.match(raw[head].strip())
+    if confirm:
+        go = next((i for i, c in enumerate(choices) if c == COPY_GO), None)
+        return {"screen": "confirm", "choices": choices, "cursor": cursor, "go": go, "to": confirm.group(1)}
+    copy = [(i, COPY_CHOICE.match(c)) for i, c in enumerate(choices)]
+    copy = [(i, m) for i, m in copy if m]
+    return {"screen": "menu", "choices": choices, "cursor": cursor,
+            "go": copy[0][0] if copy else None, "to": copy[0][1].group(1) if copy else None}
+
+
+def account_keys(screen: str | None) -> list[str] | None:
+    """The keys that move the account dialog's cursor to the choice that copies the conversation and
+    goes on, then confirm it. None when no account dialog is on screen, its cursor was not seen, or it
+    offers no such choice. Pure: nothing is pressed."""
+    menu = account_menu(screen)
+    if not menu or menu["cursor"] is None or menu["go"] is None:
+        return None
+    step = menu["go"] - menu["cursor"]
+    return (["Down"] * step if step > 0 else ["Up"] * -step) + ["Enter"]
+
+
+def answer_account_menu(target: str, *, transport: str = "tmux", env: Mapping[str, str] | None = None,
+                        screen: Callable[[], str | None] | None = None,
+                        press: Callable[[str], tuple[bool, str]] | None = None,
+                        sleep: Callable[[float], None] = time.sleep, tries: int = 20,
+                        gap: float = 0.3) -> tuple[bool, str]:
+    """Answer Claude Code's account dialog in a tmux session by copying the conversation to the
+    account signed in now and going on with it: (done, what happened, or why not).
+
+    The menu's cursor starts on "Exit Claude Code" and the confirm screen's on "Go Back", so a bare
+    Enter on either ends the session or undoes the choice. Each screen is therefore answered the
+    same careful way. The cursor is moved with Up or Down, the screen is read again until the cursor
+    stands on the copy choice, and only then is Enter pressed. A cursor that does not get there in
+    `tries` reads gets no Enter at all. After the confirm screen the session's input box has to come
+    back for the answer to count. In iTerm2 no key is pressed, because `inject.press` reaches tmux
+    sessions only, and the dialog is named instead."""
+    if transport != "tmux":
+        return False, "its account menu is open in iTerm2, where no key is pressed"
+    screen = screen or (lambda: screen_of(transport, target, env=env))
+    press = press or (lambda key: _inject.press(target, key, transport=transport, env=env))
+    to = None
+    for stage in range(3):
+        seen = screen()
+        menu = account_menu(seen)
+        if menu is None:
+            if stage and seen is not None and _frame.input_line([ln.strip() for ln in seen.splitlines()
+                                                                  if ln.strip()]) is not None:
+                return True, f"copied the conversation to {to} and went on"
+            if stage:
+                return False, "the account menu closed, but the input box did not come back"
+            return False, "no account menu on its screen"
+        to = menu["to"] or to
+        keys = account_keys(seen)
+        if keys is None:
+            return False, (f"its {menu['screen']} screen offers no choice that copies the conversation"
+                           if menu["go"] is None else f"the cursor on its {menu['screen']} screen was not seen")
+        for key in keys[:-1]:
+            ok, why = press(key)
+            if not ok:
+                return False, f"{key} did not reach it ({why})"
+        for _ in range(tries):
+            if account_keys(seen) == ["Enter"]:
+                break
+            sleep(gap)
+            seen = screen()
+        else:
+            return False, f"the cursor did not reach the copy choice on its {menu['screen']} screen"
+        ok, why = press("Enter")
+        if not ok:
+            return False, f"Enter did not reach it ({why})"
+        for _ in range(tries):
+            sleep(gap)
+            after = account_menu(screen())
+            if after is None or after["screen"] != menu["screen"]:
+                break
+        else:
+            return False, f"its {menu['screen']} screen stayed after Enter"
+    return False, "the account menu came back after it was answered"
+
+
 #: the rating question Claude Code shows above the input line now and then. It does not take the place of
 #: the input line, but while it shows, a digit typed first is read as a rating
 SURVEY = "how is claude doing this session"
 #: the dialogs `dialog` names, each by words its own lines carry, in the order they are tried: the
 #: Remote Control menu first, then the folder trust prompt, the exit dialog that offers unsent
 #: feedback, a permission question, and a list to pick from (a question asked of the user)
-DIALOG_NAMES = (("trust_folder", ("trust this folder",)),
+DIALOG_NAMES = (("account_menu", (ACCOUNT_MENU, "copy this session to")),
+                ("trust_folder", ("trust this folder",)),
                 ("exit_feedback", ("enter to review", "esc to discard")),
                 ("permission", ("do you want",)),
                 ("question", ("enter to select", "esc to cancel")))
@@ -952,12 +1452,14 @@ def dialog(screen: str | None) -> str | None:
     rule `empty_prompt` reads as ASKING. That is how a session waiting on a dialog differs from one
     busy with a turn: a running turn keeps its input line under the spinner, and a dialog takes its
     place. The rating question (`SURVEY`) is the one exception, since it sits above the input line,
-    and it is named while it shows. Names are "remote_control_menu", "trust_folder", "exit_feedback",
-    "permission", "question" and "survey". A dialog none of them matches is "other: " and its last
+    and it is named while it shows. Names are "remote_control_menu", "account_menu" (the menu of
+    `account_menu` or its confirm screen), "trust_folder", "exit_feedback", "permission", "question" and
+    "survey". A dialog none of them matches is "other: " and its last
     line, so a new one is still seen and can be told apart. Reading presses nothing."""
     if not screen:
         return None
     lines = [ln.strip() for ln in screen.splitlines() if ln.strip()]
+    box = _input_box(lines)
     tail = lines[-15:]
     if empty_prompt(screen)[1] == ASKING:
         if rc_menu(screen):
@@ -967,8 +1469,7 @@ def dialog(screen: str | None) -> str | None:
             if any(w in ln for ln in low for w in words):
                 return name
         return "other: " + tail[-1][:80]
-    inputs = [i for i, ln in enumerate(tail) if ln.startswith("❯") and not OPTION.match(ln)]
-    above = tail[:inputs[-1]] if inputs else []
+    above = lines[:box] if box is not None else []
     if any(SURVEY in ln.lower() for ln in above[-6:]):
         return "survey"
     return None
@@ -1157,10 +1658,64 @@ def last_start(path: Path | None) -> str | None:
     return found
 
 
+#: how a background command's own result begins, with its id, and how a stop's result begins
+STARTED = "Command running in background with ID: "
+STOPPED = "Successfully stopped task: "
+_ID = re.compile(r"[A-Za-z0-9]+")
+
+
+def _results(rec: dict) -> list[tuple[str, str]]:
+    """Pure. (tool_use_id, text) of each tool result in one transcript record."""
+    out = []
+    for c in (rec.get("message") or {}).get("content") or []:
+        if isinstance(c, dict) and c.get("type") == "tool_result" and c.get("tool_use_id"):
+            body = c.get("content")
+            if isinstance(body, list):
+                body = " ".join(str(b.get("text", "")) for b in body if isinstance(b, dict))
+            out.append((c["tool_use_id"], str(body or "")))
+    return out
+
+
+def _after(said: str, opening: str) -> str | None:
+    """Pure. The id right after `opening` when `said` begins with it, or None."""
+    if not said.startswith(opening):
+        return None
+    m = _ID.match(said[len(opening):])
+    return m.group(0) if m else None
+
+
+def background_id(told: dict, text: str) -> str | None:
+    """Pure. The id a background command's own tool result gives it (`backgroundTaskId`, or its
+    first words), or None. Text that only mentions the words, such as a search's output, is not one."""
+    return str(told["backgroundTaskId"]) if told.get("backgroundTaskId") else _after(text.lstrip(), STARTED)
+
+
+def stopped_id(told: dict, text: str) -> str | None:
+    """Pure. The background id a stop tool's result says it stopped, or None. Only a result whose own
+    message begins "Successfully stopped task" counts, so a failed stop, or another tool's output that
+    quotes those words, stops nothing."""
+    said = told.get("message")
+    if said is None and text.lstrip().startswith("{"):
+        try:
+            said = (json.loads(text) or {}).get("message")
+        except (ValueError, AttributeError):
+            said = None
+    said = str(text if said is None else said).lstrip()
+    named = _after(said, STOPPED)
+    if named is None:
+        return None
+    return str(told.get("task_id") or named)
+
+
 def unfinished_background(path: Path | None, since: str | None = None) -> list[dict]:
     """Background shell commands a chat started that never finished: a `run_in_background` tool
-    call with no task notification after it. Each is {"tool_use_id", "command", "description",
-    "at"}, oldest first, or [] when the transcript cannot be read.
+    call with no task notification after it, and not stopped by the chat (a stop tool's result
+    "Successfully stopped task: <id>" naming the id its own result gave). Each is {"tool_use_id",
+    "command", "description", "at"}, oldest first, or [] when the transcript cannot be read.
+
+    A command the chat stopped gets no task notification, so without the stop it would be listed
+    as unfinished at every later restart. Both ids are read from tool results only (the structured
+    `backgroundTaskId` and `task_id`, or their words), never from text a person or a chat pasted.
 
     When a chat is stopped (a restart, a crash), its background commands stop with it, and the
     resumed chat is told only that "a background shell command didn't finish", without the
@@ -1173,9 +1728,25 @@ def unfinished_background(path: Path | None, since: str | None = None) -> list[d
         return []
     started: dict[str, dict] = {}
     seen: set[str] = set()
+    background: dict[str, str] = {}     # background id -> the tool_use_id that started it
+    stopped: set[str] = set()
     try:
         with open(path, "rb") as fh:
             for raw in fh:
+                if b'"tool_result"' in raw and (b"backgroundTaskId" in raw or STARTED.encode() in raw
+                                                or STOPPED.encode() in raw):
+                    try:
+                        rec = json.loads(raw)
+                    except ValueError:
+                        continue
+                    told = rec.get("toolUseResult") if isinstance(rec.get("toolUseResult"), dict) else {}
+                    for use_id, text in _results(rec):
+                        bg = background_id(told, text)
+                        if bg:
+                            background[bg] = use_id
+                        ended = stopped_id(told, text)
+                        if ended:
+                            stopped.add(ended)
                 if b"run_in_background" in raw and b'"tool_use"' in raw:
                     try:
                         rec = json.loads(raw)
@@ -1191,6 +1762,7 @@ def unfinished_background(path: Path | None, since: str | None = None) -> list[d
                     seen.update(m.decode() for m in re.findall(rb"<tool-use-id>([^<]+)</tool-use-id>", raw))
     except OSError:
         return []
+    seen.update(background[b] for b in stopped if b in background)
     return [t for k, t in started.items()
             if k not in seen and (since is None or (t["at"] or "") >= since)]
 
@@ -1404,17 +1976,24 @@ def _decorated(node: ast.AST, decorator: str) -> bool:
         for d in node.decorator_list)
 
 
-def tool_digests(source: str, decorator: str = "tool") -> dict[str, str]:
+def tool_digests(source: str, decorator: str = "tool", *, code_only: bool = False) -> dict[str, str]:
     """A digest of each function in a Python module's text that is decorated `@<object>.<decorator>()`
     (an MCP server's tools, as FastMCP declares them), by function name, and under "" a digest of the
     rest of the module, the code every tool shares. Comments and layout do not count: each digest is
     taken over the syntax tree, so two readings differ only for a tool whose code, arguments or
     description changed, and a changed "" means every tool may behave differently. {} for text that
-    is not Python."""
+    is not Python.
+
+    `code_only` leaves every docstring out (the module's, each tool's, which is its description, and
+    each helper's), so two readings differ only where the code or the arguments changed. A client
+    that already loaded a tool keeps the description it loaded, so a new description alone gives a
+    restarted session nothing it can run; this is the reading for deciding whether new code waits."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
         return {}
+    if code_only:
+        tree = _without_docstrings(tree)
     out: dict[str, str] = {}
 
     def digest(node: ast.AST) -> str:
@@ -1432,6 +2011,18 @@ def tool_digests(source: str, decorator: str = "tool") -> dict[str, str]:
 
     out[""] = digest(_Shared().visit(tree))
     return out
+
+def _without_docstrings(tree: ast.Module) -> ast.Module:
+    """`tree` with the docstring of the module, of each class and of each function taken out. A body
+    that held only its docstring keeps a `pass`, so the tree stays a valid module."""
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = node.body
+            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
+                    and isinstance(body[0].value.value, str):
+                node.body = body[1:] or [ast.Pass()]
+    return tree
+
 
 def _whole_file(result) -> str | None:
     """The path a tool result shows the whole content of, or None (a range, an image, an error)."""
@@ -1759,13 +2350,58 @@ def process_args(pid: int, *, env: Mapping[str, str] | None = None) -> str:
         return ""
 
 
+def process_folder(pid: int, *, env: Mapping[str, str] | None = None) -> str | None:
+    """The folder a process runs in, or None when it cannot be read.
+
+    Linux names it in /proc, with " (deleted)" after a folder that was removed; macOS's kernel names it
+    (`proclist.folder`), and elsewhere lsof, and both keep naming the path after the folder is removed. All
+    answer the path, so a folder made again at that path is the one a `cd` reaches."""
+    try:
+        return os.readlink(f"/proc/{int(pid)}/cwd").removesuffix(" (deleted)")
+    except (OSError, ValueError):
+        pass
+    if (known := proclist.folder(int(pid))) is not None:
+        return known
+    lsof = shutil.which("lsof", path=(env or os.environ).get("PATH", "") + ":/usr/sbin:/usr/bin")
+    if not lsof:
+        return None
+    try:
+        out = subprocess.run([lsof, "-a", "-p", str(pid), "-d", "cwd", "-Fn"], capture_output=True, check=False,
+                             text=True, timeout=5, env=env).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return next((line[1:] for line in out.splitlines() if line.startswith("n") and len(line) > 1), None)
+
+
 def _wait(pred: Callable[[], bool], seconds: float, step: float = 2.0) -> bool:
-    end = time.time() + seconds
-    while time.time() < end:
-        if pred():
-            return True
-        time.sleep(step)
-    return False
+    """`pred()` became true within `seconds`.
+
+    It waits on the condition through `waiting.until`, which tests the condition before waiting at all
+    and then grows its gap, so a chat that comes back quickly is noticed in a tenth of a second rather
+    than at the end of a fixed step.
+
+    ⭐ The gaps here are much longer than `until`'s own defaults, and deliberately so. These conditions
+    run a process or read a terminal's screen, so testing one is not cheap, and checking a 90 second
+    wait thousands of times would cost far more than the waiting. Starting at a tenth of a second and
+    growing to `step` tests it about as many times as the fixed step did, while noticing a quick
+    answer twenty times sooner.
+
+    ⛔ The deadline is monotonic, where this used to take it from the wall clock. A wall-clock deadline
+    moves when the machine's clock is corrected, so a wait could end early or run long for a reason
+    that had nothing to do with what it waited for.
+
+    A reading that times out (`TimeoutError`, as `inject.tmux_sessions` raises for a tmux server that
+    has not answered) counts as "not yet", and the wait goes on to its own deadline. A restart waits
+    here after it has ended the chat's process, so letting a slow reading end the wait would leave the
+    chat stopped and not resumed. Every other error, a missing program included, is raised as before.
+    """
+    def holds() -> bool:
+        try:
+            return pred()
+        except TimeoutError:
+            return False
+
+    return bool(_waiting.until(holds, most=seconds, first=0.1, step_max=step))
 
 
 def restart_iterm(pid: int, session_id: str, cwd: str, chat_id: str, *,
@@ -1816,14 +2452,24 @@ def restart_iterm(pid: int, session_id: str, cwd: str, chat_id: str, *,
 
 def restart_tmux(pid: int, name: str, chat_id: str, *, command: str | None = None,
                  env: Mapping[str, str] | None = None, stop_s: float = 30,
-                 back_s: float = 90) -> tuple[bool, str]:
+                 back_s: float = 90, cwd: str | None = None) -> tuple[bool, str]:
     """End the chat in tmux session `name` and resume the same conversation INSIDE ITS OWN PANE.
 
     The pane's shell outlives Claude (`chat.new` and `restart_into_tmux` both start a shell and type
     claude into it), so the session, the terminal showing it and its desktop all stay as they are.
     ⛔ This used to end the session and start a new one, which opened a new window for a chat that
     had been shown in a tab the person chose (2026-10-11). `command` is the resume line when the
-    caller knows better (a chat on a local model); by default it is built from the process."""
+    caller knows better (a chat on a local model); by default it is built from the process.
+
+    The resume line is typed after `cd <folder> &&`, as `restart_iterm` does, where the folder is `cwd`
+    or, when that is not given, the one the Claude process runs in. A pane's shell keeps the folder it
+    entered, so when that folder was deleted and made again at the same path, `claude --resume` typed
+    there exits at once ("The current directory no longer exists") and the chat is left at a shell
+    prompt. And when no folder is at that path any more, nothing is ended: a resume could not start."""
+    folder = cwd or process_folder(pid, env=env)
+    if folder is not None and not os.path.isdir(folder):
+        return False, (f"the folder {folder} that {name} runs in no longer exists, so Claude was left "
+                       f"running: a resume could not start there")
     if command is None:
         mode = permission_mode(screen_of("tmux", name, env=env))
         transcript = transcript_of(chat_id)
@@ -1843,7 +2489,8 @@ def restart_tmux(pid: int, name: str, chat_id: str, *, command: str | None = Non
 
     if not _wait(lambda: pane() is not None and not _inject.looks_like_claude("tmux", pane()), stop_s):
         return False, f"Claude did not stop in {name} within {int(stop_s)} seconds"
-    ok, how = _inject.send_tmux(name, command, True, env=env)
+    line = f"cd {shlex.quote(folder)} && {command}" if folder is not None else command
+    ok, how = _inject.send_tmux(name, line, True, env=env)
     if not ok:
         return False, f"could not type the resume line into {name} ({how})"
     if not _wait(lambda: pane() is not None and _inject.looks_like_claude("tmux", pane()), back_s):

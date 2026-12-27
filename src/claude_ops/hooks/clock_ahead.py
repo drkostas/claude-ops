@@ -16,7 +16,9 @@ alone:
 
 - a time with a zone or an offset after it (`08:46Z`, `05:25 UTC`, `10:00 -03`, `10:00+02:00`, and the
   words in `zones`);
-- a time with a date before it that is not today (`15 Nov 10:00`, `2026-11-15T10:00`);
+- a time with a date beside it that is not today, before it or after it (`15 Nov 10:00`,
+  `2026-11-15T10:00`, `10:00 on 15 Nov`), or the name of another weekday (`Mon 02:48`, `on Friday at
+  09:00`, `09:00 on Friday`);
 - text in code (fenced, indented or inline) and in quotes, which is usually a log line or a name;
 - a time with one of `forward_words` before it in the same sentence (`after 17:49`, `until 15:00`,
   `between 14:00 and 15:30`), since a time still to come is written ahead on purpose;
@@ -45,19 +47,23 @@ What it reads, from a JSON file:
 `tools` maps a tool's name to the arguments of it that hold text a person reads (never one that holds
 when to do something). An argument that is a list or an object is read by every string inside it.
 `commands` names programs run in Bash and the flags whose next word is such text (`--text value` or
-`--text=value`). With `messages`, a git commit message and the text of a gh command that writes (a
+`--text=value`). A variable the same line assigned (`T="..."; notes.sh --text "$T"`) is read, and so is
+`$(cat FILE)`. A text that comes from another command's output, or from a variable set elsewhere, cannot be
+read before the command runs. The call goes through, and the hook says which part it did not check. With `messages`, a git commit message and the text of a gh command that writes (a
 pull request's or an issue's title and body, a comment, a `gh api` body) are read too, the way the
 public-voice hook reads them. `files` holds glob patterns (`~` is expanded, and `*` also matches `/`)
 of files whose written text is read: what a Write, an Edit or a MultiEdit puts in such a file, and
 what a Bash line writes into one (a here-document given to `cat` or `tee`, `echo` and `printf`
 sent to it with `>` or `>>`, and the new text of each substitution a `sed -i` or a `perl -i -p`
-makes in it). Only the lines the file does not hold yet are judged, so rewriting a
+makes in it, and the strings of a program's inline code that names the file as a literal path, such
+as a here-document to `python3 -` or `python3 -c`, since that program writes the file itself). Only the lines the file does not hold yet are judged, so rewriting a
 note does not judge the times already in it. Without `forward_words`, `zones` or the window, the
 defaults here are used.
 
 The file is `--config`, else `CLAUDE_OPS_CLOCK_AHEAD_CONFIG`, else `~/.config/claude-ops/clock-ahead.json`.
 With no file nothing is read and nothing is refused. On anything unexpected the call goes through: a
 broken hook must never stop work.
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 
     claude-ops hook clock-ahead          # reads the tool call on stdin
     python3 -P -m claude_ops.hooks.clock_ahead [--config FILE]
@@ -71,7 +77,7 @@ import os
 import re
 import sys
 
-from . import commandline
+from . import commandline, ending
 
 DEFAULT_CONFIG = "~/.config/claude-ops/clock-ahead.json"
 CONFIG_ENV = "CLAUDE_OPS_CLOCK_AHEAD_CONFIG"
@@ -89,6 +95,10 @@ FORWARD_WORDS_BACK = 3
 #: words that mark the whole sentence as a condition, a future or another day, wherever they sit before the
 #: time. Every other forward word (by, from, after) names who or what as often as when, so it counts only
 #: among the last FORWARD_WORDS_BACK words
+#: "by" is a deadline word only when the time follows it, as in "by 14:00" or "by about 14:00". In "by hand at
+#: 14:00" or "by accident at 14:00" the time belongs to "at", so such a "by" is taken out before the forward
+#: words are looked for. The sentence given to it ends where the time starts, so the end of the text is the time.
+_BY_NOT_BEFORE_TIME = re.compile(r"\bby\b(?!\s*(?:(?:about|around|roughly|approximately)\s*)?$)", re.I)
 SENTENCE_WIDE = ("if", "will", "tomorrow", "tonight")
 
 #: a time of day. A colon may end it when a space or the end of the text follows, as in a log line that starts
@@ -105,6 +115,22 @@ _MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct",
 _ISO_DATE = re.compile(r"(\d{4})-(\d{2})-(\d{2})(?:T|\s+)?(?:at\s+)?$")
 _DAY_MONTH = re.compile(r"(\d{1,2})\s+([A-Za-z]{3,9})\.?,?(?:\s+(\d{4}))?,?\s+(?:at\s+)?$")
 _MONTH_DAY = re.compile(r"([A-Za-z]{3,9})\.?\s+(\d{1,2}),?(?:\s+(\d{4}))?,?\s+(?:at\s+)?$")
+#: ⭐ THE SAME THREE DATES, LOOKED FOR JUST AFTER A TIME. The three patterns above end in `$`, so each one
+#: only ever matched a date that sits immediately BEFORE the time, and a sentence that puts the date after it
+#: ("00:05 on 17 Nov", "13:30, 2026-03-10") read as a bare time and was judged against today's clock. Nothing
+#: decided that; the patterns simply looked one way. These are the same shapes turned round, anchored at the
+#: start of the text that follows the time, and the connector between them is only what a sentence actually
+#: writes there (a comma, "on", "of"). A full stop is not one of them, so a date in the next sentence cannot
+#: reach back and exempt this time.
+_JOIN = r"^\s*(?:,\s*)?(?:(?:on|of)\s*)?"
+_ISO_DATE_AFTER = re.compile(_JOIN + r"(\d{4})-(\d{2})-(\d{2})\b")
+_DAY_MONTH_AFTER = re.compile(_JOIN + r"(\d{1,2})\s+([A-Za-z]{3,9})\.?(?:,?\s+(\d{4}))?\b")
+_MONTH_DAY_AFTER = re.compile(_JOIN + r"([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:,?\s+(\d{4}))?\b")
+#: a weekday's name beside a time. The short forms count only with a capital, since "sat" and "sun" are words too
+_DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+_DAY_NAME = (r"((?i:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|Mon|Tues?|Wed|Thu(?:rs?)?|Fri|Sat|Sun)")
+_WEEKDAY = re.compile(r"\b" + _DAY_NAME + r"\.?,?\s+(?:at\s+)?$")
+_WEEKDAY_AFTER = re.compile(_JOIN + _DAY_NAME + r"\b")
 _SENTENCE_END = re.compile(r"[.!?;]\s|\n")
 #: a dotted time of day (`13.22`, `13.22.05`). It is judged only where `dotted_expected` says a time is
 #: expected, since `1.04` and `3.14` are as often a decimal or a version
@@ -126,7 +152,7 @@ class Config:
         self.tools = {str(k): [str(a) for a in (v or [])] for k, v in (d.get("tools") or {}).items()
                       if isinstance(v, list)}
         self.commands = [(str(c["program"]), [str(f) for f in c.get("flags") or []])
-                         for c in d.get("commands") or [] if isinstance(c, dict) and c.get("program")]
+                         for c in d.get("commands") or [] if isinstance(c, dict) and str(c.get("program") or "").strip()]
         self.messages = bool(d.get("messages"))
         self.files = [os.path.abspath(os.path.expanduser(str(f))) for f in d.get("files") or []]
         self.zones = [str(z) for z in (d.get("zones") or DEFAULT_ZONES)]
@@ -163,8 +189,9 @@ def load(path: str) -> Config:
     """The configuration in this file. A missing or unreadable file reads nothing."""
     try:
         with open(path) as f:
-            return Config(json.load(f))
-    except Exception:  # noqa: BLE001 - no configuration, nothing read
+            return Config(ending.mapping(json.load(f)))
+    except Exception as e:  # noqa: BLE001 - no configuration, nothing read
+        ending.unread(e, path, DEFAULT_CONFIG)
         return Config()
 
 
@@ -185,24 +212,37 @@ def _month(word: str) -> int | None:
     return _MONTHS.index(w) + 1 if w in _MONTHS else None
 
 
-def dated(before: str, today: dt.date) -> bool | None:
-    """Whether the words just before a time give it a date: True when that date is today, False when it
-    is another day, None when there is no date."""
-    m = _ISO_DATE.search(before)
+def _dated(text: str, today: dt.date, iso, day_month, month_day, weekday) -> bool | None:
+    """Whether `text` holds a date beside a time, with the four patterns given: True when that date is
+    today, False when it is another day, None when there is none. One body, so a date before a time and a
+    date after it can never be read by two different rules."""
+    m = iso.search(text)
     if m:
         try:
             return dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3))) == today
         except ValueError:
             return False
-    for rx, day_i, month_i in ((_DAY_MONTH, 1, 2), (_MONTH_DAY, 2, 1)):
-        m = rx.search(before)
+    for rx, day_i, month_i in ((day_month, 1, 2), (month_day, 2, 1)):
+        m = rx.search(text)
         if m and _month(m.group(month_i)):
             try:
                 year = int(m.group(3)) if m.group(3) else today.year
                 return dt.date(year, _month(m.group(month_i)), int(m.group(day_i))) == today
             except ValueError:
                 return False
-    return None
+    m = weekday.search(text)
+    return _DAYS.index(m.group(1)[:3].lower()) == today.weekday() if m else None
+
+
+def dated(before: str, today: dt.date) -> bool | None:
+    """Whether the words just before a time give it a date: True when that date is today, False when it
+    is another day, None when there is no date."""
+    return _dated(before, today, _ISO_DATE, _DAY_MONTH, _MONTH_DAY, _WEEKDAY)
+
+
+def dated_after(after: str, today: dt.date) -> bool | None:
+    """The same for the words just after a time ("00:05 on 17 Nov"), answering the same three values."""
+    return _dated(after, today, _ISO_DATE_AFTER, _DAY_MONTH_AFTER, _MONTH_DAY_AFTER, _WEEKDAY_AFTER)
 
 
 def dotted_expected(text: str, m: re.Match, today: dt.date) -> bool:
@@ -228,7 +268,14 @@ def ahead(text: str, now: dt.datetime, cfg: Config) -> list[tuple[str, float]]:
     """(the time as written, minutes ahead of `now`) for each bare time of day in `text` that is more
     than `min_minutes` and at most `max_minutes` ahead of the clock, with what is left alone (see the
     module's words) taken out first."""
-    clean, out = prose(text, cfg), []
+    return [(m.group(0), minutes)
+            for m, minutes in ahead_in(prose(text, cfg), now, cfg, cfg.min_minutes, cfg.max_minutes)]
+
+
+def ahead_in(clean: str, now: dt.datetime, cfg: Config, least: float, most: float) -> list[tuple[re.Match, float]]:
+    """`ahead` over a text `prose` has already cleaned, with the caller's own window, and with each time's
+    place in that text, for a reader that judges the words around it (`claude_ops.claimed_times`)."""
+    out = []
     for m in times(clean, now.date()):
         after = clean[m.end():m.end() + 12]
         if _OFFSET.match(after) or (cfg.zone_re and cfg.zone_re.match(after)):
@@ -237,6 +284,9 @@ def ahead(text: str, now: dt.datetime, cfg: Config) -> list[tuple[str, float]]:
         before = clean[start:m.start()]
         ends = list(_SENTENCE_END.finditer(before))
         sentence = before[ends[-1].end():] if ends else before
+        # "by" followed by anything but the time says how or by whom something was done, so it is taken out
+        # before the forward words are looked for ("I ran it by hand at 13:25" is a past time)
+        sentence = _BY_NOT_BEFORE_TIME.sub(" ", sentence)
         near = " ".join(sentence.split()[-cfg.forward_back:])
         if cfg.forward_re and cfg.forward_re.search(near):
             continue
@@ -245,31 +295,62 @@ def ahead(text: str, now: dt.datetime, cfg: Config) -> list[tuple[str, float]]:
         if _NOT.search(before):
             continue
         on = dated(before, now.date())
+        if on is None:
+            # nothing before the time said which day, so ask the words after it, in the same window the
+            # other way round. A date immediately before wins, because it is the nearer of the two
+            on = dated_after(clean[m.end():m.end() + LOOKBACK], now.date())
         if on is False:
             continue
         written = now.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0)
         minutes = (written - now).total_seconds() / 60
-        if cfg.min_minutes < minutes <= cfg.max_minutes:
-            out.append((m.group(0), minutes))
+        if least < minutes <= most:
+            out.append((m, minutes))
     return out
 
 
-def _command_texts(command: str, cwd: str, cfg: Config) -> list[str]:
-    """The text each configured program's flags carry in a Bash command."""
+def _command_texts(command: str, cwd: str, cfg: Config) -> list[tuple[str, list[str]]]:
+    """(the text, the parts of it that could not be read) of each configured program's flags in a Bash
+    command. A variable the line assigned is read (commandline.filled), so a text built in one is judged like
+    a text typed after the flag."""
     texts = []
-    for cmd, _here in commandline.steps(command, cwd):
+    written = {os.path.normpath(p): t for p, t in commandline.writes(command, cwd)}
+    for cmd, here in commandline.steps(command, cwd):
         words = cmd.get("words") or []
         for i, w in enumerate(words):
             for program, flags in cfg.commands:
-                if os.path.basename(w) != program:
+                # "send.sh" is every call of it, and "send.sh tell" only the calls whose next word is tell
+                name, *sub = program.split()
+                if os.path.basename(w) != name or words[i + 1:i + 1 + len(sub)] != sub:
                     continue
-                rest = words[i + 1:]
+                rest = words[i + 1 + len(sub):]
                 for j, a in enumerate(rest):
                     if a in flags and j + 1 < len(rest):
-                        texts.append(rest[j + 1])
+                        texts.append(commandline.filled(rest[j + 1], cmd["names"], here, written))
                     elif "=" in a and a.split("=", 1)[0] in flags:
-                        texts.append(a.split("=", 1)[1])
+                        texts.append(commandline.filled(a.split("=", 1)[1], cmd["names"], here, written))
     return texts
+
+
+def unread(payload: dict, cfg: Config) -> list[str]:
+    """The parts of this Bash call's texts that no check can read before it runs, each once: the output of a
+    command, or a variable set somewhere else."""
+    if str(payload.get("tool_name", "")) != "Bash" or not cfg.commands:
+        return []
+    command = str((payload.get("tool_input") or {}).get("command", ""))
+    parts = [p for _text, missing in _command_texts(command, payload.get("cwd") or os.getcwd(), cfg) for p in missing]
+    return list(dict.fromkeys(parts))
+
+
+def say_unread(payload: dict, cfg: Config, what: str) -> str | None:
+    """The hook's answer when a text holds parts it could not read, so passing never looks like checked. The
+    call goes through."""
+    parts = unread(payload, cfg)
+    if not parts:
+        return None
+    shown = ", ".join(p if len(p) <= 60 else p[:60] + "…" for p in parts[:3])
+    note = (f"Not checked for {what}: part of the text comes from {shown}, which is only known when the command "
+            f"runs. Read that text yourself, or write it on the command line.")
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": note}})
 
 
 def watched(path: str, cfg: Config) -> bool:
@@ -300,12 +381,16 @@ def sourced_texts(payload: dict, cfg: Config) -> list[tuple[str, str | None]]:
     ti = payload.get("tool_input") or {}
     if tool == "Bash":
         command, cwd = str(ti.get("command", "")), payload.get("cwd") or os.getcwd()
-        found = [(t, None) for t in _command_texts(command, cwd, cfg)] if cfg.commands else []
+        found = [(t, None) for t, _missing in _command_texts(command, cwd, cfg)] if cfg.commands else []
         if cfg.messages:
             from .public_voice import published_from
             found += [(t, source) for _where, _target, t, source in published_from(command, cwd)]
         if cfg.files:
             found += [(new_lines(path, t), None) for path, t in commandline.writes(command, cwd)
+                      if watched(path, cfg)]
+            # a program given its code inline (a here-document to python3, or -c) writes the file itself,
+            # so the strings of code that names a watched file are read as what it may write there
+            found += [(new_lines(path, t), None) for path, t in commandline.script_writes(command, cwd)
                       if watched(path, cfg)]
         return found
     if tool in ("Write", "Edit", "MultiEdit"):
@@ -344,19 +429,20 @@ def check(payload: dict, cfg: Config, now: dt.datetime | None = None) -> str | N
     return None
 
 
+@ending.ends
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     path = None
     if argv[:1] == ["--config"] and len(argv) > 1:
         path = argv[1]
-    try:
-        payload = json.load(sys.stdin)
-        why = check(payload, load(config_path(path)))
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    payload, cfg = json.load(sys.stdin), load(config_path(path))
+    why = check(payload, cfg)
+    note = None if why else say_unread(payload, cfg, "a time ahead of the clock")
     if why:
         print(f"Blocked: {why}", file=sys.stderr)
         return 2
+    if note:
+        print(note)
     return 0
 
 

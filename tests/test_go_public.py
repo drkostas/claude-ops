@@ -1,7 +1,10 @@
 """Make a repository public with the private-terms check in place first."""
 import base64
 import json
+import os
+import signal
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -12,6 +15,13 @@ TERMS = [r"\bprojectx\b", r"\bacme\b"]
 ALLOW = [r"Copyright \(c\) \d{4} Somebody"]
 REFERENCE = "example/reference"
 REFERENCE_TEXT = {g.FILES[0]: "name: Private terms\n", g.FILES[1]: "print('checked')\n"}
+
+
+def opens_a_pull_request(cmd) -> bool:
+    """Whether this command is the one that opens the pull request. One reader, because three tests
+    use it as a marker and a negative assertion against a marker that no longer matches anything can
+    never fail."""
+    return "POST" in cmd and any(str(a).endswith("/pulls") for a in cmd)
 
 
 class FakeWorld:
@@ -25,6 +35,8 @@ class FakeWorld:
         self.on_main, self.secrets = set(on_main), set(secrets)
         self.visibility, self.cmds, self.stdin = visibility, [], {}
         self.branch_files = set()
+        self.made_refs = {"main"}      # the branches the remote holds
+        self.open_pr_url = ""          # the pull request open on the new branch, if any
         self.checks = [{"workflow": w, "bucket": b} for w, b in checks]
         self.merged = False
         self.clone_times_out = clone_times_out
@@ -80,8 +92,19 @@ class FakeWorld:
             rc, out = (1, "gh: Must have admin rights (HTTP 403)") if self.runners is None else (0, "\n".join(self.runners))
         elif args[:2] == ["gh", "api"] and "/actions/secrets/" in args[-1]:
             rc = 0 if args[-1].rsplit("/", 1)[-1] in self.secrets else 1
-        elif args[:2] == ["gh", "api"] and args[-1].endswith("/git/ref/heads/main"):
-            out = "abc123\n"
+        elif args[:2] == ["gh", "api"] and "/git/ref/heads/" in args[2]:
+            name = args[2].split("/git/ref/heads/", 1)[1]
+            rc, out = (0, "abc123\n") if name in self.made_refs else (1, "gh: Not Found (HTTP 404)")
+        elif args[:4] == ["gh", "api", "-X", "POST"] and args[4].endswith("/git/refs"):
+            for a in args:                      # -f ref=refs/heads/<branch>
+                if a.startswith("ref=refs/heads/"):
+                    self.made_refs.add(a.split("refs/heads/", 1)[1])
+        elif args[:2] == ["gh", "api"] and args[2].endswith("/pulls") and "state=open" in " ".join(args):
+            out = self.open_pr_url
+        elif args[:2] == ["gh", "api"] and "POST" in args and any(a.endswith("/pulls") for a in args):
+            self.open_pr_url = "https://github.com/example/repo/pull/7\n"
+            out = ('HTTP/2.0 201 Created\n\n'
+                   '{"html_url": "https://github.com/example/repo/pull/7"}')
         elif args[:4] == ["gh", "api", "-X", "PUT"]:
             self.branch_files.add(args[4].split("/contents/")[1])
         elif args[:3] == ["gh", "pr", "create"]:
@@ -130,7 +153,8 @@ def test_a_clean_repository_gets_the_secrets_then_the_check_then_goes_public():
     assert world.on_main >= set(g.FILES) and world.merged
     assert "--merge" in next(c for c in world.cmds if c[:3] == ["gh", "pr", "merge"])
     kinds = [c[:3] for c in world.cmds]
-    assert kinds.index(["gh", "pr", "create"]) > kinds.index(["gh", "secret", "set"])
+    made = next(i for i, c in enumerate(world.cmds) if opens_a_pull_request(c))
+    assert made > kinds.index(["gh", "secret", "set"])
     assert world.visibility == "PUBLIC" and out["public"] and after == ["example/repo"]
 
 
@@ -177,7 +201,7 @@ def test_before_checks_runs_before_the_pull_request_and_only_when_one_is_needed(
     world = FakeWorld({"README.md": "A tool.\n"}, "")
     calls = []
     _go(world, check_only=True, before_checks=lambda repo, public: calls.append((repo, public, len(world.cmds))))
-    made = next(i for i, c in enumerate(world.cmds) if c[:3] == ["gh", "pr", "create"])
+    made = next(i for i, c in enumerate(world.cmds) if opens_a_pull_request(c))
     assert calls and calls[0][:2] == ("example/repo", False) and calls[0][2] < made
     done = FakeWorld({"README.md": "A tool.\n"}, "", on_main=g.FILES, secrets=g.SECRETS)
     calls = []
@@ -195,7 +219,7 @@ def test_check_only_leaves_it_private_with_the_check_in_place():
 def test_files_already_there_are_not_added_again():
     world = FakeWorld({"README.md": "A tool.\n"}, "", on_main=g.FILES)
     out, _ = _go(world)
-    assert not any(c[:3] == ["gh", "pr", "create"] for c in world.cmds) and not out["files_added"]
+    assert not any(opens_a_pull_request(c) for c in world.cmds) and not out["files_added"]
 
 
 def test_an_already_public_repository_is_reported_and_the_check_still_goes_in():
@@ -248,13 +272,20 @@ def test_refresh_sets_the_secrets_again_only_where_the_check_runs():
 def test_sh_kills_the_whole_group_on_a_timeout(tmp_path):
     marker = tmp_path / "child.pid"
     with pytest.raises(subprocess.TimeoutExpired):
-        g.sh(["bash", "-c", f"sleep 30 & echo $! > {marker}; wait"], timeout=1)
+        # the child lets go of the output, or a child that was not ended holds the answer until it ends by itself
+        g.sh(["bash", "-c", f"sleep 90 >/dev/null 2>&1 & echo $! > {marker}; wait"], timeout=1)
     pid = int(marker.read_text())
-    import os
-    import time
-    time.sleep(0.2)
-    with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)
+    # a killed process keeps its number until its new parent, the system, has read how it ended, and a loaded
+    # machine needs longer for that than a fixed pause gives. The child ends by itself only long after this wait
+    end = time.monotonic() + 20
+    while time.monotonic() < end:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    os.kill(pid, signal.SIGKILL)
+    pytest.fail("the child was still there 20 s after the timeout, so only its parent was ended")
 
 
 PR = {"number": 3, "pull_request": {}, "html_url": "https://github.com/example/repo/pull/3",
@@ -355,6 +386,7 @@ class ForkGuardWorld:
         self.cmds = []
         self.branch_files = set()
         self.branch_refs = []
+        self.open_pr_url = ""
         self.checks = [{"workflow": w, "bucket": b} for w, b in checks]
         self.merged = False
 
@@ -365,6 +397,12 @@ class ForkGuardWorld:
             out = "abc123\n"
         elif args[:4] == ["gh", "api", "-X", "POST"] and args[4].endswith("/git/refs"):
             self.branch_refs += [a.split("=", 1)[1] for a in args if a.startswith("ref=")]
+        elif args[:2] == ["gh", "api"] and args[2].endswith("/pulls") and "state=open" in " ".join(args):
+            out = self.open_pr_url
+        elif args[:2] == ["gh", "api"] and "POST" in args and any(a.endswith("/pulls") for a in args):
+            self.open_pr_url = "https://github.com/example/repo/pull/9\n"
+            out = ('HTTP/2.0 201 Created\n\n'
+                   '{"html_url": "https://github.com/example/repo/pull/9"}')
         elif args[:2] == ["gh", "api"] and "/contents/" in args[-1] and "-X" not in args:
             out = json.dumps({"content": base64.b64encode(b"name: Fork guard\n").decode()})
         elif args[:4] == ["gh", "api", "-X", "PUT"]:
@@ -389,8 +427,9 @@ def test_add_fork_guard_installs_the_workflow_through_a_merged_pull_request():
     assert world.merged
     merge = next(c for c in world.cmds if c[:3] == ["gh", "pr", "merge"])
     assert "--merge" in merge
-    create = next(c for c in world.cmds if c[:3] == ["gh", "pr", "create"])
-    assert ":" not in create[create.index("--title") + 1]   # a public pull request title has no colon
+    create = next(c for c in world.cmds if "POST" in c and any(a.endswith("/pulls") for a in c))
+    title = next(a for a in create if a.startswith("title="))
+    assert ":" not in title                                 # a public pull request title has no colon
 
 
 def test_add_fork_guard_stops_when_its_check_fails_on_the_pull_request():
@@ -471,3 +510,72 @@ def test_public_repos_lists_the_public_unarchived_ones():
     assert "isFork | not" not in seen[0][-1]
     g.public_repos("example", run=run, forks=False)
     assert seen[1][-1] == ".[] | select((.isArchived | not) and (.isFork | not)) | .nameWithOwner"
+
+
+class BranchWorld:
+    """GitHub's answers about one branch, and every setting that is sent to it."""
+
+    def __init__(self, protection=None, *, error=None, keeps=True):
+        self.protection, self.error, self.keeps, self.sent = protection, error, keeps, []
+
+    def __call__(self, args, *, stdin=None, cwd=None, check=True):
+        def done(rc, out):
+            return subprocess.CompletedProcess(args, rc, out, "")
+        if args[-2:] == ["--jq", ".default_branch"]:
+            return done(0, "main\n")
+        if "PUT" in args:
+            sent = json.loads(stdin)
+            self.sent.append((args[4], sent))
+            if self.keeps:
+                flags = ("enforce_admins", "allow_force_pushes", "allow_deletions", *g.KEPT_BRANCH_RULES)
+                self.protection = {k: {"enabled": v} if k in flags else v for k, v in sent.items() if v is not None}
+            return done(0, "{}")
+        if self.error is not None:
+            return done(1, self.error)
+        if self.protection is None:
+            return done(1, '{"message": "Branch not protected", "status": "404"}')
+        return done(0, json.dumps(self.protection))
+
+
+def test_a_branch_without_a_guard_gets_one_and_no_second_person_is_asked_for():
+    world = BranchWorld()
+    before = g.branch_guard("example/app", run=world)
+    assert not before["on"] and len(before["missing"]) == 4
+    assert g.guard_branch("example/app", run=world) == {"branch": "main", "on": True, "missing": [], "changed": True}
+    [(path, sent)] = world.sent
+    assert path == "repos/example/app/branches/main/protection"
+    assert sent["required_pull_request_reviews"] == {"required_approving_review_count": 0}
+    assert sent["enforce_admins"] is True and sent["restrictions"] is None and sent["required_status_checks"] is None
+    assert g.guard_branch("example/app", run=world)["changed"] is False and len(world.sent) == 1
+
+
+def test_the_rules_that_stood_on_the_branch_stay():
+    world = BranchWorld({"required_status_checks": {"strict": True, "checks": [{"context": "tests", "app_id": None}]},
+                         "required_pull_request_reviews": {"url": "x", "dismiss_stale_reviews": True,
+                                                           "required_approving_review_count": 1},
+                         "enforce_admins": {"enabled": False}, "allow_force_pushes": {"enabled": True},
+                         "allow_deletions": {"enabled": False}, "required_linear_history": {"enabled": True}})
+    assert g.branch_guard("example/app", run=world)["missing"] == ["an administrator may push past it",
+                                                                   "its history can be rewritten"]
+    g.guard_branch("example/app", run=world)
+    [(_, sent)] = world.sent
+    assert sent["required_status_checks"] == {"strict": True, "checks": [{"context": "tests", "app_id": -1}]}
+    assert sent["required_pull_request_reviews"] == {"dismiss_stale_reviews": True, "required_approving_review_count": 1}
+    assert sent["required_linear_history"] is True and sent["allow_force_pushes"] is False
+
+
+@pytest.mark.parametrize("world", [
+    BranchWorld(error='{"message": "Upgrade to GitHub Pro or make this repository public", "status": "403"}'),
+    BranchWorld(error=""), BranchWorld(error="<html>bad gateway</html>"),
+    BranchWorld({"restrictions": {"users": ["someone"]}})])
+def test_nothing_is_sent_when_github_does_not_say_or_the_branch_names_who_may_push(world):
+    if world.error is not None:
+        assert g.branch_guard("example/app", run=world) is None
+    with pytest.raises(g.Refused, match="nothing was changed"):
+        g.guard_branch("example/app", run=world)
+    assert world.sent == []
+
+
+def test_a_guard_that_does_not_stand_afterwards_is_refused():
+    with pytest.raises(g.Refused, match="does not stand"):
+        g.guard_branch("example/app", run=BranchWorld(keeps=False))

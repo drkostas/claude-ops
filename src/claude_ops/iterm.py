@@ -22,6 +22,7 @@ import os
 import re
 import subprocess
 from collections.abc import Mapping, Sequence
+from types import SimpleNamespace
 
 Color = tuple[int, int, int]
 
@@ -170,6 +171,70 @@ def color_chat_tabs(*, prefix: str = "claude-", remembered: Mapping[str, Color] 
     return {n: c for n, c in change.items() if set_tab_color(ids[n], c)}
 
 
+def plan_tabs(names: Sequence[str], windows: Sequence[Sequence[str | None]]) -> tuple[int, list[tuple[int, int]]] | None:
+    """Pure. Where the tabs of `names` go: (window, [(window, tab), ...]) for `arrange_tabs`, or None when nothing has
+    to move.
+
+    `windows` has one list for each window, with the tmux session each tab shows, or None for a tab that shows none. The
+    tabs go to the window that shows the most of `names` already, the first of them when two show as many, so the fewest
+    tabs change their window. A session shown twice keeps both tabs, side by side. A tab that is not in `names` is never
+    in the answer."""
+    place = {n: i for i, n in reversed(list(enumerate(names)))}
+    tabs = sorted((place[n], w, t) for w, row in enumerate(windows) for t, n in enumerate(row) if n in place)
+    if not tabs:
+        return None
+    home = max(range(len(windows)), key=lambda w: (sum(1 for _p, x, _t in tabs if x == w), -w))
+    want = [(w, t) for _place, w, t in tabs]
+    return None if want == [(home, t) for t in range(len(want))] else (home, want)
+
+
+def arrange_tabs(names: Sequence[str], *, apply: bool = True, other_windows: bool = True, tmux: str = "tmux",
+                 env: Mapping[str, str] | None = None) -> list[str] | None:
+    """Make the tabs that show the tmux sessions `names` the first tabs of one iTerm2 window, in the order given
+    (`plan_tabs`), and answer the sessions whose tab moved, [] when all stand right. Tabs in other windows are moved over
+    by iTerm2 itself, so nothing is detached, closed or started, and what runs in a tab goes on. A window that lost its
+    last tab this way is closed by iTerm2. Every other tab stays in its window, after these.
+    The tab that was open in that window stays the open one.
+
+    A tab that comes from another window brings the window it goes to to the front, and with it that window's desktop
+    (measured with iTerm2 3.6), so whoever works on another desktop is taken there. `other_windows` False leaves every
+    tab in its window and only orders the ones in the window that has most of them, which nobody at the screen notices.
+
+    With `apply` False nothing is changed and the answer is what would move. None when iTerm2's API did not answer or the
+    `iterm2` package is missing, and TmuxNotFound when tmux cannot be started."""
+    try:
+        import iterm2   # noqa: PLC0415
+    except ImportError:
+        return None
+    shown = tmux_by_tty(tmux=tmux, env=env)
+    moved: list[str] = []
+
+    async def main(connection):
+        app = await iterm2.async_get_app(connection)
+        rows: list[list[str | None]] = []
+        for w in app.terminal_windows:
+            row: list[str | None] = []
+            for t in w.tabs:
+                here = [shown.get(await s.async_get_variable("tty") or "") for s in t.sessions]
+                row.append(next((n for n in here if n in names), None))
+            rows.append(row)
+        plan = plan_tabs(names, rows)
+        if plan is not None and not other_windows:
+            plan = plan_tabs(names, [row if w == plan[0] else [None] * len(row) for w, row in enumerate(rows)])
+        if plan is None:
+            return
+        home, want = plan
+        if apply:
+            window = app.terminal_windows[home]
+            open_tab = next((t for t in window.tabs if t.tab_id == window.selected_tab_id), None)
+            await window.async_set_tabs([app.terminal_windows[w].tabs[t] for w, t in want])
+            if open_tab is not None:      # iTerm2 shows a tab that came in, so whoever reads this window loses their place
+                await open_tab.async_activate(order_window_front=False)
+        moved.extend(str(rows[w][t]) for i, (w, t) in enumerate(want) if (w, t) != (home, i))
+
+    return moved if _run(iterm2, main) else None
+
+
 # ----------------------------------------------------------------------------- windows
 
 OSASCRIPT = "/usr/bin/osascript"
@@ -234,7 +299,12 @@ end try
 try
 set n to count of (get tabs of w)
 on error
-if wid is not "" then set out to out & wid & linefeed
+try
+set vis to (visible of w) as text
+on error
+set vis to ""
+end try
+if wid is not "" then set out to out & wid & (ASCII character 9) & vis & linefeed
 end try
 end repeat
 end tell
@@ -244,11 +314,22 @@ return out'''
 def dead_windows(raw: str | None = None, *, env: Mapping[str, str] | None = None) -> set[int] | None:
     """The ids of windows iTerm2 still lists but whose tabs cannot be read: frames iTerm2 closed
     that stayed on screen, blank. Only the window's own close button removes one (through yabai,
-    claude_human.desktops.close_window). None when iTerm2 did not answer."""
+    claude_human.desktops.close_window). None when iTerm2 did not answer.
+
+    A window iTerm2 itself calls not visible is left out. A `tmux -CC` attach keeps such windows
+    for the tmux session, with no tabs it will show, and they are on no screen at all, so there is
+    nothing to close and the window manager cannot find them to try. Each line of the script's
+    answer is an id and, after a tab, iTerm2's visible flag; a line with an id alone, whose flag
+    could not be read, is kept as before."""
     out = _osa(_DEAD, 8, env=env) if raw is None else raw
     if out is None:
         return None
-    return {int(x) for x in out.split() if x.strip().isdigit()}
+    dead = set()
+    for line in out.splitlines():
+        wid, _, vis = line.strip().partition("\t")
+        if wid.strip().isdigit() and vis.strip().lower() != "false":
+            dead.add(int(wid))
+    return dead
 
 
 def set_bounds(window_id: int, target: dict, *, wait: float = 2.0,
@@ -432,7 +513,11 @@ def shell_pid(ps_text: str) -> int | None:
 
 
 def cwd_of(pid: int, *, run=subprocess.run, env: Mapping[str, str] | None = None) -> str | None:
-    """The working folder of a process, read with lsof, or None when it cannot be read."""
+    """The working folder of a process, or None when it cannot be read. On macOS the kernel is asked, and lsof
+    when it does not say, or when the caller gives its own `run`."""
+    from . import proclist   # noqa: PLC0415
+    if run is subprocess.run and (known := proclist.folder(int(pid))) is not None:
+        return known
     try:
         r = run(["/usr/sbin/lsof", "-a", "-d", "cwd", "-p", str(int(pid)), "-Fn"],
                 capture_output=True, text=True, timeout=5, env=env)
@@ -516,6 +601,28 @@ def _under_iterm(pid: int, procs: Mapping[int, tuple[int, str]]) -> bool:
     return False
 
 
+def _parents(env: Mapping[str, str] | None, run=subprocess.run, commands: bool = True) -> dict[int, tuple[int, str]] | None:
+    """Every process as {pid: (its parent, its command)}, or None when they cannot be listed. On macOS they come from
+    the kernel with no program started (killguard.process_table). A caller that gives its own `run` gets one `ps`.
+    `commands=False` leaves the commands empty, which reads less."""
+    if run is subprocess.run:
+        from .killguard import process_table   # noqa: PLC0415
+        table = process_table(commands)
+        return None if table is None else {pid: (row[0], row[2]) for pid, row in table.items()}
+    try:
+        r = run(["ps", "-Ao", "pid=,ppid=,command="], capture_output=True, text=True, timeout=10, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    procs: dict[int, tuple[int, str]] = {}
+    for line in r.stdout.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            procs[int(parts[0])] = (int(parts[1]), parts[2] if len(parts) > 2 else "")
+    return procs
+
+
 def doubled_clients(*, prefix: str = "claude-", tmux: str = "tmux", env: Mapping[str, str] | None = None,
                     run=subprocess.run) -> dict[str, list[dict]] | None:
     """{tmux session: its plain iTerm2 clients after the first} for each session whose name starts
@@ -523,21 +630,16 @@ def doubled_clients(*, prefix: str = "claude-", tmux: str = "tmux", env: Mapping
     tabs (an iTerm2 that restores two saved tabs of one session when it starts does this). Each client
     is {tty, pid, created}, oldest first, and the oldest is left out, so what is returned is what to
     detach. A control-mode client is not counted, nor a client outside iTerm2 (an ssh login, another
-    terminal app), which a person may have opened on purpose. None when tmux or ps does not answer,
-    and TmuxNotFound when tmux cannot be started."""
+    terminal app), which a person may have opened on purpose. None when tmux does not answer or the
+    processes cannot be listed, and TmuxNotFound when tmux cannot be started."""
     try:
         r = _tmux(tmux, ["list-clients", "-F", "#{client_tty}\t#{client_pid}\t#{client_created}\t"
                          "#{client_control_mode}\t#{session_name}"], env=env, run=run)
-        ps = run(["ps", "-Ao", "pid=,ppid=,command="], capture_output=True, text=True, timeout=10, env=env)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if r.returncode != 0 or ps.returncode != 0:
+    procs = _parents(env, run) if r.returncode == 0 else None
+    if procs is None:
         return None
-    procs: dict[int, tuple[int, str]] = {}
-    for line in ps.stdout.splitlines():
-        parts = line.split(None, 2)
-        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
-            procs[int(parts[0])] = (int(parts[1]), parts[2] if len(parts) > 2 else "")
     by: dict[str, list[dict]] = {}
     for line in r.stdout.splitlines():
         p = line.split("\t")
@@ -569,18 +671,12 @@ def _pids(argv: Sequence[str], env: Mapping[str, str] | None) -> list[int]:
 
 
 def _children(pid: int, env: Mapping[str, str] | None, besides: Sequence[int] = (), run=subprocess.run) -> int:
-    """How many processes have `pid` as their parent, leaving out the pids in `besides`. -1 when ps
-    does not answer."""
-    try:
-        r = run(["/bin/ps", "-Ao", "pid=,ppid="], capture_output=True, text=True, timeout=10, env=env)
-    except (OSError, subprocess.TimeoutExpired):
+    """How many processes have `pid` as their parent, leaving out the pids in `besides`. -1 when the
+    processes cannot be listed."""
+    procs = _parents(env, run, commands=False)
+    if procs is None:
         return -1
-    n = 0
-    for line in r.stdout.splitlines():
-        parts = line.split()
-        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-            n += int(parts[1]) == pid and int(parts[0]) not in besides
-    return n
+    return sum(ppid == pid and child not in besides for child, (ppid, _command) in procs.items())
 
 
 class Processes:
@@ -603,16 +699,22 @@ class Processes:
         os.kill(pid, signal.SIGKILL)
 
     def alive(self, pid: int) -> bool:
-        import os   # noqa: PLC0415
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        return True
+        from . import proclist   # noqa: PLC0415
+        return proclist.alive(pid) is not False
 
     def table(self) -> list[tuple[int, str, float | None, str]]:
-        """Every process as (pid, ps state, seconds since it started, command line); [] when ps does
-        not answer."""
+        """Every process as (pid, ps state, seconds since it started, command line); [] when they
+        cannot be listed. On macOS they come from the kernel with no program started, and the state is T
+        for a stopped process, Z for one that ended and R for every other."""
+        import time   # noqa: PLC0415
+
+        from . import proclist   # noqa: PLC0415
+        rows = proclist.snapshot()
+        if rows is not None:
+            now = time.time()
+            return [(pid, "T" if row.stopped else "Z" if row.ended else "R", max(0.0, now - row.started),
+                     " ".join(words) if words else proclist.program(pid, row, words))
+                    for pid, (row, words) in rows.items()]
         try:
             r = subprocess.run(["/bin/ps", "-Ao", "pid=,stat=,etime=,command="], capture_output=True, text=True,
                                timeout=10, env=self.env)
@@ -930,6 +1032,37 @@ def hex_bindings(send_hex: Mapping[str, Sequence[int]]) -> dict[str, dict]:
     return out
 
 
+def _set_on_chat_tabs(setting, *, prefix: str, tmux: str, apply: bool, env: Mapping[str, str] | None) -> list[str] | None:
+    """Give every iTerm2 tab that shows a tmux session named with `prefix` one setting of its own. `setting(profile)`
+    answers the writer for a LocalWriteOnlyProfile, or None when the tab has it already. Answers the tmux sessions that
+    lacked it, None when iTerm2's API did not answer or the `iterm2` package is missing."""
+    try:
+        import iterm2   # noqa: PLC0415
+    except ImportError:
+        return None
+    names = tmux_by_tty(tmux=tmux, env=env)
+    lacked: list[str] = []
+
+    async def main(connection):
+        app = await iterm2.async_get_app(connection)
+        for w in app.terminal_windows:
+            for t in w.tabs:
+                for s in t.sessions:
+                    name = names.get(await s.async_get_variable("tty") or "")
+                    if not name or not name.startswith(prefix):
+                        continue
+                    write = setting(await s.async_get_profile())
+                    if write is None:
+                        continue
+                    if apply:
+                        lp = iterm2.LocalWriteOnlyProfile()
+                        write(lp)
+                        await s.async_set_profile_properties(lp)
+                    lacked.append(name)
+
+    return lacked if _run(iterm2, main) else None
+
+
 def bind_chat_keys(send_hex: Mapping[str, Sequence[int]], *, prefix: str = "claude-", tmux: str = "tmux",
                    apply: bool = True, env: Mapping[str, str] | None = None) -> list[str] | None:
     """Give every iTerm2 tab that shows a tmux session named with `prefix` these key bindings
@@ -942,31 +1075,41 @@ def bind_chat_keys(send_hex: Mapping[str, Sequence[int]], *, prefix: str = "clau
     A program in fullscreen (the alternate screen) keeps its history to itself, so iTerm2's Cmd+F
     finds only what is on the screen; a binding that sends the program's own search keys instead is
     the use this was written for."""
-    try:
-        import iterm2   # noqa: PLC0415
-    except ImportError:
-        return None
     want = hex_bindings(send_hex)
-    names = tmux_by_tty(tmux=tmux, env=env)
-    changed: list[str] = []
 
-    async def main(connection):
-        app = await iterm2.async_get_app(connection)
-        for w in app.terminal_windows:
-            for t in w.tabs:
-                for s in t.sessions:
-                    name = names.get(await s.async_get_variable("tty") or "")
-                    if not name or not name.startswith(prefix):
-                        continue
-                    have = dict((await s.async_get_profile()).key_mappings or {})
-                    if all(have.get(k) == v for k, v in want.items()):
-                        continue
-                    if not apply:
-                        changed.append(name)
-                        continue
-                    lp = iterm2.LocalWriteOnlyProfile()
-                    lp.set_key_mappings({**have, **want})
-                    await s.async_set_profile_properties(lp)
-                    changed.append(name)
+    def setting(profile):
+        have = dict(profile.key_mappings or {})
+        if all(have.get(k) == v for k, v in want.items()):
+            return None
+        return lambda lp: lp.set_key_mappings({**have, **want})
 
-    return changed if _run(iterm2, main) else None
+    return _set_on_chat_tabs(setting, prefix=prefix, tmux=tmux, apply=apply, env=env)
+
+
+#: iTerm2's title components, a sum of bits: the program in the foreground, and the ones that show a name
+_TITLE_JOB, _TITLE_NAMES = 1 << 1, 1 << 0 | 1 << 6 | 1 << 11
+
+
+def _short_title(components) -> int | None:
+    """Pure. The components without the program's name, or None when there is nothing to take off: the title does not show
+    the program, or shows nothing but it."""
+    if not isinstance(components, int) or not components & _TITLE_JOB or not components & _TITLE_NAMES:
+        return None
+    return components & ~_TITLE_JOB
+
+
+def shorten_chat_titles(*, prefix: str = "claude-", tmux: str = "tmux", apply: bool = True,
+                        env: Mapping[str, str] | None = None) -> list[str] | None:
+    """Take the program's name off the title of every iTerm2 tab that shows a tmux session named with `prefix`, as that
+    tab's own setting, so the profile and every other tab stay. Answers the tmux sessions whose tab changed; with `apply`
+    False nothing is changed and the answer is the sessions whose title still shows it. None when iTerm2's API did not
+    answer or the `iterm2` package is missing, and TmuxNotFound when tmux cannot be started.
+
+    In such a tab the program is always tmux, so every title ends in "(tmux)". With many tabs in one window iTerm2 cuts a
+    title from the front, and that word was all that was left of each name."""
+    def setting(profile):
+        short = _short_title((profile.all_properties or {}).get("Title Components"))
+        # the sum goes in as one component: a bit that iTerm2 sets and its package does not name yet is kept that way
+        return None if short is None else lambda lp: lp.set_title_components([SimpleNamespace(value=short)])
+
+    return _set_on_chat_tabs(setting, prefix=prefix, tmux=tmux, apply=apply, env=env)

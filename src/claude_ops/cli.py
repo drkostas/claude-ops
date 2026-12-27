@@ -12,14 +12,18 @@ from datetime import datetime
 from importlib import resources
 from pathlib import Path
 
-from . import __version__, chat, inject, restore, sessions, slots
+from . import __version__, chat, inject, restore, sessions, slots, unsaved
+from .waiting import span, span_words
 
 SKILLS = ("claude-ops", "chat-watcher", "mentor", "rover")
 
 HOOKS = {
     "Stop": [{"hooks": [{"type": "command", "command": "claude-ops hook ask-what-you-need"}]}],
-    "PostToolUse": [{"hooks": [{"type": "command", "command": "claude-ops hook context-check"}]}],
+    "PostToolUse": [{"hooks": [{"type": "command", "command": "claude-ops hook context-check"}]},
+                    {"matcher": "Bash",
+                     "hooks": [{"type": "command", "command": "claude-ops hook zulu-time"}]}],
     "PostCompact": [{"hooks": [{"type": "command", "command": "claude-ops hook context-mark"}]}],
+    "PermissionRequest": [{"hooks": [{"type": "command", "command": "claude-ops hook permission-request"}]}],
     "PreToolUse": [{"matcher": "Bash|Write|Edit|MultiEdit|mcp__github__.*",
                     "hooks": [{"type": "command", "command": "claude-ops hook no-session-links"}]},
                    {"matcher": "Bash|Write|Edit|MultiEdit|mcp__github__.*",
@@ -40,6 +44,8 @@ HOOKS = {
                     "hooks": [{"type": "command", "command": "claude-ops hook kept-out"}]},
                    {"matcher": "Bash|Write|Edit|MultiEdit|mcp__.*",
                     "hooks": [{"type": "command", "command": "claude-ops hook clock-ahead"}]},
+                   {"matcher": "Bash|Write|Edit|MultiEdit|mcp__.*",
+                    "hooks": [{"type": "command", "command": "claude-ops hook relative-time"}]},
                    {"matcher": "Bash|Write|Edit|MultiEdit",
                     "hooks": [{"type": "command", "command": "claude-ops hook stale-status"}]}],
 }
@@ -133,6 +139,24 @@ def cmd_slots(a) -> int:
     return 0
 
 
+def cmd_unsaved(a) -> int:
+    try:
+        if a.what == "copy":
+            out = unsaved.copy(a.folder)
+        elif a.what == "restore":
+            out = unsaved.restore(a.folder, a.ref, into=a.into, dry_run=a.dry_run)
+        elif a.what == "prune":
+            out = unsaved.prune(a.folder, days=a.days, dry_run=a.dry_run)
+        else:
+            out = [dict(c, files=[n for _, _, n in unsaved.files(a.folder, c["ref"])])
+                   for c in unsaved.copies(a.folder)]
+    except RuntimeError as e:  # no checkout, or git refused
+        print(e, file=sys.stderr)
+        return 2
+    print(json.dumps(out, indent=2))
+    return 0
+
+
 def cmd_restore(a) -> int:
     r = restore.restore(max_missing=a.max, dry_run=a.dry_run)
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -146,6 +170,9 @@ def cmd_hook(a) -> int:
     if a.name == "no-session-links":
         from .hooks import no_session_links
         return no_session_links.main()
+    if a.name == "permission-request":
+        from .hooks import permission_request
+        return permission_request.main([])
     if a.name == "public-voice":
         from .hooks import public_voice
         return public_voice.main([])
@@ -182,6 +209,12 @@ def cmd_hook(a) -> int:
     if a.name == "clock-ahead":
         from .hooks import clock_ahead
         return clock_ahead.main([])
+    if a.name == "relative-time":
+        from .hooks import relative_time
+        return relative_time.main([])
+    if a.name == "unexplained-words":
+        from .hooks import unexplained_words
+        return unexplained_words.main([])
     if a.name == "mail-guard":
         from .hooks import mail_guard
         return mail_guard.main([])
@@ -193,7 +226,13 @@ def cmd_hook(a) -> int:
         return rtk_rewrite.main([])
     if a.name == "chain":
         from .hooks import chain
-        return chain.main([])
+        return chain.main([], age=None)
+    if a.name == "raise-gate":
+        from .hooks import raise_gate
+        return raise_gate.main([])
+    if a.name == "zulu-time":
+        from .hooks import zulu_time
+        return zulu_time.main([])
     if a.name == "ask-what-you-need":
         from .hooks import ask_what_you_need
         return ask_what_you_need.main()
@@ -271,12 +310,13 @@ def cmd_unwrap_github(a) -> int:
 
 def cmd_merge(a) -> int:
     from . import merge
+    print(f"waiting at most {span_words(a.timeout)}", file=sys.stderr, flush=True)
     if len(a.numbers) == 1 and not a.confirm_prod:
         code, said = merge.merge_when_green(a.numbers[0], a.repo, method=a.method,
-                                            timeout_s=a.timeout * 60, poll_s=a.poll,
+                                            timeout_s=a.timeout, poll_s=a.poll,
                                             allow_no_checks=a.allow_no_checks,
-                                            follow_head=a.follow_head,
-                                            dependency_bump=a.dependency_bump,
+                                            follow_head=a.follow_head, update_behind=True,
+                                            dependency_bump=a.dependency_bump, dependency_follow=a.dependency_follow,
                                             dependency_bots=tuple(merge.dependency_bump.UPDATERS) + tuple(a.bot or ()))
         print(said, file=sys.stdout if code == 0 else sys.stderr)
         return code
@@ -284,9 +324,24 @@ def cmd_merge(a) -> int:
         print("--dependency-bump and --allow-no-checks apply to a single pull request only",
               file=sys.stderr)
         return 2
-    code, said = merge.cascade(a.numbers, a.repo, method=a.method, timeout_s=a.timeout * 60,
+    code, said = merge.cascade(a.numbers, a.repo, method=a.method, timeout_s=a.timeout,
                                poll_s=a.poll, confirm_prod=a.confirm_prod, follow_head=a.follow_head,
                                prod_environment=a.prod_environment)
+    print(said, file=sys.stdout if code == 0 else sys.stderr)
+    return code
+
+
+def cmd_open_pr(a) -> int:
+    from . import open_pr
+    body = a.body
+    if a.body_file:
+        try:
+            body = open(a.body_file).read()
+        except OSError as e:
+            print(f"cannot read the body file: {e}", file=sys.stderr)
+            return 2
+    code, said = open_pr.open_pull_request(repo=a.repo, base=a.base, branch=a.head, title=a.title,
+                                          body=body, draft=a.draft, tries=a.tries, wait_s=a.wait)
     print(said, file=sys.stdout if code == 0 else sys.stderr)
     return code
 
@@ -294,7 +349,7 @@ def cmd_merge(a) -> int:
 def cmd_rescan(a) -> int:
     from . import rescan
     code, said = rescan.rescan(a.number, a.repo, head=a.head, pattern=a.title or rescan.INCOMPLETE,
-                               timeout_s=a.timeout * 60,
+                               timeout_s=a.timeout,
                                poll_s=a.poll)
     print(said, file=sys.stdout if code == 0 else sys.stderr)
     return code
@@ -323,6 +378,23 @@ def cmd_meter(a) -> int:
     if a.what == "standing":
         print(json.dumps({"read": meter.read_standing(a.folder or os.getcwd()) is not None, **meter.carrying()}, indent=1))
         return 0
+    if a.what == "fit":
+        from . import meter_fit
+        print(json.dumps(meter_fit.report(), indent=1))
+        return 0
+    if a.what in ("keep", "spent"):
+        from . import meter_slots
+        now = time.time()
+        since = now - (a.days or 1.0) * 86400
+        if a.what == "keep":
+            print(json.dumps(meter_slots.keep(since, now, seconds=a.seconds)))
+            return 0
+        by = [k for k in a.by.split(",") if k]
+        try:
+            print(json.dumps(meter_slots.totals([since, now + meter_slots.SLOT_S], by=by), indent=1))
+        except ValueError as e:
+            raise SystemExit(f"meter spent: {e}")
+        return 0
     if a.what == "items":
         if not a.session:
             raise SystemExit("meter items needs --session <id>")
@@ -337,6 +409,13 @@ def cmd_sqlite_check(a) -> int:
     argv = [a.container, a.path, "--engine", a.engine] + (["--since", a.since] if a.since else []) \
         + (["--json"] if a.json else [])
     return sqlite_health.main(argv)
+
+
+def cmd_vec_fill(a) -> int:
+    from . import vec_fill
+    argv = [a.database] + [x for name in (a.table or []) for x in ("--table", name)] \
+        + ["--max-ratio", str(a.max_ratio)] + (["--json"] if a.json else [])
+    return vec_fill.main(argv)
 
 
 def cmd_mcp_containers(a) -> int:
@@ -364,6 +443,13 @@ def cmd_stall(a) -> int:
 def cmd_layering(a) -> int:
     from . import layering
     return layering.main(a.root, a.package, a.marker or [], a.skip or [], a.json)
+
+
+def cmd_missing_names(a) -> int:
+    from . import missing_names
+    argv = ["--base", a.base, *(["--repo", a.repo] if a.repo else []), *sum((["--path", p] for p in a.path or []), []),
+            *a.files]
+    return missing_names.main(argv)
 
 
 def cmd_tab_colors(a) -> int:
@@ -418,13 +504,18 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--repo", help="owner/name (default: the repository of the current folder)")
     s.add_argument("--method", choices=("merge", "squash", "rebase", "auto"), default="merge",
                    help="auto: the first of merge, squash and rebase the repository allows")
-    s.add_argument("--timeout", type=float, default=30, help="minutes to wait for running checks")
+    s.add_argument("--timeout", type=span("m"), default="30", metavar="TIME",
+                   help="how long to wait for running checks, 90s, 40m or 2h; a bare number is minutes, where "
+                        "checks' is seconds (default 30)")
     s.add_argument("--poll", type=float, default=20, help="seconds between checks")
     s.add_argument("--allow-no-checks", action="store_true",
                    help="merge a pull request that has no checks at all (one pull request only)")
     s.add_argument("--dependency-bump", choices=("patch", "minor"), default=None,
                    help="merge only a bot's update of lockfiles and manifests up to this level "
                         "(exit 6 otherwise; one pull request only)")
+    s.add_argument("--dependency-follow", action="store_true",
+                   help="with --dependency-bump, also accept a pin followed from entry to entry and another copy "
+                        "of a named package that moves no further than the text names")
     s.add_argument("--bot", action="append", metavar="LOGIN",
                    help="another updater whose pull requests --dependency-bump may merge, by the login gh "
                         "prints (Dependabot and Renovate are known); repeatable")
@@ -437,6 +528,21 @@ def build_parser() -> argparse.ArgumentParser:
                    help="with --confirm-prod, keep only deployments whose environment name contains this")
     s.set_defaults(func=cmd_merge)
 
+    from .open_pr import DEFAULT_TRIES, DEFAULT_WAIT_S   # the one place those numbers are written
+    s = sub.add_parser("open-pr", help="open one pull request for a branch, or print the one already open")
+    s.add_argument("--repo", help="owner/name (default: the repository of the current folder)")
+    s.add_argument("--base", help="the branch to merge into (default: the repository's own default)")
+    s.add_argument("--head", help="the branch to open it from (default: the one checked out here)")
+    s.add_argument("--title", default="", help="the pull request's title")
+    s.add_argument("--body", default="", help="its description")
+    s.add_argument("--body-file", help="read the description from this file instead")
+    s.add_argument("--draft", action="store_true", help="open it as a draft")
+    s.add_argument("--tries", type=int, default=DEFAULT_TRIES,
+                   help="how many times to try while the limit on creating things refuses")
+    s.add_argument("--wait", type=float, default=DEFAULT_WAIT_S,
+                   help="seconds between tries when GitHub sends no Retry-After of its own")
+    s.set_defaults(func=cmd_open_pr)
+
     s = sub.add_parser("rescan", help="close and reopen a pull request once when its only red checks are runs "
                                       "that could not complete, and judge the new runs")
     s.add_argument("number", help="the pull request number")
@@ -444,7 +550,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--head", help="act only while this is the pull request's head (exit 8 otherwise)")
     s.add_argument("--title", default=None, help="a regular expression for a run's title that says the app could "
                                                  "not complete (default: 'could not complete', any case)")
-    s.add_argument("--timeout", type=float, default=30, help="minutes to wait for the new runs")
+    s.add_argument("--timeout", type=span("m"), default="30", metavar="TIME",
+                   help="how long to wait for the new runs, 90s, 40m or 2h; a bare number is minutes (default 30)")
     s.add_argument("--poll", type=float, default=20, help="seconds between reads")
     s.set_defaults(func=cmd_rescan)
 
@@ -466,6 +573,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--skip", action="append", help="a module prefix to leave out, e.g. app.tests")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_layering)
+
+    s = sub.add_parser("missing-names", help="list the names test files need that a base revision's modules "
+                                             "do not have, before running them there")
+    s.add_argument("--base", required=True, help="the revision the files will run against, e.g. origin/main")
+    s.add_argument("--repo", help="the repository (default: the one holding the current folder)")
+    s.add_argument("--path", action="append", help="another folder the files import from, relative to the repository")
+    s.add_argument("files", nargs="+")
+    s.set_defaults(func=cmd_missing_names)
 
     s = sub.add_parser("chat", help="start, show, end or list chats that run in tmux")
     s.add_argument("action", choices=("new", "show", "end", "list"))
@@ -492,6 +607,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--max", type=int, default=200)
     s.set_defaults(func=cmd_restore)
 
+    s = sub.add_parser("unsaved", help="keep a hidden copy of a checkout's uncommitted files, and bring them back")
+    s.add_argument("what", choices=["copy", "list", "restore", "prune"])
+    s.add_argument("--folder", default=".", help="the git checkout (default: this folder)")
+    s.add_argument("--copy", dest="ref", help="restore: this copy, as list prints it (default: the newest)")
+    s.add_argument("--into", help="restore: write the files into this folder instead")
+    s.add_argument("--days", type=float, default=unsaved.KEEP_DAYS, help="prune: delete copies older than this")
+    s.add_argument("--dry-run", action="store_true", help="restore, prune: say what would happen")
+    s.set_defaults(func=cmd_unsaved)
+
     s = sub.add_parser("sqlite-check", help="whether an SQLite database inside a container is intact")
     s.add_argument("container")
     s.add_argument("path", help="the database file's path inside the container")
@@ -500,13 +624,26 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_sqlite_check)
 
+    s = sub.add_parser("vec-fill", help="how much of a sqlite-vec table is empty blocks")
+    s.add_argument("database")
+    s.add_argument("--table", action="append", help="a vec0 table (default: every vec0 table in the database)")
+    s.add_argument("--max-ratio", type=float, default=2.0,
+                   help="exit 1 when a table holds more than this many times the blocks it needs")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_vec_fill)
+
     s = sub.add_parser("meter", help="what each chat spends: keep the status line, read the transcripts, "
                                      "collect telemetry, report")
-    s.add_argument("what", choices=["statusline", "serve", "read", "env", "on", "prune", "report", "standing", "items"])
+    s.add_argument("what", choices=["statusline", "serve", "read", "env", "on", "prune", "report", "standing", "items", "fit",
+                                     "keep", "spent"])
     s.add_argument("--session", help="items: the conversation whose spend is split by the work items its turns name")
     s.add_argument("--folder", help="standing: read what a chat started in this folder loads (default: this folder)")
     s.add_argument("--days", type=float, default=1.0, help="report over this many days, or read only files written "
                                                            "in them (0 reads every file)")
+    s.add_argument("--by", default="model", help="spent: how to add up, one or more of session_id, account, model, effort, "
+                                                 "items and own, with commas between them")
+    s.add_argument("--seconds", type=float, help="keep: stop after the piece in which this much time has passed, and let "
+                                                 "the next run go on")
     s.add_argument("--port", type=int, default=4318)
     s.set_defaults(func=cmd_meter)
 
@@ -528,8 +665,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("name", choices=("ask-what-you-need", "context-check", "context-mark", "no-session-links",
                                     "public-voice", "protected-checkouts", "plain-voice", "open-question",
                                     "merge-gate", "held-worktrees", "conflict-markers", "guarded-labels", "kept-out", "no-restore", "mail-guard", "wide-kill",
-                                    "clock-ahead", "stale-status", "stray-refs",
-                                    "rtk-rewrite", "chain"))
+                                    "clock-ahead", "relative-time", "stale-status", "stray-refs", "raise-gate",
+                                    "rtk-rewrite", "chain", "zulu-time", "permission-request", "unexplained-words"))
     s.set_defaults(func=cmd_hook)
 
     s = sub.add_parser("unwrap-github", help="join the broken paragraphs in what you posted on GitHub")
@@ -557,14 +694,22 @@ def build_parser() -> argparse.ArgumentParser:
 #: commands whose module parses its own arguments: name -> (module, one line for --help)
 TOOLS = {"union": ("union", "settle a rebase conflict where both sides only added lines"),
          "secret-shapes": ("secret_shapes", "refuse commits that add a line of a known secret shape"),
+         "secret-lines": ("secret_lines", "which lines of a text show a password or key, never the value"),
          "mutate": ("mutate", "change code on purpose and check the tests catch it"),
          "plan-apply": ("plan_apply", "apply a written plan's Write and Edit steps exactly"),
+         "folder-history": ("folder_history", "keep a git history of a folder of text files, with a private copy"),
          "heavy": ("heavy", "run heavy jobs one at a time across chats, under a memory cap"),
+         "answer-sizes": ("answer_sizes", "how long each tool's answers were, read from the transcripts"),
+         "checks": ("checks", "wait for a pull request's checks over REST: 0 passed, 3 failed, 4 unreadable, 2 still running"),
          "ci-run": ("ci_run", "wait for a pull request's workflow run, re-run only a job its runner lost, merge, see it deployed"),
          "runner-diag": ("runner_diag", "steps of a self-hosted runner's jobs that ran far longer than in the last green run"),
          "pr-gate": ("pr_gate", "run a pull request's checks locally at its own head, under a machine lock, with a canary"),
          "restack": ("restack", "rebuild a stack of branches on a new base, settling add-only conflicts"),
          "detach": ("detach", "start a command in its own session, so it outlives the chat"),
+         "jobs": ("jobs", "the detached jobs that have not ended, and the ones a restart of the machine ended"),
+         "npm-lock": ("npm_lock", "repair an npm lock file against its open security alerts, by the smallest change"),
+         "own-share": ("own_share", "run a command so that macOS gives it a share of the processor of its own"),
+         "closed-box": ("closed_box", "run a command in a box that refuses every way out it does not name, or prove such a box"),
          "look": ("look", "pictures of web pages at a phone's size, each button's states, and broken layout"),
          "adb-reach": ("adb", "reach an Android device over adb again after a restart undid tcpip"),
          "adb-log": ("adb_log", "cut the adb server's log when it is over a size, while the server runs"),
@@ -572,10 +717,21 @@ TOOLS = {"union": ("union", "settle a rebase conflict where both sides only adde
          "messages": ("messages", "what the person typed into chats, and the conversation around it"),
          "tracebacks": ("tracebacks", "Python tracebacks in log files, new since an offset, grouped"),
          "changelog": ("changelog", "the pull requests merged between two commits, oldest first"),
+         "changelog-files": ("changelog_files", "a change says what it does in a file of its own, and a release gathers them"),
+         "mcp-share": ("mcp_share", "run one copy of a stdio MCP server for every session, started when it is used"),
          "mcp-park": ("mcp_park", "move MCP servers between the configuration and a parked file, or keep only some"),
          "instructions": ("instruction_history", "what changed in the instruction files a chat loaded, from kept copies"),
+         "go-facts": ("go_facts", "the checkable facts of a branch tested at one commit and merged at another"),
          "pr-changes": ("pr_changes", "what the open pull requests change, by file and function, against a text"),
-         "fork-guard": ("fork_guard", "scheduled workflows that act on the repository without a fork guard")}
+         "pr-list": ("pr_list", "every pull request gh lists, never only the newest page, or a reason"),
+         "removed-work": ("removed_work", "recent commits whose lines a change would mostly remove, for a reviewer"),
+         "risky-lines": ("risky_lines", "lines of a change that delete for good, publish or decide who signs in"),
+         "read-change": ("read_change", "a fresh Claude reads one change in a closed folder and says whether to hold it"),
+         "fork-guard": ("fork_guard", "scheduled workflows that act on the repository without a fork guard"),
+         "package-coverage": ("package_coverage", "whether a project uses what its packages export, and runs "
+                                                  "their newest versions"),
+         "paper": ("papers", "save the first free copy of a scientific paper that is a PDF, or say what stopped each"),
+         "email-reply": ("mail_reply", "show the reply to a Gmail thread, and send it only with --send")}
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -1,0 +1,1 @@
+`python3 -m claude_ops.tavily --http 127.0.0.1:8767` serves every chat on the machine from one process, where each chat started its own. A chat names the address in its configuration instead of a command. It listens on the loopback address only and refuses a request from another site. Without `--http` it works as before.

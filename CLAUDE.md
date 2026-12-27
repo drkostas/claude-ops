@@ -8,5 +8,6 @@ This is a public open-source package. Its users read everything in it, including
 - Do not describe how any particular installation is secured or where its secrets are kept. Describe the mechanism and its safe default.
 - General mechanisms belong here, written for every user. Code that only makes sense for one installation belongs in that installation, which uses this package.
 - Every pull request runs `.github/workflows/private-terms.yml`, which refuses terms that must stay out of this repository. When it fails, rewrite the places it names. It does not print the term, because the log is public too.
+- A change under `src` adds one file to `changelog.d` (`+a-few-words.change.md`) with the line a user reads. Never write in CHANGELOG.md outside a release, because every open pull request would then conflict with the next.
 
 CONTRIBUTING.md says how to run the tests.

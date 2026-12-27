@@ -75,6 +75,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import headless
+
 #: a phone's screen, in CSS pixels
 VIEWPORT = (390, 844)
 #: the ways a tap's request is answered, in the order they are tried
@@ -588,15 +590,11 @@ def look(base: str, paths: list[str], out: str | Path, *, answers: Answers | Non
     out.mkdir(parents=True, exist_ok=True)
     answers = answers or Answers()
     report: dict[str, Any] = {"base": base, "viewport": list(viewport), "pages": []}
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        try:
-            for path in paths:
-                report["pages"].append(look_page(browser, base, path, out, answers=answers, taps=taps,
-                                                 boxes=boxes, max_taps=max_taps, again=again, viewport=viewport,
-                                                 timeout_s=timeout_s, settle_ms=settle_ms))
-        finally:
-            browser.close()
+    with sync_playwright() as p, headless.chromium(p) as browser:
+        for path in paths:
+            report["pages"].append(look_page(browser, base, path, out, answers=answers, taps=taps,
+                                             boxes=boxes, max_taps=max_taps, again=again, viewport=viewport,
+                                             timeout_s=timeout_s, settle_ms=settle_ms))
     (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
 
@@ -611,33 +609,29 @@ def sheet(before: dict[str, Any], after: dict[str, Any], out: str | Path, *, bef
     out.mkdir(parents=True, exist_ok=True)
     earlier = {pg["path"]: pg for pg in before.get("pages", [])}
     written: list[str] = []
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        try:
-            page = browser.new_page(viewport={"width": 900, "height": 600})
-            for pg in after.get("pages", []):
-                old = earlier.get(pg["path"])
-                if not old:
-                    continue
-                rows = []
-                for label, file in pg["pictures"].items():
-                    left = old["pictures"].get(label)
-                    cell = (lambda d, f: f'<img src="{(d / f).as_uri()}">' if f else "<p>no picture</p>")
-                    rows.append(f"<tr><th colspan=2>{html.escape(label)}</th></tr>"
-                                f"<tr><td>{cell(before_dir, left)}</td><td>{cell(after_dir, file)}</td></tr>")
-                doc = out / f"{slug(pg['path'])}-sheet.html"
-                doc.write_text("<!doctype html><meta charset=utf-8><style>body{font:14px sans-serif;margin:8px}"
-                               "img{width:390px;border:1px solid #888}td{vertical-align:top;padding:4px}"
-                               "th{text-align:left;padding-top:12px}</style>"
-                               f"<h3>{html.escape(pg['path'])}</h3><table><tr><th>{html.escape(titles[0])}</th>"
-                               f"<th>{html.escape(titles[1])}</th></tr>{''.join(rows)}</table>")
-                page.goto(doc.resolve().as_uri())
-                page.wait_for_load_state("load")
-                png = out / f"{slug(pg['path'])}-sheet.png"
-                page.screenshot(path=str(png), full_page=True)
-                written.append(png.name)
-        finally:
-            browser.close()
+    with sync_playwright() as p, headless.chromium(p) as browser:
+        page = browser.new_page(viewport={"width": 900, "height": 600})
+        for pg in after.get("pages", []):
+            old = earlier.get(pg["path"])
+            if not old:
+                continue
+            rows = []
+            for label, file in pg["pictures"].items():
+                left = old["pictures"].get(label)
+                cell = (lambda d, f: f'<img src="{(d / f).as_uri()}">' if f else "<p>no picture</p>")
+                rows.append(f"<tr><th colspan=2>{html.escape(label)}</th></tr>"
+                            f"<tr><td>{cell(before_dir, left)}</td><td>{cell(after_dir, file)}</td></tr>")
+            doc = out / f"{slug(pg['path'])}-sheet.html"
+            doc.write_text("<!doctype html><meta charset=utf-8><style>body{font:14px sans-serif;margin:8px}"
+                           "img{width:390px;border:1px solid #888}td{vertical-align:top;padding:4px}"
+                           "th{text-align:left;padding-top:12px}</style>"
+                           f"<h3>{html.escape(pg['path'])}</h3><table><tr><th>{html.escape(titles[0])}</th>"
+                           f"<th>{html.escape(titles[1])}</th></tr>{''.join(rows)}</table>")
+            page.goto(doc.resolve().as_uri())
+            page.wait_for_load_state("load")
+            png = out / f"{slug(pg['path'])}-sheet.png"
+            page.screenshot(path=str(png), full_page=True)
+            written.append(png.name)
     return written
 
 

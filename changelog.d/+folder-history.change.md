@@ -1,0 +1,1 @@
+`claude-ops folder-history` keeps a git history of a folder of text files outside that folder, and uploads it only to a machine you name as your own or to a repository GitHub says is private. It holds back files that look like they contain a secret or an account number.

@@ -8,9 +8,11 @@ import os
 import signal
 import subprocess
 import sys
-import time
 
 import pytest
+
+from claude_ops.stand_in import stand_in
+from claude_ops import waiting
 
 
 def _fresh(monkeypatch, tmp_path, **extra):
@@ -45,8 +47,8 @@ def _run(h, monkeypatch, tmp_path, resident: list[float], swap: list[float], sec
     said, samples = [], []
     monkeypatch.setattr(h, "say", said.append)
     res, sw, foot = list(resident), list(swap), list(footprint or [3.0])
-    monkeypatch.setattr(h, "group_memory", lambda _pgid, _seen=None: (
-        foot.pop(0) if len(foot) > 1 else foot[0], res.pop(0) if len(res) > 1 else res[0]))
+    monkeypatch.setattr(h, "group_memory", stand_in(h.group_memory, lambda pgid, seen=None: (
+        foot.pop(0) if len(foot) > 1 else foot[0], res.pop(0) if len(res) > 1 else res[0])))
     monkeypatch.setattr(h, "swap_gb", lambda: sw.pop(0) if len(sw) > 1 else sw[0])
     monkeypatch.setattr(h, "peak_of_children", lambda: 3.0)
     real_taking = h.taking
@@ -161,7 +163,7 @@ def test_the_sample_is_one_line_that_a_text_reader_can_match(monkeypatch, tmp_pa
 def test_group_memory_reads_footprint_and_resident_over_the_same_processes(monkeypatch, tmp_path):
     h = _fresh(monkeypatch, tmp_path)
     try:
-        monkeypatch.setattr(h.killguard, "process_table", lambda: {})
+        monkeypatch.setattr(h.killguard, "process_table", lambda **_k: {})
         monkeypatch.setattr(h, "job_tree", lambda _pgid, _table=None: ([10, 11], {12: 99}))
         monkeypatch.setattr(h, "still_running", lambda seen, _table=None: sorted(seen))
         asked = []
@@ -183,10 +185,7 @@ def test_resident_size_is_read_for_a_real_process():
     p = subprocess.Popen([sys.executable, "-c", "import time; x = b'1' * (300 * 1024 * 1024); time.sleep(20)"],
                          start_new_session=True)
     try:
-        for _ in range(100):
-            if (footprint_gb(p.pid) or 0) > 0.25:
-                break
-            time.sleep(0.05)
+        waiting.until(lambda: (footprint_gb(p.pid) or 0) > 0.25, most=15)    # the child keeps its 300 MB for 20 s
         assert (footprint_gb(p.pid) or 0) > 0.25 and (resident_gb(p.pid) or 0) > 0
     finally:
         p.kill()

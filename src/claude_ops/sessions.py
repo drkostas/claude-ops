@@ -26,7 +26,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 
-from .paths import PROJECTS as ROOT  # noqa: E402
+from .paths import PROJECTS as ROOT, chat_of, transcripts  # noqa: E402
 
 
 def default_cache(projects: Path = ROOT) -> Path:
@@ -45,6 +45,12 @@ def default_cache(projects: Path = ROOT) -> Path:
 
 CACHE = default_cache()
 LIVE_WINDOW = 15 * 60
+#: how long pgrep may take, in seconds: it reads the process table once, in milliseconds even with
+#: hundreds of processes, so a list still missing after this means it is stuck
+PGREP_S = 10.0
+#: how long the one lsof may take, in seconds: it reads one folder for each claude process, which
+#: takes milliseconds for dozens of them, so an answer still missing after this means it is stuck
+LSOF_S = 10.0
 
 
 def _text_of(content) -> str:
@@ -210,20 +216,32 @@ def build_index(root: Path = ROOT, cache: Path | None = None, force: bool = Fals
 
 def live_folders(*, env: Mapping[str, str] | None = None, max_age: float = 0.0) -> set[str]:
     """Folders a claude process is running in now. A fact about processes, not about which chat each one is.
-    `max_age` is the number of seconds a previous answer may be reused (0 asks every time)."""
+    `max_age` is the number of seconds a previous answer may be reused (0 asks every time).
+
+    Raises TimeoutError, which is an OSError, when pgrep has not answered within PGREP_S or lsof
+    within LSOF_S, as a failure to run lsof raises. A stuck pgrep or lsof is never answered as "no
+    folders", and an answer that was not read is not kept for `max_age`. A pgrep that cannot be run
+    at all still answers an empty set."""
     if max_age > 0:
         key = ("live", repr(sorted(env.items())) if env is not None else None)
         return set(_remembered(key, max_age, lambda: live_folders(env=env)))
     out: set[str] = set()
     try:
-        pids = subprocess.run(["pgrep", "-x", "claude"], capture_output=True, text=True, env=env).stdout.split()
+        pids = subprocess.run(["pgrep", "-x", "claude"], capture_output=True, text=True, env=env,
+                              timeout=PGREP_S).stdout.split()
+    except subprocess.TimeoutExpired as e:
+        raise TimeoutError(f"pgrep did not answer within {PGREP_S:g} seconds") from e
     except OSError:
         return out
     if not pids:
         return out
     # one lsof for all of them: one each took ten times as long with a dozen chats open. A process
     # that ended since pgrep is left out of the answer, and the others are still listed.
-    r = subprocess.run(["lsof", "-a", "-p", ",".join(pids), "-d", "cwd", "-Fn"], capture_output=True, text=True, env=env)
+    try:
+        r = subprocess.run(["lsof", "-a", "-p", ",".join(pids), "-d", "cwd", "-Fn"], capture_output=True, text=True,
+                           env=env, timeout=LSOF_S)
+    except subprocess.TimeoutExpired as e:
+        raise TimeoutError(f"lsof did not answer within {LSOF_S:g} seconds") from e
     out.update(ln[1:] for ln in r.stdout.splitlines() if ln.startswith("n"))
     return out
 
@@ -276,32 +294,31 @@ def deep_search(text: str, root: Path = ROOT, *, env: Mapping[str, str] | None =
     return hits
 
 
-#: how far a transcript's records may be out of time order when it is read backwards: subagents and
-#: parallel tool calls append slightly out of order, so reading stops only this far before the window
+#: how far a transcript's records may be out of time order: subagents and parallel tool calls append
+#: slightly out of order, so the read starts this far before the window and ends this far after it
 CALLS_SLACK_S = 300.0
 
 
-def _records_back(path: Path, chunk: int = 1 << 16):
-    """Each JSON record of a transcript, newest first, read backwards in chunks of `chunk` bytes, so a
-    long transcript is never read whole. A line that is not JSON is skipped."""
+def _records_from(path: Path, since: float, until: float, gap: int):
+    """Each JSON record of a transcript from the time `since` on, oldest first, up to the first one later
+    than `until`. The start is found by halving the file (messages.offset_of, which may start up to `gap`
+    bytes early), so a moment weeks back costs no more than a recent one and a long transcript is never read
+    whole. A line that is not JSON, and one with no time, is skipped."""
+    from .messages import offset_of   # noqa: PLC0415 - messages imports this module
     try:
         fh = open(path, "rb")
     except OSError:
         return
     with fh:
-        fh.seek(0, os.SEEK_END)
-        pos, tail = fh.tell(), b""
-        while pos > 0:
-            step = min(chunk, pos)
-            pos -= step
-            fh.seek(pos)
-            block = fh.read(step) + tail
-            lines = block.split(b"\n")
-            tail = lines[0] if pos > 0 else b""
-            for raw in reversed(lines if pos == 0 else lines[1:]):
-                rec = _record(raw)
-                if rec is not None:
-                    yield rec
+        fh.seek(offset_of(fh, since, gap=gap))
+        for raw in fh:
+            rec = _record(raw)
+            at = _when(rec) if rec is not None else None
+            if at is None:
+                continue
+            if at > until:
+                return
+            yield at, rec
 
 
 def _when(rec: dict) -> float | None:
@@ -324,25 +341,20 @@ def calls_near(at: float, words=(), root: Path = ROOT, *, before: float = 10.0, 
     A macOS consent prompt names only the process responsible for asking, often the terminal or the
     multiplexer every session runs in, and the program that asked has usually exited. Its request time
     is exact, though, so the session that raised it is the one whose tool call ran just before. Only
-    transcripts changed since the window began are read, and each one backwards from its end until its
-    records are older than the window (with CALLS_SLACK_S for records out of order)."""
+    transcripts changed since the window began are read, and each one only around the window (with
+    CALLS_SLACK_S on both sides for records out of order), so `at` may be a moment long past, such as the
+    time a file was last changed. `chunk` is how many bytes early that read may start."""
     lo, hi = at - before, at + after
     want = [w.lower() for w in words if w]
     found = []
-    paths = list(root.glob("*/*.jsonl")) + list(root.glob("*/*/subagents/*.jsonl"))
-    for path in paths:
+    for path in list(transcripts(root)):
         try:
             if path.stat().st_mtime < lo:
                 continue
         except OSError:
             continue
-        session = path.parent.parent.name if path.parent.name == "subagents" else path.stem
-        for rec in _records_back(path, chunk):
-            t = _when(rec)
-            if t is None:
-                continue
-            if t < lo - CALLS_SLACK_S:
-                break
+        session = chat_of(path)[0]
+        for t, rec in _records_from(path, lo - CALLS_SLACK_S, hi + CALLS_SLACK_S, chunk):
             if not lo <= t <= hi or rec.get("type") != "assistant":
                 continue
             content = (rec.get("message") or {}).get("content")

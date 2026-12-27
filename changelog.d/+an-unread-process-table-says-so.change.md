@@ -1,0 +1,1 @@
+`config.unread` says whether a process table could not be read, so that a process missing from it may still run. The table of `config.processes_asked` always counts as true, and a caller could not tell the two apart.

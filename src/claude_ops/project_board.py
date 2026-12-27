@@ -19,13 +19,17 @@ that state (a row, a JSON file) beside its record.
     board.prune(days=14)                 # closed items leave the board (the issues stay)
     board.set_labels(node, ["kind:bug"], repo="owner/other")   # a missing label is made first
     board.attach(parent_node, child_node)                      # across repositories of one owner
+    board.delete([("task-17", had)])     # for good, only an issue it can prove it wrote for that key
     board.ensure_views([{"name": "Goals", "layout": "TABLE_LAYOUT", "filter": "label:goal",
                          "fields": ["Title", "Sub-issues progress"]}], remove=("View 1",))
 
 GitHub limits writes (about 80 a minute and 500 an hour for one account), so each Board counts its
 writes and stops at `budget`, raising OutOfBudget before a record it cannot finish. A caller runs
 again later and carries on where it stopped. A failure part way through a record raises BoardError
-with `had` set to what was written, so the issue it made is not made twice.
+with `had` set to what was written, so the issue it made is not made twice. When `had` was never
+kept at all (the caller stopped, or its own next step failed, between the issue being made and the
+state being written down), `put` finds the issue again by the marker line its body starts with,
+through one search, instead of making a second one.
 
 Everything goes through the gh CLI (`gh api graphql`), so it uses whatever account gh is signed in
 to, and needs the `project` scope for the project and `repo` for the issues. Notifications are
@@ -43,8 +47,21 @@ from datetime import datetime, timedelta, timezone
 
 #: the first line of every issue body this writes, so an issue can be found by its record's key
 MARKER = "<!-- board-key: {key} -->"
+#: the longest issue body GitHub takes. A longer one is refused ("Body is too long (maximum is 65536
+#: characters)"), and since a refused record ends a pass, every record after it waited too.
+BODY_LIMIT = 65536
+#: the line that ends a body cut to fit BODY_LIMIT, with the number of characters left out
+CUT_NOTE = "\n\n({n} characters left out here, because GitHub keeps at most 65,536 in an issue body.)"
 #: the most writes one `put` can make (issue, title or body, state, parent, project item, fields, labels)
 PUT_WRITES = 8
+#: issues one `find` asks GitHub's search for. Search matches words, so a key that starts another key
+#: (k1 and k10) finds both, and only an issue whose first line is the exact marker is taken
+FIND_PAGE = 20
+#: issues one page of `marked` reads. Each comes with its whole body, which can be 64 KB, so a page is
+#: smaller than the 100 GitHub allows
+MARKED_PAGE = 50
+#: MARKER as a pattern of one whole line, giving back the key
+MARKER_LINE = re.compile("^" + re.escape(MARKER).replace(re.escape("{key}"), "(.+)") + "$")
 #: the colour a new single-select option gets
 COLOR = "GRAY"
 #: the colour a label gets when this makes it
@@ -82,8 +99,13 @@ def _try_again(stderr: str, write: bool) -> bool:
 
     ⛔ A WRITE KEEPS THE NARROW RULE. A timeout says nothing about whether the mutation reached
     GitHub, and a second createIssue is a second issue, so only "no server took it" (503) and a
-    refused stream are sent again. A read can always be asked twice."""
-    if REFUSED_STREAM in stderr:
+    refused stream are sent again. A read can always be asked twice.
+
+    A request that went out without a login (ANONYMOUS_LIMIT) is sent again too, a write included, because GitHub
+    refused it before it did anything. gh gives the keychain a few seconds to hand over the login and sends the
+    request without one after that, so a busy machine can lose a login for one call. When the login is really gone,
+    each try says so and the last one is raised as NotAuthenticated."""
+    if REFUSED_STREAM in stderr or ANONYMOUS_LIMIT in stderr:
         return True
     if write:
         return bool(UNAVAILABLE_WRITE.search(stderr))
@@ -91,19 +113,37 @@ def _try_again(stderr: str, write: bool) -> bool:
 
 
 class BoardError(RuntimeError):
-    """A write or read GitHub refused. `had` is the record's state as far as it was written."""
+    """A write or read GitHub refused. `had` is the record's state as far as it was written, and `done` the answers a
+    run over several records (`delete`) had before the refusal."""
 
-    def __init__(self, message: str, had: dict | None = None):
+    def __init__(self, message: str, had: dict | None = None, done: list[dict] | None = None):
         super().__init__(message)
         self.had = had
+        self.done = done or []
 
 
 class OutOfBudget(BoardError):
     """The Board has made `budget` writes; run again later."""
 
 
+#: GitHub adds this to a rate-limit refusal only when the request carried no credential, so it is
+#: the one part of the message that tells an anonymous caller apart from a credentialed one.
+ANONYMOUS_LIMIT = "Authenticated requests get a higher rate limit"
+
+
 class RateLimited(BoardError):
     """GitHub refused a write for its rate limit; wait before writing again."""
+
+
+class NotAuthenticated(BoardError):
+    """The request carried no credential, so GitHub applied its limit for anonymous callers.
+
+    This is not a rate limit to wait out. The anonymous allowance is shared by everyone calling
+    from the same address, so it can be spent by something else entirely, and waiting changes
+    nothing while the credential is still missing. It is reported separately because the two need
+    opposite responses, and because the usual cause is an environment where `gh` cannot reach its
+    stored token, such as a daemon, a scheduled job or a container that inherits no session.
+    """
 
 
 def _gh(args: list[str], stdin: str | None = None, env: dict | None = None) -> subprocess.CompletedProcess:
@@ -111,8 +151,54 @@ def _gh(args: list[str], stdin: str | None = None, env: dict | None = None) -> s
 
 
 def body_with_marker(key: str, body: str) -> str:
-    """Pure. The issue body as written: the marker line, then the caller's text."""
-    return MARKER.format(key=key) + "\n" + body
+    """Pure. The issue body as written: the marker line, then the caller's text, cut to fit (fit_body)."""
+    return fit_body(MARKER.format(key=key) + "\n" + body)
+
+
+def fit_body(text: str, limit: int = BODY_LIMIT) -> str:
+    """Pure. `text` when it fits in `limit`, else its start and CUT_NOTE with the number of characters left out.
+
+    The start ends at its last line break, or else its last space, when one falls in the second half of what fits,
+    so a cut does not split a word when it can help it. The marker line comes first, so a cut never removes it and
+    the issue is still found by its key. The size is measured in UTF-8 bytes, which is never less than the count in
+    characters or in UTF-16 units, so the cut fits whichever unit GitHub counts. The answer depends only on `text`,
+    so the same long body gives the same digest on every pass and is not written again."""
+    if len(text.encode("utf-8")) <= limit:
+        return text
+    # the note for the whole text is at least as long as the note for any part of it, so its room is enough
+    room = limit - len(CUT_NOTE.format(n=f"{len(text):,}").encode("utf-8"))
+    head = text.encode("utf-8")[:room].decode("utf-8", "ignore")
+    for sep in ("\n", " "):
+        at = head.rfind(sep)
+        if at > len(head) // 2:
+            head = head[:at]
+            break
+    head = head.rstrip()
+    return head + CUT_NOTE.format(n=f"{len(text) - len(head):,}")
+
+
+def not_written_here(key: str, number: int, repo: str, issue: dict) -> str | None:
+    """Pure. Why `issue` (a node as GitHub answers it, with __typename, number, body and repository) is not the issue a
+    Board on `repo` wrote for `key` with that number, or None when it is. Board.delete deletes only on None."""
+    if issue.get("__typename") != "Issue":
+        return f"the node is a {issue.get('__typename') or 'thing GitHub did not name'}, not an issue"
+    where = ((issue.get("repository") or {}).get("nameWithOwner") or "")
+    if where.lower() != repo.lower():
+        return f"the issue is in {where or 'a repository GitHub did not name'}, not {repo}"
+    if issue.get("number") != number:
+        return f"the node is issue #{issue.get('number')}, not #{number}"
+    first = ((issue.get("body") or "").splitlines() or [""])[0].strip()
+    if first != MARKER.format(key=key):
+        return "its body does not start with this key's marker line, so this Board did not write it for this key"
+    return None
+
+
+def marker_key(body: str | None) -> str | None:
+    """Pure. The key whose marker line (MARKER) is the first line of `body`, as body_with_marker writes it, or None
+    when the first line is not a marker line. It reads the line not_written_here compares, in the same way."""
+    first = ((body or "").splitlines() or [""])[0].strip()
+    found = MARKER_LINE.match(first)
+    return found.group(1) if found else None
 
 
 def digest(text: str) -> str:
@@ -128,25 +214,54 @@ class Board:
     exists on the project is used as it is. `public` makes the project public (True) or private
     (False), and `description` sets its short description; None leaves either as it is. A new
     project starts private.
+
+    `budget` is how many writes one Board may make. `seconds`, when given, also bounds how long it may
+    write: once that many seconds have passed since the Board was made (or since restart_clock(), for
+    a caller that reads or waits before the work), the next write raises OutOfBudget, as a spent
+    write budget does. A record that put() has started is always finished,
+    so the bound is checked before each record and before each write outside one. A pass whose calls
+    are slow then stops on time and leaves the rest for the next run, instead of running long.
+    prune() also checks the bound before each page it reads, because a large project's listing can
+    take longer than its writes. When it stops there, `prune_after` holds the cursor to begin from
+    the next time, and it is None once a listing has reached its last page.
     """
 
     def __init__(self, repo: str, title: str, *, selects: dict[str, list[str]] | None = None,
                  texts: tuple[str, ...] = (), budget: int = 60, pause: float = 1.0,
                  public: bool | None = None, description: str | None = None,
-                 gh=None, env: dict | None = None, sleep=time.sleep):
+                 gh=None, env: dict | None = None, sleep=time.sleep, seconds: float | None = None,
+                 clock=time.monotonic):
         self.owner, self.name = repo.split("/", 1)
         self.repo, self.title = repo, title
         self.selects, self.texts = dict(selects or {}), tuple(texts)
         self.public, self.description = public, description
         self.budget, self.pause, self.sleep = budget, pause, sleep
         self.writes = 0
+        self.seconds, self.clock = seconds, clock
+        self.started = clock()
+        self._in_put = False
         self._gh = gh or (lambda args, stdin=None: _gh(args, stdin, env))
         self.project: dict | None = None
         self.repository_id: str | None = None
         self.fields: dict[str, dict] = {}
         self._labels: dict[tuple[str, str], str] = {}
+        self.prune_after: str | None = None
+        self.prune_complete = False
 
     # -- talking to GitHub ---------------------------------------------------------------------
+
+    def restart_clock(self) -> None:
+        """Count `seconds` from now. For a caller that makes the Board before the work the bound is for, such as
+        reads it makes first or a wait for its turn, so that time does not use up the bound."""
+        self.started = self.clock()
+
+    def _check_time(self) -> None:
+        """Raise OutOfBudget once `seconds` have passed since the Board was made, or since restart_clock()
+        (no bound when None)."""
+        if self.seconds is not None:
+            spent = self.clock() - self.started
+            if spent >= self.seconds:
+                raise OutOfBudget(f"{spent:.0f} s spent, the bound is {self.seconds:g} s")
 
     def graphql(self, query: str, variables: dict | None = None, *, write: bool = False) -> dict:
         """Run one GraphQL query or mutation and return its `data`. A write counts against the
@@ -154,6 +269,8 @@ class Board:
         if write:
             if self.writes >= self.budget:
                 raise OutOfBudget(f"{self.writes} writes made, the budget is {self.budget}")
+            if not self._in_put:
+                self._check_time()
             if self.writes:
                 self.sleep(self.pause)
             self.writes += 1
@@ -170,6 +287,12 @@ class Board:
         errors = reply.get("errors") or []
         if out.returncode != 0 or errors:
             words = "; ".join(e.get("message", "") for e in errors) or (out.stderr or "").strip()
+            if ANONYMOUS_LIMIT in words:
+                # GitHub offers a higher limit only to a caller that did not use one, so this
+                # sentence is how an anonymous request is told apart from a credentialed one that
+                # ran out. Without the distinction a missing token reads as ordinary load, and the
+                # advice that follows a rate limit (wait, then retry) is the wrong advice for it.
+                raise NotAuthenticated(words)
             if "rate limit" in words.lower():
                 raise RateLimited(words or "rate limited")
             raise BoardError(words or f"gh exited {out.returncode}")
@@ -293,25 +416,34 @@ class Board:
         A field set to "" is cleared. `labels` are added to the issue when `had` does not list them,
         and a label is never taken off, since a person may have put it there. Returns the new `had`,
         which the caller keeps.
+
+        When `had` has no node, the issue is looked for first (`find`) and made only when there is
+        none, so a record whose state the caller lost gets its own issue back, brought up to date.
         """
         if self.project is None:
             raise BoardError("call ensure() first")
         if self.writes + PUT_WRITES > self.budget:
             raise OutOfBudget(f"{self.writes} writes made, the budget is {self.budget}")
+        self._check_time()
         new = dict(had or {})
         new.setdefault("fields", {})
         new["fields"] = dict(new["fields"])
         full = body_with_marker(key, body)
+        self._in_put = True
         try:
             if not new.get("node"):
-                made = self.graphql(
-                    """mutation($repo: ID!, $title: String!, $body: String!) {
-                         createIssue(input: {repositoryId: $repo, title: $title, body: $body}) {
-                           issue { id number url } } }""",
-                    {"repo": self.repository_id, "title": title, "body": full}, write=True)["createIssue"]["issue"]
-                new.update(node=made["id"], number=made["number"], url=made["url"],
-                           title=title, body=digest(full), closed=False)
-            elif new.get("title") != title or new.get("body") != digest(full):
+                found = self.find(key)
+                if found:
+                    new.update(found)
+                else:
+                    made = self.graphql(
+                        """mutation($repo: ID!, $title: String!, $body: String!) {
+                             createIssue(input: {repositoryId: $repo, title: $title, body: $body}) {
+                               issue { id number url } } }""",
+                        {"repo": self.repository_id, "title": title, "body": full}, write=True)["createIssue"]["issue"]
+                    new.update(node=made["id"], number=made["number"], url=made["url"],
+                               title=title, body=digest(full), closed=False)
+            if new.get("title") != title or new.get("body") != digest(full):
                 self.graphql(
                     """mutation($id: ID!, $title: String!, $body: String!) {
                          updateIssue(input: {id: $id, title: $title, body: $body}) { issue { id } } }""",
@@ -352,7 +484,71 @@ class Board:
         except BoardError as e:
             e.had = new
             raise
+        finally:
+            self._in_put = False
         return new
+
+    def find(self, key: str) -> dict | None:
+        """The issue of this repository whose body starts with `key`'s marker line, as `put` keeps it
+        (node, number, url, title, a digest of the body, closed, parent, labels), or None.
+
+        `put` asks this before it makes an issue for a record whose `had` has no node, so an issue
+        whose state the caller never kept is taken back instead of made again. It is one search read.
+        When several issues carry the marker (made twice before this existed), the one with the lowest
+        number is taken. GitHub's search finds an issue only once it has indexed it, so an issue made
+        moments before may not be found yet, and a caller still keeps `had` as soon as `put` returns."""
+        marker = MARKER.format(key=key)
+        words = marker.removeprefix("<!--").removesuffix("-->").strip()
+        words = words.replace('"', " ").replace("\\", " ")
+        data = self.graphql(
+            f"""query($q: String!) {{ search(query: $q, type: ISSUE, first: {FIND_PAGE}) {{ nodes {{
+                  ... on Issue {{ id number url title body closed repository {{ nameWithOwner }}
+                                 parent {{ id }} labels(first: 50) {{ nodes {{ name }} }} }} }} }} }}""",
+            {"q": f'repo:{self.repo} is:issue in:body "{words}"'})
+        mine = [n for n in ((data.get("search") or {}).get("nodes") or [])
+                if n.get("id") and (n.get("repository") or {}).get("nameWithOwner", "").lower() == self.repo.lower()
+                and ((n.get("body") or "").splitlines() or [""])[0].strip() == marker]
+        if not mine:
+            return None
+        issue = min(mine, key=lambda n: n["number"])
+        return {"node": issue["id"], "number": issue["number"], "url": issue["url"], "title": issue["title"],
+                "body": digest(issue.get("body") or ""), "closed": bool(issue.get("closed")),
+                "parent": (issue.get("parent") or {}).get("id"),
+                "labels": [n["name"] for n in ((issue.get("labels") or {}).get("nodes") or []) if n.get("name")]}
+
+    def marked(self, *, page: int = MARKED_PAGE):
+        """Every issue of this repository whose body starts with a marker line, newest first, each as
+        {"key", "node", "number"}. These are the issues `put` wrote, whatever the caller's record still holds of
+        them, so a caller whose record has lost a key (a second issue made before `find` existed, a row taken off
+        by hand) can still reach that issue, for example to hand it to `delete`, which reads it again first.
+
+        It only reads, one page of `page` issues at a time, and yields as it goes, so a caller that needs a few
+        stops after the first page and reads no more. Pull requests are never listed. The seconds bound is checked
+        before each page, and OutOfBudget is raised there rather than the listing ending quietly, because a
+        listing cut short reads as a repository that holds fewer issues. A repository GitHub does not show this
+        account is a BoardError, never an empty listing."""
+        after = None
+        while True:
+            self._check_time()
+            data = self.graphql(
+                """query($owner: String!, $name: String!, $first: Int!, $after: String) {
+                     repository(owner: $owner, name: $name) {
+                       issues(first: $first, after: $after, orderBy: {field: CREATED_AT, direction: DESC}) {
+                         pageInfo { hasNextPage endCursor } nodes { id number body } } } }""",
+                {"owner": self.owner, "name": self.name, "first": page, "after": after})
+            if data.get("repository") is None:
+                raise BoardError(f"GitHub showed no repository {self.repo} to this account")
+            issues = data["repository"].get("issues") or {}
+            for issue in issues.get("nodes") or []:
+                key = marker_key(issue.get("body"))
+                if key is not None and issue.get("id") and isinstance(issue.get("number"), int):
+                    yield {"key": key, "node": issue["id"], "number": issue["number"]}
+            info = issues.get("pageInfo") or {}
+            if not info.get("hasNextPage"):
+                return
+            if not info.get("endCursor"):
+                raise BoardError(f"GitHub said more issues of {self.repo} follow and gave no cursor to read them")
+            after = info["endCursor"]
 
     # -- labels and parents of anything the account can write ------------------------------------
 
@@ -520,13 +716,22 @@ class Board:
 
     # -- keeping the board small ---------------------------------------------------------------
 
-    def prune(self, days: float, now: datetime | None = None) -> int:
+    def prune(self, days: float, now: datetime | None = None, *, after: str | None = None) -> int:
         """Take off the project every issue and pull request closed more than `days` ago. The
         issues and pull requests themselves stay. Returns how many items it took off; stops
-        quietly when the budget is spent, and the next run takes off the rest."""
+        quietly when the write budget or the seconds bound is spent, and the next run takes off the
+        rest. `after` begins the listing at that cursor (a `prune_after` an earlier call left).
+        Afterwards `prune_after` is the cursor to begin from next time (None for the start), and
+        `prune_complete` says whether this call read the listing to its last page."""
         cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=days)
-        removed, after = 0, None
+        removed = 0
+        self.prune_after, self.prune_complete = after, False
         while True:
+            try:
+                self._check_time()                 # a listing of many pages is bounded too, not only its writes
+            except OutOfBudget:
+                self.prune_after = after
+                return removed
             data = self.graphql(
                 """query($id: ID!, $after: String) { node(id: $id) { ... on ProjectV2 {
                      items(first: 100, after: $after) {
@@ -545,9 +750,89 @@ class Board:
                                  deleteProjectV2Item(input: {projectId: $project, itemId: $item}) { deletedItemId } }""",
                             {"project": self.project["id"], "item": it["id"]}, write=True)
                     except OutOfBudget:
+                        self.prune_after = after           # this page again, for the items it did not take off
                         return removed
                     removed += 1
             page = items.get("pageInfo") or {}
             if not page.get("hasNextPage"):
+                self.prune_after, self.prune_complete = None, True
                 return removed
             after = page.get("endCursor")
+
+    def remove(self, items) -> list[str]:
+        """Take the named project items off the project, each one a write. Returns the ids taken
+        off, with any the project no longer holds counted as taken off, in the order given. It
+        stops quietly when the write budget or the seconds bound is spent, so the ids it did not
+        reach are left for the next run. For a caller that already knows which items to take off,
+        so it need not list the project."""
+        done: list[str] = []
+        for item in items:
+            try:
+                self.graphql(
+                    """mutation($project: ID!, $item: ID!) {
+                         deleteProjectV2Item(input: {projectId: $project, itemId: $item}) { deletedItemId } }""",
+                    {"project": self.project["id"], "item": item}, write=True)
+            except OutOfBudget:
+                break
+            except BoardError as e:
+                if "could not resolve to a node" not in str(e).lower():
+                    raise
+            done.append(item)
+        return done
+
+    def delete(self, issues) -> list[dict]:
+        """Delete issues this Board wrote, for good. `issues` is a list of (key, had) pairs, each `had` as `put`
+        returned it for that key. Deleting an issue cannot be undone, so each one is read first, and it is deleted
+        only when GitHub answers, at that moment, that its node is an issue (never a pull request) of this Board's
+        repository, with the number `had` names, whose body starts with `put`'s marker line for that key. Anything
+        else is refused and left exactly as it is, so a key kept against the wrong issue never deletes other work.
+
+        Returns one answer per issue reached, in the order given: {"key", "number", "outcome", "why"}, where the
+        outcome is "deleted", "gone" (GitHub no longer knows the node, which a caller counts as deleted) or "refused"
+        (with why). Each deletion is one write, so it stops quietly when the write budget or the seconds bound is
+        spent, and the issues it did not reach are left for the next run. Any other refusal from GitHub is raised,
+        so a token without admin rights on the repository stops the run on its first issue. The error's `done` holds
+        the answers so far, since what was deleted before the refusal is gone all the same."""
+        done: list[dict] = []
+        for key, had in issues:
+            had = had or {}
+            node, number = had.get("node"), had.get("number")
+            try:
+                self._check_time()
+            except OutOfBudget:
+                break
+            if self.writes >= self.budget:
+                break
+            answer = {"key": key, "number": number}
+            if not node or not isinstance(number, int):
+                done.append({**answer, "outcome": "refused", "why": "no node and number were kept for this key"})
+                continue
+            try:
+                found = self.graphql(
+                    """query($id: ID!) { issue: node(id: $id) { __typename
+                         ... on Issue { number body repository { nameWithOwner } } } }""", {"id": node}).get("issue")
+            except BoardError as e:
+                if "could not resolve to a node" not in str(e).lower():
+                    e.done = done
+                    raise
+                found = None
+            if found is None:
+                done.append({**answer, "outcome": "gone", "why": "GitHub no longer knows this node"})
+                continue
+            why = not_written_here(key, number, self.repo, found)
+            if why:
+                done.append({**answer, "outcome": "refused", "why": why})
+                continue
+            try:
+                self.graphql("""mutation($id: ID!) { deleteIssue(input: {issueId: $id}) { clientMutationId } }""",
+                             {"id": node}, write=True)
+            except OutOfBudget:
+                break
+            except BoardError as e:
+                if "could not resolve to a node" not in str(e).lower():
+                    e.done = done
+                    raise
+                done.append({**answer, "outcome": "gone", "why": "GitHub no longer knows this node"})
+                continue
+            done.append({**answer, "outcome": "deleted", "why": ""})
+        return done

@@ -14,7 +14,7 @@ this keeps a small store of its own, and labels every figure by how it is known:
 
 One API response is written as several transcript lines, each repeating the same usage, so a response
 is counted by its message id, or every figure comes out about twice too big. A session's subagents write
-their own files under `<session>/subagents/`, and those count too.
+their own files under `<session>/subagents/`, a workflow's one folder deeper, and those count too.
 
 What a chat spent on each piece of work (`attribute`) comes from the work item ids its turns name. The caller
 says what an id looks like and which tools carry one (`Marks`), and the reader keeps only the ids it matched
@@ -55,13 +55,16 @@ CREATE INDEX IF NOT EXISTS statusline_at ON statusline(at);
 CREATE TABLE IF NOT EXISTS responses(
   message_id TEXT PRIMARY KEY, session_id TEXT, at REAL, model TEXT, input INTEGER, output INTEGER,
   cache_read INTEGER, cache_write INTEGER, subagent INTEGER NOT NULL DEFAULT 0, cwd TEXT,
-  shown INTEGER NOT NULL DEFAULT 0, agent TEXT);
+  shown INTEGER NOT NULL DEFAULT 0, agent TEXT, effort TEXT);
 CREATE INDEX IF NOT EXISTS responses_at ON responses(at);
 CREATE INDEX IF NOT EXISTS responses_session ON responses(session_id, at);
 CREATE TABLE IF NOT EXISTS prompts(session_id TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY(session_id, at));
 CREATE TABLE IF NOT EXISTS marks(
   session_id TEXT NOT NULL, at REAL NOT NULL, place TEXT NOT NULL, tag TEXT NOT NULL, message_id TEXT NOT NULL DEFAULT '',
   PRIMARY KEY(session_id, at, place, tag));
+CREATE TABLE IF NOT EXISTS tools(
+  tool_use_id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT, name TEXT NOT NULL, label TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS tools_session ON tools(session_id);
 CREATE TABLE IF NOT EXISTS agents(
   session_id TEXT NOT NULL, agent_id TEXT NOT NULL, tool_use_id TEXT NOT NULL, PRIMARY KEY(session_id, agent_id));
 CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY, value TEXT);
@@ -183,13 +186,16 @@ def connect(db: "Path | str | None" = None, *, timeout: float = 5) -> sqlite3.Co
     conn.execute("PRAGMA journal_mode=WAL")
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     conn.executescript(SCHEMA)
-    older = bool(tables) and ("compactions" not in tables or "prompts" not in tables)
+    older = bool(tables) and ("compactions" not in tables or "prompts" not in tables or "tools" not in tables)
     columns = [r[1] for r in conn.execute("PRAGMA table_info(responses)")]
     if "shown" not in columns:
         conn.execute("ALTER TABLE responses ADD COLUMN shown INTEGER NOT NULL DEFAULT 0")
         older = True
     if "agent" not in columns:
         conn.execute("ALTER TABLE responses ADD COLUMN agent TEXT")
+        older = True
+    if "effort" not in columns:
+        conn.execute("ALTER TABLE responses ADD COLUMN effort TEXT")
         older = True
     if older:
         # A store from before these figures: each transcript is read once more to fill them, and the counts stay.
@@ -330,6 +336,13 @@ def _parse(raw: bytes) -> "dict | None":
     return d if isinstance(d, dict) else None
 
 
+def _effort(d: dict) -> "str | None":
+    """The effort level a response ran at, which Claude Code writes on each assistant record, or None when the
+    record names none (an older version, a synthetic message). None means unknown, never a default level."""
+    v = d.get("effort")
+    return v if isinstance(v, str) and v else None
+
+
 def _response(d: dict, subagent: bool = False, agent: "str | None" = None) -> "dict | None":
     m = d.get("message")
     use = m.get("usage") if isinstance(m, dict) else None
@@ -341,7 +354,8 @@ def _response(d: dict, subagent: bool = False, agent: "str | None" = None) -> "d
             "model": m.get("model"), "cwd": d.get("cwd"), "subagent": int(subagent or bool(d.get("isSidechain"))),
             "input": int(use.get("input_tokens") or 0), "output": int(use.get("output_tokens") or 0),
             "cache_read": int(use.get("cache_read_input_tokens") or 0),
-            "cache_write": int(use.get("cache_creation_input_tokens") or 0), "agent": agent}
+            "cache_write": int(use.get("cache_creation_input_tokens") or 0), "agent": agent,
+            "effort": _effort(d)}
 
 
 def _keep(out: dict, new: dict) -> None:
@@ -352,6 +366,7 @@ def _keep(out: dict, new: dict) -> None:
             new[k] = max(new[k], old[k])
         new["at"] = old["at"] or new["at"]
         new["shown"] += old["shown"]
+        new["effort"] = new.get("effort") or old.get("effort")
     out[new["message_id"]] = new
 
 
@@ -376,6 +391,7 @@ _SAVE = ("INSERT INTO responses(message_id, session_id, at, model, input, output
 
 _SHOWN = "UPDATE responses SET shown = max(shown, ?) WHERE message_id = ?"
 _AGENT = "UPDATE responses SET agent = coalesce(agent, ?) WHERE message_id = ?"
+_EFFORT = "UPDATE responses SET effort = coalesce(effort, ?) WHERE message_id = ?"
 
 
 def _reload(d: dict) -> "tuple | None":
@@ -427,12 +443,15 @@ class Marks:
 
     `prompt` is a regular expression looked for in the text of each prompt, whose first group is an id (a pasted
     ticket that starts with "Ticket ABC-12", say). `calls` maps a tool's name to the fields of its input that hold
-    an id. An id is kept only when the whole of it matches `id`. `skip` lists windows of a conversation, each
+    an id. An id is kept only when the whole of it matches `id`. `labels` maps a tool's name to the fields of its
+    input to look at, and each field to its labels, {label: regular expression}: a call whose field matches is kept
+    with that label beside the tool's name (see `tools_of`), and the field's text itself is never kept. `skip` lists windows of a conversation, each
     {"session", "from", "to"} with ISO times, where nothing is marked, no prompt is kept and every response is
     unattributed. With no prompt and no
     calls, the reader still keeps the turns and the work started in the background, which name no item."""
 
-    def __init__(self, prompt: str = "", calls: "dict | None" = None, id: str = ID, skip=()) -> None:  # noqa: A002
+    def __init__(self, prompt: str = "", calls: "dict | None" = None, id: str = ID, skip=(),  # noqa: A002
+                 labels: "dict | None" = None) -> None:
         self.prompt = re.compile(prompt) if prompt else None
         if self.prompt is not None and self.prompt.groups < 1:
             raise ValueError("the prompt pattern needs a group around the id")
@@ -444,8 +463,17 @@ class Marks:
             if start is None or end is None or not s.get("session"):
                 raise ValueError(f"a skipped window needs a session, a from and a to: {s!r}")
             self.skip.append((str(s["session"]), start, end))
-        self.fingerprint = json.dumps({"prompt": prompt, "calls": {k: list(v) for k, v in self.calls.items()}, "id": id,
-                                       "skip": [list(s) for s in self.skip]}, sort_keys=True)
+        self.labels: dict = {}
+        for name, fields in (labels or {}).items():
+            if not isinstance(fields, dict) or not all(isinstance(v, dict) for v in fields.values()):
+                raise ValueError(f"the labels of {name!r} need {{field: {{label: pattern}}}}")
+            self.labels[str(name)] = {str(f): [(str(label), re.compile(rx)) for label, rx in v.items()] for f, v in fields.items()}
+        shape = {"prompt": prompt, "calls": {k: list(v) for k, v in self.calls.items()}, "id": id,
+                 "skip": [list(s) for s in self.skip]}
+        if labels:
+            # only a configuration that has labels names them, so one without reads as it did before they existed
+            shape["labels"] = labels
+        self.fingerprint = json.dumps(shape, sort_keys=True)
 
     @classmethod
     def load(cls, path: "Path | str | None" = None) -> "Marks":
@@ -458,7 +486,17 @@ class Marks:
             return cls()
         if not isinstance(d, dict):
             raise ValueError(f"{p} does not hold an object")
-        return cls(prompt=d.get("prompt") or "", calls=d.get("calls") or {}, id=d.get("id") or ID, skip=d.get("skip") or ())
+        return cls(prompt=d.get("prompt") or "", calls=d.get("calls") or {}, id=d.get("id") or ID, skip=d.get("skip") or (),
+                   labels=d.get("labels") or {})
+
+    def label(self, name: str, given: dict) -> str:
+        """The labels a call's input matches, joined by a comma in the configuration's order, or "" for none."""
+        got = []
+        for field, patterns in self.labels.get(name, {}).items():
+            value = given.get(field)
+            if isinstance(value, str):
+                got += [label for label, rx in patterns if label not in got and rx.search(value)]
+        return ",".join(got)
 
     def skipped(self, session_id: str, at: float) -> bool:
         return any(s == session_id and start <= at < end for s, start, end in self.skip)
@@ -518,6 +556,27 @@ def marks_of(d: dict, marks: Marks) -> tuple[bool, list[tuple[str, str, str]]]:
     return False, out
 
 
+#: a tool's name is a short token. Anything longer is not a name and is not kept.
+_TOOL_NAME = re.compile(r"[A-Za-z0-9_.:/-]{1,200}")
+
+
+def tools_of(d: dict, marks: Marks) -> list[tuple[str, str, str, str]]:
+    """The tools one assistant line calls, as (call id, message id, tool name, label). Only the tool's name is kept,
+    with the labels the configuration gives its input (`Marks.label`). The input itself is never kept, since a
+    command or a file's text can hold a secret. A subagent's calls are kept too, as the work its task needed."""
+    m = d.get("message") if d.get("type") == "assistant" else None
+    out = []
+    for b in (m.get("content") or []) if isinstance(m, dict) else []:
+        if not isinstance(b, dict) or b.get("type") != "tool_use" or not b.get("id") or not m.get("id"):
+            continue
+        name = b.get("name")
+        if not isinstance(name, str) or not _TOOL_NAME.fullmatch(name):
+            continue
+        given = b.get("input") if isinstance(b.get("input"), dict) else {}
+        out.append((str(b["id"]), str(m["id"]), name, marks.label(name, given)))
+    return out
+
+
 def _wants(raw: bytes) -> bool:
     """Whether a line can hold anything the reader keeps. A tool's result never does, and results are most of the bytes."""
     return (_USAGE in raw or _RELOAD in raw or _COMPACTED in raw or _QUEUED in raw
@@ -539,10 +598,11 @@ class _Piece:
 
     def __init__(self):
         self.found: dict = {}
-        self.reloads, self.cuts, self.prompts, self.kept = [], [], [], []
+        self.reloads, self.cuts, self.prompts, self.kept, self.tools = [], [], [], [], []
 
     def rows(self) -> int:
-        return len(self.found) + len(self.reloads) + len(self.cuts) + len(self.prompts) + len(self.kept)
+        return (len(self.found) + len(self.reloads) + len(self.cuts) + len(self.prompts) + len(self.kept)
+                + len(self.tools))
 
 
 def _save_piece(conn: sqlite3.Connection, path: Path, piece: _Piece, read_to: int, seam: str, size: "int | None",
@@ -559,11 +619,14 @@ def _save_piece(conn: sqlite3.Connection, path: Path, piece: _Piece, read_to: in
                 conn.executemany(_SAVE, list(found.values()))
                 conn.executemany(_SHOWN, [(r["shown"], r["message_id"]) for r in found.values()])
                 conn.executemany(_AGENT, [(r["agent"], r["message_id"]) for r in found.values() if r["agent"]])
+                conn.executemany(_EFFORT, [(r["effort"], r["message_id"]) for r in found.values() if r.get("effort")])
             conn.executemany("INSERT OR REPLACE INTO reloads(session_id, at, chars) VALUES (?, ?, ?)", piece.reloads)
             conn.executemany("INSERT OR REPLACE INTO compactions(session_id, at) VALUES (?, ?)", piece.cuts)
             conn.executemany("INSERT OR IGNORE INTO prompts(session_id, at) VALUES (?, ?)", piece.prompts)
             conn.executemany("INSERT OR IGNORE INTO marks(session_id, at, place, tag, message_id) "
                              "VALUES (?, ?, ?, ?, ?)", piece.kept)
+            conn.executemany("INSERT OR REPLACE INTO tools(tool_use_id, message_id, session_id, name, label) "
+                             "VALUES (?, ?, ?, ?, ?)", piece.tools)
             if agent_row:
                 conn.execute("INSERT OR REPLACE INTO agents(session_id, agent_id, tool_use_id) VALUES (?, ?, ?)",
                              agent_row)
@@ -587,6 +650,7 @@ def read_file(conn: sqlite3.Connection, path: Path, marks: "Marks | None" = None
     holds the store's write lock for long (_Pace), and a read stopped between two pieces goes on from the last one.
     A piece ends only where a new response begins, so the lines of one response are always saved together (their
     `shown` adds up within a piece, and two pieces would keep only the larger part)."""
+    from .paths import chat_of  # noqa: PLC0415
     from .sessions import _seam  # noqa: PLC0415 - a status line render must not import this
     marks = Marks() if marks is None else marks
     pace = _Pace() if pace is None else pace
@@ -594,7 +658,7 @@ def read_file(conn: sqlite3.Connection, path: Path, marks: "Marks | None" = None
     row = conn.execute("SELECT read_to, seam, size FROM positions WHERE path = ?", (str(path),)).fetchone()
     if row and row[2] == st.st_size:
         return 0
-    side = path.parent.name == "subagents"
+    chat, side = chat_of(path)
     agent = path.name[:-len(".jsonl")].removeprefix("agent-") if side else None
     piece, saved, last = _Piece(), 0, None
     with path.open("rb") as fh:
@@ -623,7 +687,10 @@ def read_file(conn: sqlite3.Connection, path: Path, marks: "Marks | None" = None
                 if got:
                     into.append(got)
             sid, at = d.get("sessionId"), _when(d.get("timestamp"))
-            if side or not sid or at is None or marks.skipped(sid, at):
+            if not sid or at is None or marks.skipped(sid, at):
+                continue
+            piece.tools.extend((use, mid, sid, name, label) for use, mid, name, label in tools_of(d, marks))
+            if side:
                 continue
             prompt, named = marks_of(d, marks)
             if prompt:
@@ -632,7 +699,7 @@ def read_file(conn: sqlite3.Connection, path: Path, marks: "Marks | None" = None
         seam = _seam(fh, read_to)
     use = _started_by(path) if side else None
     _save_piece(conn, path, piece, read_to, seam, st.st_size, pace,
-                (path.parent.parent.name, agent, use) if use else None)
+                (chat, agent, use) if use else None)
     return saved + len(piece.found)
 
 
@@ -654,29 +721,27 @@ def _settle(conn: sqlite3.Connection, marks: Marks) -> None:
 
 def read_all(*, root: "Path | None" = None, db: "Path | str | None" = None, since: "float | None" = None,
              marks: "Marks | None" = None) -> dict:
-    """Read every transcript under `root` that changed, a session's subagents included. With `since`, files
+    """Read every transcript under `root` that changed, a session's subagents and its workflows' included. With `since`, files
     last written before it are passed over. Each file is committed when it is read, so a read stopped halfway keeps
     what it finished (read_file commits each piece of a file). `marks` says what the turns name (`Marks.load()` when None). After it
     changes, every file is read again, and the ids in a file older than `since` come back with a read that has no
     `since`. Returns {"files", "responses", "longest_hold_s"}, the last the longest any commit held the write lock."""
-    from .paths import PROJECTS  # noqa: PLC0415
-    root = Path(root or PROJECTS)
+    from .paths import transcripts  # noqa: PLC0415
     marks = Marks.load() if marks is None else marks
     files = responses = 0
     pace = _Pace()
     conn = connect(db)
     try:
         _settle(conn, marks)
-        for pattern in ("*/*.jsonl", "*/*/subagents/*.jsonl"):
-            for path in root.glob(pattern):
-                try:
-                    if since is not None and path.stat().st_mtime < since:
-                        continue
-                    got = read_file(conn, path, marks, pace)
-                except OSError:
+        for path in transcripts(root):
+            try:
+                if since is not None and path.stat().st_mtime < since:
                     continue
-                files += 1
-                responses += got
+                got = read_file(conn, path, marks, pace)
+            except OSError:
+                continue
+            files += 1
+            responses += got
     finally:
         conn.close()
     return {"files": files, "responses": responses, "longest_hold_s": round(pace.longest, 3)}
@@ -946,15 +1011,26 @@ def _cache_block(payload: "str | None") -> dict:
             "miss_recache_tokens": pc.get("miss_recache_tokens"), "recache_tokens_if_cold": pc.get("recache_tokens_if_cold")}
 
 
+def _active_since(conn: sqlite3.Connection, since: float) -> list[str]:
+    """The conversations with a response at or after `since`. It hops through the (session_id, at) index from one
+    conversation to the next, so it reads a few index pages for each and none of the responses."""
+    return [r[0] for r in conn.execute(
+        "WITH RECURSIVE s(id) AS (SELECT min(session_id) FROM responses UNION ALL "
+        "SELECT (SELECT min(session_id) FROM responses WHERE session_id > s.id) FROM s WHERE s.id IS NOT NULL) "
+        "SELECT id FROM s WHERE id IS NOT NULL AND (SELECT max(at) FROM responses WHERE session_id = s.id) >= ?", (since,))]
+
+
+def _first_calls(conn: sqlite3.Connection, sessions: list[str]) -> list[tuple[str, float, "str | None", int]]:
+    """(session, when, folder, prompt) of each conversation's own first response, a subagent's left out. It reads the
+    first response alone and not the conversation's history, which is most of the store."""
+    found = ((sid, conn.execute("SELECT at, cwd, input + cache_read + cache_write FROM responses WHERE session_id = ? "
+                                "AND subagent = 0 AND at IS NOT NULL ORDER BY at LIMIT 1", (sid,)).fetchone()) for sid in sessions)
+    return [(sid, *row) for sid, row in found if row]
+
+
 def _prefixes(conn: sqlite3.Connection, sessions: list[str]) -> list[tuple[str, int]]:
     """The context each session's first response paid for, which is its standing prefix. A subagent's is left out."""
-    if not sessions:
-        return []
-    marks = ",".join("?" * len(sessions))
-    return conn.execute(
-        f"SELECT r.session_id, r.input + r.cache_read + r.cache_write FROM responses r JOIN "  # noqa: S608 - only marks
-        f"(SELECT session_id, min(at) AS at FROM responses WHERE subagent = 0 AND session_id IN ({marks}) GROUP BY session_id) f "
-        "ON r.session_id = f.session_id AND r.at = f.at WHERE r.subagent = 0", sessions).fetchall()
+    return [(sid, prompt) for sid, _at, _cwd, prompt in _first_calls(conn, sessions)]
 
 
 CHARS_PER_TOKEN = 3.0  # only to split a response's output into what it showed and what it thought
@@ -1216,11 +1292,8 @@ def carrying(*, db: "Path | str | None" = None, since: "float | None" = None, un
                 p["responses"] += 1
                 p["weighted"] += weighted(model, 0, 0, 0, 1) if wrote else weighted(model, 0, 0, 1, 0)
                 p["equivalents"] += 1.25 if wrote else 0.1
-        firsts = conn.execute(
-            "SELECT r.cwd, r.input + r.cache_read + r.cache_write FROM responses r JOIN "
-            "(SELECT session_id, min(at) first FROM responses WHERE subagent = 0 GROUP BY session_id) f "
-            "ON r.session_id = f.session_id AND r.at = f.first WHERE r.subagent = 0 AND f.first >= ? AND f.first < ?",
-            (until - FIRST_CALLS_DAYS * 86400, until)).fetchall()
+        begun = until - FIRST_CALLS_DAYS * 86400
+        firsts = [(cwd, prompt) for _sid, at, cwd, prompt in _first_calls(conn, _active_since(conn, begun)) if begun <= at < until]
     finally:
         conn.close()
     paid = [row[1] for row in firsts]
@@ -1323,7 +1396,10 @@ class _Turns:
         # a skipped window starts a turn of its own, so what follows it is not read as the turn before it
         self.starts = sorted({r[0] for r in conn.execute("SELECT at FROM prompts WHERE session_id = ?", (session_id,))}
                              | {start for start, _end in self.skips})
-        first = dict(conn.execute("SELECT message_id, at FROM responses WHERE session_id = ? AND at IS NOT NULL", (session_id,)))
+        # only the responses a mark names, which are a few of a long conversation's
+        first = dict(conn.execute("SELECT r.message_id, r.at FROM responses r WHERE r.message_id IN "
+                                  "(SELECT message_id FROM marks WHERE session_id = ? AND message_id IS NOT NULL) "
+                                  "AND r.session_id = ? AND r.at IS NOT NULL", (session_id, session_id)))
         self.started: dict[str, float] = {}
         self.notices: dict[int, list[str]] = {}
         named: dict[int, dict[float, set]] = {}
@@ -1337,6 +1413,7 @@ class _Turns:
             elif place in ("prompt", "call"):
                 named.setdefault(self.turn(at), {}).setdefault(at, set()).add(key(tag))
         self.named = {turn: sorted(events.items()) for turn, events in named.items()}
+        self.linked: dict[tuple[int, int], tuple[tuple, str]] = {}
 
     def turn(self, at: float) -> int:
         return bisect.bisect_right(self.starts, at) - 1
@@ -1355,12 +1432,16 @@ class _Turns:
             i = max(bisect.bisect_right([at for at, _items in events], when) - 1, 0)
             items = tuple(sorted(events[i][1]))
             return items, "split" if len(items) == 1 else "shared"
-        got: set = set()
-        if depth < 8:
-            for tag in self.notices.get(turn, ()):
-                if tag in self.started:
-                    got.update(self.at(self.started[tag], depth + 1)[0])
-        return (tuple(sorted(got)), "linked") if got else ((), "unattributed")
+        # Every moment of a turn that names nothing has the same answer, so it is worked out once. A turn that several
+        # jobs woke, each started in such a turn too, asked for the same turns again along every path between them.
+        if (turn, depth) not in self.linked:
+            got: set = set()
+            if depth < 8:
+                for tag in self.notices.get(turn, ()):
+                    if tag in self.started:
+                        got.update(self.at(self.started[tag], depth + 1)[0])
+            self.linked[turn, depth] = (tuple(sorted(got)), "linked") if got else ((), "unattributed")
+        return self.linked[turn, depth]
 
 
 def _skips(conn: sqlite3.Connection, session_id: str) -> list[tuple[float, float]]:
@@ -1379,7 +1460,7 @@ def _window(since, until, now) -> tuple[float, float]:
 
 
 def assignments(session_id: str, *, since: "float | None" = None, until: "float | None" = None, key=None,
-                db: "Path | str | None" = None, now: "float | None" = None) -> list[dict]:
+                db: "Path | str | None" = None, now: "float | None" = None, tools: bool = True) -> list[dict]:
     """Which work items each of a chat's responses in a window was for, by what its turns name (see `marks_of`). A
     turn is the responses from one prompt to the next. When the turn names one item, each response is for it
     (`measured`). When it names several, each response is for the last item named at or before it, and the first
@@ -1389,28 +1470,39 @@ def assignments(session_id: str, *, since: "float | None" = None, until: "float 
     a skipped window (`Marks.skip`), which starts a turn of its own. A subagent's responses are placed where the
     call that started it was made. `key` maps a matched id to the one it stands for, for a scheme
     with short forms, and is the identity by default. Each answer gives the response's time, its turn (the prompt's
-    time, None before the first), model, the four counts, whether a subagent made it, its items and its kind."""
+    time, None before the first), model, effort level (None when its record named none), the four counts, whether a
+    subagent made it, its items, its kind and the tools it called, each as [name, label] (`tools_of`). `tools` False
+    leaves those out, which saves reading every call of the conversation."""
     since, until = _window(since, until, now)
     key = key or (lambda tag: tag)
     conn = connect(db)
     try:
+        # ⭐ the window is read first, because everything after it is the session's whole history, and most sessions a
+        # caller asks about have nothing in the window
+        rows = conn.execute("SELECT message_id, at, model, input, output, cache_read, cache_write, subagent, agent, effort FROM responses "
+                            "WHERE session_id = ? AND at >= ? AND at < ? ORDER BY at", (session_id, since, until)).fetchall()
+        if not rows:
+            return []
         turns = _Turns(conn, session_id, key)
         agents = dict(conn.execute("SELECT agent_id, tool_use_id FROM agents WHERE session_id = ?", (session_id,)))
         firsts = dict(conn.execute("SELECT agent, min(at) FROM responses WHERE session_id = ? AND agent IS NOT NULL "
                                    "GROUP BY agent", (session_id,)))
-        rows = conn.execute("SELECT message_id, at, model, input, output, cache_read, cache_write, subagent, agent FROM responses "
-                            "WHERE session_id = ? AND at >= ? AND at < ? ORDER BY at", (session_id, since, until)).fetchall()
+        called: dict[str, list] = {}
+        for mid, name, label in conn.execute("SELECT message_id, name, label FROM tools WHERE session_id = ? "
+                                             "ORDER BY rowid", (session_id,)) if tools else ():
+            called.setdefault(mid, []).append([name, label])
     finally:
         conn.close()
     out = []
-    for mid, at, model, input_, output, read, write, sub, agent in rows:
+    for mid, at, model, input_, output, read, write, sub, agent, effort in rows:
         # a subagent's spend goes where the call that started it was made, or failing that where it first answered
         where = turns.started.get(agents.get(agent), firsts.get(agent, at)) if agent else at
         items, kind = turns.at(where)
         turn = turns.turn(where)
         out.append({"message_id": mid, "at": at, "turn": turns.starts[turn] if turn >= 0 else None, "model": model,
+                    "effort": effort,
                     "input": input_, "output": output, "cache_read": read, "cache_write": write, "subagent": bool(sub),
-                    "items": list(items), "kind": kind})
+                    "items": list(items), "kind": kind, "tools": called.get(mid, [])})
     return out
 
 
@@ -1437,6 +1529,48 @@ def jobs(session_id: str, *, since: "float | None" = None, until: "float | None"
         if since <= at < until:
             out.append({"tool_use_id": tag, "started": at, "noticed": noticed.get(tag), "last": last.get(tag)})
     return sorted(out, key=lambda j: j["started"])
+
+
+def accounts(*, since: "float | None" = None, until: "float | None" = None,
+             db: "Path | str | None" = None, now: "float | None" = None) -> dict[str, list[tuple[float, str]]]:
+    """Which account each session ran under in a window, the last day by default, as the session's own telemetry
+    reported it (`user.account_uuid`): {session id: [(time, account), ...]}, oldest first, with one entry where the
+    session's telemetry begins in the window and one each time the account it reports changes. Telemetry is kept by
+    the minute, so each time is the start of a minute. A session that sent no telemetry in the window has no entry,
+    which is unknown and not "no account". The window is read in one pass over the store, so ask once for every
+    session and read the answer with `account_at`. When a session reports two accounts in one minute, the one it
+    already ran under comes first and the change is placed in that minute."""
+    since, until = _window(since, until, now)
+    conn = connect(db)
+    try:
+        rows = conn.execute("SELECT session_id, minute, account FROM telemetry WHERE minute >= ? AND minute < ? "
+                            "AND session_id != '' AND account != '' GROUP BY session_id, minute, account "
+                            "ORDER BY session_id, minute, account", (int(since // 60), int(-(-until // 60)))).fetchall()
+    finally:
+        conn.close()
+    out: dict[str, list[tuple[float, str]]] = {}
+    seen: dict[tuple[str, int], list[str]] = {}
+    for sid, minute, account in rows:
+        seen.setdefault((sid, minute), []).append(account)
+    for (sid, minute), named in seen.items():
+        changes = out.setdefault(sid, [])
+        current = changes[-1][1] if changes else None
+        # the account in force is left where it is, and each other one named in this minute is a change in it
+        for account in sorted(named, key=lambda a: a != current):
+            if account != current:
+                changes.append((minute * 60.0, account))
+                current = account
+    return out
+
+
+def account_at(changes: "list[tuple[float, str]] | None", at: float) -> "str | None":
+    """The account a session ran under at a moment, from its entry in `accounts`: the last one it reported at or
+    before the moment, and the first one for a moment before any report, since a session reports only once it has
+    spent something. None for a session with no entry, which is unknown."""
+    if not changes:
+        return None
+    i = bisect.bisect_right(changes, (at, chr(0x10FFFF))) - 1
+    return changes[max(i, 0)][1]
 
 
 def _shares(n: int, parts: int) -> list[int]:

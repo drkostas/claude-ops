@@ -24,9 +24,10 @@ import time
 from collections.abc import Mapping
 from pathlib import Path
 
+from . import frame as _frame
 from .inject import TMUX, tmux_sessions
 
-from .paths import PROJECTS  # noqa: E402
+from .paths import PROJECTS, project_names  # noqa: E402
 
 #: the words Claude Code's usage-limit question is found by. It is not a start-up question: the
 #: chat waits there until a person or a program answers it, and option 2 spends money
@@ -46,13 +47,27 @@ BLOCKED_ON = [
 ]
 
 
+def project_dirs(cwd: Path) -> list[Path]:
+    """Every project folder Claude Code may keep `cwd`'s conversations in, newest spelling first.
+    The path is resolved, because Claude Code names the folder after the real path."""
+    return [PROJECTS / name for name in project_names(cwd.resolve())]
+
+
 def project_dir(cwd: Path) -> Path:
-    return PROJECTS / str(cwd.resolve()).replace("/", "-")
+    """The one project folder of `cwd`: the newest spelling that exists, else the newest spelling.
+
+    The first that exists, rather than always the newest, because a caller with one path wants the
+    folder that holds the conversations, and a folder written by an older Claude Code holds them
+    under an older spelling. When none exists yet, the newest is the one the Claude Code in use
+    will make. A folder can have conversations under several spellings at once, so `transcripts`
+    reads all of them."""
+    dirs = project_dirs(cwd)
+    return next((d for d in dirs if d.is_dir()), dirs[0])
 
 
 def transcripts(cwd: Path) -> set[str]:
-    d = project_dir(cwd)
-    return {p.stem for p in d.glob("*.jsonl")} if d.exists() else set()
+    """The conversation ids kept for `cwd` under any spelling of its project folder."""
+    return {p.stem for d in project_dirs(cwd) if d.is_dir() for p in d.glob("*.jsonl")}
 
 
 def pane_text(name: str, *, styled: bool = False, env: Mapping[str, str] | None = None) -> str:
@@ -68,11 +83,14 @@ QUESTION_LINES = 12
 
 
 def input_box(text: str) -> bool:
-    """Claude Code's own input box is at the bottom of the screen: a line opening with ❯ between two
-    rules of ─. A screen that ends with it is waiting for a message, not on a start-up question."""
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()][-8:]
-    return any(lines[i].startswith("❯") and lines[i - 1].startswith("─") and lines[i + 1].startswith("─")
-               for i in range(1, len(lines) - 1))
+    """Whether Claude Code's own input box is on the screen: a line opening with ❯ between the two
+    rules of its frame (`frame.input_line`). A screen that shows it is waiting for a message, not on
+    a start-up question.
+
+    This used to look for a "─" at the start of the lines on both sides, in the last eight lines.
+    A session whose title is longer than the pane draws the rule above the input line starting
+    with the cut title, so that reading found no box under it and saw a question that was not there."""
+    return _frame.input_line([ln.strip() for ln in text.splitlines() if ln.strip()]) is not None
 
 
 def question(text: str) -> str | None:
@@ -364,13 +382,13 @@ def pane_owner(pid: int, *, env: Mapping[str, str] | None = None) -> str | None:
         sname, _, ppid = ln.partition("\t")
         if ppid.isdigit():
             panes[int(ppid)] = sname
+    from .killguard import process_table   # noqa: PLC0415
+    table = process_table(commands=False) or {}     # one reading, not one `ps` for each parent on the way up
     seen, cur = 0, pid
     while cur and cur > 1 and seen < 30:
         if cur in panes:
             return panes[cur]
-        out = subprocess.run(["ps", "-o", "ppid=", "-p", str(cur)], capture_output=True,
-                             text=True, env=env).stdout.strip()
-        cur = int(out) if out.isdigit() else 0
+        cur = table[cur][0] if cur in table else 0
         seen += 1
     return None
 
@@ -506,7 +524,15 @@ def repo_name(path: str, *, env: Mapping[str, str] | None = None) -> str:
 
 
 def parent_of(pid: int, *, env: Mapping[str, str] | None = None) -> tuple[str, str] | None:
-    """(parent pid, command) of one process, read with ps; None when it cannot be read."""
+    """(parent pid, command) of one process; None when it cannot be read. On macOS the kernel is asked,
+    and elsewhere one ps."""
+    from . import proclist   # noqa: PLC0415
+    try:
+        row = proclist.one(pid)
+    except OSError:
+        row = None
+    if row is not None:
+        return str(row.ppid), proclist.program(pid, row, proclist.arguments(pid))
     try:
         out = subprocess.run(["/bin/ps", "-o", "ppid=,comm=", "-p", str(pid)], capture_output=True,
                              text=True, timeout=3, env=env).stdout.strip()

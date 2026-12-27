@@ -1,9 +1,14 @@
 """When a chat may be touched, and how it is restarted in place."""
+from __future__ import annotations
+
+import os
 import pathlib
 import signal
 import datetime as dt
 import json
 import subprocess
+
+import pytest
 
 from claude_ops import update as cu
 
@@ -162,11 +167,11 @@ def test_resume_line_and_permission_mode():
     assert (cu.resume_line("claude --allow-dangerously-skip-permissions --resume old", "U")
             == "claude --allow-dangerously-skip-permissions --resume U")
     assert cu.resume_line("claude -n x --remote-control x -c", "U") == "claude -n x --remote-control x --resume U"
-    started_with_a_prompt = ("claude --allow-dangerously-skip-permissions --name vision "
-                             "You are the vision chat. Read ~/x.md --permission-mode bypassPermissions "
+    started_with_a_prompt = ("claude --allow-dangerously-skip-permissions --name atlas "
+                             "You are the atlas chat. Read ~/x.md --permission-mode bypassPermissions "
                              "--resume OLD")
     assert (cu.resume_line(started_with_a_prompt, "U", "bypassPermissions")
-            == "claude --allow-dangerously-skip-permissions --name vision "
+            == "claude --allow-dangerously-skip-permissions --name atlas "
                "--permission-mode bypassPermissions --resume U")
     assert cu.resume_line("claude --some-new-flag value", "U") == "claude --resume U"
     # a chat started with its own settings file (a local model, say) stays on it after a restart
@@ -199,8 +204,8 @@ def test_resume_line_keeps_gives_and_removes_a_chats_own_mcp_servers():
 
 
 def test_empty_prompt():
-    assert cu.empty_prompt("hello\n❯ \n───\n  ⏵⏵ accept edits on")[0]
-    assert not cu.empty_prompt("❯ half a sentence\n───")[0]
+    assert cu.empty_prompt("hello\n───\n❯ \n───\n  ⏵⏵ accept edits on")[0]
+    assert not cu.empty_prompt("───\n❯ half a sentence\n───")[0]
     assert not cu.empty_prompt("You have 1 unsent feedback draft\nEnter to review & send · Esc to discard")[0]
     assert not cu.empty_prompt(None)[0]
 
@@ -496,16 +501,16 @@ def test_ready_names_a_question_waiting_for_the_person(tmp_path, monkeypatch):
     ok, why = cu.ready(100, MCP_ONLY, "C1", asking, ago(3600), NOW, projects=projects)
     assert not ok and "question" in why
     monkeypatch.setattr(cu, "last_activity", lambda p: ago(120))
-    ok, why = cu.ready(100, MCP_ONLY, "C1", "ok\n❯ \n", ago(110), NOW, projects=projects)
+    ok, why = cu.ready(100, MCP_ONLY, "C1", "ok\n───\n❯ \n───\n", ago(110), NOW, projects=projects)
     assert ok, why
-    assert not cu.ready(100, WITH_CMD, "C1", "ok\n❯ \n", ago(110), NOW, projects=projects)[0]
+    assert not cu.ready(100, WITH_CMD, "C1", "ok\n───\n❯ \n───\n", ago(110), NOW, projects=projects)[0]
     agent = projects / "-work-x" / "C1" / "subagents"
     agent.mkdir(parents=True)
     (agent / "agent-b2.jsonl").write_text("{}\n")
     monkeypatch.setattr(cu.time, "time", lambda: NOW.timestamp())
     import os
     os.utime(agent / "agent-b2.jsonl", (NOW.timestamp() - 10, NOW.timestamp() - 10))
-    ok, why = cu.ready(100, MCP_ONLY, "C1", "ok\n❯ \n", ago(110), NOW, projects=projects)
+    ok, why = cu.ready(100, MCP_ONLY, "C1", "ok\n───\n❯ \n───\n", ago(110), NOW, projects=projects)
     assert not ok and "agent-b2" in why
 
 
@@ -516,6 +521,7 @@ def test_tmux_name_keeps_only_safe_characters():
 
 
 def test_restart_tmux_resumes_inside_the_same_pane(monkeypatch):
+    monkeypatch.setattr(cu, "process_folder", lambda pid, env=None: None)
     killed, typed = [], []
     state = {"claude": True}
     monkeypatch.setattr(cu.os, "kill", lambda pid, sig: (killed.append(pid), state.update(claude=False)))
@@ -535,11 +541,11 @@ def test_restart_tmux_resumes_inside_the_same_pane(monkeypatch):
 
 
 def _renamed(tmp_path, chat_id="NEW"):
-    """A transcript started as `soma` and renamed `soma-core` later."""
+    """A transcript started as `garden` and renamed `garden-core` later."""
     t = tmp_path / f"{chat_id}.jsonl"
     t.write_text("\n".join(json.dumps(r) for r in (
-        {"type": "custom-title", "customTitle": "soma"}, {"type": "user", "message": {"content": "hi"}},
-        {"type": "custom-title", "customTitle": "soma-core"})) + "\n")
+        {"type": "custom-title", "customTitle": "garden"}, {"type": "user", "message": {"content": "hi"}},
+        {"type": "custom-title", "customTitle": "garden-core"})) + "\n")
     return t
 
 
@@ -548,32 +554,75 @@ def test_restart_iterm_keeps_a_rename(monkeypatch, tmp_path):
     t = _renamed(tmp_path)
     monkeypatch.setattr(cu, "transcript_of", lambda chat_id, projects=None: t)
     monkeypatch.setattr(cu, "screen_of", lambda kind, h, env=None: "")
-    monkeypatch.setattr(cu, "process_args", lambda pid, env=None: "claude -n soma --remote-control soma --resume OLD")
+    monkeypatch.setattr(cu, "process_args", lambda pid, env=None: "claude -n garden --remote-control garden --resume OLD")
     monkeypatch.setattr(cu.os, "kill", lambda pid, sig: state.update(claude=False))
     monkeypatch.setattr(cu._inject, "iterm_sessions", lambda env=None: {
-        "ABC": {"name": "soma (2.1.294)" if state["claude"] else "soma (-zsh)"}})
+        "ABC": {"name": "garden (2.1.294)" if state["claude"] else "garden (-zsh)"}})
     monkeypatch.setattr(cu._inject, "send_iterm", lambda sid, text, enter, env=None: (
         typed.append(text), state.update(claude=True)) and (True, "sent"))
     monkeypatch.setattr(cu.time, "sleep", lambda s: None)
-    cu.restart_iterm(100, "ABC", "/work/soma", "NEW", stop_s=5, back_s=5)
+    cu.restart_iterm(100, "ABC", "/work/garden", "NEW", stop_s=5, back_s=5)
     # the old -n would be written back as the chat's title and undo the rename
-    assert typed == ["cd /work/soma && claude -n soma-core --remote-control soma-core --resume NEW"]
+    assert typed == ["cd /work/garden && claude -n garden-core --remote-control garden-core --resume NEW"]
 
 
 def test_restart_tmux_keeps_a_rename(monkeypatch, tmp_path):
+    monkeypatch.setattr(cu, "process_folder", lambda pid, env=None: None)
     typed, state = [], {"claude": True}
     t = _renamed(tmp_path)
     monkeypatch.setattr(cu, "transcript_of", lambda chat_id, projects=None: t)
     monkeypatch.setattr(cu, "screen_of", lambda kind, h, env=None: "")
-    monkeypatch.setattr(cu, "process_args", lambda pid, env=None: "claude -n soma --resume OLD")
+    monkeypatch.setattr(cu, "process_args", lambda pid, env=None: "claude -n garden --resume OLD")
     monkeypatch.setattr(cu.os, "kill", lambda pid, sig: state.update(claude=False))
     monkeypatch.setattr(cu._inject, "tmux_sessions", lambda env=None: {
-        "claude-soma": {"name": "claude-soma", "command": "2.1.296" if state["claude"] else "zsh"}})
+        "claude-garden": {"name": "claude-garden", "command": "2.1.296" if state["claude"] else "zsh"}})
     monkeypatch.setattr(cu._inject, "send_tmux", lambda name, text, enter, env=None: (
         typed.append(text), state.update(claude=True)) and (True, ""))
     monkeypatch.setattr(cu.time, "sleep", lambda s: None)
-    cu.restart_tmux(200, "claude-soma", "NEW", stop_s=5, back_s=5)
-    assert typed == ["claude -n soma-core --resume NEW"]
+    cu.restart_tmux(200, "claude-garden", "NEW", stop_s=5, back_s=5)
+    assert typed == ["claude -n garden-core --resume NEW"]
+
+
+def _tmux_pane(monkeypatch, killed, typed):
+    state = {"claude": True}
+    monkeypatch.setattr(cu.os, "kill", lambda pid, sig: (killed.append(pid), state.update(claude=False)))
+    monkeypatch.setattr(cu._inject, "tmux_sessions", lambda env=None: {
+        "claude-x": {"name": "claude-x", "command": "2.1.296" if state["claude"] else "zsh"}})
+    monkeypatch.setattr(cu._inject, "send_tmux", lambda name, text, enter, env=None: (
+        typed.append(text), state.update(claude=True)) and (True, ""))
+    monkeypatch.setattr(cu.time, "sleep", lambda s: None)
+
+
+def test_restart_tmux_enters_the_folder_before_it_resumes(monkeypatch, tmp_path):
+    # a pane's shell keeps the folder it entered: one deleted and made again at the same path makes
+    # `claude --resume` exit at once, so the line enters the folder now at that path first
+    killed, typed = [], []
+    _tmux_pane(monkeypatch, killed, typed)
+    work = tmp_path / "my work"
+    work.mkdir()
+    monkeypatch.setattr(cu, "process_folder", lambda pid, env=None: str(work))
+    ok, _how = cu.restart_tmux(200, "claude-x", "U", command="claude --resume U", stop_s=5, back_s=5)
+    assert ok and killed == [200] and typed == [f"cd '{work}' && claude --resume U"]
+    typed.clear()
+    other = tmp_path / "given"
+    other.mkdir()
+    cu.restart_tmux(200, "claude-x", "U", command="claude --resume U", stop_s=5, back_s=5, cwd=str(other))
+    assert typed == [f"cd {other} && claude --resume U"]
+
+
+def test_restart_tmux_ends_nothing_when_its_folder_is_gone(monkeypatch, tmp_path):
+    killed, typed = [], []
+    _tmux_pane(monkeypatch, killed, typed)
+    gone = tmp_path / "removed"
+    monkeypatch.setattr(cu, "process_folder", lambda pid, env=None: str(gone))
+    ok, how = cu.restart_tmux(200, "claude-x", "U", command="claude --resume U", stop_s=5, back_s=5)
+    assert not ok and killed == [] and typed == [] and "no longer exists" in how
+
+
+def test_process_folder_reads_this_process(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert os.path.realpath(cu.process_folder(os.getpid())) == os.path.realpath(tmp_path)
+    assert cu.process_folder(2 ** 22 + 7) is None
 
 
 def test_title_and_remote_control_are_read_from_the_end(tmp_path):
@@ -593,6 +642,7 @@ def test_title_and_remote_control_are_read_from_the_end(tmp_path):
 
 
 def test_restart_tmux_reports_a_claude_that_will_not_stop(monkeypatch):
+    monkeypatch.setattr(cu, "process_folder", lambda pid, env=None: None)
     monkeypatch.setattr(cu.os, "kill", lambda pid, sig: None)
     monkeypatch.setattr(cu._inject, "tmux_sessions", lambda env=None: {"claude-x": {"command": "2.1.296"}})
     monkeypatch.setattr(cu.time, "sleep", lambda s: None)
@@ -609,9 +659,9 @@ def test_restart_into_tmux_types_one_line_into_the_same_tab(monkeypatch):
     monkeypatch.setattr(cu, "transcript_of", lambda cid, projects=None: None)
     monkeypatch.setattr(cu.os, "kill", lambda pid, sig: (killed.append(pid), state.update(claude=False)))
     monkeypatch.setattr(cu._inject, "iterm_sessions", lambda env=None: {
-        "TAB": {"name": "vision (node)" if state["claude"] else "vision (-zsh)"}})
+        "TAB": {"name": "atlas (node)" if state["claude"] else "atlas (-zsh)"}})
     monkeypatch.setattr(cu._inject, "tmux_sessions", lambda env=None: (
-        {"claude-vision": {"command": "2.1.296"}} if state["tmux"] else {}))
+        {"claude-atlas": {"command": "2.1.296"}} if state["tmux"] else {}))
 
     def send(sid, text, enter, env=None):
         typed.append((sid, text))
@@ -620,19 +670,135 @@ def test_restart_into_tmux_types_one_line_into_the_same_tab(monkeypatch):
 
     monkeypatch.setattr(cu._inject, "send_iterm", send)
     monkeypatch.setattr(cu.time, "sleep", lambda s: None)
-    ok, detail = cu.restart_into_tmux(300, "TAB", "/work/project", "C5", title="vision", stop_s=5, back_s=5)
-    assert ok and detail == {"tmux": "claude-vision", "tab": "TAB", "shown": "plain tmux"}
+    ok, detail = cu.restart_into_tmux(300, "TAB", "/work/project", "C5", title="atlas", stop_s=5, back_s=5)
+    assert ok and detail == {"tmux": "claude-atlas", "tab": "TAB", "shown": "plain tmux"}
     assert killed == [300] and len(typed) == 1 and typed[0][0] == "TAB"
     line = typed[0][1]
-    assert "new-session -d -s claude-vision" in line and "attach -t claude-vision" in line
-    assert "set-titles on" in line and "--remote-control vision" in line
+    assert "new-session -d -s claude-atlas" in line and "attach -t claude-atlas" in line
+    assert "set-titles on" in line and "--remote-control atlas" in line
     assert "--permission-mode acceptEdits" in line and "--resume C5" in line
+
+
+# ------------------------------------------------------------------ a read that timed out is "not yet"
+
+class _TimesOut:
+    """A stand-in for `inject.tmux_sessions` whose next `left` reads raise TimeoutError, as a tmux
+    server that has not answered in time does, and whose other reads give `answer()`."""
+
+    def __init__(self, answer, left=0):
+        self.answer, self.left, self.timeouts = answer, left, 0
+
+    def __call__(self, env=None):
+        if self.left:
+            self.left -= 1
+            self.timeouts += 1
+            raise TimeoutError("tmux list-sessions did not answer")
+        return self.answer()
+
+
+def _restart_tmux_world(monkeypatch, before_send, after_send):
+    """restart_tmux against a pane that runs Claude until its process is ended, and Claude again once
+    the resume line is typed. `before_send` and `after_send` are how many reads time out first in the
+    wait for the shell and in the wait for Claude to come back (None: every read times out)."""
+    state = {"claude": True}
+    monkeypatch.setattr(cu, "process_folder", lambda pid, env=None: None)
+    monkeypatch.setattr(cu.os, "kill", lambda pid, sig: state.update(claude=False))
+    reader = _TimesOut(lambda: {"claude-x": {"name": "claude-x", "command": "2.1.296" if state["claude"] else "zsh"}},
+                       left=10 ** 9 if before_send is None else before_send)
+    typed = []
+
+    def send(name, text, enter, env=None):
+        typed.append(text)
+        state["claude"] = True
+        reader.left = 10 ** 9 if after_send is None else after_send
+        return True, ""
+
+    monkeypatch.setattr(cu._inject, "tmux_sessions", reader)
+    monkeypatch.setattr(cu._inject, "send_tmux", send)
+    monkeypatch.setattr(cu.time, "sleep", lambda s: None)
+    return reader, typed
+
+
+def test_restart_tmux_waits_through_a_session_list_that_timed_out(monkeypatch):
+    """The chat's process is already ended when restart_tmux waits, so a slow tmux read is "not yet",
+    never the end of the restart: once tmux answers again, both waits finish as before."""
+    reader, typed = _restart_tmux_world(monkeypatch, before_send=1, after_send=1)
+    ok, how = cu.restart_tmux(200, "claude-x", "U", command="claude --resume U", stop_s=5, back_s=5)
+    assert ok and how == "tmux claude-x resumed in its own pane"
+    assert typed == ["claude --resume U"] and reader.timeouts == 2
+
+
+def test_restart_tmux_gives_up_at_its_deadlines_while_every_read_times_out(monkeypatch):
+    reader, typed = _restart_tmux_world(monkeypatch, before_send=None, after_send=0)
+    ok, how = cu.restart_tmux(200, "claude-x", "U", command="claude", stop_s=0.01, back_s=5)
+    assert not ok and how == "Claude did not stop in claude-x within 0 seconds"
+    assert typed == [] and reader.timeouts >= 1
+    reader, typed = _restart_tmux_world(monkeypatch, before_send=0, after_send=None)
+    ok, how = cu.restart_tmux(200, "claude-x", "U", command="claude", stop_s=5, back_s=0.01)
+    assert not ok and how == "claude-x did not come back to Claude within 0 seconds"
+    assert typed == ["claude"] and reader.timeouts >= 1
+
+
+def _into_tmux_world(monkeypatch, after_send):
+    """restart_into_tmux from an iTerm2 tab, where the reads of the new tmux session after the typing
+    time out `after_send` times first (None: every one does)."""
+    state = {"claude": True, "tmux": False}
+    monkeypatch.setattr(cu._chat, "server_context", lambda env=None: "iterm")
+    monkeypatch.setattr(cu, "screen_of", lambda kind, h, env=None: "⏵⏵ accept edits on")
+    monkeypatch.setattr(cu, "process_args", lambda pid, env=None: "claude")
+    monkeypatch.setattr(cu, "transcript_of", lambda cid, projects=None: None)
+    monkeypatch.setattr(cu.os, "kill", lambda pid, sig: state.update(claude=False))
+    monkeypatch.setattr(cu._inject, "iterm_sessions", lambda env=None: {
+        "TAB": {"name": "atlas (node)" if state["claude"] else "atlas (-zsh)"}})
+    reader = _TimesOut(lambda: {"claude-atlas": {"command": "2.1.296"}} if state["tmux"] else {})
+
+    def send(sid, text, enter, env=None):
+        state["tmux"] = True
+        reader.left = 10 ** 9 if after_send is None else after_send
+        return True, ""
+
+    monkeypatch.setattr(cu._inject, "tmux_sessions", reader)
+    monkeypatch.setattr(cu._inject, "send_iterm", send)
+    monkeypatch.setattr(cu.time, "sleep", lambda s: None)
+    return reader
+
+
+def test_restart_into_tmux_waits_through_a_session_list_that_timed_out(monkeypatch):
+    reader = _into_tmux_world(monkeypatch, after_send=1)
+    ok, detail = cu.restart_into_tmux(300, "TAB", "/work/project", "C5", title="atlas", stop_s=5, back_s=5)
+    assert ok and detail == {"tmux": "claude-atlas", "tab": "TAB", "shown": "plain tmux"}
+    assert reader.timeouts == 1
+
+
+def test_restart_into_tmux_gives_up_at_its_deadline_while_every_read_times_out(monkeypatch):
+    reader = _into_tmux_world(monkeypatch, after_send=None)
+    ok, detail = cu.restart_into_tmux(300, "TAB", "/work/project", "C5", title="atlas", stop_s=5, back_s=0.01)
+    assert not ok and detail == {"step": "resume", "tmux": "claude-atlas",
+                                 "why": "the chat did not come back in tmux within 0 seconds"}
+    assert reader.timeouts >= 1
+
+
+def test_a_wait_counts_only_a_timeout_as_not_yet():
+    """A timed-out reading is "not yet". Any other error, a missing program for one, keeps its meaning
+    and ends the wait at once."""
+    reads = iter([TimeoutError("slow"), True])
+
+    def once_slow():
+        r = next(reads)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    assert cu._wait(once_slow, 5) is True
+    assert cu._wait(lambda: (_ for _ in ()).throw(TimeoutError("slow")), 0.01) is False
+    with pytest.raises(FileNotFoundError):
+        cu._wait(lambda: (_ for _ in ()).throw(FileNotFoundError("tmux")), 5)
 
 
 def test_restart_into_tmux_refuses_a_server_that_cannot_script_iterm(monkeypatch):
     monkeypatch.setattr(cu._chat, "server_context", lambda env=None: "outside")
     monkeypatch.setattr(cu.os, "kill", lambda pid, sig: (_ for _ in ()).throw(AssertionError("killed")))
-    ok, detail = cu.restart_into_tmux(300, "TAB", "/w", "C5", title="vision")
+    ok, detail = cu.restart_into_tmux(300, "TAB", "/w", "C5", title="atlas")
     assert not ok and detail["step"] == "check" and "iTerm2" in detail["why"]
 
 
@@ -682,6 +848,83 @@ def test_model_of_reads_backwards_across_blocks(tmp_path):
     lines = list(cu._lines_from_end(t, block=97))
     assert len(lines) == 51 and json.loads(lines[-1])["effort"] == "xhigh"
     assert cu.model_of(t) == ("claude-opus-5-5", "xhigh")
+
+
+def _stamped(at, record):
+    return json.dumps({**(json.loads(record) if isinstance(record, str) else record), "timestamp": f"2026-01-02T{at}:00.000Z"})
+
+
+def _said(text, **more):
+    return {"type": "user", "message": {"role": "user", "content": f"<local-command-stdout>{text}</local-command-stdout>"}, **more}
+
+
+def test_model_now_is_the_newest_of_an_answer_and_a_typed_model(tmp_path):
+    """After a /model the last answer still names the model before it, and after the next answer both agree."""
+    t = tmp_path / "c.jsonl"
+
+    def now(*records, **kw):
+        t.write_text("\n".join(_stamped(at, r) for at, r in records) + "\n")
+        return cu.model_now(t, **kw)
+
+    old, new = _assistant("claude-opus-5-6", "high"), _assistant("claude-sonnet-5-6", "high")
+    typed = _said("Set model to `Sonnet 5.6` and saved as your default for new sessions")
+    at = dt.datetime(2026, 1, 2, 10, 5, tzinfo=dt.timezone.utc)
+    assert now(("10:00", old)) == ("claude-opus-5-6", None, None)
+    assert now(("10:00", old), ("10:05", typed)) == ("Sonnet 5.6", "Sonnet 5.6", at)
+    assert cu.model_of(t)[0] == "claude-opus-5-6"
+    assert now(("10:00", old), ("10:05", typed), ("10:06", new)) == ("claude-sonnet-5-6", "Sonnet 5.6", at)
+    for words in ("Set model to \x1b[1mSonnet 5.6\x1b[22m", "Set model to `Sonnet 5.6` for this session only · it was not saved",
+                  "Set model to Sonnet 5.6 (default)", "Set model to `Sonnet 5.6` with high effort"):
+        assert now(("10:00", old), ("10:05", _said(words))).typed == "Sonnet 5.6", words
+    # what sets no model, and what only holds the words
+    for other in (_said("Kept model as Sonnet 5.6"), {"type": "user", "message": {"content": "Set model to `Sonnet 5.6` please"}},
+                  {"type": "user", "message": {"content": [{"type": "tool_result", "content": "Set model to `Sonnet 5.6`"}]}},
+                  _said("Set model to `Sonnet 5.6`", isSidechain=True), _assistant("claude-sonnet-5-6", "low", sidechain=True)):
+        assert now(("10:00", old), ("10:05", other)) == ("claude-opus-5-6", None, None), other
+    assert cu.model_now(None) == cu.model_now(tmp_path / "missing.jsonl") == (None, None, None)
+
+
+def test_model_now_leaves_out_what_is_older_than_the_session(tmp_path):
+    """A restart can start the session on another model, so what was said before it says nothing. One record out of its
+    order does not end the reading, and a long run of older ones does."""
+    t = tmp_path / "c.jsonl"
+    typed, old = _said("Set model to `Sonnet 5.6`"), _assistant("claude-opus-5-6", "high")
+    since = dt.datetime(2026, 1, 2, 11, 0, tzinfo=dt.timezone.utc)
+    t.write_text("\n".join([_stamped("10:00", old), _stamped("10:05", typed)]) + "\n")
+    assert cu.model_now(t, since) == (None, None, None)
+    t.write_text("\n".join([_stamped("11:01", typed), _stamped("10:05", old), _stamped("11:02", old)]) + "\n")
+    assert cu.model_now(t, since)[:2] == ("claude-opus-5-6", "Sonnet 5.6")
+    t.write_text("\n".join([_stamped("11:01", typed), *[_stamped("10:05", old)] * 200]) + "\n")
+    assert cu.model_now(t, since) == (None, None, None)
+
+
+def test_effort_now_is_the_newest_of_an_answer_and_a_typed_level(tmp_path):
+    t = tmp_path / "c.jsonl"
+
+    def now(*records, **kw):
+        t.write_text("\n".join(_stamped(at, r) for at, r in records) + "\n")
+        return cu.effort_now(t, **kw)
+
+    old, new = _assistant("claude-opus-5-6", "xhigh"), _assistant("claude-opus-5-6", "high")
+    typed = _said("Set effort level to high (saved as your default for new sessions): Comprehensive")
+    at = dt.datetime(2026, 1, 2, 10, 5, tzinfo=dt.timezone.utc)
+    assert now(("10:00", old)) == ("xhigh", None, None, None)
+    assert now(("10:00", old), ("10:05", typed)) == ("high", None, "high", at)
+    assert now(("10:00", old), ("10:05", typed), ("10:06", new)) == ("high", None, "high", at)
+    # a level typed during a turn leaves no line, and two answers show it
+    assert now(("10:00", old), ("10:05", new), ("10:06", new)) == ("high", "xhigh", None, None)
+    for other in (_said("Current effort level: high (Comprehensive)"), _said("Unknown option: high"),
+                  {"type": "user", "message": {"content": "Set effort level to high please"}},
+                  {"type": "user", "message": {"content": [{"type": "tool_result", "content": "Set effort level to high"}]}},
+                  _said("Set effort level to high (this session only)", isSidechain=True),
+                  _assistant("claude-haiku-5-5", "low", sidechain=True), _assistant("<synthetic>", None)):
+        assert now(("10:00", old), ("10:05", other)) == ("xhigh", None, None, None), other
+    since = dt.datetime(2026, 1, 2, 10, 4, tzinfo=dt.timezone.utc)
+    assert now(("10:00", old), ("10:05", new), since=since) == ("high", None, None, None)
+    assert now(("10:06", typed), *[("10:00", old)] * 200, since=since) == (None, None, None, None)
+    assert now(("10:06", typed), *[("10:00", old)] * 199, since=since).typed == "high"
+    assert now(("10:06", typed), *([*[("10:00", old)] * 150, ("10:07", new)] * 2), since=since).typed == "high"
+    assert cu.effort_now(None) == cu.effort_now(tmp_path / "missing.jsonl") == (None, None, None, None)
 
 
 def test_ultracode_of_reads_the_newest_record_of_it(tmp_path):
@@ -777,6 +1020,53 @@ def test_unfinished_background_lists_commands_with_no_notification(tmp_path):
     assert got[0]["command"] == "watch-a.sh" and got[0]["description"] == "watch A" and got[0]["at"] == "t1"
     assert update.unfinished_background(None) == [] and update.unfinished_background(tmp_path / "x") == []
     assert update.unfinished_background(f, since="t2") == [], "a command started before `since` is not listed"
+
+
+def test_a_command_the_chat_stopped_is_not_unfinished(tmp_path):
+    """A stopped command gets no task notification. Its stop is the stop tool's result naming the id the
+    command's own result gave, and only such a result counts."""
+    import json
+    from claude_ops import update
+
+    def start(use_id, at):
+        return {"type": "assistant", "timestamp": at, "message": {"content": [{"type": "tool_use", "id": use_id,
+                "input": {"command": f"{use_id}.sh", "description": use_id, "run_in_background": True}}]}}
+
+    def result(use_id, text, told=None):
+        row = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": use_id, "content": text}]}}
+        if told is not None:
+            row["toolUseResult"] = told
+        return row
+
+    rows = [
+        start("toolu_A", "t1"),
+        result("toolu_A", "Command running in background with ID: bA. Output is being written to: /tmp/bA",
+               {"backgroundTaskId": "bA", "stdout": ""}),
+        start("toolu_B", "t2"),
+        result("toolu_B", "Command running in background with ID: bB. Output is being written to: /tmp/bB"),
+        start("toolu_C", "t3"),
+        result("toolu_C", "Command running in background with ID: bC.", {"backgroundTaskId": "bC"}),
+        start("toolu_D", "t4"),
+        result("toolu_D", "Command running in background with ID: bD.", {"backgroundTaskId": "bD"}),
+        # stopped, read from the structured fields
+        result("toolu_S1", json.dumps({"message": "Successfully stopped task: bA (toolu_A.sh)", "task_id": "bA"}),
+               {"message": "Successfully stopped task: bA (toolu_A.sh)", "task_id": "bA", "task_type": "local_bash"}),
+        # stopped, read from the result's words alone
+        result("toolu_S2", json.dumps({"message": "Successfully stopped task: bB (toolu_B.sh)"})),
+        # a stop that failed stops nothing
+        result("toolu_S3", "No task found with ID: bC", {"message": "No task found with ID: bC"}),
+        # another tool's output that quotes the words stops nothing, and neither does pasted text
+        result("toolu_G", "chat.jsonl: Successfully stopped task: bD", {"stdout": "Successfully stopped task: bD"}),
+        {"type": "user", "message": {"content": "they said: Successfully stopped task: bD"}},
+    ]
+    f = tmp_path / "chat.jsonl"
+    f.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    assert [t["tool_use_id"] for t in update.unfinished_background(f)] == ["toolu_C", "toolu_D"]
+    assert update.background_id({}, "  Command running in background with ID: b9. Output") == "b9"
+    assert update.background_id({}, "grep found: Command running in background with ID: b9") is None
+    assert update.stopped_id({}, "Successfully stopped task: b7 (x)") == "b7"
+    assert update.stopped_id({"message": "Successfully stopped task: b7 (x)", "task_id": "b8"}, "") == "b8"
+    assert update.stopped_id({}, "not json {") is None and update.stopped_id({}, "{not json") is None
 
 
 def test_last_start_is_the_newest_session_start_record(tmp_path):
@@ -912,6 +1202,27 @@ def test_command_lines_reads_one_ps():
     assert cu.command_lines([], run=run) == {}
 
 
+
+def test_command_lines_unreadable_ps_leaves_every_pid_unknown():
+    # a loaded machine kept ps past its limit, and a caller reading many other things in the same pass
+    # must not lose them all: an empty answer is every pid unknown, as a pid missing from any answer is
+    def slow(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, kw.get("timeout"))
+
+    def missing(argv, **kw):
+        raise FileNotFoundError(argv[0])
+    assert cu.command_lines([103, 104], run=slow) == {}
+    assert cu.command_lines([103, 104], run=missing) == {}
+
+    def other(argv, **kw):   # the near miss: an error that is not about reading ps still surfaces
+        raise ValueError("not a ps failure")
+    try:
+        cu.command_lines([103], run=other)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("an error that is not ps failing to answer must not be swallowed")
+
 def _err(text, error="server_error", **extra):
     return {"type": "assistant", "isApiErrorMessage": True, "error": error, "uuid": "E1",
             "timestamp": "2026-10-16T18:50:28.314Z",
@@ -1036,7 +1347,7 @@ def test_anything_after_the_error_means_the_chat_moved_on(tmp_path):
 # a background grep a chat started and forgot, as Claude Code's shell wraps it
 GREP = ("/bin/zsh -c source /tmp/snapshot.sh 2>/dev/null || true && eval 'rtk proxy bash -c '\"'\"'grep -rl x "
         "~/Projects/*/ | head -20'\"'\"'' < /dev/null && pwd -P >| /tmp/claude-cwd")
-PROMPT = "done 7:24 PM\n❯ \n───\n  ⏵⏵ bypass permissions on · 1 shell"
+PROMPT = "done 7:24 PM\n───\n❯ \n───\n  ⏵⏵ bypass permissions on · 1 shell"
 
 
 def test_shown_command_is_the_command_the_chat_ran():
@@ -1058,6 +1369,40 @@ def test_forgotten_shells_names_an_old_shell_under_an_idle_prompt():
     waiting = {**procs, 104: {"ppid": 103, "comm": "sleep", "started": ago(30)}}
     wait = {103: WRAP.format("until [ -f /tmp/x ]; do sleep 30; done")}
     assert cu.forgotten_shells(100, waiting, PROMPT, NOW, commands=wait) == []
+
+
+
+def test_forgotten_shells_names_no_shell_whose_command_is_unread():
+    # an hour-old helper shell under an idle prompt, and a ps that timed out: nothing is named, because
+    # the line that would say it is Claude Code's own helper was never read
+    procs = {**MCP_ONLY, 103: {"ppid": 100, "comm": "/bin/sh", "started": ago(2 * 3600)},
+             104: {"ppid": 103, "comm": "git", "started": ago(2 * 3600)}}
+
+    def slow(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, kw.get("timeout"))
+    assert cu.forgotten_shells(100, procs, PROMPT, NOW, commands=cu.command_lines([103], run=slow)) == []
+    # the near miss: the same shell with its command read is still named
+    assert [f["pid"] for f in cu.forgotten_shells(100, procs, PROMPT, NOW, commands={103: GREP})] == [103]
+
+# the shell Claude Code keeps under a chat for its own git, as ps shows it
+HELPER = (cu.CLAUDE_CODE_HELPER + "sh /usr/local/bin/git -c protocol.ext.allow=never -c core.fsmonitor=false "
+          "fsmonitor--daemon run")
+
+
+def test_claude_codes_own_helper_is_not_the_chats_command():
+    procs = {**MCP_ONLY, 103: {"ppid": 100, "comm": "/bin/sh", "started": ago(5 * 3600)},
+             104: {"ppid": 103, "comm": "git", "started": ago(5 * 3600)}}
+    assert cu.own_helpers([103], {103: HELPER}) == [103]
+    assert cu.idle(100, procs, ago(120), ago(110), NOW, commands={103: HELPER})[0]
+    assert cu.forgotten_shells(100, procs, PROMPT, NOW, commands={103: HELPER}) == []
+    # the near miss: the chat running git itself is a command, through its own shell
+    mine = {103: "/bin/zsh -c source /tmp/snapshot.sh 2>/dev/null || true && eval 'git -c protocol.ext.allow=never "
+                 "fetch origin' < /dev/null && pwd -P >| /tmp/claude-cwd"}
+    assert cu.own_helpers([103], mine) == []
+    assert not cu.idle(100, procs, ago(120), ago(110), NOW, commands=mine)[0]
+    assert [f["pid"] for f in cu.forgotten_shells(100, procs, PROMPT, NOW, commands=mine)] == [103]
+    # and with no command lines nothing is known, so the shell still counts
+    assert not cu.idle(100, procs, ago(120), ago(110), NOW)[0]
 
 
 def test_idle_names_the_shell_it_waits_for():
@@ -1186,7 +1531,7 @@ def test_a_cancelled_question_left_on_screen_is_not_a_question():
     assert cu.empty_prompt(permission) == (False, cu.ASKING)
     trust = "❯ 1. Yes, I trust this folder\n  2. No, exit\nEnter to confirm · Esc to cancel\n"
     assert cu.empty_prompt(trust) == (False, cu.ASKING)
-    assert cu.empty_prompt("⏺ done\n❯ half a message\n") == (False, cu.TYPED)
+    assert cu.empty_prompt("⏺ done\n───\n❯ half a message\n───\n") == (False, cu.TYPED)
 
 
 def test_remote_control_state_reads_the_newest_system_record(tmp_path):
@@ -1221,6 +1566,60 @@ def test_remote_control_state_reads_the_newest_system_record(tmp_path):
     t.write_text(rows(active, {"type": "user", "message": {"content": "x" * 5000}}))
     assert cu.remote_control_state(t, limit=4000) is None
     assert cu.remote_control_state(t, limit=1 << 20) == "active"
+
+
+def test_line_end_is_after_the_last_complete_line(tmp_path):
+    t = tmp_path / "f.txt"
+    for text, at in (("a\nbb\nccc", 5), ("a\nbb\n", 5), ("", 0), ("no newline", 0), ("a\n" + "x" * 200_000, 2)):
+        t.write_text(text)
+        assert cu.line_end(t) == at, text[:20]
+    assert cu.line_end(tmp_path / "missing") is None
+
+
+def test_remote_control_state_since_a_known_byte(tmp_path):
+    t = tmp_path / "chat.jsonl"
+    active = {"type": "system", "subtype": "bridge_status", "content": "/remote-control is active",
+              "timestamp": "2026-01-05T12:00:00Z"}
+    lost = {"type": "system", "subtype": "informational", "content": "Remote Control disconnected",
+            "timestamp": "2026-01-05T13:00:00Z"}
+    said = {"type": "user", "message": {"content": "x" * 3000}, "timestamp": "2026-01-05T12:30:00Z"}
+    lines = lambda *ds: "".join(json.dumps(d) + "\n" for d in ds)  # noqa: E731
+
+    def append(text):
+        with t.open("a") as f:
+            f.write(text)
+
+    # the last record about it is further back than the limit, and the caller read the state in between
+    t.write_text(lines(active, said, said))
+    short, mark = t.stat().st_size - 20, cu.line_end(t)
+    assert cu.remote_control_state(t, limit=short) is None
+    assert cu.remote_control_state(t, limit=short, since_byte=mark) == cu.UNCHANGED
+    append(lines(said))
+    assert cu.remote_control_state(t, limit=short, since_byte=mark) == cu.UNCHANGED
+    append(lines(lost))
+    assert cu.remote_control_state(t, limit=short, since_byte=mark) == "disconnected"
+    # a record that carries an earlier time and was written later hides nothing
+    t.write_text(lines(active, said))
+    mark = cu.line_end(t)
+    append(lines(lost, {**said, "timestamp": "2026-01-05T08:00:00Z"}))
+    assert cu.remote_control_state(t, since_byte=mark) == "disconnected"
+    # a line half written when the mark was taken is read whole afterwards
+    whole = lines(lost)
+    t.write_text(lines(active) + whole[:30])
+    mark = cu.line_end(t)
+    append(whole[30:])
+    assert cu.remote_control_state(t, since_byte=mark) == "disconnected"
+    # more was written than the limit reads, and the part read says nothing: what stands before it is unknown
+    t.write_text(lines(active))
+    mark = cu.line_end(t)
+    append(lines(said, said))
+    assert cu.remote_control_state(t, limit=3200, since_byte=mark) is None
+    # a mark that no longer fits the file is read as if none were given
+    t.write_text(lines(active))
+    for stale in (10**6, 5):
+        assert cu.remote_control_state(t, since_byte=stale) == "active"
+    assert cu.remote_control_state(t, since_byte=0) == "active"
+    assert cu.remote_control_state(tmp_path / "missing", since_byte=3) is None
 
 
 def test_lines_from_end_stops_at_the_limit(tmp_path):
@@ -1393,11 +1792,43 @@ def test_tool_digests_name_the_tools_whose_code_changed():
     assert [k for k in before if before[k] != arg[k]] == ["ask"], "a new argument changes that tool only"
     shared = cu.tool_digests(SERVER.replace("TIMEOUT = 60", "TIMEOUT = 90"))
     assert [k for k in before if before[k] != shared[k]] == [""], "shared code changes the shared digest"
+    helper = cu.tool_digests(SERVER.replace('return {"path": path, "timeout": TIMEOUT}',
+                                            'return {"path": path, "timeout": TIMEOUT, "retries": 2}'))
+    assert [k for k in before if before[k] != helper[k]] == [""], \
+        "a changed helper body changes the shared digest and no tool's"
+    body = cu.tool_digests(SERVER.replace('json.dumps(_call("/ask?q=" + question))',
+                                          'json.dumps(_call("/ask?question=" + question))'))
+    assert [k for k in before if before[k] != body[k]] == ["ask"], \
+        "a changed tool body leaves the shared digest alone"
     added = cu.tool_digests(SERVER.replace("    return mcp", "    @mcp.tool()\n    def ping() -> str:\n"
                                                              "        return \"pong\"\n\n    return mcp"))
     assert set(added) - set(before) == {"ping"} and all(added[k] == before[k] for k in before), \
         "a new tool is a new name, and the others keep their digests"
     assert cu.tool_digests("def broken(:\n") == {}
+
+
+def test_code_only_tool_digests_ignore_every_description():
+    before = cu.tool_digests(SERVER, code_only=True)
+    assert set(before) == {"ask", "status", ""}
+    assert before != cu.tool_digests(SERVER), "the two readings are different digests"
+    told = cu.tool_digests(SERVER.replace('"""The service\'s state."""', '"""The service\'s state, now."""'),
+                           code_only=True)
+    assert told == before, "a new description changes no code-only digest"
+    helper = SERVER.replace("def _call(path):\n", 'def _call(path):\n    """Call the service."""\n')
+    assert cu.tool_digests(helper, code_only=True) == before, "nor does a helper's docstring"
+    module = '"""A demo server."""\n' + SERVER
+    assert cu.tool_digests(module, code_only=True) == before, "nor the module's"
+    bare = SERVER.replace('        """The service\'s state."""\n        return json.dumps(_call("/status"))\n',
+                          '        """The service\'s state."""\n')
+    assert cu.tool_digests(bare, code_only=True)["status"] != before["status"], \
+        "a tool left with only its docstring is a changed tool, read as a pass"
+    arg = cu.tool_digests(SERVER.replace("def ask(question: str)", "def ask(question: str, short: bool = False)"),
+                          code_only=True)
+    assert [k for k in before if before[k] != arg[k]] == ["ask"], "a new argument still changes that tool"
+    code = cu.tool_digests(SERVER.replace('_call("/status")', '_call("/state")'), code_only=True)
+    assert [k for k in before if before[k] != code[k]] == ["status"], "a changed line still changes that tool"
+    shared = cu.tool_digests(SERVER.replace("TIMEOUT = 60", "TIMEOUT = 90"), code_only=True)
+    assert [k for k in before if before[k] != shared[k]] == [""], "shared code still changes the shared digest"
 
 
 def _rows(path, rows):
@@ -1480,7 +1911,7 @@ def test_ready_says_no_while_a_session_compacts(monkeypatch):
     monkeypatch.setattr(cu, "background_agent", lambda *a, **k: None)
     ended = now - dt.timedelta(minutes=5)
     assert cu.ready(1, {1: {"ppid": 0}}, "x", SPINNING, ended, now, commands={}) == (False, cu.COMPACTS)
-    assert cu.ready(1, {1: {"ppid": 0}}, "x", "\u276f\n", ended, now, commands={})[0]
+    assert cu.ready(1, {1: {"ppid": 0}}, "x", "\u2500\u2500\u2500\n\u276f\n\u2500\u2500\u2500\n", ended, now, commands={})[0]
 
 
 def test_the_remote_control_menu_is_seen_whatever_its_escape_word():
@@ -1529,3 +1960,199 @@ def test_dialog_names_what_holds_the_screen_and_presses_nothing():
     talk = "⏺ It asked: Do you want to proceed? Enter to select.\n───\n❯ \n───\n  ⏵⏵ accept edits on"
     assert cu.dialog(talk) is None
     assert cu.dialog(None) is None and cu.dialog("") is None
+
+
+def _framed(tasks: int, box: str = "❯", label: str | None = None,
+            task_text: str = "running", reported: int | None = None) -> str:
+    """A screen with the input box framed by two rules and `tasks` task lines below the lower one.
+
+    Claude Code lists one line per background task under the box, so the box's distance from the
+    bottom grows with the work in flight. The rules are as wide as a real pane's, because the top
+    one carries a label set inside it and a label is only a small share of that width. A screen can
+    report more tasks than it has room to list, which `reported` sets apart from the lines drawn.
+    """
+    width = 234
+    top = "─" * width if label is None else (
+        "─" * 8 + f" {label} " + "─" * (width - 10 - len(label)))
+    out = ["Some earlier output", "more output", top, box, "─" * width,
+           f"  ⏵⏵ bypass permissions on · {reported or tasks} background tasks"]
+    out += [f"  └ task {i} {task_text}" for i in range(tasks)]
+    return "\n".join(out)
+
+
+def test_the_box_is_found_under_any_number_of_task_lines():
+    """(1) (2) (3) The box is read wherever the task list puts it."""
+    for tasks in (0, 5, 14):
+        ok, why = cu.empty_prompt(_framed(tasks))
+        assert ok, f"{tasks} tasks: {why}"
+
+
+def test_the_box_is_found_nine_lines_from_the_bottom():
+    """(4) The live case a fixed eight-line window missed."""
+    # a real screen reports more tasks than it has room to list: 14 reported, 6 lines drawn,
+    # which with the lower rule and the status line puts the box exactly 9 lines up
+    screen = _framed(6, reported=14)
+    lines = [ln for ln in screen.splitlines() if ln.strip()]
+    box = [i for i, ln in enumerate(lines) if ln.strip().startswith("❯")][-1]
+    assert len(lines) - box == 9, f"this shape must put the box 9 lines up, not {len(lines) - box}"
+    assert cu.empty_prompt(screen)[0]
+
+
+def test_a_half_typed_box_under_a_task_list_is_refused_as_typed():
+    """(5) A message joined to half-typed text would send both."""
+    assert cu.empty_prompt(_framed(14, box="❯ git stat")) == (False, cu.TYPED)
+
+
+def test_a_top_rule_carrying_a_session_name_is_still_a_rule():
+    """(6) The top rule has a label set inside it, so a rule-characters-only test misses it."""
+    assert cu.empty_prompt(_framed(14, label="some-session"))[0]
+    assert cu.empty_prompt(_framed(0, label="a-much-longer-session-name"))[0]
+
+
+def test_a_prompt_character_with_a_rule_on_one_side_only_is_not_the_box():
+    """(7) Prose and an answered question's echo have a rule on one side at most."""
+    prose = "\n".join(["I ran ❯ git status for you", "and here is what it said",
+                       "─" * 40, "  ⏵⏵ bypass permissions on · 2 background tasks"])
+    lines = [ln.strip() for ln in prose.splitlines() if ln.strip()]
+    assert cu._input_box(lines) is None
+    assert not cu.empty_prompt(prose)[0]
+
+
+def test_a_task_label_holding_a_dialog_s_words_is_not_a_question():
+    """(8) Below the lower rule a task's label is free text, and nothing is being asked."""
+    screen = _framed(3, task_text="waiting for the user to press enter")
+    ok, why = cu.empty_prompt(screen)
+    assert ok, why
+    assert cu.dialog(screen) is None
+
+
+def test_a_question_s_option_line_is_not_the_box_even_when_framed():
+    """(9) A question draws its options with the same character the input line uses.
+
+    A real screen can frame them, so the frame alone cannot tell them apart, and OPTION is what
+    does. Sending here would answer the question with whatever was sent.
+    """
+    framed_option = _framed(2, box="❯ 1. Yes")
+    assert cu._input_box([ln.strip() for ln in framed_option.splitlines() if ln.strip()]) is None
+    assert not cu.empty_prompt(framed_option)[0]
+
+
+def test_the_refusal_says_which_frame_was_missing_without_quoting_the_screen():
+    """(10) The reason names line kinds and counts, so no session's own words travel with it."""
+    # shape (7) itself, a line that STARTS with the prompt character and has a rule below only
+    echoed = "\n".join(["an answered question left this behind", "❯ some words of its own",
+                        "─" * 40, "  tasks below", "  └ task 0 running",
+                        "  └ task 1 running"])
+    ok, why = cu.empty_prompt(echoed)
+    assert not ok
+    assert "a rule below and none above" in why, why
+    assert "3 line(s) below the last rule" in why, why
+    for word in ("some words of its own", "an answered question"):
+        assert word not in why, why
+    # a prompt character inside a line is no input line at all, and the reason says so
+    mid = "\n".join(["I ran ❯ git status for you", "─" * 40, "  └ task 0 running"])
+    assert "no input line" in cu.empty_prompt(mid)[1]
+
+
+
+
+def test_the_status_area_is_counted_by_position_not_by_its_glyphs():
+    """The real screen's task lines carry no box-drawing branch, so a glyph count reads zero.
+
+    It draws a filled circle for the first entry and an open one for the rest, and the filled
+    circle also begins Claude's own messages higher up the screen, so neither glyph marks the
+    status area. Its position does: everything below the last rule.
+    """
+    screen = "\n".join([
+        "⏺ a message of Claude's own, far above the box",
+        "  some output under it",
+        "─" * 234,                     # the top rule, but no input line at all
+        "  ⏵⏵ bypass permissions on · 14 background tasks · ↓ to manage",
+        "⏺ main",
+        "◯ general-purpose  waiting on something",
+        "◯ general-purpose  waiting on another thing",
+        "◯ general-purpose  and a third",
+        "◯ general-purpose  and a fourth",
+    ])
+    ok, why = cu.empty_prompt(screen)
+    assert not ok
+    # six lines sit below that rule: the status line, the filled entry and four open ones
+    assert "6 line(s) below the last rule" in why, why
+    assert "no input line" in why, why
+    # and nothing of the screen's own text is repeated
+    for word in ("general-purpose", "a message of Claude's own", "waiting on"):
+        assert word not in why, why
+
+
+def test_a_screen_with_no_rule_at_all_says_so():
+    """With no rule anywhere there is no status area to count, which the reason states."""
+    ok, why = cu.empty_prompt("just some output\nand another line\n")
+    assert not ok
+    assert "no rule anywhere" in why, why
+
+
+def _session_file(folder, pid, **data):
+    (folder / f"{pid}.json").write_text(json.dumps({"pid": pid, **data}))
+
+
+def test_turns_reads_each_running_process_status(tmp_path):
+    _session_file(tmp_path, 101, name="build", status="idle")
+    _session_file(tmp_path, 102, name="docs", status="busy")
+    _session_file(tmp_path, 103, name="gone", status="busy")          # its process has ended
+    (tmp_path / "104.json").write_text("{not json")                    # running, unreadable
+    (tmp_path / "105.abc.key").write_text("x")                         # not a session file
+    got = cu.turns(folder=tmp_path, alive=lambda pid: pid != 103)
+    assert got == [{"pid": 101, "name": "build", "status": "idle"},
+                   {"pid": 102, "name": "docs", "status": "busy"},
+                   {"pid": 104, "name": None, "status": None}]
+
+
+def test_quiet_only_when_every_running_process_is_idle(tmp_path):
+    _session_file(tmp_path, 101, name="build", status="idle")
+    _session_file(tmp_path, 103, name="gone", status="busy")
+    filed = {101: "claude -n build"}
+    ok, why = cu.quiet(folder=tmp_path, alive=lambda pid: pid != 103, running=lambda: filed)
+    assert ok and why == "all 1 Claude Code sessions are idle"
+    _session_file(tmp_path, 102, name="docs", status="shell")
+    (tmp_path / "104.json").write_text("{}")
+    ok, why = cu.quiet(folder=tmp_path, alive=lambda pid: pid != 103, running=lambda: filed)
+    assert not ok and why == "2 of 3 Claude Code sessions are not idle: docs (shell), pid 104 (unknown)"
+
+
+def test_a_claude_process_with_no_session_file_is_not_quiet(tmp_path):
+    """A running claude with no file of its own has no reading, so it counts as working; the browser
+    extension's message host is not a session and is left out; an unreadable process list is never quiet."""
+    _session_file(tmp_path, 101, name="build", status="idle")
+    procs = {101: "claude -n build", 205: "claude --resume abc -n helper --model x",
+             919: "/usr/local/bin/claude --chrome-native-host"}
+    ok, why = cu.quiet(folder=tmp_path, alive=lambda pid: True, running=lambda: procs)
+    assert not ok and why == "1 of 2 Claude Code sessions are not idle: helper (no session file)", why
+    del procs[205]
+    ok, why = cu.quiet(folder=tmp_path, alive=lambda pid: True, running=lambda: procs)
+    assert ok and why == "all 1 Claude Code sessions are idle", why
+    ok, why = cu.quiet(folder=tmp_path, alive=lambda pid: True, running=lambda: None)
+    assert not ok and why == "the running claude processes could not be listed"
+
+
+def test_running_claude_lists_only_claude_programs(monkeypatch):
+    listing = ("  10 /usr/local/bin/claude /usr/local/bin/claude -n build\n"
+               "  11 node node /x/claude-thing.js\n"
+               "  12 claude claude\n"
+               "  13 /bin/zsh zsh -c claude -n fake\n")
+    row = cu.proclist.Process(1, 1, cu.os.getuid(), 0.0, False, "")
+    monkeypatch.setattr(cu.proclist, "snapshot", lambda: {
+        10: (row, ["/usr/local/bin/claude", "-n", "build"]), 11: (row, ["node", "/x/claude-thing.js"]),
+        12: (row, ["claude"]), 13: (row, ["zsh", "-c", "claude -n fake"]), 14: (row, None)})
+    assert cu.running_claude() == {10: "/usr/local/bin/claude -n build", 12: "claude"}
+    monkeypatch.setattr(cu.proclist, "snapshot", lambda: None)       # where the kernel gives no list, one ps
+    monkeypatch.setattr(cu.subprocess, "run",
+                        lambda *a, **k: subprocess.CompletedProcess(a[0], 0, listing, ""))
+    assert cu.running_claude() == {10: "/usr/local/bin/claude -n build", 12: "claude"}
+    monkeypatch.setattr(cu.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a[0], 1, "", "x"))
+    assert cu.running_claude() is None
+
+
+def test_quiet_reads_this_machine():
+    ok, why = cu.quiet()
+    assert isinstance(ok, bool) and ("Claude Code sessions" in why or "could not be listed" in why)
+    assert isinstance(cu.running_claude(), dict)

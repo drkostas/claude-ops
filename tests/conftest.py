@@ -1,10 +1,44 @@
+import contextlib
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 
 import pytest
+
+_real_kill = os.kill
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _a_time_limit_ends_its_program():
+    """A program over its time limit is ended whatever a test puts in place of `os.kill`. subprocess.run ends it
+    through `os.kill` and then waits for it with no limit, so while a test's stand-in was there nothing was sent, and
+    on a slow machine the whole run waited for ever on one `ps` nobody read. A test that watches `os.kill` still sees
+    every call the package makes itself."""
+    def send_signal(self, sig):
+        self.poll()
+        if self.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                _real_kill(self.pid, sig)
+
+    before = subprocess.Popen.send_signal
+    subprocess.Popen.send_signal = send_signal
+    yield
+    subprocess.Popen.send_signal = before
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _no_real_hook_notes(tmp_path_factory):
+    """No test writes in the hook chain's folder of the person running the suite. The chain keeps a copy of its settings
+    and a note of each step that could not run there, so a test's stand-in step would read as a broken check of theirs."""
+    saved = os.environ.get("CLAUDE_OPS_HOOK_CHAIN_STATE")
+    os.environ["CLAUDE_OPS_HOOK_CHAIN_STATE"] = str(tmp_path_factory.mktemp("hook-chain"))
+    yield
+    os.environ.pop("CLAUDE_OPS_HOOK_CHAIN_STATE")
+    if saved is not None:
+        os.environ["CLAUDE_OPS_HOOK_CHAIN_STATE"] = saved
 
 
 @pytest.fixture(autouse=True, scope="session")
@@ -49,6 +83,13 @@ def _no_real_meter_store(monkeypatch, tmp_path):
     store = tmp_path / "meter-store" / "meter.sqlite3"
     monkeypatch.setenv("CLAUDE_OPS_METER_DB", str(store))
     monkeypatch.setattr(meter, "DB", store)
+
+
+@pytest.fixture
+def ps_only(monkeypatch):
+    """The kernel gives no list of processes, as off macOS, so the readers ask `ps`, which a test can stand in for."""
+    from claude_ops import proclist
+    monkeypatch.setattr(proclist, "_libraries", lambda: None)
 
 
 def write_chat(root: Path, folder: str, sid: str, records: list[dict]) -> Path:

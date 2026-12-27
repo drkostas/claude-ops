@@ -1,0 +1,1 @@
+`one_version.keep("mypackage")` keeps a running program on the version of its package that it began with. When a deployment moves the git checkout while the program runs, a module it loads late comes from the commit the program began with, so an old and a new module no longer meet in one run.

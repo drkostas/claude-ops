@@ -8,10 +8,12 @@ import io
 import json
 import os
 import subprocess
+import threading
 
 import pytest
 
 from claude_ops import cli
+from claude_ops.hooks import commandline
 from claude_ops.hooks import no_session_links as nsl
 
 FAKE_ID = "0d0e0f10-1111-4222-8333-444455556666"
@@ -479,3 +481,512 @@ def test_a_link_in_a_file_the_command_names_says_the_file_is_read_before_the_com
     err = capsys.readouterr().err
     assert err.rstrip().endswith("Remove it. That text was read from body.md as it is now, before the command "
                                  "runs. Change body.md in a call of its own, then send the command again.")
+
+
+# --- a path that only names a file the command sends is not text that is sent ------------------------
+
+API = "gh api repos/example-owner/thing/issues/1/comments"
+ISSUE = "gh issue comment 1 -R example-owner/thing"
+
+
+@pytest.fixture
+def sent(tmp_path):
+    """A folder named for an id that holds a clean file, and a plain folder whose file holds the id."""
+    named = tmp_path / f"scratch-{FAKE_ID}"
+    named.mkdir()
+    (named / "clean.md").write_text("A plain reply.\n")
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "with-id.md").write_text(f"see {FAKE_ID}\n")
+    return named, plain
+
+
+@pytest.mark.parametrize("template", [
+    API + " -F body=@{named}/clean.md",                       # a field read from a file
+    ISSUE + " --body-file {named}/clean.md",                  # a body file
+    ISSUE + " --body-file={named}/clean.md",
+    "gh release create v1 -R example-owner/thing --notes-file {named}/clean.md",
+    API + " --input {named}/clean.md",                        # a request body file
+])
+def test_an_id_only_in_the_path_of_a_sent_file_is_not_refused(sent, tmp_path, template):
+    named, _plain = sent
+    assert nsl.check(bash(template.format(named=named), tmp_path)) is None
+
+
+@pytest.mark.parametrize("template", [
+    API + " -F body=@{plain}/with-id.md",
+    ISSUE + " --body-file {plain}/with-id.md",
+    ISSUE + " --body-file={plain}/with-id.md",
+    "gh release create v1 -R example-owner/thing --notes-file {plain}/with-id.md",
+    API + " --input {plain}/with-id.md",
+    ISSUE + " -F {plain}/with-id.md",
+])
+def test_an_id_inside_any_file_the_command_sends_is_refused(sent, tmp_path, template):
+    _named, plain = sent
+    assert nsl.check(bash(template.format(plain=plain), tmp_path)) is not None
+
+
+@pytest.mark.parametrize("template", [
+    'D={plain}; ' + ISSUE + ' --body-file "$D/with-id.md"',
+    "D={plain}; " + ISSUE + " --body-file=$D/with-id.md",
+    "D={plain}\n" + ISSUE + " -F ${{D}}/with-id.md",
+    "export D={plain} && gh release create v1 -R example-owner/thing --notes-file $D/with-id.md",
+    "D={plain}; " + API + " -F body=@$D/with-id.md",
+    "D={plain}; " + API + " --input $D/with-id.md",
+    "D={plain}; git commit -F $D/with-id.md",
+    "D={plain}; git commit -aF $D/with-id.md",
+    "D={plain}; git tag v1 --file=$D/with-id.md",
+    "D={plain}; M=$D/with-id.md; git commit -F $M",
+])
+def test_a_sent_file_named_through_a_variable_of_the_line_is_read(sent, tmp_path, template):
+    named, plain = sent
+    assert nsl.check(bash(template.format(plain=plain), tmp_path)) is not None
+    # the same line with a clean file in a folder named for an id is let through: that name is not sent
+    clean = template.format(plain=named).replace("with-id.md", "clean.md")
+    assert nsl.check(bash(clean, tmp_path)) is None
+
+
+@pytest.mark.parametrize("template", [
+    API + " -f body={named}/clean.md",                        # -f sends the path itself as text
+    API + " -f body=@{named}/clean.md",                       # raw text, so the @ and the path go as typed
+    API + " -f body=" + FAKE_ID,
+    API + " -F body=" + FAKE_ID,                              # no @, so it is text too
+    "bash -c \"" + API + " -f body={named}/clean.md\"",       # hidden in a shell string, nothing is left out
+])
+def test_an_id_typed_as_text_is_still_refused(sent, tmp_path, template):
+    named, _plain = sent
+    assert nsl.check(bash(template.format(named=named), tmp_path)) is not None
+
+
+def test_a_path_named_by_cd_is_still_allowed_and_the_same_name_as_text_is_not(sent, tmp_path):
+    named, _plain = sent
+    assert nsl.check(bash(f"cd {named} && {ISSUE} --body-file clean.md", tmp_path)) is None
+    # the same path typed as a file and as a field: only the file's place is left out
+    both = f"{API} -F body=@{named}/clean.md -f note={named}/clean.md"
+    assert nsl.check(bash(both, tmp_path)) is not None
+
+
+# --- a step that only reads, beside one that publishes -----------------------------------------------
+
+@pytest.mark.parametrize("line", [
+    "cat {named}/clean.md; gh pr view 7 --json state",
+    "tail -5 {named}/clean.md; gh api repos/example-owner/thing/pulls/7 --jq .state",
+    "tail -5 {named}/clean.md; " + ISSUE + " --body done",
+    "echo {id}; " + ISSUE + " --body done",
+    "gh pr view 7 --json state > {named}/state.json",
+    "bash -c 'tail {named}/clean.md; gh pr view 7'",
+    "grep -n 'gh pr create' {named}/clean.md",
+    "cat {named}/clean.md | " + ISSUE + " --body-file -",
+    "cat {plain}/with-id.md | grep -c see; " + ISSUE + " --body done",
+    "cat {plain}/with-id.md > {named}/copy.md; git commit -m ok",
+])
+def test_an_id_in_a_step_that_publishes_nothing_is_not_refused(sent, repo, line):
+    named, plain = sent
+    assert nsl.check(bash(line.format(named=named, plain=plain, id=FAKE_ID), repo)) is None
+
+
+@pytest.mark.parametrize("line", [
+    "cat {plain}/with-id.md | " + ISSUE + " --body-file -",
+    "cat {plain}/with-id.md | grep see | " + API + " --input -",
+    "cat {plain}/with-id.md | " + API + " -F body=@-",
+    ISSUE + " --body-file - < {plain}/with-id.md",
+    "cat {plain}/with-id.md | git commit -F -",
+    "cat {plain}/with-id.md | xargs " + ISSUE + " --body",
+    ISSUE + " --body \"$(tail -1 {plain}/with-id.md)\"",
+    "echo {id} | " + ISSUE + " --body-file -",
+    "B='see {id}'; " + ISSUE + " --body \"$B\"",
+    "for i in {id}; do " + ISSUE + " --body \"$i\"; done",
+    "B=$(printf %s {id}); " + ISSUE + " --body \"$B\"",
+    "gh api graphql -f query='mutation {{ note(body: \"{id}\") }}'",
+    "gh api -X DELETE repos/example-owner/thing/issues/comments/{id}",
+    "cat > {plain}/x.sh <<'E'\n" + ISSUE + " --body {id}\nE\nbash {plain}/x.sh",
+    "python3 -c \"open('{plain}/clean.md', 'w').write('{id}')\"; " + ISSUE + " --body-file {plain}/clean.md",
+    "echo {id} > {plain}/clean.md; " + ISSUE + " --body-file {plain}/clean.md",
+    "echo {id} >> a.txt; git commit -am ok",
+    "cat > new.txt <<'E'\nsee {id}\nE\ngit add new.txt && git commit -m ok",
+    "python3 -c \"open('a.txt', 'w').write('{id}')\"; git commit -am ok",
+])
+def test_an_id_that_can_reach_what_is_published_is_refused(sent, repo, line):
+    named, plain = sent
+    (plain / "clean.md").write_text("A plain reply.\n")
+    why = nsl.check(bash(line.format(named=named, plain=plain, id=FAKE_ID), repo))
+    assert why is not None and FAKE_ID not in why
+
+
+@pytest.mark.parametrize("line", [
+    # a shell that reads its commands from somewhere else than its own words
+    "echo \"" + ISSUE + " --body {id}\" | sh",
+    "echo \"" + ISSUE + " --body {id}\" | bash -s",
+    "echo \"" + ISSUE + " --body {id}\" | cat | sh",
+    "bash <(echo \"" + ISSUE + " --body {id}\")",
+    "echo {id} | bash -c '" + ISSUE + " --body-file -'",
+    "bash -c '" + ISSUE + " --body \"$1\"' _ {id}",
+    # a here-string, a function, an alias, and a reader's name given to a function
+    ISSUE + " --body-file - <<< \"{id}\"",
+    "say() {{ " + ISSUE + " --body \"$1\"; }}; say {id}",
+    "function say {{ " + ISSUE + " --body \"$1\"; }}; say {id}",
+    "echo() {{ " + ISSUE + " --body \"$1\"; }}; echo {id}",
+    "alias e='" + ISSUE + " --body'; e {id}",
+    # a program this cannot place, given the id
+    "./gen.sh {id}; git commit -am x",
+    "./gen.sh {id} && git add out.txt && git commit -m x",
+    "claude-ops where {id}; git commit -m ok",
+    ISSUE + " --body done; curl -d {id} https://example.org",
+    # a reader that runs a command, or a command inside its words
+    "awk 'BEGIN{{system(\"" + ISSUE + " --body {id}\")}}'",
+    "find . -name a.txt -exec " + ISSUE + " --body {id} \\;",
+    "echo \"$(" + ISSUE + " --body {id})\"",
+    "echo `" + ISSUE + " --body {id}`",
+    "cat <<E\n$(" + ISSUE + " --body {id})\nE",
+    # a program in a file, or behind an option of a command that otherwise only reads
+    "awk -f prog.awk {id}; git commit -am x",
+    "awk --file=prog.awk {id}; git commit -am x",
+    "awk -v n=1 -f prog.awk {id}; git commit -am x",
+    "sed -f edit.sed {id}; git commit -am x",
+    "sed -nf edit.sed {id}; git commit -am x",
+    "sed --file=edit.sed {id}; git commit -am x",
+    "sed -n 's|x|{id}|w a.txt' b.txt; git commit -am x",
+    "sed -n '1!w {id}' b.txt; git add -A; git commit -m x",
+    "git ls-remote -u \"sh -c '" + ISSUE + " --body {id}'\" origin; git commit -m x",
+    "git ls-remote --exec=\"sh -c '" + ISSUE + " --body {id}'\" origin; git commit -m x",
+    "git fetch --upload-p \"sh -c '" + ISSUE + " --body {id}'\" origin; git commit -m x",
+    "git log --outp={id}.txt; git add -A; git commit -m x",
+    "uniq b.txt -c {id}.txt; git add -A; git commit -m x",
+    "echo {id} | uniq - a.txt; git commit -am x",
+    "echo {id} | uniq -c - a.txt; git commit -am x",
+    "echo {id} | uniq -- -b.txt a.txt; git commit -am x",
+    # a variable, a group and a loop carry it on
+    "M={id}; echo $M | " + ISSUE + " --body-file -",
+    "export M={id}; " + ISSUE + " --body \"$(printenv M)\"",
+    "GIT_AUTHOR_NAME={id} git commit -am x",
+    "{{ echo {id}; echo x; }} | " + ISSUE + " --body-file -",
+    "(echo {id}; echo x) > a.txt; git commit -am x",
+    "for i in 1; do echo {id}; done > a.txt; git commit -am x",
+    "exec 3>a.txt; echo {id} >&3; git commit -am x",
+    # a file the line writes from a pipe, uploads, or names after it
+    "echo {id} | tee a.txt; git commit -am x",
+    "echo {id} | cat > a.txt; git commit -am x",
+    "echo {id} > {plain}/n.txt; gh release create v1 {plain}/n.txt",
+    "cp a.txt {id}.txt; git add {id}.txt; git commit -m x",
+    # a name that is published
+    "git commit -am x && git push origin HEAD:refs/heads/{id}",
+    "gh label create {id}; " + ISSUE + " --body done",
+])
+def test_a_step_this_cannot_place_leaves_the_whole_line_to_be_judged(sent, repo, line):
+    named, plain = sent
+    why = nsl.check(bash(line.format(named=named, plain=plain, id=FAKE_ID), repo))
+    assert why is not None and FAKE_ID not in why
+
+
+@pytest.mark.parametrize("line", [
+    "S={named}; tail $S/clean.md; gh pr view 7",
+    "cd {named} && gh pr view 7 --json state",
+    "tail {named}/clean.md; echo \"$(date)\"; gh pr checks 7",
+    "for i in 1 2; do tail {named}/$i; done; gh pr view 7",
+    "git -C {named} log --oneline | head -3; gh api repos/example-owner/thing/pulls/7 --jq .state",
+    "./gen.sh {named}/clean.md; git commit -m ok",
+    "sed -n -e '1,5p' -e '/warning/p' {named}/clean.md; gh pr view 7",
+    "sed 's/the word/a|b/g; $d' {named}/clean.md | head -3; gh pr view 7",
+    "awk -F: -v n=2 '{{print $1}}' {named}/clean.md; gh pr view 7",
+    "git -C {named} fetch -q origin main; git -C {named} log -u -1; gh pr view 7",
+])
+def test_a_path_a_reading_step_names_is_not_refused(sent, repo, line):
+    named, plain = sent
+    assert nsl.check(bash(line.format(named=named, plain=plain, id=FAKE_ID), repo)) is None
+
+
+def test_a_here_string_is_what_the_command_reads():
+    from claude_ops.hooks import commandline as cl
+    (cmd,) = cl.parse("cat <<< 'one line' | true")[:1]
+    assert cmd["words"] == ["cat"] and cmd["heredoc"] == "one line\n"
+
+
+# --- a path that becomes text ----------------------------------------------------------------------------
+
+BECOMES_TEXT = [                            # what a reader sees holds the path, and the path holds the id
+    "ls -d $D | gh pr comment 5 -R o/r -F -",
+    "find $D -name '*.txt' | gh pr comment 5 -R o/r --body-file -",
+    "wc -l $D/a.txt | git commit --allow-empty -F -",
+    "grep -c x $D/a.txt $D/b.txt | gh issue comment 5 -R o/r -F -",
+    "grep -rl x $D | gh issue comment 5 -R o/r -F -",
+    "head -3 $D/a.txt $D/b.txt | gh pr comment 5 -R o/r -F -",
+    "ls $D | sort | tail -3 | gh pr comment 5 -R o/r -F -",
+    'gh pr comment 5 -R o/r --body "the log is at $D/a.txt"',
+    'gh pr comment 5 -R o/r --body "$D/a.txt"',
+    'gh api repos/o/r/issues/5/comments -f body="$D/a.txt"',
+    'B=$(ls $D); gh pr comment 5 -R o/r --body "$B"',
+    'gh pr comment 5 -R o/r --body "$(ls $D)"',
+    'git commit --allow-empty -m "$(realpath $D/a.txt)"',
+    'for f in $D/a.txt $D/b.txt; do gh pr comment 5 -R o/r --body "read $f"; done',
+    "ls $D > body.md && gh pr comment 5 -R o/r -F body.md",
+    "ls $D > /tmp/one.md; cat /tmp/one.md > /tmp/two.md; gh pr comment 5 -R o/r -F /tmp/two.md",
+    "{ echo log; ls $D; } | gh pr comment 5 -R o/r -F -",
+    "(echo log; ls $D) > body.md; gh pr comment 5 -R o/r -F body.md",
+    "for f in a b; do ls $D/$f; done | gh pr comment 5 -R o/r -F -",
+    'ls $D | while read f; do gh pr comment 5 -R o/r --body "$f"; done',
+    "ls $D | tee body.md; gh pr comment 5 -R o/r -F body.md",
+    "ls $D | xargs -I{} gh pr comment 5 -R o/r --body {}",
+    "echo $D/a.txt >> notes.md && git add notes.md && git commit -m log",
+    "cat $D/none.txt 2> body.md; gh pr comment 5 -R o/r -F body.md",
+    "cat $D/none.txt 2>&1 | gh pr comment 5 -R o/r -F -",
+    "bash -c 'ls " + "/tmp/{id} | gh pr comment 5 -R o/r -F -'",
+    "./report $D/a.txt | gh pr comment 5 -R o/r -F -",       # a program nobody knows may print what it is given
+    "cd $D && pwd | gh pr comment 5 -R o/r -F -",            # the folder it runs in, which no word of it names
+    "cd $D && realpath a.txt | gh pr comment 5 -R o/r -F -",
+    "cd $D && ./report | gh pr comment 5 -R o/r -F -",
+    "git -C $D rev-parse --show-toplevel | gh pr comment 5 -R o/r -F -",
+    "git -C $D log 2>&1 | gh pr comment 5 -R o/r -F -",
+    "cat $D/none.txt |& gh pr comment 5 -R o/r -F -",        # errors that go with the output
+    "cat $D/none.txt &> body.md; gh pr comment 5 -R o/r -F body.md",
+    "cat $D/none.txt >& body.md; gh pr comment 5 -R o/r -F body.md",
+    "cat $D 2>&1 | gh pr comment 5 -R o/r -F -",
+    "awk '{print $1/0}' $D/a.txt 2>&1 | gh pr comment 5 -R o/r -F -",
+    "sort -c $D/a.txt 2>&1 | gh pr comment 5 -R o/r -F -",
+    "jq . $D/a.txt 2>&1 | gh pr comment 5 -R o/r -F -",
+    "grep -c x $D/*.txt | gh pr comment 5 -R o/r -F -",      # one word that stands for several files
+    "head -2 $D/*.txt | gh pr comment 5 -R o/r -F -",
+    "tail -n 2 $D/{a,b}.txt | gh pr comment 5 -R o/r -F -",
+    "grep word $D/bin.dat | gh pr comment 5 -R o/r -F -",    # "Binary file ... matches"
+    "gh pr comment 5 -R o/r -F <(ls -d $D/*)",
+    "gh pr comment 5 -R o/r -F - < <(ls -d $D/*)",
+    "cat <(ls -d $D) | gh pr comment 5 -R o/r -F -",
+    "cat <(ls -d $D) > body.md; gh pr comment 5 -R o/r -F body.md",
+]
+STAYS_A_PATH = [                            # the path only says where a file is
+    "gh pr comment 5 -R o/r -F $D/a.txt",
+    "gh pr comment 5 -R o/r --body-file=$D/a.txt",
+    "gh api repos/o/r/issues/5/comments -F body=@$D/a.txt",
+    "gh api repos/o/r/issues/5/comments --input $D/a.txt",
+    "git commit --allow-empty -F $D/a.txt",
+    "git commit --allow-empty -qF $D/a.txt",
+    "cat $D/a.txt | gh pr comment 5 -R o/r -F -",
+    "tail -3 $D/a.txt | gh pr comment 5 -R o/r -F -",
+    "sed 's/x/y/' $D/a.txt > body.md && gh pr comment 5 -R o/r -F body.md",
+    "gh pr comment 5 -R o/r -F - < $D/a.txt",
+    "cp $D/a.txt notes.md && git add notes.md && git commit -m log",
+    "ls $D; git commit --allow-empty -m plain",
+    "git commit --allow-empty -m plain > $D/out.log 2>&1",
+    "ls $D > $D/list.txt; git commit --allow-empty -m plain",
+    "git commit --allow-empty -m plain; grep -c x $D/a.txt $D/b.txt | tail -1",
+    "cd $D && cat a.txt | gh pr comment 5 -R o/r -F -",
+    "cd $D && ls | gh pr comment 5 -R o/r -F -",
+    "git -C $D log -1 --format=%s | gh pr comment 5 -R o/r -F -",
+    "cat $D/a.txt 2>&1 | gh pr comment 5 -R o/r -F -",
+    "cat $D/a.txt |& gh pr comment 5 -R o/r -F -",
+    "cat $D/*.txt | gh pr comment 5 -R o/r -F -",
+    "sort $D/a.txt | gh pr comment 5 -R o/r -F -",
+    "grep -h x $D/*.txt | gh pr comment 5 -R o/r -F -",
+    "tail -q -n 2 $D/a.txt $D/b.txt | gh pr comment 5 -R o/r -F -",
+    "gh pr comment 5 -R o/r -F <(cat $D/a.txt)",
+    "diff <(ls $D) <(ls $D/a.txt); git commit --allow-empty -m plain",
+]
+
+
+@pytest.fixture
+def named_by_the_id(tmp_path):
+    d = tmp_path / FAKE_ID
+    d.mkdir()
+    for n in "ab":
+        (d / f"{n}.txt").write_text("plain words\n")
+    (d / "bin.dat").write_bytes(b"\0 a word\n")
+    return d
+
+
+@pytest.mark.parametrize("line", BECOMES_TEXT)
+def test_a_path_that_becomes_text_is_judged(repo, named_by_the_id, line):
+    typed = line.replace("/tmp/{id}", str(named_by_the_id))
+    for command in {typed.replace("$D", str(named_by_the_id)), typed if "$D" not in typed else f"D={named_by_the_id}; {typed}"}:
+        why = nsl.check(bash(command, repo))
+        assert why and FAKE_ID not in why, command.replace(FAKE_ID, "<id>")
+
+
+@pytest.mark.parametrize("line", STAYS_A_PATH)
+def test_a_path_that_only_names_a_file_goes_through(repo, named_by_the_id, line):
+    for command in (line.replace("$D", str(named_by_the_id)), f"D={named_by_the_id}; {line}"):
+        assert nsl.check(bash(command, repo)) is None, command.replace(FAKE_ID, "<id>")
+
+
+def test_one_variable_is_free_as_a_file_and_judged_as_text(repo, named_by_the_id):
+    line = f"D={named_by_the_id}; gh pr comment 5 -R o/r "
+    assert nsl.check(bash(line + "-F $D/a.txt", repo)) is None
+    assert nsl.check(bash(line + '--body "see $D/a.txt"', repo))
+
+
+GIVEN_BY = [                                # how a line may come to the name of the file it sends
+    "for f in $K/m.txt; do gh pr comment 5 -R o/r -F $f; done",
+    "for f in $K/ok.txt $K/m.txt; do gh pr comment 5 -R o/r --body-file ${f}; done",
+    "for f in $K/*.txt; do gh api repos/o/r/issues/5/comments -F body=@$f; done",
+    "for n in m; do gh pr comment 5 -R o/r -F $K/$n.txt; done",
+    "F=$(ls $K/m.txt); gh pr comment 5 -R o/r -F $F",
+    'F="$(ls -t $K/*.txt | head -1)"; git commit --allow-empty -F "$F"',
+    "ls $K | while read f; do gh pr comment 5 -R o/r -F $K/$f; done",
+    "read F <<< $K/m.txt; gh pr comment 5 -R o/r -F $F",
+    "gh pr comment 5 -R o/r -F ${F:-$K/m.txt}",
+    "F=$K/m.txt; gh pr comment 5 -R o/r -F ${F:-none}",
+    "for f in $K/*.txt; do git commit --allow-empty -qF $f; done",
+]
+
+
+@pytest.mark.parametrize("line", GIVEN_BY)
+def test_a_sent_file_named_by_a_loop_an_output_or_a_default_is_read(repo, tmp_path, line):
+    k = tmp_path / "k"
+    k.mkdir()
+    (k / "ok.txt").write_text("plain words\n")
+    (k / "m.txt").write_text(f"see {FAKE_ID}\n")
+    line = line.replace("$K", str(k))
+    why = nsl.check(bash(line, repo))
+    assert why and FAKE_ID not in why
+    (k / "m.txt").write_text("plain words too\n")
+    assert nsl.check(bash(line, repo)) is None
+
+
+HANDED_OVER = [                             # how the text of a file may reach the command that sends it
+    "gh pr comment 5 -R o/r -F - < $K/m.txt",
+    "cat $K/m.txt | gh pr comment 5 -R o/r -F -",
+    "cat $K/ok.txt $K/m.txt | gh pr comment 5 -R o/r --body-file -",
+    "cat < $K/m.txt | tee copy.md | gh pr comment 5 -R o/r -F -",
+    "gh api repos/o/r/issues/5/comments --input - < $K/m.txt",
+    "gh api repos/o/r/issues/5/comments -F body=@- < $K/m.txt",
+    "git commit --allow-empty -F - < $K/m.txt",
+    "F=$K/m.txt; gh pr comment 5 -R o/r -F - < $F",
+    "for f in $K/*.txt; do gh pr comment 5 -R o/r -F - < $f; done",
+    'for f in $K/*.txt; do git commit --allow-empty -F - < "${f}"; done',
+    "for f in $K/*.txt; do cat $f | gh pr comment 5 -R o/r -F -; done",
+    "F=$(ls $K/m.txt); gh pr comment 5 -R o/r -F - < $F",
+    # a shell the line starts with a line of its own
+    "bash -c 'gh pr comment 5 -R o/r -F $K/m.txt'",
+    "sh -lc 'cd $K && gh pr comment 5 -R o/r -F m.txt'",
+    "cd $K; bash -c 'gh pr comment 5 -R o/r -F m.txt'",
+    "bash -c 'git commit --allow-empty -F $K/m.txt'",
+    "zsh -c 'gh pr comment 5 -R o/r -F - < $K/m.txt'",
+    'eval "gh pr comment 5 -R o/r -F $K/m.txt"',
+    'F=$K/m.txt; bash -c "gh pr comment 5 -R o/r -F $F"',
+    "F=$K/ok.txt; bash -c 'F=$K/m.txt; gh pr comment 5 -R o/r -F $F'",
+    "bash -c 'gh pr comment 5 -R o/r -F \"$1\"' _ $K/m.txt",
+    "bash -c 'for f in $K/*.txt; do gh pr comment 5 -R o/r -F $f; done'",
+    'for f in $K/*.txt; do bash -c "gh pr comment 5 -R o/r -F $f"; done',
+    "bash -c \"bash -c 'gh pr comment 5 -R o/r -F $K/m.txt'\"",
+    "bash -s <<'END'\ngh pr comment 5 -R o/r -F $K/m.txt\nEND",
+    # a value joined to its option
+    "gh pr comment 5 -R o/r -F$K/m.txt",
+    "gh pr comment 5 -R o/r -F=$K/m.txt",
+    "gh pr merge 5 -R o/r -m -F$K/m.txt",
+    "gh api repos/o/r/issues/5/comments --input=$K/m.txt",
+    "gh api repos/o/r/issues/5/comments -Fbody=@- < $K/m.txt",
+    "gh api repos/o/r/issues/5/comments --field=body=@$K/m.txt",
+    # standard input by its other names, and given in other ways
+    "gh pr comment 5 -R o/r -F /dev/stdin < $K/m.txt",
+    "cat $K/m.txt | git commit --allow-empty -F /dev/fd/0",
+    "exec < $K/m.txt; gh pr comment 5 -R o/r -F -",
+    'gh pr comment 5 -R o/r -F - <<< "$(cat $K/m.txt)"',
+    "gh pr comment 5 -R o/r -F - <<END\n$(cat $K/m.txt)\nEND",
+    "gh pr comment 5 -R o/r -F <(cat $K/m.txt)",
+    "F=$K/m.txt; gh pr comment 5 -R o/r -F - < <(cat $F)",
+    # what a group prints, and the folder it prints from
+    "(cd $K && cat m.txt) | gh pr comment 5 -R o/r -F -",
+    "(cd $K && cat < m.txt) | gh pr comment 5 -R o/r -F -",
+    "(cat $K/m.txt; echo end) | gh pr comment 5 -R o/r -F -",
+    "{ cat $K/m.txt; echo end; } | gh pr comment 5 -R o/r -F -",
+    "for f in a; do (cat $K/m.txt); echo end; done | gh pr comment 5 -R o/r -F -",
+    "while read l; do echo $l; done < $K/m.txt | gh pr comment 5 -R o/r -F -",
+    # a program that prints its files
+    "cat - $K/ok.txt < $K/m.txt | gh pr comment 5 -R o/r -F -",
+    "cat $K/ok.txt | paste - $K/m.txt | gh pr comment 5 -R o/r -F -",
+    "cat $K/m.txt | awk -f p.awk | gh pr comment 5 -R o/r -F -",
+    "sed -n 1p $K/m.txt | sort | git commit --allow-empty -F -",
+    # a name that a loop reads
+    "while read f; do gh pr comment 5 -R o/r -F $f; done < <(ls $K/m.txt)",
+    "while read f; do gh pr comment 5 -R o/r -F - < $f; done <<< $K/m.txt",
+]
+
+
+@pytest.mark.parametrize("line", HANDED_OVER)
+def test_a_file_handed_over_or_sent_by_an_inner_shell_is_read(repo, tmp_path, line):
+    test_a_sent_file_named_by_a_loop_an_output_or_a_default_is_read(repo, tmp_path, line)
+    # this hook has a second reading of the line, and the hooks that judge the words of a text have only this one
+    (tmp_path / "k" / "m.txt").write_text("the words of the file\n")
+    assert any("the words of the file" in text for _where, _target, text, _source
+               in commandline.published_from(line.replace("$K", str(tmp_path / "k")), str(repo)))
+
+
+@pytest.mark.parametrize("line", [
+    "for f in $K/*.txt; do wc -l < $f; done; git commit --allow-empty -m plain",
+    "cat $K/m.txt | wc -l; gh pr comment 5 -R o/r -F $K/ok.txt",
+    "bash -c 'wc -l $K/m.txt'; git commit --allow-empty -m plain",
+    "gh pr comment 5 -R o/r -F - <<'END' < $K/ok.txt\nplain\nEND",
+    "cat $K/m.txt; gh pr comment 5 -R o/r -F -; gh pr comment 6 -R o/r -F $K/ok.txt",
+    "(cat $K/m.txt; echo end); gh pr comment 5 -R o/r -F -; gh pr comment 6 -R o/r -F $K/ok.txt",
+    "exec < $K/m.txt; echo plain | gh pr comment 5 -R o/r -F -",
+    'gh pr comment 5 -R o/r --body "-F$K/m.txt"',
+])
+def test_a_file_that_is_only_read_beside_what_is_sent_goes_through(repo, tmp_path, line):
+    k = tmp_path / "k"
+    k.mkdir()
+    (k / "ok.txt").write_text("plain words\n")
+    (k / "m.txt").write_text(f"see {FAKE_ID}\n")
+    assert nsl.check(bash(line.replace("$K", str(k)), repo)) is None
+
+
+@pytest.mark.parametrize("line, times", [
+    ("for f in $K/*.txt; do wc -l $f; done; git commit --allow-empty -m plain", 0),
+    ('for f in $K/*.txt; do gh pr comment 5 -R o/r --body "read $f"; done', 0),
+    ("for f in $K/*.txt; do wc -l $f; done; git commit --allow-empty -F $K/0.txt", 0),
+    ("for f in $K/*.txt; do cat $f > $K/x; done; git commit --allow-empty -m plain", 0),
+    ("for f in $K/*.txt; do gh pr comment 5 -R o/r -F $f; done", 9),
+])
+def test_only_the_values_that_name_a_sent_file_are_followed(repo, tmp_path, line, times):
+    """The line is read again for each value, so a loop over many files beside a commit would cost a second."""
+    k = tmp_path / "k"
+    k.mkdir()
+    for n in range(8):
+        (k / f"{n}.txt").write_text("plain\n")
+    assert len(commandline._with_each_value(line.replace("$K", str(k)), str(repo))) == times
+
+
+def test_a_loop_over_the_lines_of_a_file_names_the_files_it_sends(repo, tmp_path):
+    (tmp_path / "m.txt").write_text(f"see {FAKE_ID}\n")
+    (tmp_path / "names").write_text(f"{tmp_path}/m.txt\n")
+    for line in ("while read f; do gh pr comment 5 -R o/r -F $f; done < $K/names",
+                 "cat $K/names | while read f; do gh pr comment 5 -R o/r -F $f; done"):
+        assert nsl.check(bash(line.replace("$K", str(tmp_path)), repo)), line
+
+
+def test_an_inner_shell_whose_file_is_read_does_not_excuse_one_that_is_not(repo, named_by_the_id):
+    """The text an `ssh` runs is read by nobody, so a path in it may be text that is sent. A file that the shell beside
+    it sends was read, and that says nothing about the other."""
+    (repo / "n.txt").write_text("plain\n")
+    assert nsl.check(bash(f"bash -c 'gh pr comment 5 -F n.txt'; ssh h 'gh pr comment 5 -b {named_by_the_id}/a.txt'", repo))
+
+
+PRINTS_NO_TEXT = [
+    "wc -l $K/m.txt | gh pr comment 5 -R o/r -F -",
+    "(cat $K/m.txt | wc -l) | gh pr comment 5 -R o/r -F -",
+    "cat $K/m.txt; (cd /) | gh pr comment 5 -R o/r -F -",
+    "cat $K/m.txt | cat /dev/null | gh pr comment 5 -R o/r -F -",      # a cat that names a file reads nothing else
+]
+
+
+@pytest.mark.parametrize("line", PRINTS_NO_TEXT)
+def test_a_program_that_prints_none_of_a_files_text_hands_none_on(repo, tmp_path, line):
+    (tmp_path / "m.txt").write_text("the words of the file\n")
+    assert [t for _w, _t, t, _s in commandline.published_from(line.replace("$K", str(tmp_path)), str(repo))] == [""]
+
+
+def test_a_typed_text_keeps_what_looks_like_a_command_read_as_a_file(repo):
+    texts = commandline.published_from('gh pr comment 5 -R o/r -b "one <(two words) three"', str(repo))
+    assert [t for _w, _t, t, _s in texts] == ["one <(two words) three"]
+
+
+def test_a_named_pipe_is_not_opened(repo, tmp_path):
+    """Opening one waits until somebody writes into it, and the check would run out of its time."""
+    os.mkfifo(tmp_path / "pipe")
+    read = []
+    line = f"gh pr comment 5 -R o/r -F {tmp_path}/pipe"
+    asking = threading.Thread(target=lambda: read.append(nsl.check(bash(line, repo))), daemon=True)
+    asking.start()
+    asking.join(20)
+    assert read == [None]
+
+
+def test_a_name_the_line_does_not_show_stops_nothing(repo):
+    assert nsl.check(bash("F=$(mktemp); date > $F; gh pr comment 5 -R o/r -F $F", repo)) is None

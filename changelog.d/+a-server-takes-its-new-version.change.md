@@ -1,0 +1,1 @@
+`claude_ops.live_server` lets a stdio MCP server take its own new version between two calls. It keeps its process and its line to the session, tries the new version first, and goes on with the old one when that does not start.

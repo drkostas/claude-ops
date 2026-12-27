@@ -31,7 +31,7 @@ import urllib.error
 import urllib.request
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Mapping
+from typing import Callable, Iterable, Mapping
 
 from . import __version__
 from .config import CLAUDE_JSON
@@ -52,6 +52,8 @@ THRESHOLD = 98.0
 #: {"north": {"weekly": 90.0}}; a limit without one stops at the threshold
 Limits = dict[str, dict[str, float]]
 _LIMIT = re.compile(r"hit your (?:(session|weekly) )?limit", re.I)
+#: what Claude Code's own record of a stop calls the two limits (`quotaLimits.rateLimitType`, seen since 2.1.278)
+_LIMIT_TYPES = {"five_hour": "session", "seven_day": "weekly"}
 
 
 #: `security find-generic-password`'s exit code when no such item exists (errSecItemNotFound)
@@ -392,6 +394,11 @@ FLOOR = 90.0
 #: a block on the session limit alone that resets within this is waited out, not switched away from:
 #: a switch moves every chat, and an hour's pause costs less than that
 SHORT_WAIT = dt.timedelta(minutes=60)
+#: a share of the weekly limit at which an account counts as held, the value this module suggests for
+#: `decide`'s `holds`. A user who slows the sessions down from some share onwards, to make the rest of
+#: the week last, gets little from the account's last points while another account has a week to
+#: spend. Nothing is held unless the caller names the account in `holds`
+HOLD = 80.0
 
 
 @dataclass(frozen=True)
@@ -444,12 +451,44 @@ def _room_at(u: dict, now: dt.datetime, floor: float, threshold: float,
 
 
 def _clock(at: dt.datetime | None) -> str:
-    return at.strftime("%H:%M") if at else "an unknown time"
+    """A time of day for a reason a person reads, in this machine's own time zone. The usage API gives its resets in
+    UTC, and a reason that named the hour as it came sent people away for the wrong hours."""
+    return at.astimezone().strftime("%H:%M") if at else "an unknown time"
+
+
+def _next_reset(u: dict, now: dt.datetime) -> dt.datetime | None:
+    """The soonest reset still ahead among an account's limits, or None when none is known."""
+    ahead = [r for _name, (_pct, r) in wide_rows(u).items() if r is not None and r > now]
+    return min(ahead) if ahead else None
+
+
+def _most_room_first(others: dict[str, dict], names: Iterable[str], now: dt.datetime) -> list[str]:
+    """`names` in the order a switch prefers them: the lowest weekly share first, then the lowest session share."""
+    return sorted(names, key=lambda n: (_share(*_wide(others[n], "weekly"), now), _share(*_wide(others[n], "session"), now)))
+
+
+def _held_move(current: str, mine: dict, usages: dict[str, dict | None], now: dt.datetime, *, threshold: float,
+               floor: float, limits: Limits | None, not_yet: set, holds: Mapping[str, float]) -> Decision:
+    """`decide`'s answer for an account in use none of whose limits is spent: stay, or, when it is held
+    (`holds` in `decide`), switch to the account with the most room among those under their own share."""
+    hold = holds.get(current)
+    weekly = wide_rows(mine).get("weekly")
+    share = _share(*weekly, now) if weekly else None
+    if hold is None or share is None or share < hold:
+        return Decision("stay", reason=f"{current} has room")
+    held = f"{current} is held at {share:g}% of its weekly limit (held from {hold:g}%)"
+    others = {n: u for n, u in usages.items() if n != current and u is not None}
+    room = _most_room_first(others, (n for n, u in others.items() if n not in not_yet and _room(
+        u, now, min(floor, holds.get(n, floor)), threshold, (limits or {}).get(n))), now)
+    if room:
+        return Decision("switch", room[0], None, f"{held}; {room[0]} has room ({_words(others[room[0]])})")
+    return Decision("stay", reason=f"{held}, and no other account is under its own share")
 
 
 def decide(current: str, usages: dict[str, dict | None], now: dt.datetime, *, hit: "bool | str" = False,
            threshold: float = THRESHOLD, floor: float = FLOOR,
-           short_wait: dt.timedelta = SHORT_WAIT, limits: "Limits | None" = None) -> Decision:
+           short_wait: dt.timedelta = SHORT_WAIT, limits: "Limits | None" = None,
+           not_yet: "Iterable[str]" = (), holds: Mapping[str, float] | None = None) -> Decision:
     """The action for the account in use, decided against every account's usage, never from its own
     alone. It is spent when a limit of its is at `threshold`, or a chat hit its limit (`hit`: True,
     or the limit's name, "session" or "weekly", when the stop said which). `limits` gives an account
@@ -461,7 +500,25 @@ def decide(current: str, usages: dict[str, dict | None], now: dt.datetime, *, hi
     under `threshold`) is switched to, the one with the most weekly room first; with none, the wait is for the earliest time any account has
     room again, and that account is the one to switch to then. An account whose usage is unknown
     is never switched to, and one in use whose usage is unknown is left alone unless a chat hit
-    its limit."""
+    its limit.
+
+    `not_yet` names accounts that are not switched to now even when their usage reads as room, for
+    example one the chats were just moved off because it refused them while it still read under its
+    limits. Their reset still counts when the wait is chosen: the time an account reads as having room
+    again, or for one that already reads as room, its soonest reset ahead, since that is the first time a
+    new reading can show the refusal is over. Leaving such an account out of `usages` instead drops its
+    reset from the wait, so a pause can name a later reset than the one that actually ends it.
+
+    `holds` gives an account a share of its weekly limit at which it counts as held, for example
+    {"north": HOLD, "south": HOLD}. The account in use is held while its weekly limit is at or above
+    its share and no limit of its is spent. A held account is left for another that reads under its
+    own share (its weekly limit under that share and under `floor`, its session limit under the
+    threshold), the one with the most weekly room first. An account named in `holds` and at or above
+    its share is never switched to on that account's behalf, so two held accounts stay where they are
+    rather than move the sessions back and forth. The stop works as before for a held account that
+    reaches it. An account not named in `holds` is never held, which keeps a caller that passes no
+    `holds` exactly where it was."""
+    not_yet = set(not_yet or ())
     mine = usages.get(current)
     if mine is None and not hit:
         return Decision("stay", reason=f"{current}'s usage is unknown")
@@ -471,11 +528,12 @@ def decide(current: str, usages: dict[str, dict | None], now: dt.datetime, *, hi
         kind = hit if hit in ("session", "weekly") else "session"
         spent = {kind: ((mine or {}).get(kind) or (None, None))[1]}
     if not spent:
-        return Decision("stay", reason=f"{current} has room")
+        return _held_move(current, mine, usages, now, threshold=threshold, floor=floor, limits=limits,
+                          not_yet=not_yet, holds=holds or {})
     blocked = ", ".join(f"{k} limit" for k in spent)
     others = {n: u for n, u in usages.items() if n != current and u is not None}
-    room = sorted((n for n, u in others.items() if _room(u, now, floor, threshold, (limits or {}).get(n))),
-                  key=lambda n: (_share(*_wide(others[n], "weekly"), now), _share(*_wide(others[n], "session"), now)))
+    room = _most_room_first(others, (n for n, u in others.items()
+                                     if n not in not_yet and _room(u, now, floor, threshold, (limits or {}).get(n))), now)
     session_only = set(spent) == {"session"}
     reset = spent.get("session")
     if session_only and reset is not None and reset <= now + short_wait:
@@ -492,6 +550,8 @@ def decide(current: str, usages: dict[str, dict | None], now: dt.datetime, *, hi
         waits[current] = own
     for n, u in others.items():
         at = _room_at(u, now, floor, threshold, (limits or {}).get(n))
+        if n in not_yet and (at is None or at <= now):
+            at = _next_reset(u, now)
         if at is not None:
             waits[n] = at
     if not waits:
@@ -502,6 +562,358 @@ def decide(current: str, usages: dict[str, dict | None], now: dt.datetime, *, hi
     return Decision("pause", name, at,
                     f"{current} is at its {blocked} and no account has room; the earliest reset is "
                     f"{what} at {_clock(at)}")
+
+
+#: how far back `burn` measures the pace of the weekly limits
+BURN_WINDOW = dt.timedelta(hours=3)
+#: points of an account's weekly share that `pace` keeps clear of the account's own stop
+PACE_MARGIN = 5.0
+
+
+def burn(readings: Mapping[str, Iterable[tuple[float, dt.datetime]]], now: dt.datetime,
+         window: dt.timedelta = BURN_WINDOW) -> float | None:
+    """Points of weekly share spent per hour over the `window` before `now`, across every account.
+
+    `readings` maps an account to its weekly shares, each with the time it was first read, in any
+    order. A share stands from that time until the next reading, so a store that writes a reading
+    only when it changes is read as it is. Each account adds its rises over the window, measured from
+    the share it stood at when the window began (its newest reading at or before the window's start).
+    A fall is a reset and spends nothing. An account with no reading that old adds only the rises
+    between its readings inside the window. Readings after `now` are left out.
+
+    None when no account has a reading at or before the window's start: the window is then not
+    covered, and a pace from part of it would be a guess."""
+    start = now - window
+    covered, spent = False, 0.0
+    for rows in readings.values():
+        seen = sorted((at, float(share)) for share, at in rows if at <= now)
+        before = [share for at, share in seen if at <= start]
+        steps = [share for at, share in seen if at > start]
+        if before:
+            covered = True
+            steps = [before[-1], *steps]
+        spent += sum(b - a for a, b in zip(steps, steps[1:]) if b > a)
+    return spent / (window.total_seconds() / 3600) if covered else None
+
+
+@dataclass(frozen=True)
+class NextSwitch:
+    """`next_switch`'s answer: when `decide` first says "switch", and to which `account`. `estimated` is True when that
+    moment rests on the pace the account in use is spent at, and False when it follows from a reset alone."""
+    at: dt.datetime
+    account: str
+    estimated: bool = False
+
+
+def next_switch(current: str, usages: dict[str, dict | None], now: dt.datetime, *, burn: float | None = None,
+                not_yet: "Iterable[str]" = (), moments: "Iterable[dt.datetime]" = (),
+                settings: "Mapping | Callable[[dt.datetime], Mapping] | None" = None) -> NextSwitch | None:
+    """The first moment ahead at which `decide` says "switch", from the readings of now, or None when that does not come
+    before the weekly reset of the account in use. It is for a person or a program that wants to know when the sessions
+    move, and it asks `decide` itself at each moment where the answer can change, so it holds no rule of its own.
+
+    Those moments are the resets of every account, the session reset of the account in use among them, the times at which
+    the account in use reaches its hold and its stop at `burn` (points of its weekly limit an hour, as the function `burn`
+    gives it), and any further `moments` the caller knows of. Without `burn` the account in use counts as standing still.
+
+    `settings` holds the `threshold`, `floor`, `short_wait`, `limits` and `holds` that `decide` is called with. When they
+    change at a known time, give a function that takes a moment and returns the settings of that moment, and name the
+    time in `moments`. An account in `not_yet` is switched to only after a reset of its own.
+
+    None as well when the weekly limit or the weekly reset of the account in use is unknown or its reset has passed, and
+    when a switch is due now, since the next look makes it. An account whose usage is unknown, or whose weekly reset has
+    passed since it was read, is never the one that is named."""
+    def weekly(u: dict | None) -> tuple:
+        return wide_rows(u or {}).get("weekly") or (None, None)
+
+    share, ends = weekly(usages.get(current))
+    if share is None or ends is None or ends <= now:
+        return None
+    known = {n: u for n, u in usages.items() if u and not ((r := weekly(u)[1]) is not None and r <= now)}
+    resets = {n: [r for _pct, r in wide_rows(u).values() if r is not None and r > now] for n, u in known.items()}
+    rule = settings if callable(settings) else lambda _at: settings or {}
+
+    def says(at: dt.datetime, spent: float) -> Decision:
+        """`decide` at that moment, with the account in use at `spent` of its week."""
+        wait = [n for n in not_yet if not any(r <= at for r in resets.get(n, ()))]
+        mine = {**known[current], "weekly": (spent, ends)}
+        return decide(current, {**known, current: mine}, at, not_yet=wait, **rule(at))
+
+    def pace(at: dt.datetime) -> float:
+        # rounded, so that the time at which a share is reached reads as that share and not as a hair under it
+        return share if not burn or burn < 0 else round(share + burn * ((at - now).total_seconds() / 3600), 6)
+
+    if says(now, share).action == "switch":
+        return None
+    # its own too: with its session limit full, `decide` waits for that reset and switches there when it is near
+    ahead = {r for times in resets.values() for r in times} | {m for m in moments if m > now}
+    if burn and burn > 0:
+        for s in [rule(at) for at in {now, *ahead}]:
+            for bar in ((s.get("holds") or {}).get(current),
+                        stop_for(s.get("limits"), current, "weekly", s.get("threshold", THRESHOLD))):
+                if bar is not None and bar > share:
+                    ahead.add(now + dt.timedelta(hours=(bar - share) / burn))
+    for at in sorted(m for m in ahead if m < ends):
+        d = says(at, share)
+        if d.action == "switch":
+            return NextSwitch(at, d.account)
+        d = says(at, pace(at))
+        if d.action == "switch":
+            return NextSwitch(at, d.account, estimated=True)
+    return None
+
+
+@dataclass(frozen=True)
+class Pace:
+    """`pace`'s answer. `hold` is True when the room cannot cover the burn until `until`, False when
+    it can, and None when that cannot be told, with `reason` saying why in a line. `room` is the points
+    every account can still spend before its stop less the margin, added up, and `need` is `burn`
+    times the hours until `until`, the soonest weekly reset ahead of any account. `left` gives each
+    account's weekly room left (100 minus its share) and `resets` each account's weekly reset."""
+    hold: bool | None
+    reason: str
+    room: float | None = None
+    need: float | None = None
+    burn: float | None = None
+    until: dt.datetime | None = None
+    left: Mapping[str, float] | None = None
+    resets: Mapping[str, dt.datetime | None] | None = None
+
+
+def pace(usages: dict[str, dict | None], now: dt.datetime, *, burn: float | None,
+         limits: Limits | None = None, threshold: float = THRESHOLD, margin: float = PACE_MARGIN,
+         not_yet: Iterable[str] = ()) -> Pace:
+    """Whether the weekly room left on every account lasts until the next weekly reset at the present
+    pace, so sessions are slowed only when it does not.
+
+    Each account's room is its weekly stop (its own share in `limits`, else `threshold`) less `margin`
+    less its weekly share now, never below 0, and the room is the sum over the accounts. An account in
+    `not_yet` adds none, since the sessions cannot move to it now. The need is `burn` (points an hour,
+    see `burn`) times the hours until the soonest weekly reset ahead of any account, the first time
+    any account has a week to spend again. `hold` is True when the room is less than the need.
+
+    A point is one percent of an account's own week, so accounts whose weeks differ in size are added
+    up as if they were the same size.
+
+    Nothing is held on a guess. `hold` is None when `burn` is None, when an account's usage is
+    unknown or does not report its weekly limit, or when no weekly reset ahead is known."""
+    if burn is None:
+        return Pace(None, "the pace is not known, because no weekly reading is old enough to measure it from")
+    not_yet = set(not_yet or ())
+    left: dict = {}
+    resets: dict = {}
+    room = 0.0
+    for name, u in usages.items():
+        weekly = wide_rows(u).get("weekly")
+        if weekly is None:
+            return Pace(None, f"{name}'s weekly usage is unknown", burn=burn)
+        share = _share(*weekly, now)
+        left[name], resets[name] = 100.0 - share, weekly[1]
+        if name not in not_yet:
+            room += max(0.0, stop_for(limits, name, "weekly", threshold) - margin - share)
+    ahead = {n: r for n, r in resets.items() if r is not None and r > now}
+    if not ahead:
+        return Pace(None, "no weekly reset ahead is known", room=room, burn=burn, left=left, resets=resets)
+    first = min(ahead, key=ahead.get)
+    until = ahead[first]
+    hours = (until - now).total_seconds() / 3600
+    need = burn * hours
+    hold = room < need
+    words = (f"{room:.1f} points of weekly room before the stops, and {burn:.1f} points an hour for the "
+             f"{hours:.1f} hours until {first}'s weekly reset at {_clock(until)} needs {need:.1f}")
+    return Pace(hold, f"{words}, {'more than' if hold else 'within'} the room", room=room, need=need,
+                burn=burn, until=until, left=left, resets=resets)
+
+
+#: points before the weekly stop at which `level` rises to 1, 2 and 3: a first warning, a time to finish
+#: what is open, and a last margin in which only what is already done is delivered
+LEVELS = (25.0, 10.0, 3.0)
+
+
+@dataclass(frozen=True)
+class Level:
+    """`level`'s answer. `level` is 0 while another account can still take the sessions at the hold,
+    then 1 up to len(points) as the weekly room left comes within each of the points, and None when
+    that cannot be told, with `reason` saying why in a line. `left` is the points of weekly room the
+    sessions can still use before the stops, `counted` the accounts that room is on, and `to` the
+    account the sessions move to at the hold when the level is 0 for that reason."""
+    level: int | None
+    reason: str
+    left: float | None = None
+    counted: tuple[str, ...] = ()
+    to: str | None = None
+
+
+def level(current: str, usages: dict[str, dict | None], now: dt.datetime, *,
+          holds: Mapping[str, float] | None = None, limits: "Limits | None" = None,
+          threshold: float = THRESHOLD, floor: float = FLOOR, points: Iterable[float] = LEVELS,
+          not_yet: Iterable[str] = ()) -> Level:
+    """How close the sessions are to the end of the weekly room they can still use, as a level, so a
+    caller can slow down in steps rather than at a projected pace.
+
+    The level is 0 while `decide`'s held switch would move the sessions now, which is when the account in
+    use is at or over its share in `holds` and another account has room under its own share (its weekly
+    limit under that share and `floor`, and its session limit under `threshold`). That answer is asked of
+    the same code `decide` uses, so `Level.to` is always the account `decide` would switch to.
+    Otherwise the room left is the points before the weekly stop (its share in `limits`, else
+    `threshold`) of the account in use, plus those of every other account still under its own share
+    in `holds` (and under `floor`). An account past its hold is room the user keeps back, so once no
+    other account is under its hold the levels count the account in use alone, and reach each mark
+    at that account's own stop minus the points. An account with no share in `holds` counts while
+    its weekly limit is under `floor`, the room `decide` still switches to at the stop. The level is
+    then how many of `points` the room is at or under: with the default LEVELS, 1 at 25 points, 2
+    at 10 and 3 at 3. When `decide` does switch at the stop to an account past its hold, the room
+    that account still has is counted from then on, so the level can step back down once.
+
+    Only the weekly limit counts, since the session limit resets within hours either way. An account
+    whose usage is unknown, or in `not_yet`, adds no room, as `decide` never switches to it. The level
+    is None when the account in use has no known weekly usage."""
+    marks = sorted((float(p) for p in points), reverse=True)
+    not_yet = set(not_yet or ())
+    holds = holds or {}
+    weekly = wide_rows(usages.get(current)).get("weekly")
+    if weekly is None:
+        return Level(None, f"{current}'s weekly usage is unknown")
+    others = {n: wide_rows(u).get("weekly") for n, u in usages.items() if n != current and n not in not_yet}
+    shares = {n: _share(*w, now) for n, w in others.items() if w is not None}
+    move = _held_move(current, usages.get(current) or {}, usages, now, threshold=threshold, floor=floor,
+                      limits=limits, not_yet=not_yet, holds=holds)
+    if move.action == "switch":
+        return Level(0, f"{move.reason}, so the sessions move there now", counted=(current, move.account),
+                     to=move.account)
+    room = {current: _share(*weekly, now),
+            **{n: sh for n, sh in shares.items() if sh < min(floor, holds.get(n, floor))}}
+    left = sum(max(0.0, stop_for(limits, n, "weekly", threshold) - sh) for n, sh in room.items())
+    reached = sum(1 for m in marks if left <= m)
+    unknown = sorted(n for n, w in others.items() if w is None)
+    words = f"{left:.1f} points of weekly room before the stops, on {', '.join(room)}"
+    if unknown:
+        words += f" ({', '.join(unknown)} not counted, since its usage is unknown)"
+    return Level(reached, f"{words}, level {reached}", left=left, counted=tuple(room))
+
+
+#: the share of a model's own limit at which sessions leave that model. The points above it stay for
+#: what the person asks of that model themselves, as FLOOR keeps an account's last points
+MODEL_STOP = 90.0
+#: sessions that left a model go back to it only once its limit is this far under the stop, so a
+#: reading that falls by a point does not move every session twice
+MODEL_BACK = 5.0
+#: words of a model's name that do not say which model it is
+_NO_MODEL_WORDS = frozenset({"claude", "anthropic", "1m"})
+
+
+def _model_words(name: str) -> list[str]:
+    return [w for w in re.split(r"[^a-z0-9]+", str(name).lower()) if w and w not in _NO_MODEL_WORDS]
+
+
+def same_model(a: str | None, b: str | None) -> bool:
+    """Whether two model names mean one model: the same words, or one is the other cut short, as an
+    alias is ("sonnet" for "claude-sonnet-5-6", and "claude-fable-5-2[1m]" for "claude-fable-5-2").
+    Two versions of one family are two models."""
+    x, y = _model_words(a or ""), _model_words(b or "")
+    short, long = sorted((x, y), key=len)
+    return bool(short) and long[:len(short)] == short
+
+
+def model_row(u: dict | None, model: str) -> tuple[str, float, dt.datetime | None] | None:
+    """The limit of `u` that binds the model `model` alone, as (name, percent, resets_at), or None
+    when the account reports none for it. A scoped row binds a model when the words of its scope
+    are the first words of the model's name, in order, so "weekly/fable" and "weekly/fable-5.2"
+    both bind "claude-fable-5-2". A row scoped to another model or to a surface binds nothing, and
+    neither does a row for another version whose numbers are among the model's: "weekly/opus-6"
+    does not bind "claude-opus-5-6". A scope with no word, or of numbers alone, names no model.
+    When several rows bind the model, the fullest one is returned."""
+    want = _model_words(model)
+    rows = []
+    for name, (pct, resets) in scoped_rows(u).items():
+        scope = _model_words(name.split("/", 1)[1])
+        if any(not w.isdigit() for w in scope) and want[:len(scope)] == scope:
+            rows.append((name, float(pct), resets))
+    return max(rows, key=lambda r: r[1], default=None)
+
+
+@dataclass(frozen=True)
+class ModelLevel:
+    """`model_level`'s answer. `level` is 0 up to len(points) as the model's own limit comes within
+    each of the points before its stop, and None when the account's usage is unknown. `full` says the
+    limit is at or over the stop. `used` is its share now, `left` the points before the stop, `row`
+    the limit's name and `resets` when it empties. Those four are None when the account reports no
+    limit of its own for the model, which is level 0. `reason` says it in a line."""
+    level: int | None
+    reason: str
+    full: bool = False
+    used: float | None = None
+    left: float | None = None
+    row: str | None = None
+    resets: dt.datetime | None = None
+
+
+def model_level(u: dict | None, model: str, now: dt.datetime, *, stop: float = MODEL_STOP,
+                points: Iterable[float] = LEVELS) -> ModelLevel:
+    """How close the model `model` is to the stop of its own limit on the account whose usage is `u`,
+    in the steps `level` uses for the week: with the defaults, 1 at 65%, 2 at 80% and 3 at 87% of a
+    stop at 90%. A limit whose reset has passed is empty, whatever its last reading said."""
+    if not u:
+        return ModelLevel(None, "the account's usage is unknown")
+    row = model_row(u, model)
+    if row is None:
+        return ModelLevel(0, f"the account reports no limit of its own for {model}")
+    name, pct, resets = row
+    used = _share(pct, resets, now)
+    left = max(0.0, stop - used)
+    reached = sum(1 for m in points if left <= float(m))
+    full = used >= stop
+    words = f"{name} is at {used:g}%, {left:g} points before its stop at {stop:g}%"
+    return ModelLevel(reached, words + (", so it is full" if full else f", level {reached}"), full=full,
+                      used=used, left=left, row=name, resets=resets)
+
+
+@dataclass(frozen=True)
+class ModelChoice:
+    """`model_for`'s answer. `model` is the model the sessions should run on. It is None with `known`
+    True when every model of the ladder is at its stop, where only the person can choose between
+    waiting and paying, and None with `known` False when the account's usage is unknown, where
+    nothing should move. `passed` names the models passed over, the most wanted first, and `reason`
+    says why in a line."""
+    model: str | None
+    reason: str
+    known: bool = True
+    passed: tuple[str, ...] = ()
+
+
+def model_for(ladder: Iterable[str], u: dict | None, now: dt.datetime, *, current: str | None = None,
+              stop: float = MODEL_STOP, back: float = MODEL_BACK,
+              stops: Mapping[str, float] | None = None) -> ModelChoice:
+    """The model a session should run on, from `ladder`, its models with the most wanted first: the
+    first whose own limit on the account is under its stop (its own in `stops`, else `stop`). A
+    model the account reports no limit for always has room.
+
+    `current` is the model the session runs on now. A model more wanted than `current` is chosen
+    only while its limit is at least `back` points under its stop. So a session that left a model
+    at its stop does not go back for a reading that fell by a point, and it goes back once the limit
+    has reset. Without `current`, or with one that is not on the ladder, the first model with room is
+    chosen."""
+    ladder = list(ladder)
+    if not u:
+        return ModelChoice(None, "the account's usage is unknown, so no model is chosen", known=False)
+    at = next((i for i, m in enumerate(ladder) if same_model(m, current)), None)
+    passed: list[str] = []
+    why: list[str] = []
+    for i, m in enumerate(ladder):
+        lv = model_level(u, m, now, stop=float((stops or {}).get(m, stop)))
+        going_back = at is not None and i < at
+        if lv.full:
+            passed.append(m)
+            why.append(f"{lv.row} is at {lv.used:g}%")
+            continue
+        if going_back and lv.left is not None and lv.left < back:
+            passed.append(m)
+            why.append(f"{lv.row} is at {lv.used:g}%, less than {back:g} points under its stop")
+            continue
+        words = f"{m} has room" + (f" ({lv.row} at {lv.used:g}%)" if lv.row else " (no limit of its own)")
+        return ModelChoice(m, words + (f", after {', '.join(why)}" if why else ""), passed=tuple(passed))
+    return ModelChoice(None, "every model of the ladder is at its stop: " + ", ".join(why) if why else
+                       "the ladder names no model", passed=tuple(passed))
 
 
 def choose(current: str, usages: dict[str, dict | None], now: dt.datetime, *, hit: bool = False,
@@ -524,9 +936,22 @@ def choose(current: str, usages: dict[str, dict | None], now: dt.datetime, *, hi
     return best[0] if best else None
 
 
+def _stop_kind(d: dict, text: str) -> "str | None":
+    """Which limit of the account an API error record says was hit ("session", "weekly", "limit"), or None. Claude
+    Code writes the limit beside the sentence in `quotaLimits`, and that is read first, because the sentence is
+    reworded between versions ("monthly spend limit" for the weekly one). Older records have only the sentence. A
+    limit this module has no name for is left to the sentence too, since it may be one model's and not the account's."""
+    q = d.get("quotaLimits")
+    kind = q.get("rateLimitType") if isinstance(q, dict) and q.get("status") == "rejected" else None
+    if isinstance(kind, str) and kind in _LIMIT_TYPES:      # a list or an object is no key to look up
+        return _LIMIT_TYPES[kind]
+    m = _LIMIT.search(text)
+    return (m.group(1) or "limit").lower() if m else None
+
+
 def limit_hit(transcript: Path, scan: int = 400) -> dict | None:
     """{"kind", "text", "at"} when the conversation's newest message is a usage-limit stop: Claude
-    Code's API error record saying the session, the weekly or the plain limit was hit."""
+    Code's API error record saying the session, the weekly or the plain limit was hit (_stop_kind)."""
     from claude_ops.update import ACTIVITY, _lines_from_end, _text_of
     try:
         for n, line in enumerate(_lines_from_end(Path(transcript))):
@@ -541,8 +966,8 @@ def limit_hit(transcript: Path, scan: int = 400) -> dict | None:
             if d.get("type") != "assistant" or not d.get("isApiErrorMessage"):
                 return None
             text = _text_of(d)
-            m = _LIMIT.search(text)
-            return {"kind": m.group(1) or "limit", "text": text.strip(), "at": d.get("timestamp")} if m else None
+            kind = _stop_kind(d, text)
+            return {"kind": kind, "text": text.strip(), "at": d.get("timestamp")} if kind else None
     except OSError:
         return None
     return None

@@ -36,6 +36,7 @@ route around.
 The file is `--config`, else `CLAUDE_OPS_NO_RESTORE_CONFIG`, else
 `~/.config/claude-ops/no-restore.json`. With no rules nothing is refused, a rule that cannot be read
 is skipped, and on anything unexpected the call goes through: a broken hook must never stop work.
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 
     claude-ops hook no-restore        # reads the tool call on stdin
     python3 -P -m claude_ops.hooks.no_restore [--config FILE]
@@ -48,7 +49,7 @@ import re
 import subprocess
 import sys
 
-from . import commandline
+from . import commandline, ending
 
 DEFAULT_CONFIG = "~/.config/claude-ops/no-restore.json"
 CONFIG_ENV = "CLAUDE_OPS_NO_RESTORE_CONFIG"
@@ -65,8 +66,9 @@ def rules(argv: list[str]) -> list[dict]:
     path = argv[argv.index("--config") + 1] if "--config" in argv[:-1] else os.environ.get(CONFIG_ENV) or DEFAULT_CONFIG
     try:
         with open(os.path.expanduser(path), encoding="utf-8") as f:
-            got = json.load(f)
-    except (OSError, ValueError):
+            got = ending.mapping(json.load(f))
+    except (OSError, ValueError) as e:
+        ending.unread(e, path, DEFAULT_CONFIG)
         return []
     out = []
     listed = got.get("rules") if isinstance(got, dict) else None
@@ -112,6 +114,9 @@ def restorable(path: str) -> bool:
     try:
         done = subprocess.run(["git", "-C", folder, "ls-files", "--error-unmatch", "--", os.path.basename(path)],
                               capture_output=True, text=True, timeout=10)
+    except subprocess.TimeoutExpired:
+        ending.fault("git did not answer in time")
+        return True
     except (OSError, subprocess.SubprocessError):
         return True                     # cannot tell, so do not refuse
     return done.returncode == 0
@@ -150,13 +155,11 @@ def check(payload: dict, argv: list[str] | None = None) -> str | None:
     return None
 
 
+@ending.ends
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    try:
-        payload = json.load(sys.stdin)
-        why = check(payload, args)
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    payload = json.load(sys.stdin)
+    why = check(payload, args)
     if why:
         print(f"Blocked: {why}", file=sys.stderr)
         return 2

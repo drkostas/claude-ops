@@ -12,6 +12,11 @@ import pytest
 from claude_ops import cli, detach
 
 
+@pytest.fixture(autouse=True)
+def own_state(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_OPS_STATE_DIR", str(tmp_path / "state"))
+
+
 def _wait_for(path, text, seconds=10.0):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
@@ -71,13 +76,18 @@ def test_it_outlives_a_kill_of_the_starters_group(tmp_path):
 
 
 def test_the_job_lives_on_after_its_parent_is_ended_and_writes_its_end_line(tmp_path):
+    # The job waits for the test to release it rather than for a fixed time. A job that slept 1.5 s could finish
+    # normally before the test asked whether it was alive, when the machine was busy, and so read as killed.
     log = tmp_path / "job.log"
+    release = tmp_path / "release"
+    job = (f"import os, time\nend = time.monotonic() + 60\n"
+           f"while not os.path.exists({str(release)!r}) and time.monotonic() < end:\n    time.sleep(0.05)\n"
+           "print('finished')\n")
     starter = tmp_path / "starter.py"
     starter.write_text(
         "import sys\n"
         "from claude_ops import detach\n"
-        f"print(detach.detach([sys.executable, '-c', 'import time; time.sleep(1.5); print(\\'finished\\')'], {str(log)!r}),"
-        " flush=True)\n"
+        f"print(detach.detach([sys.executable, '-c', {job!r}], {str(log)!r}), flush=True)\n"
         "import time; time.sleep(30)\n")
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
     parent = subprocess.Popen([sys.executable, str(starter)], stdout=subprocess.PIPE, text=True,
@@ -86,6 +96,7 @@ def test_the_job_lives_on_after_its_parent_is_ended_and_writes_its_end_line(tmp_
     os.killpg(parent.pid, signal.SIGTERM)
     assert parent.wait(timeout=10) == -signal.SIGTERM
     assert _alive(child)
+    release.write_text("")
     assert _wait_for(log, detach.END)
     text = log.read_text()
     assert "finished" in text
@@ -157,14 +168,14 @@ def test_a_failure_to_record_never_stops_the_command(monkeypatch, tmp_path):
 
 def test_ps_shows_a_short_command_line(tmp_path):
     log = tmp_path / "job.log"
-    pid = detach.detach([sys.executable, "-c", "import time; print('up', flush=True); time.sleep(30)"],
+    pid = detach.detach([sys.executable, "-c", "import time; print('up', flush=True); time.sleep(900)"],
                         str(log))
     try:
         assert _wait_for(log, "up")
         line = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True,
                               text=True).stdout.strip()
         assert line.endswith(f"-I {detach.SUPERVISOR} {log} {sys.executable} -c "
-                             "import time; print('up', flush=True); time.sleep(30)")
+                             "import time; print('up', flush=True); time.sleep(900)")
         assert "\n" not in line and "import os" not in line
         assert os.getpgid(pid) == pid
     finally:
@@ -189,4 +200,49 @@ def test_the_supervisor_file_is_in_the_package_and_imports_only_the_standard_lib
     tree = ast.parse(open(detach.SUPERVISOR).read())
     names = {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
     names |= {n.module.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module}
-    assert names <= {"os", "signal", "subprocess", "sys", "time"}
+    assert names <= {"json", "os", "signal", "subprocess", "sys", "time"}
+
+
+def test_without_a_log_the_job_gets_a_new_one_in_the_logs_folder(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(detach, "default_log_dir", lambda env=None: str(tmp_path / "logs" / "claude-ops"))
+    assert cli.main(["detach", "--", sys.executable, "-c", "print('nolog')"]) == 0
+    out, err = capsys.readouterr()
+    assert out.strip().isdigit()
+    line = [x for x in err.splitlines() if x.startswith("detach log ")][0]
+    log = line.removeprefix("detach log ")
+    assert log.startswith(str(tmp_path / "logs" / "claude-ops" / "detach-")) and log.endswith(".log")
+    assert _wait_for(log, "nolog")
+
+
+def test_the_default_log_dir_is_the_usual_logs_folder(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert detach.default_log_dir({}).endswith(os.path.join("Library", "Logs", "claude-ops"))
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert detach.default_log_dir({"XDG_STATE_HOME": "/x/state"}) == "/x/state/claude-ops/logs"
+
+
+def test_a_log_outside_the_listed_folders_is_refused_before_anything_starts(tmp_path, monkeypatch):
+    ok = tmp_path / "ok"
+    monkeypatch.setenv(detach.LOG_ROOTS_ENV, str(ok) + os.pathsep + str(tmp_path / "other"))
+    marker = tmp_path / "ran"
+    with pytest.raises(ValueError) as e:
+        detach.detach([sys.executable, "-c", f"open({str(marker)!r}, 'w')"], str(tmp_path / "bad" / "j.log"))
+    assert str(ok) in str(e.value) and "outside" in str(e.value)
+    assert not (tmp_path / "bad").exists() and not marker.exists()
+    pid = detach.detach([sys.executable, "-c", "print('inside')"], str(ok / "sub" / "j.log"))
+    assert pid > 0 and _wait_for(ok / "sub" / "j.log", "inside")
+
+
+def test_a_link_out_of_the_listed_folders_does_not_pass(tmp_path, monkeypatch):
+    ok, elsewhere = tmp_path / "ok", tmp_path / "elsewhere"
+    ok.mkdir()
+    elsewhere.mkdir()
+    (ok / "link").symlink_to(elsewhere)
+    monkeypatch.setenv(detach.LOG_ROOTS_ENV, str(ok))
+    with pytest.raises(ValueError):
+        detach.check_log_root(str(ok / "link" / "j.log"))
+
+
+def test_with_no_list_any_folder_is_allowed(tmp_path, monkeypatch):
+    monkeypatch.delenv(detach.LOG_ROOTS_ENV, raising=False)
+    detach.check_log_root(str(tmp_path / "anywhere" / "j.log"))

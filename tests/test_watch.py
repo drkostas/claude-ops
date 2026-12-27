@@ -1,7 +1,17 @@
 import os
 import subprocess
 
-from claude_ops.watch import State, lock, remind, run_source
+import pytest
+
+from claude_ops.watch import (
+    State,
+    confirm,
+    confirmation,
+    lock,
+    remind,
+    remind_until_confirmed,
+    run_source,
+)
 
 
 def sender(result="sent"):
@@ -99,3 +109,63 @@ def test_lock_is_exclusive_and_a_dead_owner_is_replaced(tmp_path):
     (path / "pid").write_text(str(dead.pid))
     with lock(path) as c:
         assert c and (path / "pid").read_text() == str(os.getpid())
+
+
+DAY = 86400.0
+
+
+def test_remind_until_confirmed_asks_again_only_after_the_wait(tmp_path):
+    send, calls = sender()
+    f = tmp_path / "s.json"
+    assert remind_until_confirmed(f, "rent", "2026-12", "pay rent", "chat", now=0, send=send)["result"] == "sent"
+    # just inside the two days nothing is sent, and just past them the second ask goes
+    assert remind_until_confirmed(f, "rent", "2026-12", "pay rent", "chat", now=2 * DAY - 1, send=send)["result"] == "waiting"
+    r = remind_until_confirmed(f, "rent", "2026-12", "pay rent", "chat", now=2 * DAY, send=send)
+    assert r == {"key": "rent", "period": "2026-12", "asks": 2, "result": "sent"}
+    assert calls == ["[rent 2026-12] pay rent", "[rent 2026-12] pay rent (ask 2, not confirmed yet)"]
+
+
+def test_remind_until_confirmed_stops_once_confirmed(tmp_path):
+    send, calls = sender()
+    f = tmp_path / "s.json"
+    remind_until_confirmed(f, "rent", "2026-12", "pay rent", "chat", now=0, send=send)
+    rec = confirm(f, "rent", "2026-12", "he answered Paid", now=DAY)
+    assert rec["evidence"] == "he answered Paid" and confirmation(f, "rent", "2026-12") == {k: rec[k] for k in ("at", "evidence")}
+    assert remind_until_confirmed(f, "rent", "2026-12", "pay rent", "chat", now=10 * DAY, send=send)["result"] == "confirmed"
+    assert len(calls) == 1
+
+
+def test_confirm_needs_evidence_and_keeps_the_first_record(tmp_path):
+    f = tmp_path / "s.json"
+    with pytest.raises(ValueError):
+        confirm(f, "rent", "2026-12", "  ")
+    first = confirm(f, "rent", "2026-12", "bank alert 2 Dec", now=0)
+    assert confirm(f, "rent", "2026-12", "something else", now=DAY)["evidence"] == first["evidence"]
+
+
+def test_remind_until_confirmed_keeps_keys_and_periods_apart(tmp_path):
+    send, calls = sender()
+    f = tmp_path / "s.json"
+    remind_until_confirmed(f, "rent", "2026-12", "pay rent", "chat", now=0, send=send)
+    confirm(f, "rent", "2026-12", "paid", now=0)
+    # a near miss in each direction: same key in the next period, another key in the same period
+    assert remind_until_confirmed(f, "rent", "2027-01", "pay rent", "chat", now=0, send=send)["result"] == "sent"
+    assert remind_until_confirmed(f, "fee", "2026-12", "pay fee", "chat", now=0, send=send)["result"] == "sent"
+    assert confirmation(f, "fee", "2026-12") is None
+    assert len(calls) == 3
+
+
+def test_remind_until_confirmed_retries_an_undelivered_ask_at_once(tmp_path):
+    closed, _ = sender("no-session")
+    f = tmp_path / "s.json"
+    assert remind_until_confirmed(f, "rent", "2026-12", "pay", "chat", now=0, send=closed)["result"] == "no-session"
+    send, calls = sender()
+    assert remind_until_confirmed(f, "rent", "2026-12", "pay", "chat", now=60, send=send)["result"] == "sent"
+    assert calls == ["[rent 2026-12] pay"]
+
+
+def test_remind_until_confirmed_counts_a_damaged_state_file_as_no_state(tmp_path):
+    f = tmp_path / "s.json"
+    f.write_text("{not json")
+    send, _ = sender()
+    assert remind_until_confirmed(f, "rent", "2026-12", "pay", "chat", now=0, send=send)["result"] == "sent"

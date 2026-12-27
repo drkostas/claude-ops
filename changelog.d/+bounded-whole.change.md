@@ -1,0 +1,1 @@
+`bounded(conn, seconds, whole=True)` gives all statements of a block together those seconds. Postgres counts each statement alone, so a page that made twenty reads under a limit of 4 seconds could take 80 and still be inside its limit. The statements of a called function on the same connection count too, and a quick block sends no statement more than before.

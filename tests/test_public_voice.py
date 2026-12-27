@@ -112,6 +112,12 @@ def test_offending_removes_allowed_text_ignores_case_and_skips_bad_patterns(cfg)
 
 
 def test_the_lists_are_printed_for_a_ci_secret(cfg, capsys):
+    # one of its term files is missing, so what is printed is not the whole list and a script must not take it for that
+    assert pv.main(["--config", cfg.path, "--terms"]) == 1
+    said = capsys.readouterr()
+    assert said.out.splitlines() == cfg.terms_for(False) and "Not complete" in said.err
+    data = json.loads(open(cfg.path).read())
+    open(cfg.path, "w").write(json.dumps({**data, "term_files": data["term_files"][:2]}))
     assert pv.main(["--config", cfg.path, "--terms"]) == 0
     assert capsys.readouterr().out.splitlines() == cfg.terms_for(False)
     assert pv.main(["--config", cfg.path, "--terms-for", "janedoe/janedoe.github.io"]) == 0
@@ -126,6 +132,74 @@ def test_the_config_comes_from_the_environment_or_the_default(monkeypatch, tmp_p
     assert pv.config_path(str(tmp_path / "y.json")) == str(tmp_path / "y.json")
     monkeypatch.delenv(pv.CONFIG_ENV)
     assert pv.config_path().endswith("/.config/claude-ops/public-voice.json")
+
+
+# --- facts that are never shown -------------------------------------------------------------------
+
+@pytest.fixture
+def facts(cfg, tmp_path):
+    """The same configuration with an invented birth date and an invented number that no refusal may repeat."""
+    more = tmp_path / "facts.json"
+    more.write_text(json.dumps({"facts": [r"\b77-1234-88\b"]}))
+    data = json.loads(open(cfg.path).read())
+    data["term_files"] = data["term_files"][:2] + [{"path": str(more), "key": "facts", "hidden": True}]
+    open(cfg.path, "w").write(json.dumps({**data, "hidden_terms": [r"\b1990-01-31\b"]}))
+    c = pv.load(cfg.path)
+    c.path = cfg.path
+    return c
+
+
+def test_a_refusal_never_repeats_a_hidden_fact(facts, public, monkeypatch, capsys):
+    fact = "1990-01-31"
+    (public / "b.txt").write_text(f"fine\nborn zorblax {fact}\n")
+    git(public, "add", "b.txt")
+    calls = [bash("git commit -m ok", public), bash(f"git commit --allow-empty -m 'born {fact}'", public),
+             bash(f"gh pr create -R example-owner/thing --body 'born {fact}'", public),
+             bash(f"echo born {fact} > n.md", public), write(public / "n.md", f"born {fact}"),
+             write(public / "n.md", "the number is 77-1234-88"),
+             {"tool_name": "mcp__github__create_issue", "tool_input": {"owner": "example-owner", "repo": "thing", "body": fact}}]
+    for call in calls:
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(call)))
+        assert pv.main(["--config", facts.path]) == 2, call
+        said = "".join(capsys.readouterr())
+        assert "a private fact, which is not repeated here," in said and fact not in said and "77-1234" not in said
+    assert "b.txt:2" in pv.check(calls[0], facts)                 # the place is named
+
+
+def test_a_hidden_fact_in_a_file_name_is_not_shown_either(facts, public):
+    (public / "notes").mkdir()
+    (public / "notes" / "born-1990-01-31.md").write_text("plain\n")
+    git(public, "add", "notes")
+    said = pv.check(bash("git commit -m ok", public), facts)
+    assert "the file name notes/born-[not shown].md" in said and "1990" not in said
+    said = pv.check(write(public / "born-1990-01-31.md", "born 1990-01-31"), facts)
+    assert said and "1990" not in said
+
+
+def test_an_allowed_text_does_not_cover_a_hidden_fact(facts, public):
+    facts.allow = [r"github\.com/jane/[A-Za-z0-9_.-]+"]
+    said = pv.check(write(public / "n.md", "see github.com/jane/1990-01-31 here"), facts)
+    assert said and "1990" not in said
+    assert pv.check(write(public / "n.md", "see github.com/jane/zorblax-1990 here"), facts) is None
+
+
+def test_a_push_does_not_repeat_a_hidden_fact(facts, tmp_path):
+    repo = remote_repo(tmp_path, "pushed")
+    (repo / "b.txt").write_text("born 1990-01-31\n")
+    git(repo, "add", "b.txt")
+    git(repo, "commit", "-q", "-m", "x")
+    said = pv.check(bash("git push", repo), facts)
+    assert "b.txt:1" in said and "1990" not in said
+
+
+def test_hidden_facts_hold_in_personal_repositories_and_are_never_printed(facts, personal, private, public, capsys):
+    assert pv.check(write(personal / "n.md", "born 1990-01-31"), facts)
+    assert pv.check(write(private / "n.md", "born 1990-01-31"), facts) is None
+    for near in ("born 1991-01-31", "born 1990-01-30", "version 1990.01.31.2"):
+        assert pv.check(write(public / "n.md", near), facts) is None
+    for ask in (["--terms"], ["--terms-for", "janedoe/janedoe.github.io"], ["--allow"]):
+        assert pv.main(["--config", facts.path, *ask]) == 0
+        assert "1990" not in (said := capsys.readouterr().out) and "77-1234" not in said
 
 
 # --- which repository is public ------------------------------------------------------------------
@@ -305,9 +379,9 @@ def test_each_commit_is_checked_against_its_own_repository(cfg, public, private)
 def test_parse_keeps_here_documents_and_write_targets():
     cmds = commandline.parse("cat > a.md <<'EOF'\nline one\nEOF\necho hi 2>&1 1>b.txt 2> err | tee -a c.md")
     assert cmds == [
-        {"words": ["cat"], "writes": ["a.md"], "heredoc": "line one\n", "piped": False, "after": "\n"},
-        {"words": ["echo", "hi"], "writes": ["b.txt"], "heredoc": None, "piped": False, "after": "|"},
-        {"words": ["tee", "-a", "c.md"], "writes": [], "heredoc": None, "piped": True, "after": ""},
+        {"words": ["cat"], "writes": ["a.md"], "appends": [], "errors": [], "reads": [], "heredoc": "line one\n", "piped": False, "after": "\n", "frames": ()},
+        {"words": ["echo", "hi"], "writes": ["b.txt"], "appends": [], "errors": ["1", "err"], "reads": [], "heredoc": None, "piped": False, "after": "|", "frames": ()},
+        {"words": ["tee", "-a", "c.md"], "writes": [], "appends": [], "errors": [], "reads": [], "heredoc": None, "piped": True, "after": "", "frames": ()},
     ]
     assert commandline.simple_commands("cat > a.md <<'EOF'\nit's data\nEOF\ngit add a.md") == \
         [["cat"], ["git", "add", "a.md"]]
@@ -452,8 +526,12 @@ def test_a_commit_behind_rtk_bypass_is_read_in_the_folder_the_line_moved_to(cfg,
 
 def test_a_hidden_commit_is_read_in_the_folder_the_line_moved_to(cfg, public, private):
     assert pv.check(bash(f"cd {private} && bash -c 'git commit -m zorblax'", public), cfg) is None
-    assert pv.check(bash(f"cd {public} && bash -c 'git commit -m zorblax'", private), cfg).startswith(
-        "'zorblax' in the command, which publishes to a public repository")
+    assert pv.check(bash(f"cd {public} && bash -c 'git commit -m zorblax'", private), cfg) == \
+        "'zorblax' in the commit message"
+    (public / "m.txt").write_text("zorblax\n")
+    for line in ("bash -c 'git commit -F m.txt'", "git commit -F - < m.txt"):       # a file that the words do not show
+        assert pv.check(bash(f"cd {public} && {line}", private), cfg) == "'zorblax' in the commit message"
+    (public / "m.txt").unlink()
     (public / "a.txt").write_text("one\ntwo\nzorblax\n")
     (private / "a.txt").write_text("one\ntwo\nzorblax\n")
     assert pv.check(bash(f"cd {private} && sh -c 'git commit -qam ok'", public), cfg) is None
@@ -513,6 +591,58 @@ def test_the_email_git_is_configured_with_may_be_given_for_one_command(cfg, publ
     assert got and got.startswith("'zorblax' in the command")
     assert pv.check(bash("git commit -m 'mail jane.zorblax@example.org'", public), cfg) == \
         "'zorblax' in the commit message"
+
+
+THROUGH_A_VARIABLE = (
+    "R={}; gh issue create --title t --repo $R --body zorblax",
+    "R={}\ngh issue create --title t --repo \"$R\" --body zorblax",
+    "export R={} && gh pr comment 5 -R ${{R}} --body zorblax",
+    "R={}; gh issue create --title t --repo=$R --body zorblax",
+    "R={}; gh -R $R pr create --title t --body zorblax",
+    "R={}; GH_REPO=$R gh issue create --title t --body zorblax",
+    "R={}; gh repo edit $R --description zorblax",
+    "R={}; gh api repos/$R/issues -f title=t -f body=zorblax",
+    "gh issue create --title t --repo ${{NOBODY_SET_THIS:-{}}} --body zorblax",
+)
+
+
+@pytest.mark.parametrize("line", THROUGH_A_VARIABLE)
+def test_a_repository_in_a_variable_of_the_line_is_read(line, cfg, public, private):
+    # the folder is private for the public repository and public for the private one, so the name decides
+    said = pv.check(bash(line.format("example-owner/thing"), private), cfg)
+    assert said and "zorblax" in said and "cannot read" not in said
+    assert pv.check(bash(line.format("example-owner/secret"), public), cfg) is None
+    assert pv.check(bash(line.format("example-owner/thing").replace("zorblax", "a plain text"), private), cfg) is None
+
+
+@pytest.mark.parametrize("line", (
+    "gh issue create --title t --repo $NOBODY_SET_THIS --body zorblax",
+    "gh issue create --title t --repo example-owner/$NOBODY_SET_THIS --body zorblax",
+    "gh issue create --title t --repo $(cat name.txt) --body zorblax",
+    "gh issue create --title t --repo `cat name.txt` --body zorblax",
+    "gh issue create --title t --repo $1 --body zorblax",
+    "gh repo edit $NOBODY_SET_THIS --description zorblax",
+    "gh api repos/$NOBODY_SET_THIS/issues -f title=t -f body=zorblax",
+    "gh api $NOBODY_SET_THIS/issues -f title=t -f body=zorblax",
+))
+def test_a_repository_nobody_can_read_counts_as_public(line, cfg, private, monkeypatch):
+    monkeypatch.delenv("NOBODY_SET_THIS", raising=False)
+    said = pv.check(bash(line, private), cfg)
+    assert said and "zorblax" in said and "Write owner/repo out" in said
+    assert pv.check(bash(line.replace("zorblax", "a plain text"), private), cfg) is None
+
+
+def test_a_variable_that_is_not_the_repository_changes_nothing(cfg, public, private):
+    assert pv.check(bash("N=5; gh api repos/example-owner/secret/issues/$N/comments -f body=zorblax", public), cfg) is None
+    assert pv.check(bash("gh api repos/example-owner/secret/issues/$NOBODY_SET_THIS/comments -f body=zorblax", public), cfg) is None
+    assert pv.check(bash("gh issue view 5 --repo $NOBODY_SET_THIS --json body -q .zorblax", public), cfg) is None
+
+
+def test_gh_api_fills_in_the_repository_of_its_folder(cfg, public, private):
+    line = "gh api 'repos/{owner}/{repo}/issues' -f title=t -f body=zorblax"
+    assert pv.check(bash(line, public), cfg) is not None
+    assert pv.check(bash(line, private), cfg) is None
+    assert pv.check(bash("GH_REPO=example-owner/thing " + line, private), cfg) is not None
 
 
 def test_more_gh_forms(cfg, public, private):
@@ -602,6 +732,19 @@ def test_a_single_term_written_without_its_list(tmp_path):
     assert c.terms == ["zorblax"] and c.allow == ["zorblax-public"]
 
 
+@pytest.mark.parametrize("line", [
+    "D={d}; gh pr create --title t --body-file $D/body.md",
+    'D={d}; git commit -F "$D/body.md"',
+    'D={d}; git commit -m "$(cat $D/body.md)"',
+    "D={d}; gh api repos/example-owner/thing/issues/1/comments -F body=@$D/body.md",
+])
+def test_a_term_in_a_file_named_through_a_variable_of_the_line_is_refused(tmp_path, cfg, public, line):
+    (tmp_path / "body.md").write_text("made for zorblax\n")
+    assert pv.check(bash(line.format(d=tmp_path), public), cfg) is not None
+    (tmp_path / "body.md").write_text("made for everybody\n")
+    assert pv.check(bash(line.format(d=tmp_path), public), cfg) is None
+
+
 def test_a_term_in_a_file_the_command_names_says_the_file_is_read_before_the_command_runs(cfg, public, monkeypatch,
                                                                                           capsys):
     (public / "body.md").write_text("built for quuxcorp\n")
@@ -626,3 +769,67 @@ def test_a_term_in_a_file_the_command_names_says_the_file_is_read_before_the_com
     assert ("Rewrite it for a reader outside the private projects. That text was read from body.md as it is now, "
             "before the command runs. Change body.md in a call of its own, then send the command again. "
             "Use invented examples.") in err
+
+
+# --- a path that only names a file the command sends is not text that is sent ------------------------
+
+API = "gh api repos/example-owner/thing/issues/1/comments"
+ISSUE = "gh issue comment 1 -R example-owner/thing"
+
+
+@pytest.fixture
+def sent(tmp_path):
+    """A folder named for a private word that holds a clean file, and a plain folder whose file holds it."""
+    named = tmp_path / "scratch-zorblax"
+    named.mkdir()
+    (named / "clean.md").write_text("A plain reply.\n")
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "with-term.md").write_text("ask zorblax\n")
+    return named, plain
+
+
+def refused(cfg, command, cwd):
+    return pv.check({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(cwd)}, cfg)
+
+
+@pytest.mark.parametrize("template", [
+    API + " -F body=@{named}/clean.md",
+    ISSUE + " --body-file {named}/clean.md",
+    ISSUE + " --body-file={named}/clean.md",
+    "gh release create v1 -R example-owner/thing --notes-file {named}/clean.md",
+    API + " --input {named}/clean.md",
+])
+def test_a_word_only_in_the_path_of_a_sent_file_is_not_refused(cfg, sent, tmp_path, template):
+    named, _plain = sent
+    assert refused(cfg, template.format(named=named), tmp_path) is None
+
+
+@pytest.mark.parametrize("template", [
+    API + " -F body=@{plain}/with-term.md",
+    ISSUE + " --body-file {plain}/with-term.md",
+    "gh release create v1 -R example-owner/thing --notes-file {plain}/with-term.md",
+    API + " --input {plain}/with-term.md",
+])
+def test_a_word_inside_any_file_the_command_sends_is_refused(cfg, sent, tmp_path, template):
+    _named, plain = sent
+    assert refused(cfg, template.format(plain=plain), tmp_path) is not None
+
+
+@pytest.mark.parametrize("template", [
+    API + " -f body={named}/clean.md",
+    API + " -f body=@{named}/clean.md",
+    API + " -f body=zorblax",
+    API + " -F body=zorblax",
+    API + " -F body=@{named}/clean.md -f note={named}/clean.md",
+])
+def test_a_word_typed_as_text_is_still_refused(cfg, sent, tmp_path, template):
+    named, _plain = sent
+    assert refused(cfg, template.format(named=named), tmp_path) is not None
+
+
+def test_the_one_reading_of_what_a_command_sends_lives_in_commandline():
+    assert pv.published_from is commandline.published_from
+    names = commandline.sent_file_words(f"{API} -F body=@/x/y.md -f note=/x/y.md", "/")
+    assert [bool(n.search(f"{API} -F body=@/x/y.md -f note=/x/y.md")) for n in names] == [True]
+    assert commandline.without_sent_files(f"{API} -F body=@/x/y.md -f note=/x/y.md", "/").endswith("note=/x/y.md")

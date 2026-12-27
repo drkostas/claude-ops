@@ -1,0 +1,1 @@
+The hooks that read a command line follow a quote inside `"$(...)"` as the shell does, and an escaped quote in `$'...'`. Such a line was read as one with an open quote, so no hook judged it, or its words were split in the wrong places.

@@ -1,0 +1,1 @@
+`unsaved.copy(folder, cache=DIR)` remembers what it found in each file, and reads only a file that changed since. A folder with hundreds of unsaved pictures was read whole at every copy to look for passwords in it.

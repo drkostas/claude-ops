@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from claude_ops.paths import chat_of, transcripts
+
 NAMES = "chat.PROJECTS, restore.PROJECTS, sessions.ROOT, update.PROJECTS, worktree.PROJECTS"
 
 
@@ -36,3 +38,14 @@ def test_the_hook_reads_session_ids_from_the_same_folder(tmp_path):
     env = {**os.environ, "CLAUDE_OPS_PROJECTS": str(tmp_path)}
     out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
     assert out.stdout.split() == ["0d0e0f10-1111-4222-8333-444455556666"]
+
+
+def test_a_transcript_names_its_chat_at_any_depth(tmp_path):
+    root = tmp_path / "subagents" / "projects"      # a folder above the transcripts may carry the word too
+    want = {"-p/s-1.jsonl": ("s-1", False), "-p/s-1/subagents/agent-a.jsonl": ("s-1", True),
+            "-p/s-1/subagents/workflows/wf_1-ab/agent-b.jsonl": ("s-1", True)}
+    for name in (*want, "-p/s-1/subagents/workflows/wf_1-ab/journal.jsonl", "-p/s-1/tool-results/x.jsonl"):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text("{}\n")
+    assert {str(p.relative_to(root)): chat_of(p) for p in transcripts(root)} == want
+    assert list(transcripts(tmp_path / "missing")) == []

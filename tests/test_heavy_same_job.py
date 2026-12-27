@@ -14,6 +14,8 @@ import time
 
 import pytest
 
+from claude_ops import waiting
+
 
 @pytest.fixture
 def heavy(tmp_path, monkeypatch):
@@ -29,10 +31,8 @@ def heavy(tmp_path, monkeypatch):
 def fresh():
     """A process started now, the way a reused pid looks to a record written earlier."""
     p = subprocess.Popen(["sleep", "120"])
-    for _ in range(50):                      # ps lists it once it has started
-        if subprocess.run(["ps", "-o", "lstart=", "-p", str(p.pid)], capture_output=True, text=True).stdout.strip():
-            break
-        time.sleep(0.05)
+    waiting.until(lambda: subprocess.run(["ps", "-o", "lstart=", "-p", str(p.pid)], capture_output=True,
+                                         text=True).stdout.strip(), most=30)    # ps lists it once it has started
     yield p
     p.kill()
     p.wait()

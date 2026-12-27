@@ -47,6 +47,7 @@ The answer is an `updatedInput` with the changed command. It gives no permission
 rewritten command then runs without the permission rules being asked. With no `rtk` on PATH (or the
 binary `--rtk` names), or on anything unexpected, it gives no answer and the command runs as written:
 a broken hook must never stop work.
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 
     python3 -P -m claude_ops.hooks.rtk_rewrite [--allow] [--rtk BIN]
 """
@@ -59,6 +60,8 @@ import shutil
 import subprocess
 import sys
 from typing import Callable
+
+from . import ending
 
 #: the characters POSIX's [[:space:]] matches
 _SP = r"[ \t\n\v\f\r]"
@@ -266,15 +269,13 @@ def answer(payload: dict, allow: bool = False, rtk: str = "rtk",
     return {"hookSpecificOutput": spec}
 
 
+@ending.ends
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     allow = "--allow" in args
     rtk = args[args.index("--rtk") + 1] if "--rtk" in args[:-1] else "rtk"
-    try:
-        payload = json.loads(sys.stdin.read())
-        out = answer(payload, allow=allow, rtk=rtk) if isinstance(payload, dict) else None
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    payload = json.loads(sys.stdin.read())
+    out = answer(payload, allow=allow, rtk=rtk) if isinstance(payload, dict) else None
     if out is not None:
         print(json.dumps(out))
     return 0

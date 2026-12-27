@@ -1,0 +1,1 @@
+`wide-kill` reads every pattern of a `pkill` or `pgrep` line. It read only the last one, so `pkill -f sshd other` went through although it ends `sshd`. Options written together count as well (`-fv`, `-fu root`), a word after `--` is a pattern, and the value of an option is none.

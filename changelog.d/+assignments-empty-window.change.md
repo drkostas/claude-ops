@@ -1,0 +1,1 @@
+`meter.assignments` reads the responses of the window first and answers at once when the session has none there. It used to read the session's whole history before it looked, so asking about hundreds of old sessions for one day took minutes on a busy machine.

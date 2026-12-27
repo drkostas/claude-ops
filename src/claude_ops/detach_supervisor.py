@@ -11,12 +11,37 @@ LOG, passes SIGTERM, SIGINT and SIGHUP on to it, and when it ends appends one li
 
     detach end: exit 0 at 2026-11-14T13:30:01+0200 (pid 4242)
     detach end: signal SIGTERM (15) at 2026-11-14T13:31:12+0200 (pid 4242)
+
+CLAUDE_OPS_JOB_FILE names the file `detach` keeps for the job (jobs.py). The supervisor takes it out of
+the command's environment, adds its pid to the file and removes the file after the end line.
 """
+import json
 import os
 import signal
 import subprocess
 import sys
 import time
+
+
+def started(path):
+    """Add this process's pid to the job's file. Without one, or when it cannot be written, the job runs all the same."""
+    try:
+        with open(path) as f:
+            row = json.load(f)
+        row["pid"] = os.getpid()
+        tmp = "%s.%d.tmp" % (path, os.getpid())
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump(row, f)
+        os.replace(tmp, path)
+    except (OSError, ValueError):
+        pass
+
+
+def ended(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
 
 
 def run(log, argv):
@@ -56,4 +81,9 @@ if __name__ == "__main__":
     if len(sys.argv) < 3:
         sys.stderr.write("usage: detach_supervisor.py LOG COMMAND [ARGS...]\n")
         raise SystemExit(2)
+    job_file = os.environ.pop("CLAUDE_OPS_JOB_FILE", None)
+    if job_file:
+        started(job_file)
     run(sys.argv[1], sys.argv[2:])
+    if job_file:
+        ended(job_file)

@@ -5,12 +5,14 @@ short and the footprints do not add up, the cause is often in the kernel: a zone
 process that never reads the Mach messages sent to its ports. Each such message stays queued in the
 kernel, with the memory it carries, until the process reads it or exits.
 
-Three readings, each from a macOS tool:
+Four readings, each from a macOS tool:
 
 - `wired_gb()`: wired memory (what Activity Monitor shows as Wired Memory), from `vm_stat`, which needs
   no special rights.
 - `read_zones()`: every kernel zone with its size now and its largest since boot, from `zprint -t`.
 - `read_queued()`: for each process, the messages waiting on the ports it receives on, from `lsmp -a`.
+- `read_compressor()`: how full the compressed-memory store is against the kernel's own limit, and the
+  counters behind the rate at which it compresses and decompresses, from `vm_stat` and `sysctl`.
 
 `zprint` and `lsmp` read the kernel's and other processes' state, so they need root. The readers run
 them through `sudo -n`, which fails at once instead of asking for a password, each under a timeout, and
@@ -55,6 +57,40 @@ class Zone:
 
 
 @dataclass(frozen=True)
+class Compressor:
+    """How full the compressed-memory store is, and how hard it is working.
+
+    macOS compresses pages rather than writing them out, and the kernel enforces a limit on how much it
+    will hold, counted two ways: in pages and in segments. Either can be reached first, so a reading of
+    one alone can look healthy while the other is full. When a limit is reached the kernel has nowhere
+    left to put a page it cannot write out, which is a state worth seeing coming.
+
+    `pages_pct` and `segments_pct` are each a percentage of the kernel's own limit, not of the machine's
+    memory, so a machine can sit at ninety per cent here with memory to spare. `compressions` and
+    `decompressions` are the counters since boot, which only ever rise, so a rate comes from the
+    difference between two readings and the time between them, never from one reading."""
+    pages: int
+    pages_limit: int
+    segments: int
+    segments_limit: int
+    compressions: int
+    decompressions: int
+
+    @property
+    def pages_pct(self) -> float:
+        return 100.0 * self.pages / self.pages_limit if self.pages_limit else 0.0
+
+    @property
+    def segments_pct(self) -> float:
+        return 100.0 * self.segments / self.segments_limit if self.segments_limit else 0.0
+
+    @property
+    def at_limit(self) -> bool:
+        """True when either count has reached the kernel's limit for it."""
+        return self.pages >= self.pages_limit > 0 or self.segments >= self.segments_limit > 0
+
+
+@dataclass(frozen=True)
 class Holder:
     """A process with messages waiting on the ports it receives on. `queued` counts the messages,
     `ports` the receive ports with any waiting and `full` those whose queue has reached its limit,
@@ -78,6 +114,27 @@ def parse_vm_stat(text: str) -> float | None:
     if not page or not wired:
         return None
     return int(wired.group(1)) * int(page.group(1)) / GB
+
+
+def parse_compressor(vm_stat: str, sysctl: str) -> Compressor | None:
+    """The compressor's counts from `vm_stat`'s text and its limits from `sysctl`'s, or None when either
+    text does not carry what is needed. Every field must be present: a missing limit read as zero would
+    turn a percentage into either nothing or a division by zero, and a missing count would read as an
+    empty store, which is the reassuring direction and so the dangerous one."""
+    def one(text: str, pattern: str) -> int | None:
+        m = re.search(pattern, text or "")
+        return int(m.group(1)) if m else None
+
+    pages = one(vm_stat, r"Pages stored in compressor:\s+(\d+)")
+    compressions = one(vm_stat, r"\bCompressions:\s+(\d+)")
+    decompressions = one(vm_stat, r"\bDecompressions:\s+(\d+)")
+    pages_limit = one(sysctl, r"vm\.compressor\.pages_compressed_limit:\s+(\d+)")
+    segments = one(sysctl, r"vm\.compressor\.segment\.total:\s+(\d+)")
+    segments_limit = one(sysctl, r"vm\.compressor\.segment\.limit:\s+(\d+)")
+    got = (pages, pages_limit, segments, segments_limit, compressions, decompressions)
+    if any(v is None for v in got):
+        return None
+    return Compressor(*got)  # type: ignore[arg-type]
 
 
 def parse_zprint(text: str) -> list[Zone]:
@@ -164,6 +221,17 @@ def wired_gb(*, timeout: float = TIMEOUT_S, env: Mapping[str, str] | None = None
              run: Runner = _run) -> float | None:
     """Wired memory in GB, from `vm_stat`. None when it cannot be read."""
     return parse_vm_stat(run(["/usr/bin/vm_stat"], timeout, env) or "")
+
+
+def read_compressor(*, timeout: float = TIMEOUT_S, env: Mapping[str, str] | None = None,
+                    run: Runner = _run) -> Compressor | None:
+    """How full the compressed-memory store is and how hard it is working, from `vm_stat` and `sysctl`.
+    Neither needs root. None when either cannot be read, never a reading with a zero standing in for a
+    figure that was not there."""
+    names = ["vm.compressor.pages_compressed_limit", "vm.compressor.segment.total",
+             "vm.compressor.segment.limit"]
+    return parse_compressor(run(["/usr/bin/vm_stat"], timeout, env) or "",
+                            run(["/usr/sbin/sysctl", *names], timeout, env) or "")
 
 
 def read_zones(*, timeout: float = TIMEOUT_S, env: Mapping[str, str] | None = None,

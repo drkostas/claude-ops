@@ -26,6 +26,7 @@ The repositories (owner/name, any case) and the message come from `--repo` (repe
 The file is `--config`, else `CLAUDE_OPS_MERGE_GATE_CONFIG`, else
 `~/.config/claude-ops/merge-gate.json`. With no repositories nothing is refused. On anything
 unexpected the call goes through: a broken hook must never stop work.
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 
 The file may also hold a second list, of repositories whose pull requests merge by hand but only
 once someone approved the head being merged:
@@ -65,11 +66,10 @@ import shutil
 import subprocess
 import sys
 
-from . import commandline
+from . import commandline, ending
+from .. import github_remote
 
 DEFAULT_CONFIG = "~/.config/claude-ops/merge-gate.json"
-#: a GitHub remote's owner/name, from an https or ssh URL
-REMOTE = re.compile(r"github\.com[:/]+([^/\s]+)/([^/\s]+?)(?:\.git)?/?$")
 #: the merge endpoint of the REST API
 MERGE_PATH = re.compile(r"(?:^|/)repos/([^/]+)/([^/]+)/pulls/(\d+)/merge/?$")
 #: a pull request's address, as `gh pr merge` takes it
@@ -107,10 +107,11 @@ def config(argv: list[str]) -> tuple[set[str], str]:
         path = path or os.environ.get("CLAUDE_OPS_MERGE_GATE_CONFIG") or DEFAULT_CONFIG
         try:
             with open(os.path.expanduser(path)) as f:
-                data = json.load(f)
+                data = ending.mapping(json.load(f))
             repos = list(data.get("repositories") or [])
             message = message or str(data.get("message") or "")
-        except (OSError, ValueError):
+        except (OSError, ValueError) as e:
+            ending.unread(e, path, DEFAULT_CONFIG)
             return set(), ""
     return {r.strip().lower() for r in repos if r and "/" in r}, message
 
@@ -124,8 +125,9 @@ def _config_file(argv: list[str]) -> dict | None:
     path = path or os.environ.get("CLAUDE_OPS_MERGE_GATE_CONFIG") or DEFAULT_CONFIG
     try:
         with open(os.path.expanduser(path)) as f:
-            data = json.load(f)
-    except (OSError, ValueError):
+            data = ending.mapping(json.load(f))
+    except (OSError, ValueError) as e:
+        ending.unread(e, path, DEFAULT_CONFIG)
         return None
     return data if isinstance(data, dict) else None
 
@@ -149,14 +151,11 @@ def approval_config(argv: list[str]) -> dict | None:
 
 
 def repo_of(folder: str) -> str | None:
-    """owner/name of the GitHub remote `origin` of the clone at `folder`, in lower case, or None."""
-    try:
-        p = subprocess.run(["git", "-C", folder, "remote", "get-url", "origin"], capture_output=True,
-                           text=True, timeout=commandline.GIT_TIMEOUT_S)
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return None
-    m = REMOTE.search(p.stdout.strip()) if p.returncode == 0 else None
-    return f"{m.group(1)}/{m.group(2)}".lower() if m else None
+    """owner/name of the GitHub remote `origin` of the clone at `folder`, in lower case, or None. The
+    reading is github_remote's, and the lower case is this hook's own: it compares the name with its
+    configured lists, which it keeps in lower case, and GitHub matches a repository's name in any case."""
+    found = github_remote.of_folder(folder, timeout_s=commandline.GIT_TIMEOUT_S)
+    return found.lower() if found else None
 
 
 def option(words: list[str], *names: str) -> str | None:
@@ -183,11 +182,26 @@ def positionals(words: list[str], prog: str) -> list[str]:
     return out
 
 
+#: modules that are a program of this list when run with python -m, by the name the program has
+MODULE_PROGRAMS = {"claude_ops": "claude-ops", "claude_ops.cli": "claude-ops"}
+
+
+def as_program(words: list[str]) -> list[str]:
+    """The words with a `python -m <module>` run of a listed module written as its program
+    (`python3 -m claude_ops.cli merge 7` reads as `claude-ops merge 7`), so a merge is known by what it
+    runs and not by how it is spelled. Any other words come back as they are."""
+    run = commandline.module_run(words)
+    if run and run[0] in MODULE_PROGRAMS:
+        return [MODULE_PROGRAMS[run[0]], *run[1]]
+    return words
+
+
 def merge_target(words: list[str], here: str) -> tuple[str | None, list[int]]:
     """(the repository a simple command merges a pull request in, the numbers it merges), with no
     repository when it merges none and no numbers when they cannot be read from the command."""
     if not words or "-h" in words or "--help" in words:   # asking how to merge merges nothing
         return None, []
+    words = as_program(words)
     prog = os.path.basename(words[0])
     if prog == "claude-ops" and words[1:2] == ["merge"]:
         repo = option(words[2:], "--repo")
@@ -233,7 +247,7 @@ def merge_calls(payload: dict) -> list[tuple[str, list[int], str, list[str]]]:
         for words, here in commandline.walk(str(ti.get("command", "")), payload.get("cwd") or os.getcwd()):
             repo, numbers = merge_target(words, here)
             if repo:
-                later = LATER_HEAD.get(os.path.basename(words[0]), ())
+                later = LATER_HEAD.get(os.path.basename(as_program(words)[0]), ())
                 flags = [w for w in words if w in later or any(w.startswith(f + "=") for f in later)]
                 out.append((repo, numbers, f"`{' '.join(words[:4])}`", flags))
     elif MCP_MERGE.match(tool):
@@ -342,16 +356,15 @@ def check(payload: dict, repos: set[str]) -> str | None:
     return None
 
 
+@ending.ends
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    try:
-        payload = json.load(sys.stdin)
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
-        return 0
+    payload = json.load(sys.stdin)
     try:
         repos, message = config(argv)
         why = check(payload, repos)
-    except Exception:  # noqa: BLE001 - a broken hook must never stop work
+    except Exception as e:  # noqa: BLE001 - the approval list below is judged all the same
+        ending.fault(type(e).__name__)
         why = None
     if why:
         print(f"Blocked: {why}. This repository merges only through its ship script, which runs the "
@@ -361,7 +374,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         gate = approval_config(argv)
-    except Exception:  # noqa: BLE001 - no list can be read, so none is set
+    except Exception as e:  # noqa: BLE001 - no list can be read, so none is set
+        ending.fault(type(e).__name__)
         gate = None
     if not gate:
         return 0

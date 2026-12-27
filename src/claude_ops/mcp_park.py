@@ -10,12 +10,16 @@ where no session starts it. A session that needs a parked server can still be gi
 `set_command` points a server at another command and arguments and keeps the rest of its definition,
 so a server started through a launcher that resolves its package at each start (uvx, npx) can be
 moved to an installed copy without its keys passing through a command line.
+`set_definition` replaces a server's whole definition, for a move between transports (a stdio command to
+one shared HTTP server, or back). Its command-line form reads the definition from standard input, so a
+header holding a token never appears in a process list.
 
     claude-ops mcp-park list
     claude-ops mcp-park park <server>...
     claude-ops mcp-park unpark <server>...
     claude-ops mcp-park keep <server>...      # park every configured server except these
     claude-ops mcp-park command <server> -- <command> [<arg>...]   # run it with another command, same keys
+    claude-ops mcp-park define <server> < definition.json         # replace its whole definition
 
 The configuration is rewritten with `config.update_json`, which running sessions cannot break,
 and a copy of it is kept before the first change. The parked file is a JSON object of server name
@@ -171,6 +175,59 @@ def set_command(name: str, command: str, args: Sequence[str] = (), *, config_pat
     return sorted(changed)
 
 
+#: the transports Claude Code takes, and the field each one needs
+TRANSPORTS = {"stdio": "command", "http": "url", "sse": "url"}
+
+
+def check_definition(definition) -> dict:
+    """The definition when Claude Code can start it, else ValueError naming what is wrong: an object whose
+    `type` is one of TRANSPORTS (stdio when absent) and that has the field that transport needs, a string."""
+    if not isinstance(definition, dict):
+        raise ValueError("a definition is a JSON object")  # noqa: TRY004 - one refusal type, caught with the others
+    kind = definition.get("type", "stdio")
+    if kind not in TRANSPORTS:
+        raise ValueError(f"type {kind!r} is not one of {', '.join(sorted(TRANSPORTS))}")
+    need = TRANSPORTS[kind]
+    if not isinstance(definition.get(need), str) or not definition[need]:
+        raise ValueError(f"a {kind} server needs a {need}")
+    for field in ("headers", "env"):
+        if field in definition and not (isinstance(definition[field], dict)
+                                        and all(isinstance(v, str) for v in definition[field].values())):
+            raise ValueError(f"{field} is an object of strings")
+    return definition
+
+
+def set_definition(name: str, definition: dict, *, config_path: os.PathLike | str = CONFIG,
+                   parked_path: os.PathLike | str = PARKED, backup: os.PathLike | str | None = None) -> list[str]:
+    """Replace the whole definition of the server `name`, for a change of transport that set_command cannot make
+    (a stdio command to an HTTP url with headers, or back). It is changed where it is kept, "parked",
+    "configured" or both, as set_command does. Returns those places, sorted, and [] when it already reads so.
+    Raises KeyError when neither file holds the server, and ValueError when check_definition refuses it.
+
+    An HTTP server that offers OAuth may refuse a client that sends no Authorization header, with a message about
+    registering a client, so a definition for such a server carries its header in `headers`."""
+    definition = dict(check_definition(definition))
+    have = parked(parked_path)
+    if name not in have and name not in configured(config_path):
+        raise KeyError(name)
+    changed: list[str] = []
+    if name in have and have[name] != definition:
+        _write_parked(parked_path, {**have, name: definition})
+        changed.append("parked")
+
+    def change(data: dict):
+        servers = dict(data.get(KEY) or {})
+        if name not in servers or servers[name] == definition:
+            return None
+        servers[name] = definition
+        data[KEY] = servers
+        return data
+
+    if name in configured(config_path) and config.update_json(config_path, change, backup=backup).get("changed"):
+        changed.append("configured")
+    return sorted(changed)
+
+
 def keep_only(names: Iterable[str], *, config_path: os.PathLike | str = CONFIG,
               parked_path: os.PathLike | str = PARKED, backup: os.PathLike | str | None = None) -> list[str]:
     """Park every configured server except the named ones; the names parked, sorted."""
@@ -185,7 +242,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--config", default=str(CONFIG), help="Claude Code's user configuration")
     p.add_argument("--parked", default=str(PARKED), help="the parked file")
     p.add_argument("--no-backup", action="store_true", help="keep no copy of the configuration")
-    p.add_argument("action", choices=("list", "park", "unpark", "keep", "command"))
+    p.add_argument("action", choices=("list", "park", "unpark", "keep", "command", "define"))
     p.add_argument("servers", nargs="*", help="server names; for command, the server, then -- and its new command")
     argv = list(sys.argv[1:] if argv is None else argv)
     after = argv.index("--") if "--" in argv else len(argv)
@@ -209,6 +266,27 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if run:
         p.error(f"{a.action} takes no -- part")
+    if a.action == "define":
+        if len(a.servers) != 1:
+            p.error("define needs one server, and its definition as JSON on standard input")
+        try:
+            definition = json.loads(sys.stdin.read())
+        except ValueError as e:
+            print(f"refused: standard input is not JSON ({e})", file=sys.stderr)
+            return 1
+        try:
+            where = set_definition(a.servers[0], definition, config_path=a.config, parked_path=a.parked,
+                                   backup=backup)
+        except KeyError:
+            print(f"refused: no server named {a.servers[0]!r} is configured or parked", file=sys.stderr)
+            return 1
+        except (ValueError, config.ConfigChanged) as e:
+            print(f"refused: {e}", file=sys.stderr)
+            return 1
+        # the definition is never printed: its headers or env can hold keys
+        print(json.dumps({"server": a.servers[0], "type": definition.get("type", "stdio"), "changed": where,
+                          "backup": backup if "configured" in where else None}, indent=2))
+        return 0
     if a.action == "list":
         on, off = configured(a.config), parked(a.parked)
         print(json.dumps({"configured": sorted(on), "parked": sorted(n for n in off if n not in on)}, indent=2))

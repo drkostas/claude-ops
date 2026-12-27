@@ -59,6 +59,28 @@ def test_prepare_makes_a_linked_worktree_and_reuses_it(world):
     assert again["worktree"] == out["worktree"] and again["linked"] == []
 
 
+def test_a_chat_started_from_a_worktree_gets_the_main_checkouts_files_and_memory(world):
+    """A worktree's `.git` is a file, so the exclude list is only found from the main checkout."""
+    by_hand = world["base"] / "by-hand"            # as `git worktree add` leaves it, with no link in it
+    git(world["repo"], "worktree", "add", "-q", "--detach", str(by_hand))
+    assert (by_hand / ".git").is_file() and not (by_hand / "CLAUDE.md").exists()
+    out = prep(world, by_hand, "two")
+    wt = Path(out["worktree"])
+    assert sorted(out["linked"]) == ["CLAUDE.md", "notes"]
+    assert (wt / "CLAUDE.md").resolve() == (world["repo"] / "CLAUDE.md").resolve()
+    mem = cw.project_dirs(wt.resolve(), world["projects"])[0] / "memory"
+    assert mem.resolve() == world["memory"].resolve()
+
+
+def test_a_submodule_is_its_own_checkout(world):
+    """Its git folder lies inside the outer repository's, whose private files are not its own."""
+    git(world["repo"], "-c", "protocol.file.allow=always", "submodule", "add", "-q",
+        str(world["base"] / "origin.git"), "sub")
+    out = prep(world, world["repo"] / "sub", "three")
+    assert out["linked"] == [] and not (Path(out["worktree"]) / "CLAUDE.md").exists()
+    assert Path(out["memory"]).parent == cw.project_dirs((world["repo"] / "sub").resolve(), world["projects"])[0]
+
+
 def test_a_folder_that_is_not_a_repo_is_used_as_it_is(world):
     plain = world["base"] / "not-a-repo"
     plain.mkdir()
@@ -66,7 +88,7 @@ def test_a_folder_that_is_not_a_repo_is_used_as_it_is(world):
     assert p["cwd"] == str(plain.resolve()) and p["worktree"] is None
 
 
-@pytest.mark.parametrize("name", ["latent_space", "Fix", "ops-core"])
+@pytest.mark.parametrize("name", ["night_owl", "Fix", "ops-core"])
 def test_a_name_as_typed_is_kept(world, name):
     plain = world["base"] / "plain"
     plain.mkdir(exist_ok=True)
@@ -345,3 +367,58 @@ def test_change_id_carries_the_env(world, monkeypatch):
     env = {"PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"]}
     assert cw.change_id(repo, head, "master", env=env)
     assert len(seen) == 3 and all(e is env for e in seen)
+
+
+# ------------------------------------------------------------------ made_by: the folders a session made
+
+import json
+
+
+def _transcript(path, *records):
+    """A transcript of the given records, one JSON object a line, with one line that is not JSON."""
+    lines = [json.dumps(r) for r in records] + ['{"type": "assistant", "message": {"content": [{"type": "tool_use"']
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+def _call(tool, **given):
+    return {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": tool, "input": given}]}}
+
+
+def test_made_by_reads_the_sessions_own_worktree_adds_and_edits(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    wt = tmp_path / "worktrees"
+    t = _transcript(
+        tmp_path / "s.jsonl",
+        _call("Bash", command=f"git -C {wt}/main worktree add -q --no-track -b fix/a {wt}/alpha origin/main"),
+        _call("Bash", command=f"B={wt}/beta; git -C {wt}/main worktree add -b fix/b \"$B\" origin/main && cd $B"),
+        _call("Bash", command="git worktree add --detach ~/worktrees/gamma HEAD"),
+        _call("Bash", command="git worktree add -B x $HOME/worktrees/delta"),
+        _call("Edit", file_path=f"{wt}/epsilon/src/app.py", old_string="a", new_string="b"),
+        _call("Write", file_path=f"{wt}/zeta/notes.md", content="x"),
+    )
+    got = [p.name for p in cw.made_by(t, worktrees=wt)]
+    assert got == ["alpha", "beta", "delta", "epsilon", "gamma", "zeta"], got
+
+
+def test_made_by_leaves_out_what_the_session_only_named(tmp_path, monkeypatch):
+    """The near misses: each names a folder under the worktrees folder without the session making it."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    wt = tmp_path / "worktrees"
+    t = _transcript(
+        tmp_path / "s.jsonl",
+        _call("Bash", command=f"cd {wt}/read-only && git status && git log -1"),
+        _call("Bash", command=f"git -C {wt}/repo worktree add -b fix/c {wt}/made origin/main"),
+        _call("Read", file_path=f"{wt}/looked-at/a.py"),
+        _call("Edit", file_path=str(tmp_path / "elsewhere" / "a.py"), old_string="a", new_string="b"),
+        _call("Bash", command="git worktree add relative/path origin/main"),
+        {"type": "user", "message": {"content": f"please run git worktree add {wt}/asked-in-text"}},
+        {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "x",
+                                                  "content": f"git worktree add {wt}/in-output"}]}},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": f"git worktree add {wt}/in-prose"}]}},
+    )
+    assert [p.name for p in cw.made_by(t, worktrees=wt)] == ["made"]
+
+
+def test_made_by_answers_nothing_for_a_transcript_it_cannot_read(tmp_path):
+    assert cw.made_by(tmp_path / "missing.jsonl", worktrees=tmp_path) == []

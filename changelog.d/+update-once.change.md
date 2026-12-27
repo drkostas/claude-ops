@@ -1,0 +1,1 @@
+`claude_ops.updater` runs a program's updater once for the whole machine, under a lock and a time limit tied to the size of the download, and says by the installed version whether it updated. `latest_claude()` and `claude_download_size()` read what Claude Code's release channel offers, so one scheduled job can download each release for every open session.

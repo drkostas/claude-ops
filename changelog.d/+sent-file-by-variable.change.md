@@ -1,0 +1,1 @@
+A file a command sends is read when the line names it through a variable it set itself (`D=/tmp/x; git commit -F $D/msg.txt`, `gh pr create --body-file $D/body.md`, `gh api -F body=@$D/x`). The name was looked up as written, no such file was found, and `no-session-links` and `public-voice` let the text through unread.

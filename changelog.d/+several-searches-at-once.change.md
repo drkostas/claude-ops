@@ -1,0 +1,1 @@
+`claude_ops.tavily` over standard input answers several calls at once. It answered one after another, so a research task of minutes held up every other search and even the question whether the server was there. Keys that are refused in the same moment now all rest. Two such refusals could lose one.

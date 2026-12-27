@@ -3,6 +3,7 @@
 Nothing here signals a process or reads the real process table. The processes `pgrep` would list
 are a fake, and the one test that sends a signal starts its own child.
 """
+import errno
 import io
 import json
 import subprocess
@@ -61,6 +62,30 @@ def test_pattern_matching_a_protected_name_is_refused_without_reading_processes(
     cmd = "pkill -f ssh"
     assert hook.check({"tool_name": "Bash", "tool_input": {"command": cmd}}, CFG, resolve)
     assert not resolve.seen
+
+
+@pytest.mark.parametrize("command", [
+    "pkill -f sshd zzzqqq", "pkill -f zzzqqq sshd", "pkill sshd -f zzzqqq", "pkill zzzqqq sshd zzzqqq", "pkill -x zzzqqq sshd",
+    "pkill -f -- zzzqqq sshd", "pkill -f -- sshd zzzqqq", "pkill -d , sshd", "pkill -c sshd", "pkill -g 5 sshd zzzqqq",
+    "pgrep -f sshd zzzqqq | xargs kill", "kill $(pgrep -f sshd zzzqqq)", "pkill -TERM -f sshd zzzqqq", "pkill -f zzzqqq com.example.tunnel",
+    "pkill -fv zzzqqq", "pkill -vf zzzqqq", "pkill -fu me zzzqqq", "pkill -ume zzzqqq", "pkill -fU 501 zzzqqq",
+])
+def test_every_pattern_and_every_option_written_together_counts(command):
+    assert run(command), command
+
+
+@pytest.mark.parametrize("command", [
+    "pkill -f zzzqqq", "pkill -P 4242 zzzqqq", "pkill -t sshd zzzqqq", "pkill -F /x/sshd.pid", "pkill -F /x/sshd.pid zzzqqq",
+    "pkill -fP 4242 zzzqqq", "pkill -g 5 zzzqqq", "pkill -tsshd zzzqqq", "pkill -ft sshd zzzqqq", "pkill -f zzzqqq yyyqqq", "pkill -f -- zzzqqq",
+    "pgrep -d sshd zzzqqq | xargs kill", "pkill --pidfile /x/sshd.pid zzzqqq", "pkill --signal TERM zzzqqq", "pkill -9 zzzqqq",
+])
+def test_one_pattern_and_the_value_of_an_option_is_one_pattern(command):
+    assert run(command) is None, command
+
+
+def test_the_refusal_names_the_pattern_that_reaches():
+    assert "the pattern 'sshd' matches" in run("pkill -f sshd zzzqqq")
+    assert "'zzz' or 'yyy' would reach" in run("pkill -f zzz yyy", ["/usr/sbin/sshd -D"])
 
 
 def test_exact_pattern_must_equal_the_name():
@@ -185,8 +210,8 @@ def test_main_fails_open_on_garbage(monkeypatch, capsys, tmp_path):
 def test_the_real_process_table_is_read_for_a_throwaway_child():
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)  # wide-kill-test-marker"])
     try:
-        lines = hook.processes(["-f", "wide-kill-test-marker"])
-        assert lines is not None and any("wide-kill-test-marker" in ln for ln in lines)
+        lines, why = hook.read_processes(["-f", "wide-kill-test-marker"])
+        assert lines is not None and any("wide-kill-test-marker" in ln for ln in lines), why or lines
     finally:
         child.kill()
         child.wait()
@@ -222,6 +247,44 @@ def test_the_process_listing_leaves_out_only_the_hook_and_its_parent(monkeypatch
     assert hook.processes(["-f", "x"]) == ["python3 -m claude_ops.tavily"]
 
 
+@pytest.mark.parametrize("failure, said", [
+    (subprocess.TimeoutExpired(["pgrep"], 3), "pgrep ran past its 3 s limit"),
+    # a fork the system refuses for want of processes (EAGAIN, whose number differs by platform), which
+    # Python names by its subclass
+    (OSError(errno.EAGAIN, "Resource temporarily unavailable"), "pgrep could not be started (BlockingIOError: "),
+    (subprocess.CompletedProcess(["pgrep"], 3, "", "pgrep: Cannot get process list\n"),
+     "pgrep exited 3 (pgrep: Cannot get process list)"),
+    (subprocess.CompletedProcess(["pgrep"], 2, "", ""), "pgrep exited 2 (nothing on stderr)"),
+])
+def test_a_process_table_that_cannot_be_read_says_which_way_it_failed(monkeypatch, failure, said):
+    def run(*a, **k):
+        if isinstance(failure, BaseException):
+            raise failure
+        return failure
+    monkeypatch.setattr(hook.subprocess, "run", run)
+    lines, why = hook.read_processes(["-f", "x"])
+    assert lines is None and why.startswith(said), why
+    assert hook.processes(["-f", "x"]) is None
+
+
+def test_a_group_is_refused_as_unread_when_the_processes_are_not_listed(monkeypatch):
+    """A slow ps once read as no groups at all, and a session was told that the job it had started
+    itself was not its own."""
+    monkeypatch.setattr(hook.killguard, "process_table", lambda **_k: None)
+    assert hook.session_groups() is None
+    why = hook.check_kill(["-TERM", "-9001"], {})
+    assert "could not be listed" in why and "-9001" in why and "did not start" not in why
+    assert hook.check_kill(["-TERM", "9001"], {}) is None, "one process needs no table"
+    # a table that was read and does not hold the group is another caller's, and says so
+    monkeypatch.setattr(hook.killguard, "process_table", lambda **_k: {1: (0, 1, "/sbin/launchd")})
+    assert "did not start" in hook.check_kill(["-TERM", "-9001"], {})
+
+
+def test_a_process_table_that_was_read_carries_no_reason(monkeypatch):
+    monkeypatch.setattr(hook.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, "", ""))
+    assert hook.read_processes(["-f", "x"]) == ([], "")
+
+
 # --- a group `claude-ops detach` started is the session's own ---------------------------------------
 
 def test_a_kill_of_a_recorded_detached_group_is_allowed_and_any_other_group_is_not(tmp_path, monkeypatch):
@@ -230,7 +293,7 @@ def test_a_kill_of_a_recorded_detached_group_is_allowed_and_any_other_group_is_n
     starts = {500: "t500", 9001: "t9001"}
     killguard.record_group(9001, 500, start_of=starts.get)
     table = {500: (1, 400, "claude")}
-    monkeypatch.setattr(killguard, "process_table", lambda: table)
+    monkeypatch.setattr(killguard, "process_table", lambda **_k: table)
     monkeypatch.setattr(killguard, "session_root", lambda t, start=None: 500)
     monkeypatch.setattr(killguard, "process_start", starts.get)
     own = hook.session_groups()

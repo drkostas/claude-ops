@@ -1,0 +1,1 @@
+`project_board` raises `NotAuthenticated` when GitHub refuses a request that carried no credential. Until now that was reported as `RateLimited`, whose advice is to wait, and waiting changes nothing while the token is missing.

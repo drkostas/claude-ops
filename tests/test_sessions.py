@@ -3,6 +3,8 @@ import os
 import subprocess
 from datetime import datetime
 
+import pytest
+
 from claude_ops import sessions
 
 
@@ -114,6 +116,79 @@ def test_live_folders_asks_lsof_once_for_every_process(monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda cmd, **k: calls.append(cmd) or subprocess.CompletedProcess(cmd, 1, "", ""))
     calls.clear()
     assert sessions.live_folders() == set() and [c[0] for c in calls] == ["pgrep"]
+
+
+def _answers(stuck: str):
+    """A stand-in for subprocess.run where `stuck` does not answer in time and the others answer at once."""
+    def run(cmd, **k):
+        if cmd[0] == stuck:
+            raise subprocess.TimeoutExpired(cmd, k.get("timeout"))
+        out = "11\n" if cmd[0] == "pgrep" else "p11\nfcwd\nn/work/alpha\n"
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+    return run
+
+
+def test_a_stuck_process_list_raises_as_an_lsof_that_cannot_run_does(monkeypatch):
+    """A pgrep or lsof that does not answer is not a list with no claude in it: read as empty, every
+    chat would show as not running. The timeout raises TimeoutError, an OSError, which is what a
+    caller already gets when lsof cannot be run."""
+    def no_lsof(cmd, **k):
+        if cmd[0] == "lsof":
+            raise FileNotFoundError("lsof")
+        return subprocess.CompletedProcess(cmd, 0, "11\n", "")
+
+    monkeypatch.setattr(subprocess, "run", no_lsof)
+    with pytest.raises(OSError):
+        sessions.live_folders()
+    for stuck in ("pgrep", "lsof"):
+        monkeypatch.setattr(subprocess, "run", _answers(stuck))
+        with pytest.raises(OSError) as raised:
+            sessions.live_folders()
+        assert isinstance(raised.value, TimeoutError) and stuck in str(raised.value)
+
+
+def test_a_quick_process_list_is_read_as_before_within_its_limits(monkeypatch):
+    limits = {}
+
+    def quick(cmd, **k):
+        limits[cmd[0]] = k.get("timeout")
+        return _answers("nothing")(cmd, **k)
+
+    monkeypatch.setattr(subprocess, "run", quick)
+    assert sessions.live_folders() == {"/work/alpha"}
+    assert limits == {"pgrep": sessions.PGREP_S, "lsof": sessions.LSOF_S}
+
+
+def test_a_stuck_process_list_is_not_remembered(monkeypatch):
+    """An answer that was never read is not kept for max_age: the next call asks again."""
+    monkeypatch.setattr(sessions, "_RECENT", {})  # this test's own, so nothing it keeps reaches another test
+    monkeypatch.setattr(subprocess, "run", _answers("lsof"))
+    with pytest.raises(TimeoutError):
+        sessions.live_folders(max_age=30)
+    monkeypatch.setattr(subprocess, "run", _answers("nothing"))
+    assert sessions.live_folders(max_age=30) == {"/work/alpha"}
+
+
+def test_a_process_list_that_never_comes_is_given_up_after_the_limit(monkeypatch, tmp_path):
+    """The limits reach real processes: a pgrep, then an lsof, that never answers is ended and the
+    list raises, while the same two answering at once are read as before."""
+    quick = {"pgrep": "#!/bin/sh\necho 11\n", "lsof": "#!/bin/sh\necho n/work/alpha\n"}
+
+    def path_with(stuck):
+        folder = tmp_path / (stuck or "quick")
+        folder.mkdir()
+        for name, script in quick.items():
+            # exec, so the process ended is the one holding the pipes
+            (folder / name).write_text("#!/bin/sh\nexec /bin/sleep 30\n" if name == stuck else script)
+            (folder / name).chmod(0o755)
+        return {"PATH": str(folder)}
+
+    assert sessions.live_folders(env=path_with(None)) == {"/work/alpha"}
+    monkeypatch.setattr(sessions, "PGREP_S", 0.2)
+    monkeypatch.setattr(sessions, "LSOF_S", 0.2)
+    for stuck in ("pgrep", "lsof"):
+        with pytest.raises(TimeoutError, match=stuck):
+            sessions.live_folders(env=path_with(stuck))
 
 
 def test_find_and_resume_command(chat_tree, tmp_path):
@@ -281,18 +356,39 @@ def test_calls_near_finds_the_call_seconds_before_a_request(tmp_path):
             _call(at - 1, "ls", tool="Read"), _call(at + 5, "osascript Finder late")], mtime=at + 5)
     _write(tmp_path / "-work-a" / "s1" / "subagents" / "agent-x.jsonl",
            [_call(at - 4, "OSASCRIPT finder from a helper", cwd="/work/a/helper")], mtime=at - 4)
+    _write(tmp_path / "-work-a" / "s1" / "subagents" / "workflows" / "wf_1-ab" / "agent-y.jsonl",
+           [_call(at - 5, "osascript finder from a workflow", cwd="/work/a/run")], mtime=at - 4)
     _write(tmp_path / "-work-b" / "s2.jsonl", [_call(at - 3, "osascript Finder")], mtime=at - 3600)
     got = sessions.calls_near(at, ["osascript", "Finder"], tmp_path, chunk=64)
     # newest first; the call a minute before, the one after the window and a call without the words are left out
     assert [(c["session"], c["time"], c["tool"], c["folder"]) for c in got] == [
-        ("s1", at - 2, "Bash", "/work/a"), ("s1", at - 4, "Bash", "/work/a/helper")]
+        ("s1", at - 2, "Bash", "/work/a"), ("s1", at - 4, "Bash", "/work/a/helper"),
+        ("s1", at - 5, "Bash", "/work/a/run")]
     assert "get bounds of window of desktop" in got[0]["input"]["command"]
     # a transcript not changed since the window began is never read
     assert all(c["session"] != "s2" for c in got)
 
 
-def test_calls_near_reads_backwards_across_chunks(tmp_path):
+def test_calls_near_reads_only_around_a_moment_long_past(tmp_path, monkeypatch):
+    start = 1_800_000_000.0
     p = tmp_path / "-w" / "s.jsonl"
-    _write(p, [{"n": i} for i in range(50)])
-    assert [r["n"] for r in sessions._records_back(p, chunk=7)] == list(range(49, -1, -1))
-    assert sessions.calls_near(1_800_000_000.0, ["x"], tmp_path / "missing") == []
+    # ten days of one call a minute, one of them the write asked about, and a line with no time after each hour
+    calls = [_call(start + 60 * i, "cat > note.md" if i == 7200 else f"ls {i}") for i in range(14_400)]
+    lines = [r for i, c in enumerate(calls) for r in ([c, {"type": "summary"}] if i % 60 == 0 else [c])]
+    _write(p, lines, mtime=start + 60 * 14_400)
+    seen = []
+    real = sessions._record
+    monkeypatch.setattr(sessions, "_record", lambda raw: seen.append(1) or real(raw))
+    at = start + 60 * 7200 + 1
+    got = sessions.calls_near(at, ["note.md"], tmp_path, chunk=4096)
+    assert [(c["session"], c["time"]) for c in got] == [("s", at - 1)]
+    assert len(seen) < 100, f"{len(seen)} of {len(lines)} lines were read for one moment"
+
+
+def test_calls_near_keeps_a_call_written_out_of_order(tmp_path):
+    at = 1_800_000_000.0
+    _write(tmp_path / "-w" / "s.jsonl",
+           [_call(at - 4000 + i, "ls") for i in range(3000)]
+           + [_call(at + 200, "ls"), _call(at - 2, "cat > note.md"), _call(at + 201, "ls")], mtime=at + 201)
+    assert [c["time"] for c in sessions.calls_near(at, ["note.md"], tmp_path, chunk=64)] == [at - 2]
+    assert sessions.calls_near(at, ["x"], tmp_path / "missing") == []

@@ -12,7 +12,7 @@ checks ends it with exit 8 and nothing merged, because the new head is not what 
 the command looked at. `--follow-head` merges whatever head is green at the end instead, as before.
 
     claude-ops merge 123                         # the repository of the current folder
-    claude-ops merge 123 --repo owner/name --method squash --timeout 45
+    claude-ops merge 123 --repo owner/name --method squash --timeout 45m
     claude-ops merge 123 --repo owner/name --dependency-bump minor   # only a bot's dependency update
     claude-ops merge 12 34 56 --repo owner/name                      # several at once, in turn
     claude-ops merge 12 34 56 --repo owner/name --confirm-prod       # then wait for the deploy
@@ -20,6 +20,8 @@ the command looked at. `--follow-head` merges whatever head is green at the end 
 `--method auto` uses the first of merge, squash and rebase the repository allows, so one command
 serves repositories with different settings. `--dependency-bump patch|minor` refuses anything but a
 bot's update of lockfiles and manifests within that level (dependency_bump.py), before any waiting.
+`pull_request_commits` and `security_alerts` read what two more of that module's readings need, for
+a caller that merges updates by itself: whose the commits are, and which open alerts an update closes.
 
 Several numbers merge in turn (`cascade`): each is merged only when it is clean, and a pull request
 that falls behind its base is brought up to date between merges, so a set of green pull requests
@@ -27,16 +29,29 @@ under a branch rule that requires them to be up to date merges one after another
 `--confirm-prod` then waits for the last merge commit's own checks and for a deployment of it to
 succeed.
 
+The pull request and the checks on its head are read over GitHub's REST API (`read_pull_request`),
+which has its own hourly allowance, so a used-up GraphQL allowance no longer stops the wait. A read
+that GitHub refuses for its rate limit, or that gets no answer, is tried again at the next look and
+never counts as a failed check. `wait_until_green` is the wait on its own, which `claude-ops checks`
+uses (checks.py).
+
+The same reading says whether GitHub can merge the pull request at all. One that conflicts with its base ends the
+wait with exit 9, since no waiting changes that. One that is only behind a base that asks for up-to-date branches is
+brought up to date, and the wait goes on for the checks of the commit that made.
+
 Exit codes: 0 merged, 2 checks still running at the timeout (or none reported), 3 a check did not
-pass, 4 gh refused the merge, 5 the pull request is not open, 6 not the dependency update asked for,
-8 its head moved while it waited. The cascade uses 0 all merged, 2 some still not ready at the
-timeout, 3 one refused (a moved head among the reasons), 7 the production confirmation did not pass.
+pass, 4 gh refused the merge or GitHub could not be read, 5 the pull request is not open, 6 not the
+dependency update asked for, 8 its head moved while it waited, 9 it conflicts with its base. The cascade uses 0 all merged, 2 some
+still not ready at the timeout, 3 one refused (a moved head among the reasons), 7 the production
+confirmation did not pass.
 """
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import time
+from dataclasses import dataclass
 
 from . import dependency_bump
 from . import dependency_bump as dependency_bump_mod
@@ -48,9 +63,22 @@ WAITING = {"", "PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "REQUE
 #: a workflow run that has not finished
 RUNNING = {"queued", "in_progress", "requested", "waiting", "pending", "action_required"}
 METHODS = ("merge", "squash", "rebase", "auto")
-#: what a look at the pull request reads; the dependency gate reads the rest
+#: the fields of a pull request as gh prints them, which `read_pull_request` gives in the same shape;
+#: the dependency gate reads the rest through gh
 FIELDS = "headRefOid,state,statusCheckRollup,mergeCommit,baseRefName"
 GATE_FIELDS = FIELDS + ",title,body,author,files,url"
+#: a refused read that is GitHub's rate limit: its words for the hourly and the secondary limits, a 429,
+#: or the header that says no requests are left
+RATE_LIMITED = re.compile(r"rate limit|abuse detection|HTTP 429|x-ratelimit-remaining:\s*0(?!\d)", re.IGNORECASE)
+#: the HTTP status of a refused call, as gh prints it (`gh: Not Found (HTTP 404)`) or in the answer's body
+HTTP_STATUS = re.compile(r'\(HTTP (\d{3})\)|"status":\s*"?(\d{3})')
+#: statuses that a later read cannot change: no access, no such pull request or repository, a bad request
+FINAL = {401, 403, 404, 410, 422}
+#: but once a wait has read a pull request, one such answer is more likely a slip of GitHub's than the truth, so it
+#: takes this many looks in a row that end that way
+REFUSED_LOOKS = 3
+#: the exits of a pull request that conflicts with its base, and of one behind it (the second never leaves this module)
+CONFLICT, BEHIND = 9, 10
 
 
 def _gh(args: list[str], env: dict | None = None) -> subprocess.CompletedProcess:
@@ -107,38 +135,221 @@ def still_running(rollup: list[dict]) -> list[str]:
     return [name for check in rollup for name, state, _ in [_one(check)] if state == "waiting"]
 
 
-def check_words(repo: str | None, sha: str, names, gh) -> dict[str, str]:
-    """What each of `names` said about itself, as one line per check.
+def _run_id(check: dict) -> int | None:
+    """Pure. The check run's id for one rollup entry, or None. A GitHub Actions job's details
+    address ends in /job/<id>, and that number is the check run's id. Another app's address is its
+    own page and names no run, so it gives None."""
+    if check.get("databaseId"):
+        return int(check["databaseId"])
+    m = re.search(r"/job/(\d+)$", check.get("detailsUrl") or "")
+    return int(m.group(1)) if m else None
 
-    A check run reports a title and a summary of its own, and gh's statusCheckRollup carries
-    neither, so this reads them from the commit's check runs. They are the difference between
-    "the scan is neutral" and the scan's own "1 secret uncovered". Returns an empty mapping when
-    they cannot be read, since the words only make a message better and must never replace it."""
-    wanted = {str(n) for n in names}
-    if not (sha and wanted):
-        return {}
-    where = _name_with_owner(repo, gh)
-    if not where:
-        return {}
-    r = gh(["api", f"repos/{where}/commits/{sha}/check-runs", "--paginate"])
-    if r.returncode != 0:
-        return {}
+
+@dataclass(frozen=True)
+class Unreadable:
+    """A read GitHub did not answer. `retry` is True when a later read can succeed (a rate limit, a
+    server error, no answer at all) and False when it cannot (no such pull request, no access).
+    `rate_limited` says the refusal was GitHub's rate limit. Never a failed check."""
+    reason: str
+    retry: bool
+    rate_limited: bool = False
+
+
+def _refused(r: subprocess.CompletedProcess, what: str) -> Unreadable:
+    """Pure. Why gh could not read `what`, and whether a later read can succeed. gh exits 1 both for a
+    refusal and for a call that got no answer, so the words it printed decide which this was."""
+    err, out = (r.stderr or "").strip(), (r.stdout or "").strip()
+    words = " ".join((err or out or f"gh exited {r.returncode}").split())[:300]
+    both = f"{err}\n{out}"
+    if RATE_LIMITED.search(both):
+        return Unreadable(f"GitHub's rate limit refused the read of {what} ({words})", True, True)
+    m = HTTP_STATUS.search(both)
+    if m and int(m.group(1) or m.group(2)) in FINAL:
+        return Unreadable(f"GitHub refused the read of {what} ({words})", False)
+    return Unreadable(f"could not read {what} ({words})", True)
+
+
+def _pages(text: str) -> list | None:
+    """Pure. Each JSON value gh api --paginate printed, one a page and back to back, or None when one
+    is not JSON."""
+    pages, at, dec = [], 0, json.JSONDecoder()
     try:
-        runs = json.loads(r.stdout).get("check_runs") or []
-    except (ValueError, AttributeError):
-        return {}
-    out = {}
-    for run_ in runs:
-        name = run_.get("name")
-        if name not in wanted or name in out:
-            continue
-        output = run_.get("output") or {}
-        title = (output.get("title") or "").strip()
-        summary = (output.get("summary") or "").strip()
-        first = next((line.strip(" #").strip() for line in summary.splitlines() if line.strip()), "")
-        said = ". ".join(part for part in (title, first) if part)
-        if said:
-            out[name] = said
+        while True:
+            while at < len(text) and text[at].isspace():
+                at += 1
+            if at >= len(text):
+                return pages
+            page, at = dec.raw_decode(text, at)
+            pages.append(page)
+    except ValueError:
+        return None
+
+
+def _listed(gh, path: str, key: str, what: str) -> list[dict] | Unreadable:
+    """The entries under `key` on every page of the REST list at `path`, or why they could not be read."""
+    r = gh(["api", path, "--paginate"])
+    if r.returncode != 0:
+        return _refused(r, what)
+    pages = _pages(r.stdout or "")
+    if pages is None or not all(isinstance(page, dict) for page in pages):
+        return Unreadable(f"GitHub's answer for {what} was not a list of pages", True)
+    return [entry for page in pages for entry in (page.get(key) or [])]
+
+
+def _rows(gh, path: str, what: str) -> list[dict] | Unreadable:
+    """Every entry of the REST list at `path`, whose pages are plain lists, or why it could not be read."""
+    r = gh(["api", path, "--paginate"])
+    if r.returncode != 0:
+        return _refused(r, what)
+    pages = _pages(r.stdout or "")
+    if pages is None or not all(isinstance(page, list) for page in pages):
+        return Unreadable(f"GitHub's answer for {what} was not a list", True)
+    return [entry for page in pages for entry in page]
+
+
+#: the most commits GitHub's REST API lists for one pull request
+COMMITS_LISTED = 250
+
+
+def pull_request_commits(number: str, repo: str | None = None, *, gh=None,
+                         env: dict | None = None) -> list[dict] | Unreadable:
+    """Every commit of the pull request as GitHub's REST API lists it, oldest first, or why they could
+    not be read. `dependency_bump.commits_refusal` reads the answer. GitHub lists COMMITS_LISTED
+    commits at most, so a pull request with that many is unreadable: the rest cannot be seen."""
+    gh = gh or (lambda a: _gh(a, env))
+    what = f"the commits of pull request {number}"
+    rows = _rows(gh, f"repos/{_rest_where(repo)}/pulls/{number}/commits?per_page=100", what)
+    if not isinstance(rows, Unreadable) and len(rows) >= COMMITS_LISTED:
+        return Unreadable(f"GitHub lists only the first {COMMITS_LISTED} of {what}", False)
+    return rows
+
+
+def security_alerts(repo: str | None = None, *, gh=None, env: dict | None = None) -> list[dict] | Unreadable:
+    """The repository's open Dependabot alerts as GitHub's REST API lists them, or why they could not
+    be read (alerts are off for the repository, or the login may not read them).
+    `dependency_bump.fixes` reads the answer."""
+    gh = gh or (lambda a: _gh(a, env))
+    return _rows(gh, f"repos/{_rest_where(repo)}/dependabot/alerts?state=open&per_page=100",
+                 "the repository's open security alerts")
+
+
+def _all_runs(repo: str | None, sha: str, gh) -> list[dict] | None:
+    """Every check run on `sha`, across all pages, or None when they cannot be read."""
+    where = _name_with_owner(repo, gh)
+    if not (where and sha):
+        return None
+    runs = _listed(gh, f"repos/{where}/commits/{sha}/check-runs?per_page=100", "check_runs", "the check runs")
+    return None if isinstance(runs, Unreadable) else runs
+
+
+def rollup_of(runs: list[dict], statuses: list[dict]) -> list[dict]:
+    """Pure. A commit's check runs and commit statuses as the REST API lists them, in the shape of gh's
+    statusCheckRollup, so `verdict`, `gate_blockers` and `why_not_merged` read them unchanged. A check
+    run keeps its id as `databaseId`, which is how `run_words` finds its own words.
+
+    Only the statuses themselves are kept. The combined status's own `state` is "pending" for a commit
+    that has no status at all, so reading it would hold every pull request whose checks are all check
+    runs."""
+    out = [{"__typename": "CheckRun", "name": r.get("name") or "",
+            "status": (r.get("status") or "").upper(), "conclusion": (r.get("conclusion") or "").upper(),
+            "databaseId": r.get("id"), "detailsUrl": r.get("details_url") or "",
+            "startedAt": r.get("started_at") or "", "completedAt": r.get("completed_at") or ""}
+           for r in runs]
+    out += [{"__typename": "StatusContext", "context": s.get("context") or "",
+             "state": (s.get("state") or "").upper(), "targetUrl": s.get("target_url") or "",
+             "description": s.get("description") or ""}
+            for s in statuses]
+    return out
+
+
+def _rest_where(repo: str | None) -> str:
+    """`repo`, or gh api's own placeholders, which gh fills from the current folder's repository (or
+    GH_REPO) without the GraphQL query `gh repo view` makes."""
+    return repo or "{owner}/{repo}"
+
+
+def read_pull_request(number: str, repo: str | None, gh, *, checks: bool = True) -> dict | Unreadable:
+    """The pull request and every check on its head, read over GitHub's REST API, or why it could not
+    be read.
+
+    The answer has the fields `gh pr view --json FIELDS` gives (`state` OPEN, CLOSED or MERGED,
+    `headRefOid`, `baseRefName`, `mergeCommit`, `statusCheckRollup`). gh pr view reads them through
+    GraphQL, whose hourly allowance is separate from REST's and can be used up while REST still has
+    room, and a refusal there is an exit of 1 like any other. Here a refusal comes back as an
+    Unreadable, never as a check that failed.
+
+    The checks are read for the head this same reading returned, never for the merge commit GitHub
+    also names on an open pull request. Three calls (the pull request, its head's check runs on every
+    page, and its head's commit statuses), or one with `checks=False`.
+
+    `mergeable` (MERGEABLE, CONFLICTING or UNKNOWN) and `mergeStateStatus` (CLEAN, BEHIND, DIRTY, ...) are what GitHub
+    says of merging it into its base, in the words gh uses. UNKNOWN is a head it has not worked out yet."""
+    where = _rest_where(repo)
+    r = gh(["api", f"repos/{where}/pulls/{number}"])
+    if r.returncode != 0:
+        return _refused(r, f"pull request {number}")
+    try:
+        got = json.loads(r.stdout)
+        head, base = got["head"]["sha"], got["base"]["ref"]
+    except (ValueError, KeyError, TypeError):
+        return Unreadable(f"GitHub's answer for pull request {number} was not a pull request", True)
+    merged = bool(got.get("merged") or got.get("merged_at"))
+    pr = {"state": "MERGED" if merged else ("OPEN" if got.get("state") == "open" else "CLOSED"),
+          "headRefOid": head, "baseRefName": base,
+          "mergeCommit": {"oid": got.get("merge_commit_sha") or ""} if merged else None,
+          "mergeable": {True: "MERGEABLE", False: "CONFLICTING"}.get(got.get("mergeable"), "UNKNOWN"),
+          "mergeStateStatus": str(got.get("mergeable_state") or "unknown").upper(),
+          "statusCheckRollup": []}
+    if not checks:
+        return pr
+    runs = _listed(gh, f"repos/{where}/commits/{head}/check-runs?per_page=100", "check_runs",
+                   f"the check runs on {head[:12]}")
+    if isinstance(runs, Unreadable):
+        return runs
+    statuses = _listed(gh, f"repos/{where}/commits/{head}/status?per_page=100", "statuses",
+                       f"the commit statuses on {head[:12]}")
+    if isinstance(statuses, Unreadable):
+        return statuses
+    pr["statusCheckRollup"] = rollup_of(runs, statuses)
+    return pr
+
+
+def _said(run_: dict) -> str:
+    output = run_.get("output") or {}
+    title = (output.get("title") or "").strip()
+    summary = (output.get("summary") or "").strip()
+    first = next((line.strip(" #").strip() for line in summary.splitlines() if line.strip()), "")
+    return ". ".join(part for part in (title, first) if part)
+
+
+def _newest(runs: list[dict]) -> dict:
+    return max(runs, key=lambda r: (r.get("completed_at") or "", r.get("started_at") or "", r.get("id") or 0))
+
+
+def run_words(repo: str | None, sha: str, entries: list[dict], gh) -> list[str]:
+    """Pure in its matching. What each rollup entry in `entries` said, in the same order ("" where
+    it said nothing or could not be read).
+
+    A check run reports a title and a summary of its own, and neither is in the rollup, so they are
+    read from the commit's check runs. They are the difference between "the scan is neutral" and the
+    scan's own "1 secret uncovered". They only make a message better, so a failed read never raises.
+
+    Each entry is matched to its own check run by id (`_run_id`), so when one name belongs to two
+    runs, a failed run is shown with its own words and never with the words of the run that
+    passed beside it. An entry without an id falls back to the newest run of its name."""
+    if not entries:
+        return []
+    runs = _all_runs(repo, sha, gh) or []
+    by_id = {r.get("id"): r for r in runs if r.get("id") is not None}
+    out = []
+    for e in entries:
+        rid = _run_id(e)
+        run_ = by_id.get(rid) if rid is not None else None
+        if run_ is None and rid is None:
+            name = e.get("name") or e.get("context")
+            mine = [r for r in runs if r.get("name") == name]
+            run_ = _newest(mine) if mine else None
+        out.append(_said(run_) if run_ else "")
     return out
 
 
@@ -162,24 +373,41 @@ def required_checks(repo: str | None, base: str, gh) -> list[str] | None:
     return names or list(got.get("contexts") or [])
 
 
+def workflow_runs(repo: str | None, sha: str, gh) -> list[dict] | None:
+    """The workflow runs GitHub has for a commit, whatever started them, or None when they could not be read."""
+    where = _name_with_owner(repo, gh)
+    if not (where and sha):
+        return None
+    r = gh(["api", f"repos/{where}/actions/runs?head_sha={sha}&per_page=100"])
+    if r.returncode != 0:
+        return None
+    try:
+        return json.loads(r.stdout).get("workflow_runs") or []
+    except (ValueError, AttributeError):
+        return None
+
+
+def workflows_never_started(repo: str | None, sha: str, gh) -> bool:
+    """Whether the repository has active workflows and none of them ran on this commit. GitHub starts no pull_request
+    workflow while a pull request conflicts with its base, so there the checks of other apps can all be green with no
+    test run at all. False when either list could not be read."""
+    if workflow_runs(repo, sha, gh) != []:
+        return False
+    r = gh(["api", f"repos/{_name_with_owner(repo, gh)}/actions/workflows?per_page=100"])
+    try:
+        return r.returncode == 0 and any(w.get("state") == "active" for w in json.loads(r.stdout).get("workflows") or [])
+    except (ValueError, AttributeError):
+        return False
+
+
 def runs_in_flight(repo: str | None, sha: str, gh) -> list[str]:
     """The workflow runs on this head that have not finished, as "<name> (<status>)".
 
     This is the check that does not depend on a repository having protection rules. A run exists
     from the moment the platform creates it, which is a little before its checks appear on the pull
     request, so a run listed here is work the pull request has not reported yet."""
-    where = _name_with_owner(repo, gh)
-    if not (where and sha):
-        return []
-    r = gh(["api", f"repos/{where}/actions/runs?head_sha={sha}&per_page=100"])
-    if r.returncode != 0:
-        return []
-    try:
-        runs = json.loads(r.stdout).get("workflow_runs") or []
-    except (ValueError, AttributeError):
-        return []
     out = []
-    for run_ in runs:
+    for run_ in workflow_runs(repo, sha, gh) or []:
         status = (run_.get("status") or "").lower()
         if status in RUNNING:
             out.append(f"{run_.get('name') or run_.get('display_title') or 'a workflow'} ({status})")
@@ -205,13 +433,13 @@ def gate_blockers(rollup: list[dict], repo: str | None, base: str, sha: str, gh)
 def why_not_merged(rollup: list[dict], repo: str | None, sha: str, gh) -> str:
     """The reason a merge stopped, in the checks' own words where they gave any, and naming the
     checks that had not finished, so a caller is not left thinking the finished ones are the whole
-    story."""
-    _, named = verdict(rollup)
-    words = check_words(repo, sha, failed_names(rollup), gh)
+    story. Each failed check is shown with the words of its own run (see `run_words`)."""
+    failed = [c for c in rollup if _one(c)[1] == "failed"]
+    words = run_words(repo, sha, failed, gh)
     parts = []
-    for item in named:
-        name = item.split(":")[0]
-        said = words.get(name)
+    for check, said in zip(failed, words):
+        name, _, result = _one(check)
+        item = f"{name}: {result}"
         parts.append(f"{item} ({said})" if said else item)
     message = "not every check passed: " + "; ".join(parts)
     running = still_running(rollup)
@@ -249,7 +477,8 @@ def allowed_methods(repo: str | None, gh) -> list[str]:
 def merge_when_green(number: str, repo: str | None = None, *, method: str = "merge",
                      timeout_s: float = 1800, poll_s: float = 20, settle_s: float = 60,
                      allow_no_checks: bool = False, dependency_bump: str | None = None,
-                     dependency_bots=None, expect_head: str | None = None, follow_head: bool = False,
+                     dependency_bots=None, dependency_follow: bool = False,
+                     expect_head: str | None = None, follow_head: bool = False, update_behind: bool = False,
                      gh=None, env: dict | None = None, sleep=time.sleep,
                      clock=time.monotonic) -> tuple[int, str]:
     """Wait for every check on the pull request's head, then merge it if all passed.
@@ -264,10 +493,17 @@ def merge_when_green(number: str, repo: str | None = None, *, method: str = "mer
 
     `settle_s` is also how long "no checks yet" counts as waiting. `dependency_bump` ("patch" or
     "minor") merges only a bot's update of lockfiles and manifests within that level, read once
-    before any waiting.
+    before any waiting. `dependency_follow` is dependency_bump.review's `follow`.
 
     It merges only `expect_head`, or the head of its first look when that is None: a head that moves
-    while it waits returns 8 with nothing merged. `follow_head` merges the head green at the end."""
+    while it waits returns 8 with nothing merged. `follow_head` merges the head green at the end.
+
+    A pull request that conflicts with its base returns 9. `update_behind` brings one that is only behind its base up
+    to date (`gh pr update-branch`) and waits for the checks of the commit that made, which must sit on the head it
+    may merge. It writes to the pull request's branch, so a caller asks for it. `timeout_s` covers all of it. The line it
+    returns then names both commits, the one it was asked for and the one it merged.
+
+    The wait is `wait_until_green`, which reads over REST and waits out a rate limit."""
     if method not in METHODS:
         return 2, f"method is one of {', '.join(METHODS)}"
     if gh is None:
@@ -279,7 +515,7 @@ def merge_when_green(number: str, repo: str | None = None, *, method: str = "mer
         except RuntimeError as e:
             return 4, f"could not read the pull request: {e}"
         gate = dependency_bump_review(pr, dependency_bump, diff,
-                                      dependency_bots or dependency_bump_mod.UPDATERS)
+                                      dependency_bots or dependency_bump_mod.UPDATERS, follow=dependency_follow)
         if not gate.ok:
             return 6, "not merged on its own: " + gate.reason
     if method == "auto":
@@ -290,63 +526,174 @@ def merge_when_green(number: str, repo: str | None = None, *, method: str = "mer
         if not allowed:
             return 4, "the repository allows no merge method gh knows"
         method = allowed[0]
-    t0 = clock()
-    ready_at = None
-    pinned = None if follow_head else expect_head
+    end = clock() + timeout_s
+    asked = ""                             # the head it was asked to merge, once an update put another one on top
     while True:
-        try:
-            pr = _view(number, repo, gh)
-        except RuntimeError as e:
-            return 4, f"could not read the pull request: {e}"
-        if pr.get("state") != "OPEN":
-            return 5, f"the pull request is {(pr.get('state') or 'unknown').lower()}, not open"
-        head = pr.get("headRefOid") or ""
-        if not follow_head:
-            pinned = pinned or head
-            if head and head != pinned:
-                return 8, (f"its head moved from {pinned[:12]} to {head[:12]} while this waited, so nothing was "
-                           "merged. Run it again to merge the new head")
-        rollup = pr.get("statusCheckRollup") or []
-        state, names = verdict(rollup)
-        waited = clock() - t0
-        if state == "failed":
-            return 3, why_not_merged(rollup, repo, pr.get("headRefOid") or "", gh)
-        if state == "passed" or (state == "none" and allow_no_checks and waited >= settle_s):
-            blockers = gate_blockers(rollup, repo, pr.get("baseRefName") or "",
-                                     pr.get("headRefOid") or "", gh)
-            if blockers:
-                ready_at = None
-                if waited >= timeout_s:
-                    return 2, "not ready at the timeout: " + "; ".join(blockers)
-                sleep(poll_s)
-                continue
-            if ready_at is None:
-                ready_at = clock()         # read it again after settle_s, in case more is coming
-            if clock() - ready_at >= settle_s:
-                break
-            if waited >= timeout_s:
-                return 2, "the checks passed but had not settled at the timeout"
-            sleep(poll_s)
-            continue
-        ready_at = None
-        if state == "none" and waited >= settle_s and not allow_no_checks:
-            return 2, "no checks were reported on its head (pass --allow-no-checks to merge anyway)"
-        if waited >= timeout_s:
-            return 2, "checks still running at the timeout: " + ", ".join(names)
-        sleep(poll_s)
+        code, said, pr = wait_until_green(number, repo, timeout_s=max(0.0, end - clock()), poll_s=poll_s,
+                                          settle_s=settle_s, allow_no_checks=allow_no_checks,
+                                          expect_head=expect_head, follow_head=follow_head,
+                                          stop_behind=update_behind, gh=gh, sleep=sleep, clock=clock)
+        if code != BEHIND:
+            break
+        asked = asked or pr["headRefOid"]
+        code, said, expect_head = _bring_up_to_date(number, repo, pr["headRefOid"], end=end, poll_s=poll_s,
+                                                    gh=gh, sleep=sleep, clock=clock)
+        if code != 0:
+            return code, said
+    if code != 0:
+        return code, said
     head = pr["headRefOid"]
     r = gh(["pr", "merge", str(number), f"--{method}", "--match-head-commit", head]
            + (["--repo", repo] if repo else []))
     if r.returncode != 0:
         return 4, f"gh refused the merge: {(r.stderr or r.stdout).strip()[:300]}"
-    try:
-        after = _view(number, repo, gh)
-    except RuntimeError as e:
-        return 4, f"merged, but could not read it back: {e}"
+    after = read_pull_request(number, repo, gh, checks=False)
+    if isinstance(after, Unreadable):
+        return 4, f"merged, but could not read it back: {after.reason}"
     if after.get("state") != "MERGED":
         return 4, f"gh said it merged, but the pull request is {(after.get('state') or '').lower()}"
     oid = (after.get("mergeCommit") or {}).get("oid", "")
-    return 0, f"merged {head[:12]} as {oid[:12]} ({method}), every check on it passed"
+    said = f"merged {head[:12]} as {oid[:12]} ({method}), every check on it passed"
+    if asked and asked != head:
+        said += f". It was asked for {asked[:12]}, and {head[:12]} is that commit brought up to date with its base"
+    return 0, said
+
+
+def _bring_up_to_date(number: str, repo: str | None, head: str, *, end: float, poll_s: float, gh,
+                      sleep, clock) -> tuple[int, str, str]:
+    """Merge the base into the pull request's branch, and wait until GitHub names the new head. Returns (0, "", the new
+    head) when its first parent is `head`, else (4 or 8 or 2, why, "")."""
+    r = gh(["pr", "update-branch", str(number)] + (["--repo", repo] if repo else []))
+    if r.returncode != 0:
+        return 4, f"it is behind its base and could not be brought up to date ({(r.stderr or r.stdout).strip()[:200]})", ""
+    while True:
+        pr = read_pull_request(number, repo, gh, checks=False)
+        now = "" if isinstance(pr, Unreadable) else pr.get("headRefOid") or ""
+        if now and now != head:
+            if first_parent(repo, now, gh) == head:
+                return 0, "", now
+            return 8, (f"its head moved from {head[:12]} to {now[:12]} while it was brought up to date, so nothing was "
+                       "merged. Run it again to merge the new head"), ""
+        if clock() >= end:
+            return 2, "it was brought up to date, and its new head was not there at the timeout", ""
+        sleep(poll_s)
+
+
+def wait_until_green(number: str, repo: str | None = None, *, timeout_s: float = 1800, poll_s: float = 20,
+                     settle_s: float = 60, allow_no_checks: bool = False, expect_head: str | None = None,
+                     follow_head: bool = False, need_open: bool = True, give_up_without_checks: bool = True,
+                     stop_behind: bool = False,
+                     gh=None, env: dict | None = None, sleep=time.sleep,
+                     clock=time.monotonic) -> tuple[int, str, dict | None]:
+    """Wait until every check on the pull request's head has passed, nothing more is coming, and that
+    has held for `settle_s`. Returns (exit code, what happened, the pull request as last read, or None).
+
+    The codes are merge's own. 0 green (the pull request is the reading to merge), 2 not ready at the
+    timeout, 3 a check did not pass, 4 GitHub could not be read, 5 not open (only with `need_open`),
+    8 the head moved (only without `follow_head`), 9 it conflicts with its base.
+
+    With `need_open`, a wait that means to merge, a conflict ends it whatever the checks say. Without it, a wait for the
+    checks alone, a conflict counts only when the checks say "passed" or nothing and no workflow of the repository ran on
+    the head (`workflows_never_started`), because then the tests never ran. Two looks in a row must see it, as with a
+    failed check. `stop_behind` returns BEHIND for a pull request behind its base, for merge_when_green to update it.
+
+    Each look is one `read_pull_request`. A read refused for the rate limit, or one that got no answer,
+    is tried again at the next look and only ends the wait at the timeout, with 4. A refusal no later
+    read can change (no such pull request, no access) ends it at once, with 4. After a look that could be read it takes
+    REFUSED_LOOKS of them in a row, since GitHub now and then answers 404 for a commit it named a moment before. A look
+    that could not be read restarts `settle_s`, since it saw nothing that could hold.
+
+    A failed check ends the wait only when a second look, `poll_s` later, reads the same head and still a
+    failure. For a few seconds after a push GitHub can answer with the commit before it, whose checks have
+    long ended, and a wait started at once would report that commit's failure as the new one's. The second
+    look costs a real failure one `poll_s`, and nothing is waited for once the timeout has passed.
+
+    "Passed" means more than the reported checks passing (see `merge_when_green` and `gate_blockers`).
+    With `give_up_without_checks` a head that reports no checks after `settle_s` ends with 2; without it
+    the wait goes on to the timeout, for a caller that starts waiting before any check exists."""
+    gh = gh or (lambda a: _gh(a, env))
+    where = _rest_where(repo)
+    t0 = clock()
+    ready_at = None
+    failed_head = None                     # the head the last look saw fail
+    conflict_head = None                   # and the one it saw in conflict with the base
+    read_once, refusals = False, 0
+    pinned = None if follow_head else expect_head
+    while True:
+        pr = read_pull_request(number, repo, gh)
+        waited = clock() - t0
+        if isinstance(pr, Unreadable):
+            ready_at = None
+            refusals = 0 if pr.retry else refusals + 1
+            if refusals >= (REFUSED_LOOKS if read_once else 1):
+                return 4, f"could not read the pull request: {pr.reason}", None
+            if waited >= timeout_s:
+                return 4, f"GitHub could not be read until the timeout: {pr.reason}", None
+            sleep(poll_s)
+            continue
+        read_once, refusals = True, 0
+        if need_open and pr.get("state") != "OPEN":
+            return 5, f"the pull request is {(pr.get('state') or 'unknown').lower()}, not open", pr
+        head = pr.get("headRefOid") or ""
+        if not follow_head:
+            pinned = pinned or head
+            if head and head != pinned:
+                return 8, (f"its head moved from {pinned[:12]} to {head[:12]} while this waited, so nothing was "
+                           "merged. Run it again to merge the new head"), pr
+        rollup = pr.get("statusCheckRollup") or []
+        state, names = verdict(rollup)
+        if state == "failed":
+            if head == failed_head or waited >= timeout_s:
+                return 3, why_not_merged(rollup, where, head, gh), pr
+            failed_head, ready_at = head, None
+            sleep(poll_s)
+            continue
+        failed_head = None
+        if pr.get("state") == "OPEN" and pr.get("mergeable") == "CONFLICTING" and (
+                need_open or (state in ("passed", "none") and workflows_never_started(where, head, gh))):
+            if head == conflict_head or waited >= timeout_s:
+                return CONFLICT, conflict_words(pr, len(rollup), need_open), pr
+            conflict_head, ready_at = head, None
+            sleep(poll_s)
+            continue
+        conflict_head = None
+        if stop_behind and pr.get("mergeStateStatus") == "BEHIND":
+            return BEHIND, "behind its base", pr
+        if state == "passed" or (state == "none" and allow_no_checks and waited >= settle_s):
+            blockers = gate_blockers(rollup, where, pr.get("baseRefName") or "", head, gh)
+            if blockers:
+                ready_at = None
+                if waited >= timeout_s:
+                    return 2, "not ready at the timeout: " + "; ".join(blockers), pr
+                sleep(poll_s)
+                continue
+            if ready_at is None:
+                ready_at = clock()         # read it again after settle_s, in case more is coming
+            if clock() - ready_at >= settle_s:
+                return 0, f"every check on {head[:12]} passed", pr
+            if waited >= timeout_s:
+                return 2, "the checks passed but had not settled at the timeout", pr
+            sleep(poll_s)
+            continue
+        ready_at = None
+        if state == "none" and give_up_without_checks and waited >= settle_s and not allow_no_checks:
+            return 2, "no checks were reported on its head (pass --allow-no-checks to merge anyway)", pr
+        if waited >= timeout_s:
+            if state == "none":
+                return 2, f"no checks were reported on {head[:12]} by the timeout", pr
+            return 2, "checks still running at the timeout: " + ", ".join(names), pr
+        sleep(poll_s)
+
+
+def conflict_words(pr: dict, checks: int, to_merge: bool) -> str:
+    """Pure. Why a pull request in conflict with its base ends a wait, and what helps."""
+    base, head = pr.get("baseRefName") or "its base", (pr.get("headRefOid") or "")[:12]
+    helps = f"Merge {base} into its branch, or rebase it, and run this again"
+    if to_merge:
+        return f"it conflicts with {base}, so GitHub cannot merge it. {helps}"
+    seen = f"only {checks} check(s) of other apps ran on it" if checks else "nothing ran on it"
+    return (f"{head} conflicts with {base}, and GitHub starts no pull request workflow while it does. None of this "
+            f"repository's workflows ran on {head}, {seen}. {helps}")
 
 
 def _diff(number: str, repo: str | None, gh) -> str:
@@ -357,9 +704,41 @@ def _diff(number: str, repo: str | None, gh) -> str:
 
 
 def dependency_bump_review(pr: dict, up_to: str, diff: str | None = None,
-                           bots=dependency_bump.UPDATERS) -> dependency_bump.Verdict:
-    """The gate `--dependency-bump` applies, over a pull request read with GATE_FIELDS."""
-    return dependency_bump.review_pr(pr, up_to=up_to, diff=diff, bots=bots)
+                           bots=dependency_bump.UPDATERS, *, follow: bool = False) -> dependency_bump.Verdict:
+    """The gate `--dependency-bump` applies, over a pull request read with GATE_FIELDS. `follow` is
+    dependency_bump.review's."""
+    return dependency_bump.review_pr(pr, up_to=up_to, diff=diff, bots=bots, follow=follow)
+
+
+def decision_comment(merged: bool, reason: str) -> str:
+    """Pure. One short, public line to leave on a dependency pull request once a program has decided
+    it, so a reader sees the outcome and why on the pull request itself rather than nowhere. `merged`
+    is True when it was merged on its own, False when it was held for a maintainer. `reason` is shown
+    as given, as the rest of that one sentence, so a caller passes a reason written for the public (the
+    ones `review` and `verdict` return are); never an internal note. Only a name that starts with @ is changed: it goes into code
+    marks, because GitHub reads the scope of `@types/node` as a person and notifies the account of that
+    name."""
+    head = "Auto-merged" if merged else "Auto-merge held"
+    reason = _MENTION.sub(lambda m: m.group(0) if m.group(1) is None else f"`{m.group(1)}`",
+                          (reason or "").strip().rstrip("."))
+    return f"{head}, {reason}." if reason else f"{head}."
+
+
+#: a stretch of code, left as it is, or a name GitHub would read as a mention (an address such as a@b is none)
+_MENTION = re.compile(r"`[^`]*`|(?<![\w.@/-])(@[A-Za-z0-9][\w-]*(?:/[\w-]+(?:\.[\w-]+)*)?)")
+
+
+def leave_decision(number: str, repo: str | None, merged: bool, reason: str, *, gh=None,
+                   env: dict | None = None) -> tuple[bool, str]:
+    """Post decision_comment on the pull request. (True, the comment's address) or (False, why not).
+    It never raises for a refusal, because the decision it tells of has been made already. It does not
+    look for an earlier comment, so a caller calls it once for each decision."""
+    gh = gh or (lambda a: _gh(a, env))
+    r = gh(["pr", "comment", str(number), *(["--repo", repo] if repo else []),
+            "--body", decision_comment(merged, reason)])
+    if r.returncode != 0:
+        return False, (r.stderr or r.stdout or "gh said nothing").strip()[:300]
+    return True, (r.stdout or "").strip()
 
 
 # ---------------------------------------------------------------------------
@@ -582,8 +961,12 @@ def cascade(numbers, repo: str | None = None, *, method: str = "merge", timeout_
 
 def confirm_production(repo: str | None, sha: str, *, environment: str | None = None, gh=None,
                        env: dict | None = None, timeout_s: float = 1800, poll_s: float = 20,
-                       sleep=time.sleep, clock=time.monotonic) -> tuple[bool, str]:
+                       settle_s: float = 60, sleep=time.sleep, clock=time.monotonic) -> tuple[bool, str]:
     """Wait for a commit's own checks to pass and for a deployment of it to reach success.
+
+    A repository whose workflows run on pull requests only has no check on a merge commit, ever. So once the deployment
+    has succeeded, a commit with no check and no workflow run for `settle_s` counts as one that gets none, and the line
+    says so.
 
     `environment` keeps only deployments whose environment name contains it (any, when None).
     Returns (ok, one line). ok is False when a check did not pass, a deployment reported failure or
@@ -595,13 +978,18 @@ def confirm_production(repo: str | None, sha: str, *, environment: str | None = 
     deadline = clock() + timeout_s
     ci_ok = dep_ok = False
     ci_word, dep_word = "running", "not created"
+    empty_since = None                     # since when nothing at all has run on the commit
     while True:
         if not ci_ok:
             ci = _commit_checks(repo, sha, gh)
             if ci == "failed":
                 return False, f"the merge commit {sha[:12]} did not pass its checks"
             ci_ok = ci == "passed"
-            ci_word = "passed" if ci_ok else ci
+            ci_word = {"passed": "passed", "none": "none reported"}.get(ci, ci)
+            if ci != "none" or workflow_runs(repo, sha, gh) != []:
+                empty_since = None
+            elif empty_since is None:
+                empty_since = clock()
         if not dep_ok:
             dep = _deployment_state(repo, sha, environment, gh)
             if dep in ("failure", "error"):
@@ -610,19 +998,21 @@ def confirm_production(repo: str | None, sha: str, *, environment: str | None = 
             dep_word = "succeeded" if dep_ok else dep
         if ci_ok and dep_ok:
             return True, f"the merge commit {sha[:12]} passed its checks and its deployment succeeded"
+        if dep_ok and empty_since is not None and clock() - empty_since >= settle_s:
+            return True, f"the deployment of the merge commit {sha[:12]} succeeded, and no check runs on that commit"
         if clock() >= deadline:
             return False, f"timed out (checks {ci_word}, deployment {dep_word})"
         sleep(poll_s)
 
 
 def _commit_checks(repo: str, sha: str, gh) -> str:
-    """"passed", "failed" or "waiting" for the check runs on a commit (waiting while none is in)."""
+    """"passed", "failed", "waiting" or "none" (it has none, or none yet) for the check runs on a commit."""
     r = gh(["api", f"repos/{repo}/commits/{sha}/check-runs?per_page=100"])
     if r.returncode != 0:
         return "waiting"
     runs = (json.loads(r.stdout or "{}").get("check_runs")) or []
     if not runs:
-        return "waiting"
+        return "none"
     if any((c.get("status") or "").lower() != "completed" for c in runs):
         return "waiting"
     bad = any((c.get("conclusion") or "").lower() not in ("success", "neutral", "skipped") for c in runs)

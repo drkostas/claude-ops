@@ -1,0 +1,1 @@
+A slash command that Claude Code stored twice is now recognized by the prompt id the two records share, instead of by the time between them. The same words sent as a prompt of their own, even a moment before the command runs, are listed as what the person typed. A transcript whose records carry no prompt id lists the plain copy as a message.

@@ -1,0 +1,1 @@
+`worktree.prepare` links the main checkout's private files and memory folder when the folder it is given is a worktree itself. It read `.git/info/exclude` there, where `.git` is a file, found nothing and linked nothing, so a session started from another session's worktree had no `CLAUDE.md` and a memory folder of its own.

@@ -1,0 +1,1 @@
+`worktree.made_by` takes a `cache` folder, and then reads only what was added to a transcript since the last call. A long session's transcript grows to gigabytes, and reading it whole each time took minutes on a busy machine.

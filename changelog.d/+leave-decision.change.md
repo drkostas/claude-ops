@@ -1,0 +1,1 @@
+`merge.leave_decision(number, repo, merged, reason)` posts one public line on a dependency pull request that says whether it was merged on its own and why, and answers the comment's address or why it could not be posted. `merge.decision_comment` puts a name such as `@types/node` into code marks, because GitHub reads a bare one as a person and notifies the account of that name.

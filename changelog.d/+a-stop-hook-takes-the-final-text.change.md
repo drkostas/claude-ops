@@ -1,0 +1,1 @@
+`ask_what_you_need` and `raise_gate` take the final text of a turn from the Stop event (`last_assistant_message`). Claude Code writes the transcript with a delay, so a hook that read only the file could miss the very text it checks and let the turn end. `transcript.ended_turn(event)` gives the records of that turn to any Stop hook.

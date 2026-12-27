@@ -1,0 +1,1 @@
+`pr_refs.mentions` also reads pull request web addresses, `name #N` for short names you give it and `pull request N`, and `pr_refs.claimed_live` says whether a sentence states that a mentioned pull request is live.

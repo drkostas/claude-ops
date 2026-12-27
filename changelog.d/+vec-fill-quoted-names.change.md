@@ -1,0 +1,1 @@
+`claude-ops vec-fill` reads a sqlite-vec table whose name needs quotes, such as `my-items`, where it ended with an error before. A table that cannot be read is named as such, the others are still printed, and the exit is 2.
