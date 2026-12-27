@@ -28,7 +28,8 @@ is checked when CLAUDE_OPS_ASK_OPEN_COMMAND names a command that prints the ids 
 questions (one per line, or any text holding them), and held once when that id is not among them.
 A command that is missing, fails, times out or prints no id at all lets the turn end, as the hook
 does for anything unexpected. A line that says nothing is waiting ("Nothing new. The plan will
-reach you from a colleague") is left alone.
+reach you from a colleague") is left alone, and so is one that denies it ("No question from me waits on
+your phone").
 
 It is a Stop hook because the problem is a tool that was NOT called, and the end of the turn is the
 only moment that can be seen. It always fails open: an unexpected input lets the turn end, because
@@ -55,6 +56,14 @@ ASK_TOOLS = tuple(t.strip() for t in os.environ.get("CLAUDE_OPS_ASK_TOOLS", "Ask
 NOTHING = re.compile(r"^\W*(nothing|none|no asks?|nothing for now)\b", re.I)
 WAITING_DEFAULT = (r"\b(?:on|to) your (?:phone|device|list)\b|\bawaiting your (?:answer|reply|decision)\b"
                    r"|\bwaits? (?:on|for) you\b|\bwaiting (?:on|for) your (?:answer|reply|decision)\b")
+#: the end of a clause whose subject is "no question", "nothing" or "none of my questions". Only these small words may
+#: stand between it and the waiting phrase. A comma, "the", "your", a number, "beyond" or "else" ends it, since "Nothing
+#: new, your answer" and "Nothing beyond the two questions" say that something does wait.
+_SMALL = (r"(?:longer|new|now|open|still|currently|yet|right|here|left|of|from|me|mine|my|them|this|chat|for|you|have|"
+          r"questions?|tasks?|decisions?|approvals?|requests?|items?|plans?|is|are|waits?|waiting|"
+          r"for your (?:answer|reply|decision))")
+_DENIED = re.compile(rf"\b(?:no|nothing|none)(?:[ \t]+{_SMALL})*[ \t]*$", re.I)
+_ONLY_SMALL = re.compile(rf"(?:[ \t]+{_SMALL})*[ \t]*", re.I)
 ID_TOKEN = re.compile(r"(?<![0-9A-Za-z])(?=[0-9a-f]*[0-9])[0-9a-f]{8}(?![0-9A-Za-z])")
 OPEN_COMMAND_SECONDS = 10
 
@@ -86,6 +95,18 @@ def open_ids(command: str | None = None) -> set[str] | None:
     return ids or None
 
 
+def says_waiting(body: str, pattern: re.Pattern) -> bool:
+    """Whether `body` says that a question waits: `pattern` is in it at least once where the sentence does not deny it."""
+    denied_to = None
+    for m in pattern.finditer(body):
+        if (_DENIED.search(body[:m.start()])
+                or denied_to is not None and _ONLY_SMALL.fullmatch(body[denied_to:m.start()])):
+            denied_to = m.end()
+        else:
+            return True
+    return False
+
+
 def waiting_claim(body: str, ids: set[str] | None = None, pattern: re.Pattern | None = None,
                   where: str = f"'{HEADING_TEXT}' section") -> str | None:
     """Why a "Nothing" section that says a question waits may not end the turn yet, or None.
@@ -93,7 +114,7 @@ def waiting_claim(body: str, ids: set[str] | None = None, pattern: re.Pattern | 
     `ids` is the set of open question ids when it is known (a command said), else None. `where` names the part
     of the report that is meant."""
     pattern = waiting_re() if pattern is None else pattern
-    if pattern is None or not pattern.search(body):
+    if pattern is None or not says_waiting(body, pattern):
         return None
     named = [m.group(0).lower() for m in ID_TOKEN.finditer(body)]
     first = " ".join(body.split())[:160]
@@ -163,7 +184,7 @@ def opened(message: str, opening: str) -> list[str]:
 def _nothing(body: str, where: str) -> str | None:
     """Why a part of the report that says nothing is asked may not end the turn yet, or None."""
     pattern = waiting_re()
-    if pattern is None or not pattern.search(body):
+    if pattern is None or not says_waiting(body, pattern):
         return None
     return waiting_claim(body, open_ids() if ID_TOKEN.search(body) else None, pattern, where)
 

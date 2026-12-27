@@ -1,6 +1,8 @@
 import io
 import json
 
+import pytest
+
 from claude_ops.hooks import ask_what_you_need as ask
 from claude_ops.hooks import context_monitor as cm
 
@@ -143,6 +145,36 @@ def test_waiting_line_with_no_id_is_held(monkeypatch):
 def test_waiting_line_with_an_id_passes_when_no_command_is_set(monkeypatch):
     monkeypatch.delenv("CLAUDE_OPS_ASK_OPEN_COMMAND", raising=False)
     assert ask.check(turn(nothing_report("Nothing new. Your question 253265f8 is on your phone."))) is None
+
+
+@pytest.mark.parametrize("line", [
+    "No question from me waits on your phone.",
+    "No question of mine waits for you.",
+    "Nothing from me waits on your phone.",
+    "Nothing is waiting for your answer.",
+    "None of my questions is waiting on your phone.",
+    "I have no open questions on your phone.",
+    "No question from me waits for you on your phone.",
+])
+def test_a_line_that_denies_a_waiting_question_passes(monkeypatch, line):
+    monkeypatch.delenv("CLAUDE_OPS_ASK_OPEN_COMMAND", raising=False)
+    assert ask.check(turn(nothing_report("Nothing. " + line))) is None
+    assert ask.check(turn("Done.\n\nYou do not need to do anything. " + line),
+                     no_decision="You do not need to do anything") is None
+
+
+@pytest.mark.parametrize("line", [
+    "Nothing new, your answer waits on your phone.",
+    "Nothing new. Your answer waits on your phone.",
+    "Nothing beyond the two questions on your phone.",
+    "Nothing else is on your phone.",
+    "No answer yet to one question on your phone.",
+    "No hurry, the question is on your phone.",
+    "No question from me waits for you. Your answer to another one waits on your phone.",
+])
+def test_a_line_that_starts_with_no_and_announces_a_question_is_held(monkeypatch, line):
+    monkeypatch.delenv("CLAUDE_OPS_ASK_OPEN_COMMAND", raising=False)
+    assert "names no question id" in ask.check(turn(nothing_report("Nothing. " + line)))
 
 
 def test_near_misses_that_say_nothing_is_waiting_stay_untouched(monkeypatch):
