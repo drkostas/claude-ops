@@ -443,6 +443,102 @@ def test_overlaps_and_warnings_name_the_pull_request_function_and_file(repo):
     assert pc.warnings("nothing named here", listing=rows) == []
 
 
+def test_a_text_that_names_a_file_and_its_function_is_answered_for_the_function(repo, tmp_path, capsys):
+    git(repo, "checkout", "-q", "-b", "fix/gone")                       # a branch that removes spawn_helpers
+    (repo / "src" / "dispatch.py").write_text(PY.replace("def spawn_helpers(conn):\n    return 1\n\n\n", ""))
+    git(repo, "commit", "-q", "-am", "gone")
+    git(repo, "checkout", "-q", "main")
+    git(repo, "checkout", "-q", "-b", "fix/broken")                     # and one whose file no parser reads
+    (repo / "src" / "dispatch.py").write_text(PY + "def half(:\n")
+    git(repo, "commit", "-q", "-am", "broken")
+    git(repo, "checkout", "-q", "main")
+    git(repo, "checkout", "-q", "-b", "feat/limit")                     # and one that changes no function
+    (repo / "src" / "dispatch.py").write_text(PY + "LIMIT = 3\n")
+    git(repo, "commit", "-q", "-am", "limit")
+    git(repo, "checkout", "-q", "main")
+    prs = PRS + [{"number": 14, "branch": "fix/gone", "base": "main", "title": "Gone"},
+                 {"number": 15, "branch": "fix/broken", "base": "main", "title": "Broken"},
+                 {"number": 16, "branch": "feat/limit", "base": "main", "title": "A limit"}]
+    listing = tmp_path / "prs.json"
+    listing.write_text(json.dumps(prs))
+
+    def asked(text, *more):
+        rc = cli.main(["pr-changes", "--git-dir", str(repo), "--ref-prefix", "", "--prs-file", str(listing), "--text", text, *more])
+        return rc, capsys.readouterr().out
+
+    rc, out = asked("src/dispatch.py kept_by_owner")
+    assert (rc, out.splitlines()) == (1, [
+        "open pull request #12 (Keep open questions) already changes kept_by_owner in src/dispatch.py",
+        "open pull request #15 (Broken) already changes src/dispatch.py",
+        "3 open pull requests change src/dispatch.py but not kept_by_owner: #13 (Dispatcher, move), #14 (no function), #16 (no function)",
+    ]), "the function first, once, and a file nobody can parse is never said to leave the function alone"
+    rc, out = asked("src/dispatch.py spawn_helpers", "--exclude", "15")
+    assert rc == 1 and out.splitlines() == [
+        "open pull request #14 (Gone) already changes src/dispatch.py, and its branch has no spawn_helpers there",
+        "3 open pull requests change src/dispatch.py but not spawn_helpers: #12 (kept_by_owner), #13 (Dispatcher, move), #16 (no function)"]
+    rc, out = asked("chain.sh tell()")
+    assert (rc, out) == (0, "1 open pull request changes chain.sh but not tell: #12 (settle_taken)\n"), \
+        "nobody changes the function, so the command exits 0, and the change of the same file is still named"
+    rc, out = asked("chain.sh tell()", "--json")
+    assert rc == 0 and json.loads(out) == [{"number": 12, "title": "Keep open questions", "path": "chain.sh", "function": "",
+                                            "not": ["tell"], "changes": ["settle_taken"]}]
+
+
+def test_a_name_that_is_no_function_of_the_file_is_answered_for_the_file_and_says_so(repo):
+    rows = pc.changes(None, str(repo), prs=PRS, cache=None, ref_prefix="")
+
+    def asked(text):
+        held = pc.functions_held(rows, text, git_dir=str(repo), ref_prefix="")
+        return pc.overlap_lines(pc.overlaps(rows, text, held=held), text, held)
+
+    by_file = "open pull request #12 (Keep open questions) already changes chain.sh"
+    assert asked("chain.sh settle_takn") == [
+        by_file, "this answers for the whole of chain.sh, because settle_takn could not be found among its functions"]
+    assert asked("chain.sh tell() settle_takn") == [
+        "1 open pull request changes chain.sh but not tell: #12 (settle_taken)",
+        "nothing is said about settle_takn, which could not be found among the functions of chain.sh"]
+    assert asked("chain.sh") == [by_file], "a text that names the file alone is answered as before"
+    assert asked("chain.sh and views.sql, some_word") == [by_file, "open pull request #12 (Keep open questions) already changes views.sql"], \
+        "with two files nobody can say whose function a word is"
+
+
+def test_functions_held_reads_nothing_without_a_file_and_a_function_and_says_when_git_did_not_answer(repo):
+    rows = pc.changes(None, str(repo), prs=PRS, cache=None, ref_prefix="")
+    calls = []
+
+    def run(argv, **kw):
+        calls.append(kw.get("timeout"))
+        return subprocess.CompletedProcess(argv, 128, stdout="", stderr="gone")
+
+    assert pc.functions_held(rows, "chain.sh", run=run) == {} == pc.functions_held(rows, "settle_taken", run=run)
+    assert pc.functions_held(rows, "other.sh settle_taken", run=run) == {} and calls == [], "a file no pull request changes"
+    text = "chain.sh tell()"
+    held = pc.functions_held(rows, text, git_dir=str(repo), run=run, ref_prefix="")
+    assert held is None and calls and all(0 < s <= pc.HELD_S for s in calls)
+    assert pc.overlap_lines(pc.overlaps(rows, text, held=held), text, held) == [
+        "open pull request #12 (Keep open questions) already changes chain.sh",
+        "this answers for the whole of chain.sh, because tell could not be found among its functions"]
+
+
+def test_warnings_read_the_named_files_too_when_they_read_the_pull_requests(repo, monkeypatch):
+    rows = pc.changes(None, str(repo), prs=PRS, cache=None, ref_prefix="")
+    monkeypatch.setattr(pc, "changes", lambda *a, **k: rows)
+    said = ["1 open pull request changes chain.sh but not tell: #12 (settle_taken)"]
+    assert pc.warnings("chain.sh tell()", git_dir=str(repo), ref_prefix="", env=dict(os.environ)) == said
+    assert pc.warnings("chain.sh tell()", listing=rows) == ["open pull request #12 (Keep open questions) already changes chain.sh"], \
+        "a listing in hand with no reading of the files is answered by the file, as before"
+    held = pc.functions_held(rows, "chain.sh tell()", git_dir=str(repo), ref_prefix="")
+    assert pc.warnings("chain.sh tell()", listing=rows, held=held) == said
+
+
+def test_the_line_about_the_rest_of_a_file_is_short(repo):
+    found = [{"number": n, "title": "", "path": "a.sh", "function": "", "not": ["tell"], "changes": ["one", "two", "three", "four"]}
+             for n in range(1, 13)]
+    line = pc.overlap_lines(found, "a.sh tell()", {("main", "a.sh"): frozenset({"tell"})})
+    assert len(line) == 1 and line[0].startswith("12 open pull requests change a.sh but not tell: #1 (one, two, three and 1 more), ")
+    assert line[0].endswith("#10 (one, two, three and 1 more) and 2 more")
+
+
 def test_the_command_prints_overlaps_and_exits_1_when_there_are_any(repo, tmp_path, capsys):
     prs = tmp_path / "prs.json"
     prs.write_text(json.dumps(PRS))
