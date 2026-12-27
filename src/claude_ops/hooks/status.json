@@ -57,6 +57,10 @@
     "no_session_links": {
       "status": "in_use"
     },
+    "no_way_back": {
+      "status": "conditional",
+      "reason": "it refuses nothing until its settings name what is kept"
+    },
     "open_question": {
       "status": "in_use"
     },

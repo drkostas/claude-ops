@@ -39,6 +39,7 @@ CASES = {
     "stray_refs": (None, bash("git -C {tmp}/repo fetch origin +refs/pull/7/head:refs/pr/7")),
     "kept_out": ({"rules": [{"files": ["{tmp}/repo/*.md"], "text": "quuxcorp"}]}, bash("echo quuxcorp > {tmp}/repo/n.md")),
     "no_restore": ({"rules": [{"command": "tool init", "files": ["{tmp}/notes.md"], "message": "No."}]}, bash("tool init")),
+    "no_way_back": ({"databases": [{"names": ["production"]}]}, bash("dropdb production")),
     "wide_kill": ({"protected": {"names": ["sshd"]}}, bash("pkill -f sshd")),
     "clock_ahead": ({"tools": {"mcp__notes__add": ["text"]}}, ("mcp__notes__add", {"text": "It was done at {soon}."})),
     "relative_time": ({"tools": {"mcp__notes__add": ["text"]}}, ("mcp__notes__add", {"text": "It broke this morning."})),
