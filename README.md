@@ -1339,6 +1339,22 @@ Let the error leave the block, because one caught inside it leaves the savepoint
 needs a `transaction()` method. The tests that use a real database run when `CLAUDE_OPS_TEST_PG` names a
 throwaway one.
 
+## End a program that was told to stop
+
+`claude_ops.stopping.exit_on_stop(within=60)` turns SIGTERM into an ordinary exit, so every `finally` and
+`with` runs, and it gives that clean-up a limit.
+
+```python
+from claude_ops.stopping import exit_on_stop
+exit_on_stop(within=60)             # at the start of main
+```
+
+The usual handler, `lambda *_: sys.exit(143)`, can leave a program standing for ever. The signal can land right
+after the main thread has taken a lock, for example the one of a database connection, and the clean-up then
+waits for a lock that only the waiting thread could release. With a limit the program writes where each thread
+stood to standard error and ends with code 1. A healthy clean-up runs whole and the code is 143. A second
+SIGTERM does not cut it. A program with a handler of its own calls `end_after(seconds)` there, just before it raises.
+
 ## One line of JSON under a length
 
 A job that logs each run as one line of JSON often keeps the line short with a slice,
