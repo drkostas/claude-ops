@@ -19,6 +19,7 @@ from __future__ import annotations
 import ast
 import functools
 import glob
+import json
 import os
 import re
 import shlex
@@ -1714,6 +1715,22 @@ def _with_cat(text: str, here: str, written: dict | None, names: dict | None = N
 
 #: a target whose repository the line names in a way nothing here can read, with that name after it
 UNREAD_TARGET = "unread:"
+#: GitHub's GraphQL address. Its path names no repository, and a change names what it changes by an id
+GRAPHQL = "graphql"
+#: what a GraphQL document says without asking for it: a text, a long text and a comment
+_GRAPHQL_SAID = re.compile(r'"""(?:\\"""|.)*?"""|"(?:\\.|[^"\\\n])*"|#[^\n]*', re.S)
+#: GraphQL reads a comma and a byte order mark as a space, so either may stand before the word
+_GRAPHQL_CHANGE = re.compile("(?:^|[\\s,\ufeff}])mutation\\b(?=[\\s,\ufeff]*[\\w({@])")
+#: the arguments of a GraphQL change whose text a person reads on GitHub. The others name a thing by its id, or a
+#: repository by its owner and name, and what they hold is shown to nobody
+_GRAPHQL_SHOWN = ("body", "title", "name", "description", "text", "shortDescription", "readme", "message", "headline",
+                  "commitHeadline", "commitBody", "summary")
+_GRAPHQL_ARGUMENT = re.compile(
+    r'#[^\n]*|\b(\w+)[\s,]*:[\s,]*("""(?:\\"""|.)*?"""|"(?:\\.|[^"\\\n])*"|\$\w+)|"""(?:\\"""|.)*?"""|"(?:\\.|[^"\\\n])*"', re.S)
+#: a repository a document only looks up, `repository(owner: "o", name: "r")`
+_GRAPHQL_LOOKUP = re.compile(r'\brepository\s*\([^)]*\)')
+#: what is left in a text when the shell fills in something nothing here can read
+_LEFT_TO_THE_SHELL = re.compile(r"\$[A-Za-z_({]|`")
 #: what `gh api` fills in with the repository of the folder it runs in
 _THIS_REPO = "{owner}/{repo}"
 
@@ -1740,11 +1757,70 @@ def _api_target(slug: str, here: str, env: dict | None = None) -> str:
     return slug if slug.startswith(UNREAD_TARGET) else "slug:" + slug
 
 
+def _graphql_document(text: str, names: dict | None) -> tuple[str | None, dict]:
+    """(the document of a GraphQL request, the variables its body gives with it). `text` is the `query` field, or the
+    whole body. The document is None when it cannot be read here (an empty file, a variable nobody set)."""
+    text = _as_the_shell_reads(text, names) if re.match(r"\s*[$`]", text) else text
+    given: dict = {}
+    try:
+        body = json.loads(text)
+    except ValueError:
+        body = None
+    if isinstance(body, dict):
+        text = str(body.get("query") or "")
+        given = body["variables"] if isinstance(body.get("variables"), dict) else {}
+    return (None if not text.strip() or re.match(r"\s*[$`]", text) else text), given
+
+
+def _shown_inside(value, key: str = "") -> list[str]:
+    """The texts a person reads in a variable that is a whole object (`{"title": ..., "body": ...}`)."""
+    if isinstance(value, dict):
+        return [t for k, v in value.items() for t in _shown_inside(v, k)]
+    if isinstance(value, list):
+        return [t for v in value for t in _shown_inside(v, key)]
+    return [value] if isinstance(value, str) and key in _GRAPHQL_SHOWN else []
+
+
+def _shown_by_graphql(documents: list[str], fields: list[tuple[str, tuple[str, str | None]]],
+                      names: dict | None) -> list[tuple[str, str | None]] | None:
+    """The texts that a GraphQL request puts where a person reads them, each with its file, or None for a request that
+    only reads. `documents` are the texts of its `query` field, or the request's whole body, and `fields` its other
+    fields. A document that cannot be read counts as a change that shows every field, because nobody can say that it
+    does not."""
+    shown: list[tuple[str, str | None]] = []
+    changes = not documents
+    for text in documents:
+        document, given = _graphql_document(text, names)
+        if document is None:
+            changes = True
+            shown += [t for _name, t in fields]
+            continue
+        if not _GRAPHQL_CHANGE.search(_GRAPHQL_SAID.sub(" ", document)):
+            continue
+        changes = True
+        for m in _GRAPHQL_ARGUMENT.finditer(_GRAPHQL_LOOKUP.sub(" ", document)):
+            name, value = m.group(1), m.group(2)
+            if name not in _GRAPHQL_SHOWN:
+                continue
+            if not value.startswith("$"):
+                shown.append((_as_the_shell_reads(value.strip('"'), names), None))
+                continue
+            shown += [t for field, t in fields if field == value[1:]]
+            shown += [(t, None) for t in _shown_inside(given.get(value[1:]), name)]
+        shown += [(t, None) for t in _shown_inside(given)]
+        # `-f input[body]=...`, a field inside an object
+        shown += [t for field, t in fields if "[" in field and field.rstrip("[]").rsplit("[", 1)[-1] in _GRAPHQL_SHOWN]
+    if not documents:
+        shown += [t for _name, t in fields]
+    return list(dict.fromkeys(shown)) if changes else None
+
+
 def _gh_api(words: list[str], here: str, written: dict, heredoc: str | None = None,
             names: dict | None = None) -> tuple[str | None, list[str]]:
     """The repository a `gh api` call writes to (from its `repos/OWNER/REPO/...` path) and the text
-    it sends, or (None, []) for a read or a call with no repository in its path. `--input -` sends
-    the command's here-document."""
+    it sends, or (None, []) for a read or a call with no repository in its path. A GraphQL change has no
+    repository in its path either, and it can write to any, so it is `unread:graphql`, with only the texts that a
+    person reads there. `--input -` sends the command's here-document."""
     slug, sources = _gh_api_sources(words, here, written, heredoc, names=names)
     return slug, [text for text, _source in sources]
 
@@ -1754,7 +1830,7 @@ def _gh_api_sources(words: list[str], here: str, written: dict,
                     names: dict | None = None,
                     stdin: list[str] = ()) -> tuple[str | None, list[tuple[str, str | None]]]:
     """`_gh_api` with each text's file: the path when the text is what a file holds now."""
-    method, slug, texts = None, None, []
+    method, slug, texts, documents, fields = None, None, [], [], []
     i = 2
     while i < len(words):
         a = words[i]
@@ -1771,11 +1847,18 @@ def _gh_api_sources(words: list[str], here: str, written: dict,
                          if a in ("-F", "--field") and value[:1] == "@" and value[1:] in STDIN_NAMES
                          else _read_from(os.path.join(here, expand(value[1:], names)), written)
                          if a in ("-F", "--field") and value.startswith("@") else (value, None))
+            if nxt.startswith("query="):
+                cat = CAT_SUBST.fullmatch(value.strip())
+                documents.append(_read(os.path.join(here, expand(cat.group(1), names)), written) if cat else texts[-1][0])
+            else:
+                fields.append((nxt.split("=", 1)[0], (_as_the_shell_reads(texts[-1][0], names), texts[-1][1])
+                               if texts[-1][1] is None else texts[-1]))
             i += 1
         elif a == "--input" and nxt is not None:
             if files is not None and nxt not in STDIN_NAMES:
                 files.append(_word_pattern(nxt, r"--input(?:\s+|=)"))
             texts.append(_given(heredoc, stdin, here, written, names) if nxt in STDIN_NAMES else _read_from(os.path.join(here, expand(nxt, names)), written))
+            documents.append(texts[-1][0])
             i += 1
         elif not a.startswith("-") and slug is None:
             said = _as_the_shell_reads(a, names)
@@ -1784,7 +1867,12 @@ def _gh_api_sources(words: list[str], here: str, written: dict,
                 slug = UNREAD_TARGET + a
             elif m:
                 slug = f"{m.group(1)}/{m.group(2)}"
+            elif said.strip("/") == GRAPHQL:
+                slug = UNREAD_TARGET + GRAPHQL
         i += 1
+    if slug == UNREAD_TARGET + GRAPHQL:
+        shown = _shown_by_graphql(documents, fields, names)
+        return (None, []) if shown is None else (slug, shown)
     if slug is None or not texts or method == "GET":
         return None, []
     return slug, texts
@@ -2063,14 +2151,19 @@ def _published_as_written(command: str, cwd: str, files: list | None = None) -> 
 def publish_targets(command: str, cwd: str) -> list[str]:
     """Every repository the line publishes text to (a folder, `slug:owner/repo`, or `unread:NAME`): git commands
     that record a message, gh commands that write, and the folder a commit runs in when it hides
-    behind a shell given a string (the folder a `cd` earlier on the line left the shell in)."""
+    behind a shell given a string (the folder a `cd` earlier on the line left the shell in). A GraphQL change is one
+    only while a text of it cannot be read from the line, since only then does the line say more than that text."""
     targets = [inv["dir"] for inv in git_invocations(command, cwd) if inv["sub"] in MESSAGE_SUBCOMMANDS]
     for cmd, here in steps(command, cwd):
         words, repo = _gh_words(cmd["words"])
         if os.path.basename(words[0]) != "gh" or len(words) < 2:
             continue
         if words[1] == "api":
-            slug, _ = _gh_api(words, here, {}, names=cmd.get("names"))
+            # a GraphQL call says only in its text whether it changes something, so that text is read here too
+            given = dict(writes(command, cwd, edits=False)) if any(w.strip("/") == GRAPHQL for w in words[2:]) else {}
+            slug, said = _gh_api_sources(words, here, given, cmd.get("heredoc"), names=cmd.get("names"), stdin=cmd["stdin"])
+            if slug == UNREAD_TARGET + GRAPHQL and not any(_LEFT_TO_THE_SHELL.search(t) for t, source in said if not source):
+                continue        # `published_from` reads all that a person sees of it, and the rest are ids
             if slug:
                 targets.append(_api_target(slug, here, cmd.get("env")))
         elif len(words) >= 3 and words[2] in GH_WRITES.get(words[1], ()):

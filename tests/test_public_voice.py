@@ -638,6 +638,71 @@ def test_a_variable_that_is_not_the_repository_changes_nothing(cfg, public, priv
     assert pv.check(bash("gh issue view 5 --repo $NOBODY_SET_THIS --json body -q .zorblax", public), cfg) is None
 
 
+CHANGE = "mutation($b: String!) { addComment(input: {subjectId: \"I_1\", body: $b}) { clientMutationId } }"
+GRAPHQL_CHANGES = (
+    f"gh api graphql -f query='{CHANGE}' -f b=zorblax",
+    f"gh api /graphql -F b=zorblax --raw-field query='{CHANGE}'",
+    f"Q='{CHANGE}'; gh api graphql -f query=\"$Q\" -f b=zorblax",
+    "gh api graphql -f query='mutation { addComment(input: {subjectId: \"I_1\", body: \"zorblax\"}) { clientMutationId } }'",
+    "gh api graphql -f query='fragment F on Node { id } mutation M { updateIssue(input: {id: \"I_1\", title: \"zorblax\"}) { x } }'",
+    "gh api graphql --input - <<'EOF'\n" + '{"query": "mutation($b: String!) { a(body: $b) { x } }", "variables": {"b": "zorblax"}}\nEOF',
+    "gh api graphql --input - <<'EOF'\n" + '{"query": "mutation($i: I!) { a(input: $i) { x } }", "variables": {"i": {"title": "zorblax"}}}\nEOF',
+    "gh api graphql -f query='mutation($input: I!) { a(input: $input) { x } }' -f 'input[body]=zorblax'",
+    # a comma and a byte order mark are spaces to GraphQL
+    "gh api graphql -f query=',mutation { a(body: \"zorblax\") { x } }'",
+    "gh api graphql -f query='\ufeffmutation,{ a(body:,\"zorblax\") { x } }'",
+    "B=zorblax; gh api graphql -f query=\"mutation { a(body: \\\"$B\\\") { x } }\"",
+    "gh api graphql -f query='mutation { a(value: {text: \"\"\"a long zorblax\"\"\"}) { x } }'",
+    # the text cannot be read from the line, so the whole line is looked at
+    f"python3 -c 'print(\"zorblax\")' > t; B=$(python3 t); gh api graphql -f query='{CHANGE}' -f b=\"$B\"",
+    f"cat > q.graphql <<'EOF'\n{CHANGE}\nEOF\ngh api graphql -F query=@q.graphql -f b=zorblax",
+    f"cat > q.graphql <<'EOF'\n{CHANGE}\nEOF\ngh api graphql -f query=\"$(cat q.graphql)\" -f b=zorblax",
+    # nobody can read what these ask for, so nobody can say that they only read
+    "gh api graphql -f query=\"$NOBODY_SET_THIS\" -f b=zorblax",
+    "gh api graphql -F query=@not-there.graphql -f b=zorblax",
+)
+
+
+@pytest.mark.parametrize("line", GRAPHQL_CHANGES)
+def test_a_graphql_change_counts_as_public(line, cfg, private, monkeypatch):
+    monkeypatch.delenv("NOBODY_SET_THIS", raising=False)
+    said = pv.check(bash(line, private), cfg)
+    assert said and "zorblax" in said and "a GraphQL change names no repository" in said
+    assert pv.check(bash(line.replace("zorblax", "a plain text"), private), cfg) is None
+
+
+@pytest.mark.parametrize("line", (
+    # a change that shows no text of its own. The word stands in an id, in a name of a repository that is only
+    # looked up, in a field nobody reads, in a comment, inside another text's name and elsewhere on the line
+    "gh api graphql -f query='mutation($i: ID!) { closeIssue(input: {issueId: $i}) { x } }' -f i=zorblax",
+    "gh api graphql -f query='mutation { closeIssue(input: {issueId: \"zorblax\"}) { x } }'",
+    "gh api graphql -f query='mutation Zorblax { a(input: {id: \"I_1\"}) { x } } # body: \"zorblax\"'",
+    "gh api graphql -f query='mutation { a(clientMutationId: \"body: zorblax\") { x } }'",
+    "echo zorblax; ID=$(gh api repos/example-owner/zorblax/issues/5 --jq .node_id); "
+    "gh api graphql -f query='mutation($p: ID!, $c: ID!) { addProjectV2ItemById(input: {projectId: $p, contentId: $c}) { x } }' "
+    "-f p=PVT_1 -f c=\"$ID\"",
+    "for n in zorblax other; do gh api graphql -f query=\"mutation { addSubIssue(input: {issueId: \\\"$P\\\", subIssueId: \\\"$n\\\"}) { x } }\"; done",
+))
+def test_a_graphql_change_without_a_shown_text_is_left_alone(line, cfg, public):
+    assert pv.check(bash(line, public), cfg) is None
+
+
+@pytest.mark.parametrize("line", (
+    "gh api graphql -f query='query($q: String!) { search(query: $q, type: ISSUE, first: 1) { issueCount } }' -f q=zorblax",
+    "gh api graphql -f query='{ repository(owner: \"example-owner\", name: \"zorblax\") { id } }'",
+    # near misses: the word stands in a text, in a comment, in a name and in another field
+    "gh api graphql -f query='{ search(query: \"a mutation (zorblax\", type: ISSUE, first: 1) { issueCount } }'",
+    "gh api graphql -f query='# mutation {\n{ repository(owner: \"example-owner\", name: \"zorblax\") { mutationCount } }'",
+    "gh api graphql -f query='query($q: String!) { search(query: $q) { x } }' -f q='mutation { zorblax }'",
+    "gh api graphql --input - <<'EOF'\n" + '{"query": "query($q: String!) { x(q: $q) }", "variables": {"q": "mutation { zorblax }"}}\nEOF',
+    "cat > q.graphql <<'EOF'\nquery($q: String!) { x(q: $q) }\nEOF\ngh api graphql -F query=@q.graphql -f q=zorblax",
+    "cat > q.graphql <<'EOF'\nquery($q: String!) { x(q: $q) }\nEOF\ngh api graphql -f query=\"$(cat q.graphql)\" -f q=zorblax",
+    "echo '{\"query\": \"{ x }\", \"variables\": {\"q\": \"zorblax\"}}' > /tmp/q.json; gh api graphql --input /tmp/q.json",
+))
+def test_a_graphql_read_is_left_alone(line, cfg, public):
+    assert pv.check(bash(line, public), cfg) is None
+
+
 def test_gh_api_fills_in_the_repository_of_its_folder(cfg, public, private):
     line = "gh api 'repos/{owner}/{repo}/issues' -f title=t -f body=zorblax"
     assert pv.check(bash(line, public), cfg) is not None

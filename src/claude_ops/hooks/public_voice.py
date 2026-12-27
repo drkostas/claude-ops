@@ -17,7 +17,9 @@ cached), and it checks:
   `gh repo` command that writes (title, body, notes, subject, description, and their files), a
   `gh api` call to `repos/OWNER/REPO/...` and its fields, with `-R`, `--repo` or `GH_REPO`. A
   repository named through a variable the line sets is read, and one that cannot be read counts as
-  public, since nobody can say that it is private;
+  public, since nobody can say that it is private. A `gh api graphql` call that changes something
+  names no repository, so it counts as public too. Only the texts it shows a person are read there
+  (`_GRAPHQL_SHOWN`), and a call that only reads is left alone;
 - what a `git commit` would record: the staged changes, the tracked changes for `-a`, what a
   `git add` on the same line would stage and the paths the commit names, with the file names
   (read through `commandline`, which follows `git -C`, `cd`, line continuations, here-documents,
@@ -89,7 +91,7 @@ import time
 from . import ending
 from .. import github_remote
 from .commandline import (
-    GIT_TIMEOUT_S, PATH_WORD, READ_LIMIT, UNREAD_TARGET, commit_plan, commit_repos, expand, git_invocations, hidden_commit,
+    GIT_TIMEOUT_S, GRAPHQL, PATH_WORD, READ_LIMIT, UNREAD_TARGET, commit_plan, commit_repos, expand, git_invocations, hidden_commit,
     hidden_commit_dirs, push_plans, push_url, pushed, read_note, recorded, steps, unescape, without_sent_files,
     writes,
 )
@@ -311,6 +313,9 @@ def _known_public(target: str) -> bool:
 
 def _unread(target: str) -> str:
     """What a refusal adds when the repository's name could not be read."""
+    if target == UNREAD_TARGET + GRAPHQL:
+        return (" (a GraphQL change names no repository, so it counts as public. For a private repository use the gh command "
+                "or the `gh api repos/OWNER/REPO/...` path that does the same)")
     return (f" ({target.removeprefix(UNREAD_TARGET)} names a repository that this check cannot read, so it counts as public. "
             f"Write owner/repo out)" if target.startswith(UNREAD_TARGET) else "")
 
