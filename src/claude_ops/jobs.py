@@ -12,7 +12,9 @@ So `detach` keeps one small file for each job from before it starts until it has
 
 The supervisor adds the pid when it starts and removes the file when the job has ended, so a file that
 is still there belongs to a job that runs or to one that was lost. `lost` tells the two apart by the
-process: its pid is gone, or it belongs to a process that started later. `session` is the Claude Code
+processes: the pid is the supervisor's and also the number of the job's group, and a job is lost when no
+process of that group is left, or the pid belongs to a process that started later. A command whose
+supervisor was killed goes on, so its job runs until the command ends. `session` is the Claude Code
 conversation that started the job (CLAUDE_CODE_SESSION_ID), or null.
 
     claude-ops jobs                  # every job that has not ended, and whether it runs or was lost
@@ -89,16 +91,20 @@ def _started_at(pid: int) -> float | None:
 
 
 def is_lost(row: dict, *, now: float | None = None, alive: Callable[[int], bool | None] = proclist.alive,
-            started_at: Callable[[int], float | None] = _started_at) -> bool:
+            started_at: Callable[[int], float | None] = _started_at,
+            group_alive: Callable[[int], bool | None] = proclist.group_alive) -> bool:
     """Whether the job of this row is gone without having ended. A process that cannot be asked, or is there
-    and whose start cannot be read, counts as the job, since a running job called lost would be started twice."""
+    and whose start cannot be read, counts as the job, since a running job called lost would be started twice.
+    With the supervisor gone, the command may still run in the supervisor's group. A group of that number from
+    after the machine's last start (process 1 began then) is not the job's."""
     now = time.time() if now is None else now
     pid = row.get("pid")
     if not isinstance(pid, int):
         return now - row["started"] > START_S
     runs = alive(pid)
     if runs is False:
-        return True
+        booted = started_at(1)
+        return (booted is not None and row["started"] < booted) or group_alive(pid) is False
     began = started_at(pid) if runs else None
     return began is not None and began - row["started"] > SAME_S
 
@@ -147,8 +153,8 @@ def forget(job: str) -> bool:
 def sweep(*, keep_days: float = KEEP_DAYS, now: float | None = None) -> int:
     """Forget the lost jobs older than `keep_days`. How many."""
     now = time.time() if now is None else now
-    old = [r for r in lost(now=now) if now - r["started"] > keep_days * 86400] if os.path.isdir(folder()) else []
-    return sum(forget(r["job"]) for r in old)
+    old = [r for r in kept() if now - r["started"] > keep_days * 86400]     # the age costs no question, so it goes first
+    return sum(forget(r["job"]) for r in old if is_lost(r, now=now))
 
 
 def command(row: dict) -> str:

@@ -28,8 +28,9 @@ _LOOP = re.compile(r"(?P<how>until|while)\s+(?P<test>[^;\n]+?)" + _QUIET
                    + r"\s*(?:;|\n)\s*do\s+sleep\s+[\d.]+[smh]?\s*(?:;|\n)\s*done(?P<rest>.*)", re.S)
 _CD = re.compile(r"cd\s+(?P<dir>[^\s;&|$`]+)\s*(?:&&|;|\n)\s*")
 _THEN = re.compile(r"\s*(?:&&|;|\n)?\s*(?P<then>.*)", re.S)
-#: what a pattern may not hold, for its text to be the text itself. A `^` in front is read as "at the start"
-_SPECIAL = re.compile(r"[\\\[\]*?+(){}|^$]")
+#: what a pattern may not hold, for its text to be the text itself. A `^` in front is read as "at the start". A dot is
+#: any character to grep, so a wait for a real one could last for ever, and only `grep -F` means the dot itself
+_SPECIAL = re.compile(r"[\\\[\].*?+(){}|^$]")
 #: what the shell would still have changed in a word
 _SHELL = re.compile(r"[$`*?\[{]")
 

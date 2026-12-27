@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-from claude_ops import detach, jobs
+from claude_ops import detach, jobs, proclist
 
 
 @pytest.fixture(autouse=True)
@@ -59,6 +59,21 @@ def test_a_job_ended_by_a_signal_is_not_lost(tmp_path):
     assert _until(lambda: jobs.pending() == [])
 
 
+def test_a_job_whose_supervisor_alone_was_killed_runs_until_its_command_ends(tmp_path):
+    release, log = tmp_path / "go", tmp_path / "log"
+    pid = detach.detach(_waits(release), str(log))
+    assert _until(lambda: [r for r in jobs.pending() if r["pid"]])
+    assert _until(lambda: any(r.pgid == pid and p != pid for p, r in (proclist.listing() or {0: None}).items() if r)
+                  or proclist.listing() is None)
+    os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+    row, = jobs.pending()
+    assert proclist.alive(pid) is False and row["lost"] is False, "its command still runs, so it must not be started again"
+    release.touch()
+    assert _until(jobs.lost), "and once the command is gone too, no end line will come"
+    assert "clean" in log.read_text() and "detach end:" not in log.read_text()
+
+
 def test_a_job_whose_supervisor_was_killed_outright_is_lost_until_it_is_forgotten(tmp_path, capsys):
     log = tmp_path / "log"
     pid = detach.detach(_waits(tmp_path / "never"), str(log), cwd=str(tmp_path))
@@ -91,7 +106,29 @@ ROW = {"job": "x", "argv": ["a"], "cwd": "/", "log": "/l", "session": None, "sta
     ({"pid": None, "started": 5000.0 - jobs.START_S - 1}, False, None, True),
 ])
 def test_what_counts_as_lost(change, alive, began, lost):
-    assert jobs.is_lost({**ROW, **change}, now=5000.0, alive=lambda _p: alive, started_at=lambda _p: began) is lost
+    assert jobs.is_lost({**ROW, **change}, now=5000.0, alive=lambda _p: alive, started_at=lambda _p: began,
+                        group_alive=lambda _p: False) is lost
+
+
+@pytest.mark.parametrize("group, booted, lost", [
+    (True, 500.0, False),       # the command goes on without its supervisor
+    (None, 500.0, False),       # nothing could be asked about the group
+    (False, 500.0, True),
+    (True, 2000.0, True),       # the machine started again since, so the group is another program's
+    (True, None, False),
+])
+def test_a_supervisor_that_is_gone_leaves_the_question_to_its_group(group, booted, lost):
+    assert jobs.is_lost(ROW, now=5000.0, alive=lambda _p: False, started_at={1: booted}.get,
+                        group_alive=lambda _p: group) is lost
+
+
+def test_a_young_job_is_not_asked_about_when_old_ones_are_swept(monkeypatch):
+    now = time.time()
+    jobs.remember(["young"], "/tmp/l", now=now - 86400)
+    jobs.remember(["old"], "/tmp/l", now=now - (jobs.KEEP_DAYS + 1) * 86400)
+    asked = []
+    monkeypatch.setattr(jobs, "is_lost", lambda r, **_k: asked.append(r["argv"]) or True)
+    assert jobs.sweep(now=now) == 1 and asked == [["old"]]
 
 
 def test_the_start_of_a_real_process_is_read():

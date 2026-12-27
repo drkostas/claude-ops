@@ -41,6 +41,7 @@ def test_a_plain_wait_is_read(command, want):
     "until grep -q done /tmp/a.log; do sleep 5; ./step.sh; done",
     "until grep -q 'a.*b' /tmp/a.log; do sleep 5; done",               # a regular expression, not a text
     "until grep -q 'end$' /tmp/a.log; do sleep 5; done",
+    "until grep -q 'exit .' /tmp/a.log; do sleep 5; done",             # a dot is any character, so this one ends
     "until grep -c done /tmp/a.log; do sleep 5; done",
     "until grep -vq done /tmp/a.log; do sleep 5; done",                # waits for another line than the text
     "until grep -q done $LOG; do sleep 5; done",                       # only the shell knew the path
