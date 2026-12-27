@@ -115,6 +115,16 @@ def test_a_second_send_is_carried_out_only_when_the_first_surely_never_came():
     assert asks.begin("new", first_at=1010.5).first
 
 
+def test_two_servers_side_by_side_vouch_for_nothing_in_that_time():
+    now = [1000.0]
+    asks = Asks(overlap_s=30, clock=lambda: now[0])
+    asks.begin("one of ours")
+    now[0] = 1090.0
+    with pytest.raises(Forgotten):          # sent while the server before this one still took requests
+        asks.begin("maybe theirs", first_at=1030.0)
+    assert asks.begin("ours alone", first_at=1030.5).first
+
+
 def test_the_headers_say_what_they_were_given():
     assert same_ask.read(same_ask.headers("k")) == ("k", None)
     assert same_ask.read(same_ask.headers("k", 1700000000.123456)) == ("k", 1700000000.123456)

@@ -28,7 +28,8 @@ Answers are kept in memory for `keep_s` seconds after their request ended, and a
 server that was restarted knows no key from before. A second send therefore says when the first went out
 (`FIRST_SENT`, seconds since 1970, so the two clocks must agree). A server that has known every request since
 then carries out a key it does not hold, because the first never arrived. One that has not raises
-`Forgotten` and carries out nothing. Work that must hold across a restart needs the key where the work
+`Forgotten` and carries out nothing. When a new server and the one before it answer side by side for a moment,
+as in a restart without a gap, `overlap_s` is how long that can last. Work that must hold across a restart needs the key where the work
 itself is recorded, such as a unique column.
 """
 from __future__ import annotations
@@ -129,8 +130,9 @@ class Ask:
 class Asks:
     """The requests a server has in hand and those that ended a short time ago, by their keys."""
 
-    def __init__(self, *, keep_s: float = 600.0, most: int = 500, clock: Callable[[], float] = time.time):
-        self._keep_s, self._most, self._clock = keep_s, most, clock
+    def __init__(self, *, keep_s: float = 600.0, most: int = 500, overlap_s: float = 0.0,
+                 clock: Callable[[], float] = time.time):
+        self._keep_s, self._most, self._overlap_s, self._clock = keep_s, most, overlap_s, clock
         self._lock, self._held = threading.Lock(), {}      # type: ignore[var-annotated]
         #: every request that came after this moment is held here. It starts with the first request and not with the
         #: process, because a server that takes over from another may have started long before its first request
@@ -149,7 +151,7 @@ class Asks:
                     raise OtherAsk("this key was used for another request")
                 return Ask(False, held, self._clock)
             if self._since is None:
-                self._since = self._clock()
+                self._since = self._clock() + self._overlap_s
             if first_at is not None and first_at <= self._since:
                 raise Forgotten("this was sent before, and whether it was carried out is not known here")
             held = self._held[key] = {"about": about, "began": self._clock(), "over": threading.Event(), "ended": None}
