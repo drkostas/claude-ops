@@ -295,6 +295,8 @@ def stale_lines(text: str) -> list[tuple[int, str]]:
 
 
 def first_line(path: str) -> str:
+    if not os.path.isfile(path):               # opening a named pipe waits for whoever writes to it
+        return ""
     try:
         with open(path, errors="replace") as f:
             return f.readline()
@@ -678,12 +680,22 @@ def _apart(masked: str) -> tuple[str, list[str]]:
 
 def _bodies_that_run(command: str) -> list[str]:
     """The here-document bodies of `command` that are shell commands: one given to a shell (or to ssh), and one
-    written into a shell script. Any other body is text for the program it is given to."""
+    written into a shell script, by the program that takes it or by a later one of the same pipe (`cat <<E | bash`,
+    `tee run.sh <<E`). Any other body is text for the program it is given to."""
     out = []
-    for cmd in commandline.parse(command) if "<<" in command else ():
-        if cmd["heredoc"] and (any(os.path.basename(w) in commandline.SHELLS for w in cmd["words"])
-                               or any(is_shell(t, cmd["heredoc"]) for t in cmd["writes"] + cmd["appends"])):
-            out.append(cmd["heredoc"])
+    steps = commandline.parse(command) if "<<" in command else []
+    for i, cmd in enumerate(steps):
+        body, on = cmd["heredoc"], i
+        while body:
+            words = steps[on]["words"]
+            files = steps[on]["writes"] + steps[on]["appends"] + (
+                [w for w in words if w[:1] != "-"] if any(os.path.basename(w) == "tee" for w in words) else [])
+            if any(os.path.basename(w) in commandline.SHELLS for w in words) or any(is_shell(t, body) for t in files):
+                out.append(body)
+                break
+            on += 1
+            if on >= len(steps) or not steps[on]["piped"]:
+                break
     return out
 
 

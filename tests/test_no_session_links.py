@@ -1009,6 +1009,12 @@ def test_an_id_beside_a_gh_call_that_only_reads_goes_through(reads, tmp_path):
     "gh api repos/a/b/issues -f body={id}",
     "gh pr view 7; echo 'gh pr comment 7 --body {id}' | sh",
     "gh pr checks 7; git commit --allow-empty -m {id}",
+    "gh pr view 7; X={id}; gh -R a/b pr comment 7 --body \"$X\"",
+    "X={id}; gh -R a/b pr comment 7 --body \"$X\"",
+    "gh pr view 7; echo {id} | gh -R a/b pr comment 7 -F -",
+    "echo {id} | gh --repo a/b pr comment 7 -F -",
+    "gh pr view 7; gh gist create -d {id} f",
+    "gh pr view 7; gh workflow run x -f a={id}",
 ])
 def test_an_id_a_writing_call_can_send_is_still_refused(line, tmp_path):
     assert nsl.check(bash(line.format(id=FAKE_ID), str(tmp_path)))
@@ -1020,6 +1026,11 @@ def test_an_id_a_writing_call_can_send_is_still_refused(line, tmp_path):
     ("gh api -X DELETE repos/a/b/issues/7", False),
     ("gh pr view 7; gh pr comment 7 --body x", False),
     ("gh pr view 7; echo 'gh pr comment 7' | sh", False),    # one that stands in a text is no command of the line
+    ("gh -R a/b pr view 7; gh run view 5 --log; /opt/bin/gh pr checks 7 --repo a/b", True),
+    ("gh pr view 7; gh -R a/b pr comment 7", False),
+    ("gh pr view 7; gh workflow run x", False),
+    ("gh pr view 7; gh own-extension view 7", False),
+    ("gh pr view 7; ls gh-pages x.gh", True),               # a name that only holds the letters is no gh
 ])
 def test_a_line_only_reads_when_each_gh_call_in_it_does(line, reads):
     assert commandline.gh_only_reads(line, "/") is reads

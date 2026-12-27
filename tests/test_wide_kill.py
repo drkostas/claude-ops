@@ -309,6 +309,9 @@ LISTING = "ps -Ao pid,command | grep server | awk '{print $1}'"
     f'X=$({LISTING}); echo "$X"; P=$(lsof -ti:4321 | head -1); kill $P',
     f'X=$({LISTING}); P=$(cat app.pid); Q=$P; kill -TERM "$Q"',
     f'echo "$({LISTING})"; P=4242; kill $P',
+    f"X=$({LISTING}); P=$(lsof -ti:4321 | awk '{{print $1}}'); kill $P",     # $1 in single quotes is awk's own
+    f'X=$({LISTING}); N=4321; P=$(lsof -ti:$N); kill $P',
+    f'X=$({LISTING}); echo "$X" > all.txt; P=$(cat app.pid 2>/dev/null); kill $P',
 ])
 def test_a_listing_that_only_prints_does_not_count_for_a_kill_of_another_variable(command):
     assert run(command, lines=list("123456")) is None
@@ -327,6 +330,18 @@ def test_a_listing_that_only_prints_does_not_count_for_a_kill_of_another_variabl
     f'P=4242; X=$({LISTING}); eval "echo; P=$X"; kill $P',      # a value that only the eval gives
     f"X=$({LISTING}); kill $P",                             # nothing here says what P holds
     f"X=$({LISTING}); set -- $X; kill $1",
+    f"X=$({LISTING}); P=$(echo $X); kill $P",               # a variable inside the substitution that gives the target
+    f'X=$({LISTING}); P=$(echo "$X" | head -9); kill $P',
+    f"X=`{LISTING}`; P=`echo $X`; kill $P",
+    f'X=$({LISTING}); P=$(echo "$(echo $X)"); kill $P',
+    f'X=$({LISTING}); Y=$(echo "$X" | head -9); P=$(echo $Y); kill $P',
+    f"X=$({LISTING}); P=$(cat <<E\n$X\nE\n); kill $P",
+    f"X=$({LISTING}); echo $X > a.txt; P=$(cat a.txt); kill $P",    # through a file that the line writes
+    f"X=$({LISTING}); echo $X | tee -a a.txt; P=$(head -1 < a.txt); kill $P",
+    f"X=$({LISTING}); let P=X; kill $P",                    # arithmetic, where a bare word is a variable
+    f"X=$({LISTING}); ((P=X)); kill $P",
+    f"X=$({LISTING}); declare -i P; P=X; kill $P",
+    f"X=$({LISTING}); P=$((X)); kill $P",
 ])
 def test_a_listing_that_can_reach_the_kill_still_counts(command):
     assert run(command, lines=list("123456"))
