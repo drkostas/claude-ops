@@ -71,6 +71,12 @@ _COMES = re.compile(r"\b(?:comes?|goes?|returns?)(?:[ \t]+(?:back|again|out|over
 _LATER_DAY = re.compile(r"\b(?:(?:mon|tues|wednes|thurs|fri|satur|sun)day|tomorrow|next week|\d{1,2} (?:jan|feb|mar|apr|may|jun|jul|aug|"
                         r"sep|oct|nov|dec)[a-z]*)\b", re.I)
 _SENTENCE_END = re.compile(r"[.!?][ \t\n]|\n")
+#: a thing that is not there yet, as in "I write to you when the box works on your phone". The clause starts with when, until
+#: or once, has no comma, and its verb stands right before the phrase, so "waits until Monday on your phone" is no such
+#: clause. One that names a question or an answer is not let through.
+_NOT_YET = re.compile(r"\b(?:when|until|once(?![ \t]+(?:and|or|more|again|already|by|on|in|at)\b))\b"
+                      r"(?![^,.;:!?\n]*\b(?:questions?|answers?|approvals?|decisions?|requests?|tasks?)\b)"
+                      r"[^,.;:!?\n]*\b(?:is|are|works?|appears?|arrives?|shows?)[ \t]+$", re.I)
 ID_TOKEN = re.compile(r"(?<![0-9A-Za-z])(?=[0-9a-f]*[0-9])[0-9a-f]{8}(?![0-9A-Za-z])")
 OPEN_COMMAND_SECONDS = 10
 
@@ -108,10 +114,13 @@ def _comes_later(before: str) -> bool:
 
 
 def says_waiting(body: str, pattern: re.Pattern) -> bool:
-    """Whether `body` says that a question waits: `pattern` is in it at least once where the sentence neither denies it nor names a later day for it."""
+    """Whether `body` says that a question waits: `pattern` is in it at least once where the sentence does not deny it, name a later day for it
+    or speak of a thing that is not there yet."""
     denied_to = None
     for m in pattern.finditer(body):
         if m.group(0).lower().startswith("to ") and _comes_later(body[:m.start()]):
+            continue
+        if m.group(0).lower().startswith("on ") and _NOT_YET.search(body[:m.start()]):
             continue
         if (_DENIED.search(body[:m.start()])
                 or denied_to is not None and _ONLY_SMALL.fullmatch(body[denied_to:m.start()])):
