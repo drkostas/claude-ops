@@ -23,6 +23,10 @@ import sys
 import time
 
 
+#: the signals that go on to the command. `detach` starts this program with them held back
+PASSED_ON = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+
 def started(path):
     """Add this process's pid to the job's file. Without one, or when it cannot be written, the job runs all the same."""
     try:
@@ -60,8 +64,9 @@ def run(log, argv, job_file=None):
             except ProcessLookupError:
                 pass
 
-    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    for s in PASSED_ON:
         signal.signal(s, forward)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, PASSED_ON)
     if job_file:
         started(job_file)
     with open(log, "ab", buffering=0) as out:

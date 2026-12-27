@@ -42,12 +42,13 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
 
-from . import jobs, killguard
+from . import detach_supervisor, jobs, killguard
 
 #: what every end line starts with, at the start of a line of the log
 END = "detach end:"
@@ -122,6 +123,9 @@ def detach(argv: Sequence[str], log: str, *, cwd: str | None = None,
     # written before the start, so a job that ends in its first instant leaves no file behind
     kept = jobs.remember(argv, log, cwd=cwd, env=env)
     run_env = {k: v for k, v in (os.environ if env is None else env).items() if k != jobs.FILE_ENV}
+    # the supervisor starts with its signals held back and lets them in once its handlers stand, because Python takes a
+    # moment to start, and a stop in that moment ended it with no end line in the log
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, detach_supervisor.PASSED_ON)
     try:
         proc = subprocess.Popen([sys.executable, "-I", SUPERVISOR, log, *argv],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -132,6 +136,8 @@ def detach(argv: Sequence[str], log: str, *, cwd: str | None = None,
         if kept:
             os.unlink(kept)
         raise
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
     # remember the group for this session, so a later kill of it is known to be the session's own
     # (killguard.recorded_groups); a failure here never stops the command
     try:
