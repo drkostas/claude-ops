@@ -475,39 +475,38 @@ def _named_inside(sub: str, written: set[str]) -> str | None:
     return _without_single_quoted(sub).replace("$(", "(")
 
 
-def _handed_on(n: int, steps: list[dict], subs: list[str], given: dict[str, list[str]], unseen: bool) -> bool:
-    """Whether the output of substitution `n`, or of a variable that holds it, goes to a program that can keep it for a
-    later one. A program that only shows it does not, and a file counts when `unseen` says that what gives the target
-    may read a file the line does not name there."""
-    marks, names = {f"__sub{n}__"}, set()
+def _handed_on(steps: list[dict], subs: list[str], given: dict[str, list[str]], unseen: bool) -> set[int]:
+    """The numbers of the substitutions whose output, or a variable that holds it, goes to a program that can keep it for
+    a later one. A program that only shows it does not, and a file counts when `unseen` says that what gives the target
+    may read a file the line does not name there.
 
-    def carries(text: str) -> bool:
-        return any(m in text for m in marks) or bool(names & set(_NAME.findall(text)))
-
-    inner = [_without_single_quoted(sub) for sub in subs]
-    more = True
-    while more:
-        new = {k for k, values in given.items() if k not in names and any(map(carries, values))}
-        also = {f"__sub{k}__" for k, sub in enumerate(inner) if f"__sub{k}__" not in marks and names & set(_NAME.findall(sub))}
-        more = bool(new or also)
-        names |= new
-        marks |= also
+    One walk back from those programs answers for all substitutions, and it reads each text once. The first version
+    followed every substitution forward by itself, and a chain of 200 took seconds. A hook that runs out of time
+    checks nothing, so a long line would have passed."""
+    todo: list[str] = []                                       # every text that such a program is given
     for line in [steps, *(commandline.parse(sub) for sub in subs)]:
-        for i, step in enumerate(line):
-            words = commandline.unwrap(step["words"])
-            if not words or not any(map(carries, [*step["words"], *step["reads"], step["heredoc"] or ""])):
-                continue
-            j = i
-            while True:                                        # the program, and each one a pipe hands its output to
-                first = (commandline.unwrap(line[j]["words"]) or [""])[0]
-                if not _GIVES.fullmatch(first) and os.path.basename(first) not in _SHOWS:
-                    return True
-                if unseen and set(line[j]["writes"] + line[j]["appends"]) - commandline.NOT_FILES:
-                    return True
-                j += 1
-                if j >= len(line) or not line[j]["piped"]:
-                    break
-    return False
+        keeps = False                                          # of this program and of each one a pipe hands its output to
+        for i in range(len(line) - 1, -1, -1):
+            step = line[i]
+            first = (commandline.unwrap(step["words"]) or [""])[0]
+            keeps = (os.path.basename(first) not in _SHOWS
+                     or unseen and bool(set(step["writes"] + step["appends"]) - commandline.NOT_FILES)
+                     or i + 1 < len(line) and line[i + 1]["piped"] and keeps)
+            if keeps and first:
+                todo += [*step["words"], *step["reads"], step["heredoc"] or ""]
+    found: set[int] = set()
+    seen: set[str] = set()
+    while todo:
+        text = todo.pop()
+        names = _NAME.findall(text)
+        for n in {int(n) for n in re.findall(r"__sub(\d+)__", text)} - found:
+            found.add(n)
+            if n < len(subs):
+                names += _NAME.findall(_without_single_quoted(subs[n]))
+        for name in set(names) - seen:
+            seen.add(name)
+            todo += given.get(name, [])
+    return found
 
 
 def flows(steps: list[dict], targets: list[str], subs: list[str] = (), command: str = "") -> set[int] | None:
@@ -557,7 +556,7 @@ def flows(steps: list[dict], targets: list[str], subs: list[str] = (), command: 
             if name in plain or not all(given.get(name) or [""]):
                 return None
             todo += given[name]
-    return found | {n for n in range(len(subs)) if n not in found and _handed_on(n, steps, subs, given, unseen)}
+    return found | _handed_on(steps, subs, given, unseen)
 
 
 def shell_script(words: list[str]) -> str | None:
