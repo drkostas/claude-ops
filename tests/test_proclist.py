@@ -287,6 +287,23 @@ def test_alive_tells_running_gone_and_no_answer(monkeypatch):
     assert proclist.alive(os.getpid()) is True
 
 
+def test_a_group_runs_for_as_long_as_one_member_does(monkeypatch):
+    p = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE, start_new_session=True)
+    real = proclist.listing
+    try:
+        for ask in (real, lambda: None):        # the kernel's list, and the signal where there is none
+            monkeypatch.setattr(proclist, "listing", ask)
+            assert proclist.group_alive(p.pid) is True and proclist.group_alive(os.getpgrp()) is True
+    finally:
+        p.stdin.close()
+        p.wait()
+    for ask in (real, lambda: None):
+        monkeypatch.setattr(proclist, "listing", ask)
+        assert proclist.group_alive(p.pid) is False
+    for nothing in (None, "x", 0, 1, -5):
+        assert proclist.group_alive(nothing) is None, nothing
+
+
 def test_what_an_ended_program_held_is_free(not_collected, tmp_path, monkeypatch):
     """The heavy slot, a watcher's lock, a held worktree and a browser slot, each held by a program that has ended."""
     from claude_ops import heavy, slots, watch

@@ -14,10 +14,11 @@ milliseconds and the names and arguments of every process in 30 of processor tim
 - `processor_seconds(pid)`: the processor time it has used, for a process of the same user.
 - `folder(pid)`: the folder it runs in, for a process of the same user.
 - `alive(pid)`: whether it runs. One that has ended and was not collected by its parent does not.
+- `group_alive(pgid)`: whether a process of that group runs, for one whose leader may be gone.
 - `starts()`: how many of the kernel's numbers for processes are used since the Mac started, of `STARTS_LIMIT`.
 
 Each returns None when there is no answer, and never an empty one for "could not look". Off macOS every answer is
-None, so a caller keeps its `ps` for there. `alive` answers there too.
+None, so a caller keeps its `ps` for there. `alive` and `group_alive` answer there too.
 """
 from __future__ import annotations
 
@@ -130,6 +131,26 @@ def alive(pid) -> bool | None:
     except (OSError, ValueError, TypeError, OverflowError):
         return None
     return not _ended(pid)
+
+
+def group_alive(pgid) -> bool | None:
+    """Whether any process of the group `pgid` runs, its leader or one that outlived it. None when it cannot be told.
+    A group keeps its number for as long as it has a member, so no other process takes that number meanwhile."""
+    try:
+        pgid = int(pgid)
+        if pgid <= 1:
+            return None
+        rows = listing()
+        if rows is not None:
+            return any(r.pgid == pgid and not r.ended for r in rows.values())
+        os.killpg(pgid, 0)                      # answers for a member that ended and was not collected, too
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OSError, ValueError, TypeError, OverflowError):
+        return None
+    return True
 
 
 def _ended(pid: int) -> bool:
