@@ -48,6 +48,13 @@ def run(command, cfg=CFG, cwd="/", **more):
     f"python3 - <<'X'\nimport subprocess\nsubprocess.run(['adb', '-s', '{PHONE}', 'shell', 'input', 'tap', '1', '2'])\nX",
     f"python3 -c \"import os; os.system('adb -s {PHONE} shell input tap 1 2')\"",
     f"bash <<'X'\nadb -s {PHONE} shell input tap 1 2\nX",
+    # the act on the standard input of the device's shell, or of this one
+    f"adb -s {PHONE} shell <<'X'\ndumpsys power\ninput tap 1 2\nX",
+    f"adb -s {PHONE} shell <<< 'input tap 1 2'",
+    f"echo 'input tap 1 2' | adb -s {PHONE} shell",
+    f"printf 'dumpsys power\\ninput tap 1 2\\n' | tee said.txt | adb -s {PHONE} shell",
+    f"echo 'input tap 1 2' | adb -s {PHONE} shell sh",
+    f"echo 'adb -s {PHONE} shell input tap 1 2' | bash",
 ])
 def test_taking_the_phone_over_is_refused(command):
     said = run(command)
@@ -72,7 +79,14 @@ def test_taking_the_phone_over_is_refused(command):
     f"D={PHONE}; claude-human android tap --help",
     f"claude-human android read --serial {PHONE} --package org.example.app --json",
     f"claude-human android install --serial {PHONE} app.apk --package org.example.app --only-when-free",
+    f"echo 'dumpsys power' | adb -s {PHONE} shell",
+    f"echo 'input tap 1 2' | adb -s {PHONE} shell 'cat > /sdcard/x.txt'",
+    f"echo 'input tap 1 2' > x.txt; adb -s {PHONE} shell dumpsys power",
+    f"echo 'input tap 1 2' | wc -c; adb -s {PHONE} shell",
     # another device
+    "echo 'input tap 1 2' | adb -s emulator-5554 shell",
+    f"adb connect {PHONE}; adb -s emulator-5554 shell <<'X'\ninput tap 1 2\nX",
+    "python3 - <<'X'\n# not on 192.0.2.10:5555\nimport os\nos.system('adb -s emulator-5554 shell input tap 1 2')\nX",
     "adb -s emulator-5554 shell input tap 1 2",
     "adb -e shell input tap 1 2",
     "adb -s 192.0.2.101:5555 shell input keyevent 224",
@@ -135,6 +149,25 @@ def test_a_script_is_judged_when_it_is_started(tmp_path):
     assert run("bash x.sh", cwd=tmp_path) is None
 
 
+def test_a_script_that_connects_and_then_names_no_device(tmp_path):
+    f = tmp_path / "x.sh"
+    f.write_text(f"adb connect {PHONE}\nadb shell input tap 1 2\n")
+    for command in ("bash x.sh", "source x.sh", ". ./x.sh", "bash < x.sh"):
+        assert "the phone" in (run(command, cwd=tmp_path) or ""), command
+    for text in (f"adb connect {PHONE}\nadb shell dumpsys power\n", "adb shell input tap 1 2\n",
+                 f"# never {PHONE}\nadb -s emulator-5554 shell input tap 1 2\n",
+                 f"# never {PHONE}\nexport ANDROID_SERIAL=emulator-5554\nadb shell input tap 1 2\n"):
+        f.write_text(text)
+        assert run("bash x.sh", cwd=tmp_path) is None, text
+
+
+def test_a_file_handed_to_the_shell_of_the_device(tmp_path):
+    (tmp_path / "taps.txt").write_text("input tap 1 2\n")
+    assert run(f"adb -s {PHONE} shell < taps.txt", cwd=tmp_path)
+    (tmp_path / "taps.txt").write_text("dumpsys power\n")
+    assert run(f"adb -s {PHONE} shell < taps.txt", cwd=tmp_path) is None
+
+
 def test_a_script_that_is_given_the_device_is_judged_too(tmp_path):
     (tmp_path / "x.sh").write_text(SCRIPT.format(serial="$1"))
     assert run(f"bash x.sh {PHONE}", cwd=tmp_path)
@@ -157,11 +190,14 @@ def test_a_program_that_names_the_device_by_its_code_name(tmp_path):
     assert run("python3 x.py", cwd=tmp_path) is None
 
 
-def test_a_program_git_tracks_goes_through(tmp_path):
+def test_a_program_the_commit_holds_goes_through(tmp_path):
     (tmp_path / "x.sh").write_text(SCRIPT.format(serial=PHONE))
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     assert run("bash x.sh", cwd=tmp_path)
-    subprocess.run(["git", "-C", str(tmp_path), "add", "x.sh"], check=True)
+    git = ["git", "-C", str(tmp_path), "-c", "user.name=x", "-c", "user.email=x@example.org"]
+    subprocess.run([*git, "add", "x.sh"], check=True)
+    assert run("bash x.sh", cwd=tmp_path), "added and not committed, so nobody has read it"
+    subprocess.run([*git, "commit", "-q", "--no-verify", "-m", "x"], check=True)
     assert run("bash x.sh", cwd=tmp_path) is None
 
 
