@@ -1,0 +1,1 @@
+A new hook, `guide_files`, has a session read a skill as a file. The text of an opened skill comes back after every compaction, while the text of a file does not. After a compaction the hook names the files in one line, so that a job that goes on can read its guide again.

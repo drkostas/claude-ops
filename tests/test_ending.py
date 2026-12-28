@@ -51,6 +51,7 @@ CASES = {
     "quoted_globs": (None, bash("find . -name *.py")),
     "unwritten_reads": (None, bash("git fetch --no-write-fetch-head origin main && git rev-parse FETCH_HEAD")),
     "mail_guard": ({"send_tools": ["mcp__mail__send"], "rules": []}, ("mcp__mail__send", {"account": "a", "to": "eve@example.org", "subject": "x", "body": "x"})),
+    "guide_files": (None, ("Skill", {"skill": "charts", "text": "x"})),
     "rtk_rewrite": (None, None),
     "ignores_stdin": (None, bash("ls | rtk proxy grep x")),
 }
@@ -97,6 +98,8 @@ def place(tmp_path, monkeypatch):
     git(tmp / "repo", "remote", "add", "origin", "https://github.com/example-org/service.git")
     (tmp / "repo" / "a.txt").write_text("<" * 7 + " HEAD\nx\n" + "=" * 7 + "\ny\n" + ">" * 7 + " z\n")
     (tmp / "notes.md").write_text("mine")
+    (tmp / ".claude" / "skills" / "charts").mkdir(parents=True)
+    (tmp / ".claude" / "skills" / "charts" / "SKILL.md").write_text("# Charts\n\nUse one axis.\n")
     (tmp / "holders" / str(os.getpid())).write_text(f"{tmp / 'repo'}\n")
     (tmp / "vis.json").write_text(json.dumps({"example-org/service": ["PUBLIC", time.time()]}))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
