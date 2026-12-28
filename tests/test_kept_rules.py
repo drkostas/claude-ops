@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -39,14 +40,15 @@ def says(k, rules, monkeypatch, capsys, skip=(), **payload):
     argv = ["--copy", k.file, "--source", str(rules)] + [w for s in skip for w in ("--skip", s)]
     assert hook.main(argv) == 0
     out = capsys.readouterr().out
-    return json.loads(out)["hookSpecificOutput"] if out else None
+    said = json.loads(out) if out else None
+    return said.get("hookSpecificOutput", said) if said else None
 
 
 def test_the_copy_holds_every_line_and_the_settings_leave_the_file_out(tmp_path, rules):
     k = kept(tmp_path, rules, leave_out=["/x/OLD.md"])
     assert rules.read_text().rstrip() in Path(k.file).read_text() and str(rules) in Path(k.file).read_text()
     s = json.loads(Path(k.settings).read_text())
-    assert s["claudeMdExcludes"] == [str(rules), "/x/OLD.md"] and set(s["hooks"]) == {"SessionStart", "SubagentStart", "PreToolUse"}
+    assert s["claudeMdExcludes"] == [str(rules), "/x/OLD.md"] and set(s["hooks"]) == {"SessionStart", "SubagentStart", "SubagentStop", "PreToolUse"}
     assert json.loads(Path(k.ultracode).read_text()) == {**s, "ultracode": True}
 
 
@@ -261,6 +263,99 @@ def test_a_kind_that_never_had_them_is_left_alone(tmp_path, rules, monkeypatch, 
     for more in ({"hook_event_name": "PreToolUse", "tool_input": {"prompt": "x", "subagent_type": kind}},
                  {"hook_event_name": "SubagentStart", "agent_type": kind}):
         assert says(k, rules, monkeypatch, capsys, skip=["reader"], **more) is None
+
+SCRIPT = '''export const meta = {
+  name: 'two', // a brace in a comment }
+  description: "with a } and a ' in it",
+  phases: [{ title: 'Do' }],
+}
+phase('Do')
+const text = args ? args.word : 'none'
+const r = await parallel([() => agent('look at ' + text), () => agent('search', {agentType: 'Explore', label: 'own'}), () => agent()])
+return r
+'''
+#: what Claude Code gives a script, as far as these tests need it. It prints what every helper was asked
+RUN = '''const calls = []; const agent = async (p, o) => { calls.push([p ?? null, o ?? null]); return 'x' }
+const parallel = a => Promise.all(a.map(f => f())), phase = () => {}, args = %s;
+(async () => { const back = await (async () => { %s })(); console.log(JSON.stringify([calls, back])) })()'''
+
+
+def flow(k, rules, monkeypatch, capsys, **tool_input):
+    out = says(k, rules, monkeypatch, capsys, hook_event_name="PreToolUse", tool_name="Workflow", cwd=str(rules.parent), tool_input=tool_input)
+    assert not out or "permissionDecision" not in out       # whoever is asked about a workflow is still asked
+    return out and out["updatedInput"]
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node to run a workflow's script")
+@pytest.mark.parametrize("given, word", [({"args": {"word": "this"}}, "this"), ({}, "none")])
+def test_every_helper_of_a_workflow_has_the_rules_before_its_task(tmp_path, rules, monkeypatch, capsys, given, word):
+    k = kept(tmp_path, rules)
+    new = flow(k, rules, monkeypatch, capsys, script=SCRIPT, title="kept", **given)
+    # Claude Code repeats `args` to the session, and the session opens the script to change it, where long lines are cut
+    assert new["title"] == "kept" and new.get("args") == given.get("args")
+    assert [("Never push to main" in x) for x in new["script"].splitlines()] == [False] * (len(new["script"].splitlines()) - 1) + [True]
+    js = RUN % (json.dumps(new.get("args")) if "args" in new else "undefined", new["script"].replace("export const", "const", 1))
+    calls, back = json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True).stdout)
+    first, explore, empty = calls
+    assert first[0].startswith("<rules>\n") and rules.read_text() in first[0] and first[0].endswith(f"\n\nYour task:\nlook at {word}")
+    assert first[1] == {"label": f"look at {word}"} and explore == ["search", {"agentType": "Explore", "label": "own"}]
+    assert empty == [None, None] and back == ["x"] * 3
+    # an error names the line that the author wrote
+    assert [i for i, x in enumerate(new["script"].splitlines()) if "phase('Do')" in x] == [5]
+
+
+def test_a_script_in_a_file_is_read_and_one_from_an_earlier_run_is_not_changed_twice(tmp_path, rules, monkeypatch, capsys):
+    k = kept(tmp_path, rules)
+    write(rules.parent / "flow.js", SCRIPT)
+    new = flow(k, rules, monkeypatch, capsys, scriptPath="flow.js", args=[1])
+    assert "scriptPath" not in new and new["script"].count("const __agent") == 1 and new["args"] == [1]
+    earlier = str(write(rules.parent / "earlier.js", new["script"]))
+    write(rules, rules.read_text() + "- A new rule.\n")
+    again = flow(k, rules, monkeypatch, capsys, scriptPath=earlier)["script"]
+    assert again.count("const __agent") == again.count("function __before") == 1 and "A new rule." in again
+    assert again.splitlines()[:-1] == new["script"].splitlines()[:-1]
+    # a run that goes on keeps the text it had, or every helper would run again
+    assert flow(k, rules, monkeypatch, capsys, scriptPath=earlier, resumeFromRunId="wf_abcdef") is None
+
+
+@pytest.mark.parametrize("given", [{"name": "saved"}, {"scriptPath": "nowhere.js"}, {"script": "return 1"}, {"script": "export const meta = {name: 'x'"},
+                                   {"script": "export const meta = {name: 'x'}\nconst agent = 1"},
+                                   {"script": "export const meta = {name: 'x'}\n//" + "x" * hook.LONGEST}])
+def test_a_workflow_whose_script_cannot_be_changed_is_left_as_it_is(tmp_path, rules, monkeypatch, capsys, given):
+    assert flow(kept(tmp_path, rules), rules, monkeypatch, capsys, **given) is None
+
+
+def ends(k, rules, monkeypatch, capsys, entries, kind="workflow-subagent"):
+    path = write(rules.parent / "agent.jsonl", "".join(json.dumps(e) + "\n" for e in entries) + '{"type": "us')
+    return says(k, rules, monkeypatch, capsys, hook_event_name="SubagentStop", agent_type=kind, agent_transcript_path=str(path))
+
+
+def user(content):
+    return {"type": "user", "message": {"role": "user", "content": content}}
+
+
+def test_a_helper_cannot_end_before_it_has_read_the_rules_whole(tmp_path, rules, monkeypatch, capsys):
+    write(rules, "".join(f"Rule {i} of the person.\n" for i in range(100)) + "x" * 5000 + "\n")
+    k = kept(tmp_path, rules)
+    lines = rules.read_text().splitlines()
+    part = user([{"type": "tool_result", "content": [{"type": "text", "text": "\n".join(f"{i}\t{x[:2000]}" for i, x in enumerate(lines[:90]))}]}])
+    whole = user([{"type": "tool_result", "content": "\n".join(f"{i}\t{x[:2000]}" for i, x in enumerate(lines))}])
+    # what it wrote itself is not what it was given
+    own = {"type": "assistant", "message": {"content": [{"type": "text", "text": rules.read_text()}]}}
+    out = ends(k, rules, monkeypatch, capsys, [user("Do it."), own, part])
+    assert out["decision"] == "block" and str(rules) in out["reason"]
+    assert ends(k, rules, monkeypatch, capsys, [user("Do it."), whole]) is None
+    assert ends(k, rules, monkeypatch, capsys, [user(f"<rules>\n{rules.read_text()}</rules>\n\nYour task:\nDo it.")]) is None
+    assert ends(k, rules, monkeypatch, capsys, [user("Do it.")], kind="Explore") is None
+    # Claude Code's own helper of a compaction has no kind, and its transcript is not there
+    for path in (tmp_path / "gone.jsonl", rules.parent / "agent.jsonl"):
+        assert says(k, rules, monkeypatch, capsys, hook_event_name="SubagentStop", agent_type="", agent_transcript_path=str(path)) is None
+    with pytest.raises(FileNotFoundError):
+        says(k, rules, monkeypatch, capsys, hook_event_name="SubagentStop", agent_type="general-purpose", agent_transcript_path="/nowhere")
+    # a kind that cannot read a file ends at last, and the person hears it
+    asked = [user(out["reason"])] * hook.TRIES
+    assert ends(k, rules, monkeypatch, capsys, asked[1:])["decision"] == "block"
+    assert "without reading" in ends(k, rules, monkeypatch, capsys, asked)["systemMessage"]
 
 
 def test_the_command_in_the_settings_file_runs(tmp_path, rules):
