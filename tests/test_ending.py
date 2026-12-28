@@ -41,6 +41,7 @@ CASES = {
     "stray_refs": (None, bash("git -C {tmp}/repo fetch origin +refs/pull/7/head:refs/pr/7")),
     "kept_out": ({"rules": [{"files": ["{tmp}/repo/*.md"], "text": "quuxcorp"}]}, bash("echo quuxcorp > {tmp}/repo/n.md")),
     "no_restore": ({"rules": [{"command": "tool init", "files": ["{tmp}/notes.md"], "message": "No."}]}, bash("tool init")),
+    "helper_acts": ({"acts": [{"what": "sends a message", "commands": ["^notify"]}]}, bash("notify all")),
     "no_way_back": ({"databases": [{"names": ["production"]}]}, bash("dropdb production")),
     "wide_kill": ({"protected": {"names": ["sshd"]}}, bash("pkill -f sshd")),
     "clock_ahead": ({"tools": {"mcp__notes__add": ["text"]}}, ("mcp__notes__add", {"text": "It was done at {soon}."})),
@@ -122,7 +123,7 @@ def run(name, call, settings, tmp, monkeypatch, capsys):
             f.write(settings if isinstance(settings, str) else json.dumps(fill(settings, tmp)))
         argv = ["--config", path]
     tool, given = fill(call, tmp)
-    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"tool_name": tool, "tool_input": given, "cwd": str(tmp)})))
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"tool_name": tool, "tool_input": given, "cwd": str(tmp), "agent_id": "a1"})))
     monkeypatch.setattr("sys.argv", [name, *argv])
     main = importlib.import_module(f"claude_ops.hooks.{name}").main
     rc = main(argv) if main.__wrapped__.__code__.co_argcount else main()

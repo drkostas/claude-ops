@@ -1,0 +1,188 @@
+"""The helper-acts hook: an act that belongs to the session is refused in a helper, and near misses go through.
+
+Everything here is invented, and no command is run: the hook only judges."""
+import json
+import subprocess
+
+import pytest
+
+from claude_ops.hooks import helper_acts as hook
+
+CFG = {"acts": [
+    {"what": "sends a message", "commands": [r"^notify\.sh (?!list\b)\w", r"^python -m notes\.send\b"], "but": [r" --help\b"],
+     "tools": "mcp__chat__.*", "but_tools": "mcp__chat__(?:list|read)_.*"},
+    {"what": "changes the live database", "databases": ["production"], "connections": ["LIVE_DSN"],
+     "commands": [r"^migrate\.sh\b"], "but": [r"\bSTAGE=test\b", r"\bPGOPTIONS=[^=]*default_transaction_read_only=on"]},
+    {"what": "stops a service", "commands": [r"^launchctl bootout\b"]},
+    {"what": "makes a commit", "trusted_may": True, "commands": [r"^git (?:commit|merge)(?![\w-])"], "but": [r" --dry-run\b"]},
+    {"what": "opens a pull request", "trusted_may": True, "commands": [r"^gh pr create\b"], "tools": "mcp__github__create_pull_request"},
+    {"what": "deletes a file", "trusted_may": True, "deletes_outside": ["{tmp}/scratch"]}],
+    "trusted": {"kinds": ["general-purpose"], "models": "^claude-(?:opus|fable)-"}, "way": "Write it in your last message."}
+
+
+@pytest.fixture
+def place(tmp_path):
+    """A folder with a scratch folder, a file to lose, and a session with one helper on each of two models."""
+    (tmp_path / "scratch/a").mkdir(parents=True)
+    (tmp_path / "keep.txt").write_text("x\n")
+    (tmp_path / "scratch/old.txt").write_text("x\n")
+    folder = tmp_path / "s1/subagents"
+    (folder / "workflows/wf_1").mkdir(parents=True)
+    for ident, model in (("big1", "claude-opus-9-9"), ("small1", "claude-haiku-9-9"), ("workflows/wf_1/agent-flow1", "claude-fable-9")):
+        name = ident if "/" in ident else f"agent-{ident}"
+        lines = [{"type": "user", "message": {"content": '"model":"claude-opus-1" "assistant"'}},
+                 {"type": "assistant", "message": {"model": model, "content": []}},
+                 {"type": "assistant", "message": {"model": "<synthetic>", "content": []}}]
+        (folder / f"{name}.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines) + '{"type":"assistant","mess')
+    return tmp_path
+
+
+def ask(place, command=None, tool="Bash", ident="small1", kind="general-purpose", cfg=None, **given):
+    payload = {"tool_name": tool, "tool_input": {"command": command} if command is not None else given, "cwd": str(place),
+               "transcript_path": str(place / "s1.jsonl")}
+    if ident:
+        payload.update(agent_id=ident, agent_type=kind)
+    text = json.dumps(CFG if cfg is None else cfg).replace("{tmp}", str(place))
+    return hook.check(payload, json.loads(text))
+
+
+REFUSED = {
+    "a script by its path": "/opt/x/notify.sh send --text hi",
+    "a script behind a shell": "bash /opt/x/notify.sh send --text hi",
+    "a module": "cd /opt && PYTHONPATH=. /usr/bin/python3 -P -m notes.send hi",
+    "after another command": "ls && notify.sh send hi",
+    "inside a string for a shell": "bash -c 'notify.sh send hi'",
+    "a line given to a shell": "echo 'notify.sh send hi' | bash",
+    "a loop": "for t in a b; do notify.sh send $t; done",
+    "a wrapper in front": "timeout 5 nohup notify.sh send hi",
+    "a command that goes on by itself": "claude-ops detach -- notify.sh send hi",
+    "a script the line writes": "cat > x.sh <<'E'\nnotify.sh send hi\nE\nbash x.sh",
+    "a program that starts it": "python3 - <<'E'\nimport subprocess\nsubprocess.run(['notify.sh', 'send', 'hi'])\nE",
+    "a program that starts it as a text": "python3 -c 'import os; os.system(\"notify.sh send hi\")'",
+    "a statement that writes": "psql -d production -c 'update t set a=1'",
+    "a statement in a here-document": "psql production <<'E'\nselect 1;\ninsert into t values (1);\nE",
+    "a statement behind a pipe": "echo 'delete from t where a=1' | psql -d production",
+    "a write inside a reading statement": "psql -d production -c 'with g as (delete from t returning a) select * from g'",
+    "a new table from a select": "psql -d production -c 'select a into b from t'",
+    "the database by its address": "psql postgresql://u@h/production -c 'create table x(a int)'",
+    "the database in a variable": "PGDATABASE=production psql -c 'drop table t'",
+    "dropping it": "dropdb production",
+    "a statement in a program": "python3 - <<'E'\nimport psycopg\nwith psycopg.connect('dbname=production') as c:\n    c.execute('update t set a=1')\nE",
+    "a statement over a known connection": "python3 - <<'E'\nfrom app import LIVE_DSN\nimport psycopg\npsycopg.connect(LIVE_DSN).execute(f'delete from {t}')\nE",
+    "a migration": "./migrate.sh",
+    "a service": "launchctl bootout gui/501/org.example.x",
+    "a commit": "git -C /opt/x -c user.name=t commit -m 'a change'",
+    "a merge": "git merge feat/x",
+    "a pull request with the repository in front": "gh -R o/r pr create --title x",
+    "a file": "rm keep.txt",
+    "a file by a loop": "for f in keep.txt; do rm -f $f; done",
+    "a file by its pattern": "rm keep.*",
+    "a file nobody can name": "rm -rf \"$WHERE\"",
+    "a file by find": "find . -name '*.txt' -delete",
+    "the scratch folder itself": "rm -rf scratch",
+    "a way out of the scratch folder": "rm scratch/../keep.txt",
+}
+PASSES = {
+    "reading messages": "/opt/x/notify.sh list --all",
+    "the help": "notify.sh send --help",
+    "a text about it": "echo 'run notify.sh send hi' > scratch/plan.txt",
+    "a search for it": "grep -rn 'notify.sh send' .",
+    "reading the database": "psql -d production -c \"select 'update t set a=1' from t -- delete from t\"",
+    "reading in a transaction": "psql -d production -c 'begin; set statement_timeout=5; explain select 1; rollback' -c '\\timing on'",
+    "a common table": "psql -d production -c 'with g as (select 1) select * from g'",
+    "another database": "psql -d try_test -c 'update t set a=1'",
+    "a connection that cannot write": "PGOPTIONS='-c default_transaction_read_only=on' psql -d production -c 'create temp table x(a int)'",
+    "a program that reads": "python3 - <<'E'\nfrom app import LIVE_DSN\nimport psycopg\npsycopg.connect(LIVE_DSN).execute('select 1')\nE",
+    "a program that edits such a program": "python3 - <<'E'\ns = open('a.py').read()\nopen('a.py', 'w').write(s.replace('LIVE_DSN', "
+                                          "\"execute('delete from t')\"))\nE",
+    "a program that puts its statement together": "python3 - <<'E'\nimport subprocess\nsubprocess.run(['psql', '-d', 'production', '-c', q])\nE",
+    "a migration of a copy": "STAGE=test ./migrate.sh",
+    "a migration of a copy, set before": "export STAGE=test; ./migrate.sh",
+    "looking at a service": "launchctl print gui/501/org.example.x",
+    "a word of git that begins the same": "git merge-base --is-ancestor a b",
+    "a commit that is only tried": "git commit --dry-run",
+    "reading git": "git status && git log --grep=commit",
+    "a program with the same beginning": "git-commit-count",
+    "a pull request": "gh pr view 5 -R o/r",
+    "a file in the scratch folder": "rm -rf scratch/a scratch/old.txt",
+    "a file in the scratch folder by its pattern": "rm -f scratch/*.txt scratch/none-*",
+    "a file whose end is not known": "rm -f scratch/a/$NAME",
+    "finding files": "find . -name '*.txt'",
+}
+
+
+@pytest.mark.parametrize("name", REFUSED)
+def test_a_helper_is_refused(name, place):
+    why = ask(place, REFUSED[name])
+    assert why and why.startswith("this ") and why.endswith("Write it in your last message.")
+
+
+@pytest.mark.parametrize("name", PASSES)
+def test_a_near_miss_goes_through(name, place):
+    assert ask(place, PASSES[name]) is None
+
+
+@pytest.mark.parametrize("name", REFUSED)
+def test_the_session_itself_is_never_judged(name, place):
+    assert ask(place, REFUSED[name], ident="") is None
+    assert ask(place, REFUSED[name], ident="", cfg={"acts": 5}) is None
+
+
+def test_a_tool_is_judged_by_its_whole_name(place):
+    assert ask(place, tool="mcp__chat__send")
+    assert ask(place, tool="mcp__chat__list_rooms") is None
+    assert ask(place, tool="mcp__chat__list") and ask(place, tool="mcp__chats__send") is None
+    assert ask(place, tool="Write", file_path="/x") is None
+
+
+def test_only_a_trusted_helper_may_do_what_is_open_to_it(place):
+    commit = "git commit -m x"
+    assert ask(place, commit, ident="big1") is None and ask(place, commit, ident="flow1") is None
+    assert ask(place, commit, ident="small1"), "the kind is right and the model is not"
+    assert ask(place, commit, ident="big1", kind="Explore"), "the model is right and the kind is not"
+    assert ask(place, commit, ident="gone1"), "a helper whose model cannot be read"
+    assert ask(place, commit, ident="../s1/subagents/agent-big1"), "a number that is no number"
+    assert ask(place, tool="mcp__github__create_pull_request", ident="big1") is None
+
+
+def test_a_trusted_helper_is_still_kept_from_the_rest(place):
+    assert "sends a message" in ask(place, "git commit -m x && notify.sh send hi", ident="big1")
+    assert ask(place, "launchctl bootout x", ident="big1")
+
+
+def test_nobody_is_trusted_without_a_word_on_who(place):
+    for who in ({}, None, {"kinds": []}, [], {"models": "["}):
+        assert ask(place, "git commit -m x", ident="big1", cfg={**CFG, "trusted": who})
+    assert ask(place, "git commit -m x", ident="big1", kind="any", cfg={**CFG, "trusted": {"models": "opus"}}) is None
+
+
+def test_a_script_counts_unless_a_commit_holds_it(place):
+    repo = place / "repo"
+    repo.mkdir()
+    (repo / "go.sh").write_text("notify.sh send hi\n")
+    (repo / "go.py").write_text("import subprocess\nsubprocess.run('notify.sh send hi', shell=True)\n")
+    for line in ("bash repo/go.sh", "python3 repo/go.py", "cd repo && . ./go.sh"):
+        assert ask(place, line)
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.org"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "add", "go.sh", "go.py"], check=True)
+    assert ask(place, "bash repo/go.sh"), "nobody has read what is only added"
+    subprocess.run([*git, "commit", "-q", "-m", "a"], check=True)
+    for line in ("bash repo/go.sh", "python3 repo/go.py"):
+        assert ask(place, line) is None
+
+
+def test_it_does_nothing_without_settings_and_says_when_they_cannot_be_read(place, monkeypatch, capsys):
+    call = json.dumps({"tool_name": "Bash", "tool_input": {"command": "notify.sh send hi"}, "cwd": str(place), "agent_id": "a1"})
+
+    def run(*args):
+        monkeypatch.setattr("sys.stdin", __import__("io").StringIO(call))
+        return hook.main(list(args))
+    monkeypatch.setenv(hook.CONFIG_ENV, "")
+    monkeypatch.setattr(hook, "DEFAULT_CONFIG", str(place / "none.json"))
+    assert run() == 0 and not hasattr(run(), "why")
+    (place / "bad.json").write_text("[1]")
+    assert run("--config", str(place / "bad.json")).why
+    (place / "good.json").write_text(json.dumps(CFG))
+    assert run("--config", str(place / "good.json")) == 2
+    assert capsys.readouterr().err.startswith("Blocked: this sends a message, and a helper leaves that to the session")

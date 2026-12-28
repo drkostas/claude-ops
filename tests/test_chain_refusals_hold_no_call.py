@@ -86,6 +86,7 @@ CASES = {
     "guarded_labels": lambda tmp, w: (bash(f"gh pr edit 12 -R example-org/{w} --add-label {w}"),
                                       {"rules": [{"labels": [w], "message": "Ask."}]}),
     "held_worktrees": held_worktrees,
+    "helper_acts": lambda tmp, w: ({**bash(f"notify {w}"), "agent_id": "a1", "agent_type": w}, {"acts": [{"what": "sends a message", "commands": ["^notify"]}]}),
     "ignores_stdin": lambda tmp, w: (bash(f"echo {w} | rtk proxy grep {w}"), None),
     "held_devices": lambda tmp, w: (bash(f"adb -s 192.0.2.10:5555 shell am start -d {w}"),
                                     {"devices": [{"name": "the phone", "serials": ["192.0.2.10:5555"]}]}),
