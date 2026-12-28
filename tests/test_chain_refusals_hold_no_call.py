@@ -117,7 +117,8 @@ CASES = {
 def test_every_check_that_can_refuse_is_here():
     folder = Path(hooks.__file__).parent
     says = {f.stem for f in folder.glob("*.py") if re.search(r"""print\((UUID\.sub\(REDACTED, )?f?["']Blocked:""", f.read_text())}
-    assert says - {"chain"} == set(CASES)
+    # named_start judges the start of a session, and its test shows that no word of the prompt is told
+    assert says - {"chain", "named_start"} == set(CASES)
 
 
 @pytest.mark.parametrize("word", WORDS)

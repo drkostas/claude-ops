@@ -64,7 +64,8 @@
       "status": "in_use"
     },
     "named_start": {
-      "status": "experimental"
+      "status": "conditional",
+      "reason": "it is for a setup where programs start Claude Code too, and it stands at UserPromptSubmit"
     },
     "no_restore": {
       "status": "in_use"
