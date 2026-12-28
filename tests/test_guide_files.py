@@ -133,5 +133,15 @@ def test_old_notes_are_removed(home, monkeypatch, capsys):
     run(monkeypatch, capsys, {**call(), "session_id": "old"})
     old = g.notes("old")
     os.utime(old, (0, 0))
+    strange = old.parent / "letter.txt"
+    strange.write_text("mine")
+    os.utime(strange, (0, 0))
     run(monkeypatch, capsys, {**call(), "session_id": "new"})
     assert not old.exists() and g.notes("new").is_file()
+    assert strange.read_text() == "mine"
+
+
+def test_a_helper_is_sent_to_the_file_and_leaves_no_note_for_the_session(home, monkeypatch, capsys):
+    skill(home / "home", "charts")
+    assert run(monkeypatch, capsys, {**call(), "session_id": "s-1", "agent_id": "a1"})[0] == 2
+    assert run(monkeypatch, capsys, started("s-1")) == (0, "", "")

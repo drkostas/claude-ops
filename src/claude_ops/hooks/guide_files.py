@@ -26,7 +26,8 @@ After a compaction Claude Code brings back at most the first 5,000 tokens of a s
 whole file again. So a long guide for a job over many compactions can cost more this way. Name such a one with `--keep`.
 
 The paths are kept in a small file for each conversation, in `CLAUDE_OPS_GUIDE_FILES`, else
-`~/.local/state/claude-ops/guide-files`, and a file nobody wrote to for 60 days is removed.
+`~/.local/state/claude-ops/guide-files`. Such a file ends in `.guides`, and one that nobody wrote to for 60 days is removed.
+A helper reads the file too and makes no note, because the note would go to the conversation that started it.
 """
 from __future__ import annotations
 
@@ -40,6 +41,8 @@ from pathlib import Path
 
 from . import ending
 
+#: the ending of the notes, so that the clean-up never touches a file of somebody else
+ENDING = ".guides"
 #: what makes a skill more than its text
 MADE = re.compile(r"\$ARGUMENTS|\$\d|!`|\$\{CLAUDE_|^\s*```!", re.M)
 FRONT = re.compile(r"^(?:context|arguments|allowed-tools|disallowed-tools|model|effort|hooks|agent)\s*:", re.M)
@@ -81,7 +84,7 @@ def notes(session: str) -> Path | None:
     if not re.fullmatch(r"[\w-]+", session):
         return None
     folder = os.environ.get("CLAUDE_OPS_GUIDE_FILES") or "~/.local/state/claude-ops/guide-files"
-    return Path(folder).expanduser() / session
+    return Path(folder).expanduser() / f"{session}{ENDING}"
 
 
 def remember(session: str, path: Path) -> None:
@@ -92,7 +95,7 @@ def remember(session: str, path: Path) -> None:
     note.parent.mkdir(parents=True, exist_ok=True)
     had = note.read_text(encoding="utf-8").splitlines() if note.is_file() else []
     note.write_text("\n".join([p for p in had if p != str(path)] + [str(path)]) + "\n", encoding="utf-8")
-    for old in note.parent.iterdir():
+    for old in note.parent.glob(f"*{ENDING}"):
         if old.is_file() and time.time() - old.stat().st_mtime > 60 * 86400:
             old.unlink(missing_ok=True)
 
@@ -122,7 +125,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     why = check(payload, set(a.keep), a.also)
     if why:
-        remember(str(payload.get("session_id") or ""), file_of(str(payload["tool_input"]["skill"]), str(payload.get("cwd") or ""), a.also))
+        if not payload.get("agent_id"):
+            remember(str(payload.get("session_id") or ""), file_of(str(payload["tool_input"]["skill"]), str(payload.get("cwd") or ""), a.also))
         print(f"Blocked: {why}", file=sys.stderr)
         return 2
     return 0
