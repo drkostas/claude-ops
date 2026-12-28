@@ -179,6 +179,29 @@ def test_other_tools_are_ignored():
     assert hook.check({"tool_name": "Write", "tool_input": {"command": "kill -1"}}, CFG, fake([])) is None
 
 
+@pytest.mark.parametrize("sub", [
+    "sed 's/a)b//' f", 'grep "a)b" f', "grep a\\)b f", "grep 'a(b' f", "echo \"$(grep 'a)b' f)\"", "printf $'a\\')b' f",
+    "wc -l f # it's a) list\n", "echo 'a)' | grep \"b')\"", "true; (cd /tmp && ls 'a)')", "echo \"a \\\" b)\"",
+])
+@pytest.mark.parametrize("frame", ["X=$({})", 'echo "$({})"', "diff <({}) g"])
+def test_a_bracket_in_quotes_ends_no_substitution(sub, frame, monkeypatch):
+    """The shell reads such a bracket as a letter. Read as the end, the rest of the line had quotes that did not pair, so the
+    whole call went on unjudged."""
+    missed = []
+    monkeypatch.setattr(hook.ending, "fault", missed.append)
+    line = frame.format(sub)
+    text, subs = hook.split_substitutions(line)
+    assert subs == [sub] and "__sub0__" in text
+    assert hook.check_command(line + "; kill 4242", {}, lambda *a: []) is None and missed == []
+    assert "killall" in hook.check_command(line + "; killall node", {}, lambda *a: [])
+    assert "killall" in hook.check_command(frame.format("killall node; " + sub), {}, lambda *a: [])
+    assert missed == []
+
+
+def test_a_substitution_whose_quotes_do_not_pair_is_still_read():
+    assert hook.split_substitutions("X=$(echo it's); ls") == ("X=__sub0__; ls", ["echo it's"])
+
+
 def test_an_unfinished_quote_fails_open():
     assert run("kill 'oops") is None
 
