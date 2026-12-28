@@ -1035,6 +1035,23 @@ renamed over it only while it still holds those bytes, and read and rebuilt agai
 program wrote meanwhile. A copy of what it replaced is kept unless `--no-backup` is given. The
 parked file is written with mode 0600, since definitions hold keys.
 
+## Keep rarely used tools out of the start of a session
+
+Claude Code puts the full text of its own tools, and of a server that asks for it, in front of every session, and the model reads it again with every step. A tool you use once a week costs as much there as one you use all day. `waiting-tools` is a small add-on for Claude Code that moves the tools you name behind the tool search. Nothing is taken away. Claude still sees each name in its list and loads the text when it needs the tool, which takes one step more.
+
+Name them in `~/.claude/settings.json`, separated by commas. A name that ends in `*` stands for every tool that begins so.
+
+```json
+{
+  "env": { "CLAUDE_CODE_PLUGIN_DIRS": "/path/to/claude_ops/mods/waiting-tools" },
+  "pluginConfigs": { "waiting-tools@inline": { "options": { "tools": "mcp__docs__*, Workflow, ReportFindings" } } }
+}
+```
+
+`python3 -c "import claude_ops, pathlib; print(pathlib.Path(claude_ops.__file__).parent / 'mods' / 'waiting-tools')"` prints the path. Until you name a tool the add-on changes nothing, and `ToolSearch` never waits. A session takes the change at its next start. The two lines out of the file bring everything back. `/context` shows what stands in front and what waits. In a session with 19 tools in front, naming 12 of them took about 12,000 tokens off the start. The add-on needs Claude Code 2.1.280 or later and about 20 MB of memory in each session.
+
+For one MCP server alone you need no add-on. `"alwaysLoad": false` in its entry does the same.
+
 ## Run one MCP server for every session
 
 ```bash

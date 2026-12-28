@@ -1,0 +1,13 @@
+{
+  "name": "waiting-tools",
+  "version": "0.1.0",
+  "description": "Keeps the tools you name out of the start of a session, until Claude searches for them",
+  "userConfig": {
+    "tools": {
+      "type": "string",
+      "title": "Tools that wait",
+      "description": "Tool names, separated by commas. A name that ends in * stands for every tool that begins so, as in mcp__docs__*. Empty changes nothing.",
+      "default": ""
+    }
+  }
+}
