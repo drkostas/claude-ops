@@ -125,6 +125,12 @@ def _tokens(command: str) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
 _BRANCH_ENDS = {";;", ";&", ";;&", ";|"}
 
 
+def _names_a_function(words: list[str], before: tuple[str, ...]) -> bool:
+    """Whether `words` with the two tokens that follow them are the head of a function, `f()` or `function f`."""
+    named = words[1:] if words[:1] == ["function"] else words
+    return len(named) == 1 and (named is not words or before == ("(", ")"))
+
+
 def parse(command: str) -> list[dict]:
     """The command line as simple commands (split on &&, ||, ;, |, & and newlines), each as
     {"words": [...], "writes": [files its output is redirected into],
@@ -135,7 +141,8 @@ def parse(command: str) -> list[dict]:
     a newline as "\\n", or "" for the last command), "frames": the subshells it runs in, each `(` or
     `$(` as its own number, outermost first}.
     A command of a `case` branch is one of its own: the patterns in front of it are no words of it, and
-    those of the first branch stay with the `case`.
+    those of the first branch stay with the `case`. The commands of a function's body are commands of the line, and its
+    name is no word of the first one.
     Line continuations are joined, here-document bodies are kept apart from the words, and
     redirections and subshell parentheses are not words. A quote whose end is not found gives [], and the hook that
     asked has then not judged the call (`ending.fault`): the shell reads some such lines all the same, since the `)` of a
@@ -157,7 +164,7 @@ def parse(command: str) -> list[dict]:
     cases: list[int] = []                     # for each open `case`, how many subshells were open around it
     asked: int | None = None                  # the same for a `case` whose `in` has not come yet
     pattern: int | None = None                # how many words stood before the pattern being read, or None
-    for t in tokens:
+    for at, t in enumerate(tokens):
         if pending is not None:
             mark = HEREDOC_MARK.fullmatch(t)
             if pending == "<<" and mark:
@@ -187,8 +194,12 @@ def parse(command: str) -> list[dict]:
                 continue
             if t == "|" or t == "\n" or t == "(" and len(words) == pattern:
                 continue
-            if t == "esac" and len(words) == pattern:
+            if t in ("esac", "}") and len(words) == pattern:
                 pattern = None
+                if t == "}":                     # zsh closes a `case $x { ... }` with it
+                    cases.pop()
+        if t in ("{", "(") and _names_a_function(out[-1]["words"], tokens[max(at - 2, 0):at]):
+            out[-1] = fresh()
         if t and set(t) <= SEPARATORS:
             if cases and t.replace("\n", "") in _BRANCH_ENDS:
                 pattern = 0
@@ -219,13 +230,15 @@ def parse(command: str) -> list[dict]:
             if "__heredoc_" in t:                # a here-document inside a word: "$(cat <<EOF ...)"
                 t = HEREDOC_MARK.sub(lambda m: bodies[int(m.group(1))], t)
             words = out[-1]["words"]
-            if t in ("case", "esac", "in"):
+            if asked == len(opened) and not words and t != "in":
+                asked = None                     # another command begins, so no `in` of a later loop belongs to that `case`
+            if t in ("case", "esac", "in", "{"):
                 leads = all(w in WRAPPERS or ASSIGNMENT.match(w) for w in words)
                 if t == "case" and leads:
                     asked = len(opened)
                 elif t == "esac" and leads and cases:
                     cases.pop()
-                elif t == "in" and asked == len(opened):
+                elif (t == "in" or t == "{" and len(words) > 1) and asked == len(opened):
                     cases.append(asked)
                     asked, pattern = None, len(words) + 1
             words.append(t)

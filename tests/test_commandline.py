@@ -169,6 +169,21 @@ def _words(line):
     ("case $(for i in 1 2; do p; done) in a|b) one;; esac", ["case $ for i in 1 2", "do p", "done in a b", "one", "esac"]),
     ("case $(for i in 1 2; do p; done) in (a) one;; esac", ["case $ for i in 1 2", "do p", "done in a", "one", "esac"]),
     ("case x in a) for i in 1 2; do one; done | two;; esac", ["case x in a", "for i in 1 2", "do one", "done", "two", "esac"]),
+    ("case $x { a) one;; b) two;; }; three", ["case $x { a", "one", "two", "}", "three"]),
+    ("case a in x) (case b { y) one;; });; z|w) two;; esac", ["case a in x", "case b { y", "one", "}", "two", "esac"]),
+    ("case a in x) (case b in in) one;; esac);; z|w) two;; esac", ["case a in x", "case b in in", "one", "esac", "two", "esac"]),
+    ("case $x\nin a) one;; esac", ["case $x", "in a", "one", "esac"]),
+    # a `case` with no `in` leaves the one of a later loop alone
+    ("case $x { a) one;; }\nfor i in 1\ndo\ntwo | three\ndone", ["case $x { a", "one", "}", "for i in 1", "do", "two", "three", "done"]),
+    ("case $x; for i in 1\ndo\ntwo\ndone", ["case $x", "for i in 1", "do", "two", "done"]),
+    # a function's name is no word of its first command
+    ("f() { one 1; two; }; f", ["{ one 1", "two", "}", "f"]),
+    ("function f { one; }", ["{ one", "}"]),
+    ("function f() { case $1 in a) one;; esac; }", ["{ case $1 in a", "one", "esac", "}"]),
+    ("f() (one; two)", ["one", "two"]),
+    ("f()\n{\n  one\n}", ["f", "{", "one", "}"]),
+    ("echo a { b", ["echo a { b"]),
+    ("X=$(one) { two; }", ["X=$ one { two", "}"]),
     # none of these is a `case`
     ("echo case x in a; one | two", ["echo case x in a", "one", "two"]),
     ("echo case x in a; (one); two", ["echo case x in a", "one", "two"]),
@@ -197,6 +212,8 @@ def test_what_a_branch_sets_is_known_in_it_and_not_after_the_case():
 
 def test_a_case_branch_is_checked_like_any_other_command():
     from claude_ops.hooks import wide_kill
-    for line in ("case $c in *mine*) kill -1;; esac", "case $c in a) echo;; *) killall node;; esac"):
+    for line in ("f() { killall node; }", "function f { case $1 in a) killall node;; esac; }", "f() { kill -1; }; f",
+                 "case $x { a) killall node;; }", "case $x { a) echo;; }\nfor i in 1\ndo\nkill -1\ndone",
+                 "case $c in *mine*) kill -1;; esac", "case $c in a) echo;; *) killall node;; esac"):
         assert wide_kill.check_command(line, {}, lambda args: [], owns=set)
     assert wide_kill.check_command("case $c in kill) echo;; -1) echo;; esac", {}, lambda args: [], owns=set) is None
