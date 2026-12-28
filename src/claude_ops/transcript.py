@@ -177,6 +177,20 @@ def is_tool_result(record: dict) -> bool:
     return isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
 
 
+def stopped_by_hook(records: list[dict]) -> bool:
+    """Whether a hook ended the newest turn in `records` (oldest first) by answering `"continue": false`.
+
+    Such a turn has no last answer of the model. It stops after a tool result, which looks like a session that still
+    works, and only the note Claude Code writes beside the result says that it is over. A message of the user after it
+    starts a new turn, so the caller first makes sure that the newest message is a tool result."""
+    for record in reversed(records):
+        if record.get("type") == "assistant":
+            return False
+        if (record.get("attachment") or {}).get("type") == "hook_stopped_continuation":
+            return True
+    return False
+
+
 def last_turn(path: Path | str) -> list[dict]:
     """The transcript's records from the newest message of the user to the end, oldest first, or every record when
     the user said nothing yet.

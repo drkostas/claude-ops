@@ -1,0 +1,1 @@
+A turn that a hook ended right after a tool call (`"continue": false`) reads as ended in `claude-ops stall` and in `watch.turn_state`, where it read as a session that still works on a tool result. `transcript.stopped_by_hook` answers it for other readers.
