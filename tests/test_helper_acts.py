@@ -16,7 +16,8 @@ CFG = {"acts": [
     {"what": "stops a service", "commands": [r"^launchctl bootout\b"]},
     {"what": "makes a commit", "trusted_may": True, "commands": [r"^git (?:commit|merge)(?![\w-])"], "but": [r" --dry-run\b"]},
     {"what": "opens a pull request", "trusted_may": True, "commands": [r"^gh pr create\b"], "tools": "mcp__github__create_pull_request"},
-    {"what": "deletes a file", "trusted_may": True, "deletes_outside": ["{tmp}/scratch"]}],
+    {"what": "deletes a file", "trusted_may": True, "deletes_outside": ["{tmp}/scratch"]},
+    {"what": "changes a setting", "trusted_may": True, "replaces_inside": ["{tmp}/settings"]}],
     "trusted": {"kinds": ["general-purpose"], "models": "^claude-(?:opus|fable)-"}, "way": "Write it in your last message."}
 
 
@@ -91,6 +92,10 @@ REFUSED = {
     "a command behind xargs": "echo 5 | xargs -n 1 notify.sh send",
     "a command behind find": "find . -name x -exec notify.sh send {} +",
     "a command behind another starter": "uv run --with x python -c 'import os; os.system(\"notify.sh send hi\")'",
+    "a file through pathlib": "python3 -c \"import pathlib; pathlib.Path('keep.txt').unlink()\"",
+    "a file by a path that a program puts together": "python3 - <<'E'\nfrom pathlib import Path\np = Path.home() / 'zz' / 'keep.txt'\np.unlink(missing_ok=True)\nE",
+    "a folder through pathlib": "python3 -c 'from pathlib import Path; Path(\"~/zz\").expanduser().rmdir()'",
+    "a command in backticks inside a double quote in a word": "echo --note=\"`notify.sh send hi`\"",
     "a command in backticks": "echo \"it is `notify.sh send hi`\"",
     "an option that only the message names": "git commit -m 'explain --dry-run'",
     "a message about the help": "notify.sh send 'say what --help prints'",
@@ -123,6 +128,9 @@ PASSES = {
     "a file in the scratch folder by its pattern": "rm -f scratch/*.txt scratch/none-*",
     "a file whose end is not known": "rm -f scratch/a/$NAME",
     "a text with backticks": "echo 'run `notify.sh send hi` for it' > scratch/plan.txt",
+    "a text with backticks whose quote begins inside a word": "git log --grep='`notify.sh send hi`'",
+    "a file of the scratch folder through pathlib": "python3 -c 'from pathlib import Path; (Path(\"scratch\") / \"old.txt\").unlink()'",
+    "a path that a program is given": "python3 -c 'import sys; from pathlib import Path; Path(sys.argv[1]).exists(); print(Path(\"keep.txt\").read_text())'",
     "a text with backticks in a document": "cat > scratch/plan.md <<'E'\nrun `notify.sh send hi`\nE",
     "a text with backticks behind a backslash": "echo \"run \\`notify.sh send hi\\` for it\"",
     "a file of the scratch folder by a program": "python3 -c 'import os; os.remove(\"scratch/old.txt\")'",
@@ -156,6 +164,25 @@ def test_a_tool_is_judged_by_its_whole_name(place):
     assert ask(place, tool="mcp__chat__list_rooms") is None
     assert ask(place, tool="mcp__chat__list") and ask(place, tool="mcp__chats__send") is None
     assert ask(place, tool="Write", file_path="/x") is None
+
+
+KEPT = ["echo x > settings/a.json", "cd settings && cp ../keep.txt a.json", "cp -t settings keep.txt", "mv settings/a.json /tmp/",
+        "mv keep.txt settings/", "ln -sf /x settings/a.json", "echo x | tee -a settings/a.json", "sed -i '' s/a/b/ settings/a.json",
+        "S=settings; install -m 600 keep.txt $S/a.json", "for f in a b; do cp $f settings/$f; done", "curl -s https://example.org -o settings/a.json",
+        "dd if=/dev/null of=settings/a.json", "touch settings/a.json", "bash -c 'echo x > settings/a.json'",
+        "python3 -c 'open(\"settings/a.json\", \"w\").write(\"x\")'", "python3 -c 'import os; os.replace(\"x\", \"settings/a.json\")'"]
+LEFT = ["cp settings/a.json scratch/b.json", "cp -R settings /tmp/zz", "cat settings/a.json > scratch/b.json", "sed -n 1p settings/a.json",
+        "ln -s settings/a.json", "grep x settings/a.json 2>/dev/null", "echo 'x > settings/a.json'", "echo x > settings-of-mine.json",
+        "T=$(mktemp -d); cp keep.txt $T/a.json", "python3 -c 'print(open(\"settings/a.json\").read())'"]
+
+
+def test_a_file_in_a_kept_folder_is_not_replaced(place):
+    (place / "settings").mkdir()
+    for line in KEPT:
+        assert "changes a setting" in (ask(place, line) or ""), line
+        assert ask(place, line, ident="big1") is None and ask(place, line, ident="") is None, line
+    for line in LEFT:
+        assert ask(place, line) is None, line
 
 
 def test_only_a_trusted_helper_may_do_what_is_open_to_it(place):

@@ -12,7 +12,8 @@ nothing changes at all.
         "but_tools": "mcp__chat__(?:list|read)_.*"},
        {"what": "changes the live database", "databases": ["production"], "connections": ["LIVE_DSN"]},
        {"what": "makes a commit", "commands": ["^git commit\\\\b"], "but": ["--dry-run"], "trusted_may": true},
-       {"what": "deletes a file", "deletes_outside": ["/tmp"], "trusted_may": true}],
+       {"what": "deletes a file", "deletes_outside": ["/tmp"], "trusted_may": true},
+       {"what": "changes a setting", "replaces_inside": ["~/.config"], "trusted_may": true}],
      "trusted": {"kinds": ["general-purpose"], "models": "opus"},
      "way": "Stop here and write in your last message what is needed. The session that started you does it."}
 
@@ -32,6 +33,10 @@ An act has a name (`what`, which ends the sentence "this ...") and one or more w
 - `deletes_outside`: `rm`, `unlink` and `find -delete` may only delete below these folders, and so may a Python program
   through `os` and `shutil`. A path that cannot be read from the line is refused too, because nobody can say where it
   leads.
+- `replaces_inside`: folders whose files a helper leaves as they are, such as the settings of other programs. Refused is
+  a line that writes, moves or links onto a file below them, or moves one away, by a redirection, `tee`, `sed -i`, `cp`,
+  `mv`, `ln`, `install`, `rsync`, `touch`, `truncate`, `dd` or `curl -o`, or by a write call of a Python program. A copy
+  out of them goes through, and so does a path whose beginning cannot be read.
 
 Read as well are the line inside `bash -c` or backticks, the command behind `xargs`, `find -exec`, `npx` or `uv run`, a
 script the line starts and what a Python program starts through `subprocess` or `os.system`. A script that the checked out commit holds is left alone, because somebody has read it.
@@ -217,7 +222,7 @@ def ticked(words: list[str], command: str) -> list[str]:
     line = " ".join(words)
     if line.count("`") < 2 or "\\`" in command:
         return []
-    literal = [w for w in words if "`" in w and f"'{w}'" in command]
+    literal = [w for w in words if "`" in w and any(f"{w[:i]}'{w[i:]}'" in command for i in range(w.index("`") + 1))]
     return [t for t in TICKS.findall(line) if not any(f"`{t}`" in w for w in literal)]
 
 
@@ -311,6 +316,39 @@ def deletes(words: list[str], here: str, names: dict, given: dict, allowed: list
     return False
 
 
+def written(cmd: dict, words: list[str]) -> list[str]:
+    """What this command writes, moves or links onto, as it names it. `mv` counts what it moves away too."""
+    program, args, out = os.path.basename(words[0]), words[1:], list(cmd["writes"])
+    plain = [a for a in args if not a.startswith("-")]
+    if program in ("tee", "touch", "truncate", "mv"):
+        out += plain
+    elif program in ("cp", "ln", "install", "rsync") and len(plain) > 1:
+        out += plain[-1:]
+    elif program == "dd":
+        out += [a[3:] for a in args if a.startswith("of=")]
+    elif program in ("curl", "wget"):
+        short = "-o" if program == "curl" else "-O"
+        out += [b for a, b in zip(args, args[1:]) if a in (short, "--output", "--output-document")]
+        out += [a.partition("=")[2] for a in args if a.startswith(("--output=", "--output-document="))]
+    if program in ("cp", "ln", "install", "mv"):                  # `cp -t FOLDER FILE...`
+        out += [b for a, b in zip(args, args[1:]) if a in ("-t", "--target-directory")]
+        out += [a.partition("=")[2] for a in args if a.startswith("--target-directory=")]
+    edit = commandline.in_place(words)
+    return out + (edit[1] if edit else [])
+
+
+def replaces(targets: list[str], here: str, names: dict, given: dict, kept: list[str]) -> bool:
+    """Whether one of these paths is one of the kept folders or below one."""
+    tops = [os.path.realpath(os.path.expanduser(t)) for t in kept]
+    for word in (w for t in targets for w in no_way_back.spelled(t, names, given)):
+        unread = re.search(r"[$`]", word)
+        if unread:                                                # only the folder in front of it is known
+            word = word[:unread.start()].rpartition("/")[0]
+        if word and any(no_way_back.under(no_way_back.real(os.path.join(here, word)), top) is not None for top in tops):
+            return True
+    return False
+
+
 # --- a line, a script, a program ----------------------------------------------------------------------------------
 
 def parsed(code: str) -> ast.AST | None:
@@ -342,9 +380,33 @@ def told(node: ast.AST, tree: ast.AST) -> str | None:
     return text_in(node)
 
 
+def path_in(node: ast.AST, tree: ast.AST) -> str | None:
+    """The path that a `pathlib` expression stands for (`Path("/a") / "b"`, `Path.home() / "x"`, or a name that is given one
+    time), or None when its beginning cannot be read. A later part that cannot be read becomes X."""
+    if isinstance(node, ast.Name):
+        given = [n.value for n in ast.walk(tree) if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == node.id for t in n.targets)]
+        return path_in(given[0], tree) if len(given) == 1 and not isinstance(given[0], ast.Name) else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        left = path_in(node.left, tree)
+        return None if left is None else os.path.join(left, told(node.right, tree) or "X")
+    if not isinstance(node, ast.Call):
+        return None
+    f = node.func
+    name = f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else ""
+    if name in ("Path", "PosixPath"):
+        parts = [told(a, tree) for a in node.args]
+        return os.path.join(*(p or "X" for p in parts)) if parts and parts[0] else None
+    if name in ("home", "cwd"):
+        return os.path.expanduser("~") if name == "home" else "."
+    inside = path_in(f.value, tree) if name in ("expanduser", "resolve", "absolute") and isinstance(f, ast.Attribute) else None
+    return os.path.expanduser(inside) if inside and name == "expanduser" else inside
+
+
 def removed(tree: ast.AST) -> list[str]:
-    """The paths that stand as texts where this program deletes with `os` or `shutil`."""
-    return [t for c in called(tree, REMOVES) if isinstance(c.func, ast.Attribute) and isinstance(c.func.value, ast.Name)
+    """The paths that stand as texts where this program deletes with `os`, `shutil` or `pathlib`."""
+    through = [path_in(n.func.value, tree) for n in ast.walk(tree)
+               if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("unlink", "rmdir")]
+    return [t for t in through if t] + [t for c in called(tree, REMOVES) if isinstance(c.func, ast.Attribute) and isinstance(c.func.value, ast.Name)
             and c.func.value.id in ("os", "shutil") and (t := told(c.args[0], tree))]
 
 
@@ -396,6 +458,12 @@ def in_code(code: str, here: str, acts: list[dict], outer: dict, depth: int) -> 
         if texts(act.get("deletes_outside")) and any(
                 deletes(["rm", "--", p], here, {}, {}, texts(act["deletes_outside"])) for p in removed(tree)):
             return act
+        if texts(act.get("replaces_inside")):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                targets = commandline.code_write_targets("python3", code)
+            if replaces(targets, here, {}, {}, texts(act["replaces_inside"])):
+                return act
     return next((h for line in started(tree) if (h := judge(line, here, acts, outer, depth + 1))), None)
 
 
@@ -423,6 +491,8 @@ def judge(command: str, cwd: str, acts: list[dict], outer: dict | None = None, d
             if hit and not found(act.get("but"), harmless):
                 return act
             if texts(act.get("deletes_outside")) and deletes(cmd["words"], here, names, given, texts(act["deletes_outside"])):
+                return act
+            if texts(act.get("replaces_inside")) and replaces(written(cmd, cmd["words"]), here, names, given, texts(act["replaces_inside"])):
                 return act
         program = os.path.basename(words[0])
         for more in [shlex.join(w) + (' "$INPUT"' if program == "xargs" else "") for w in behind(words)] + ticked(cmd["words"], command):
