@@ -131,6 +131,25 @@ def test_no_text_or_a_second_call_keeps_the_turn(session, monkeypatch, capsys):
     assert goes_on(session.close(monkeypatch, capsys, calls=[one, {**one, "tool_name": "Read"}]), "another call")
 
 
+def test_a_step_of_several_calls_ends_the_turn_only_when_each_may_stand_there_and_was_accepted(session, monkeypatch, capsys):
+    two = {"type": "assistant", "message": {"id": "m1", "content": [{"type": "tool_use", "id": "toolu_02", "name": "note"}]}}
+    session.write(ended(0), USER, TEXT, USE, two, RESULT)
+    one = {"tool_name": "close", "tool_use_id": CALL, "tool_input": {"end": True}, "tool_response": '{"ok": true}'}
+    note = {"tool_name": "note", "tool_use_id": "toolu_02", "tool_input": {}, "tool_response": [{"type": "text", "text": '{"ok": true}'}]}
+    args = ("--when", "end", "--accepted", r'ok\\*": ?true', "--beside", "note|remind", "--read", "hint")
+
+    def close(*calls):
+        return session.close(monkeypatch, capsys, *args, calls=list(calls))
+
+    assert close(one, note)["continue"] is False and close(note, one)["continue"] is False
+    assert goes_on(close(one, {**note, "tool_name": "notes"}), "another call stands")
+    assert goes_on(close(one, {**note, "tool_response": '{"ok": false}'}), "not accepted")
+    assert goes_on(close(one, {**note, "tool_response": '{"ok": true, "hint": "read me"}'}), "to read first")
+    assert goes_on(close({**one, "tool_response": '{"ok": true, "hint": "read me"}'}, note), "to read first")
+    # the message made two calls and the event names one
+    assert goes_on(close(one), "another call as well")
+
+
 def test_a_call_that_is_not_written_yet_is_waited_for_and_then_given_up(session, monkeypatch, capsys):
     session.write(ended(0), USER)
     assert goes_on(session.close(monkeypatch, capsys), "not in the transcript")

@@ -24,7 +24,9 @@ itself lets Python start only for a call that asks:
 THE TURN ENDS ONLY WHEN ALL OF THIS HOLDS
 - the call asked for it (`--when FIELD`, a field of the tool's input that is true) and its answer says that it was
   accepted (`--accepted REGEX`). Without the option the point counts as given
-- the call is the only one in its message, since the results of the others would never be read
+- every other call in its message is one that may stand there (`--beside REGEX`, the tool's whole name) and was accepted
+  too, so a session can write its proof, a note and a reminder in one step. Without the option the call stands alone
+- no answer of the step holds something the session has to read first (`--read REGEX`)
 - the same message holds a text, so the user has a last word
 - the Stop hooks found in the settings and the plugins are as many as Claude Code itself ran at this session's newest
   normal end (`hookCount` in the transcript's `stop_hook_summary`). A hook can also come from a place this module does
@@ -208,18 +210,28 @@ def run(hooks: list[tuple[dict, dict]], event: dict) -> tuple[list[str], str]:
     return [t for t, _ in got if t], next((w for _, w in got if w), "")
 
 
-def asked(event: dict, tool: str, when: str | None, accepted: str | None) -> dict | None:
+def answer_of(call: dict) -> str:
+    said = call.get("tool_response")
+    return said if isinstance(said, str) else json.dumps(said, ensure_ascii=False)
+
+
+def asked(event: dict, tool: str, when: str | None, accepted: str | None, beside: str | None = None,
+          read: str | None = None) -> dict | None:
     """The call that asked for the end of the turn, None when none did or its tool did not accept it."""
     calls = event.get("tool_calls") or []
     call = next((c for c in calls if re.fullmatch(tool, str(c.get("tool_name")))
                  and (not when or (c.get("tool_input") or {}).get(when) in (True, "true"))), None)
     if call is None:
         return None
-    said = call.get("tool_response")
-    if accepted and not re.search(accepted, said if isinstance(said, str) else json.dumps(said, ensure_ascii=False)):
+    if accepted and not re.search(accepted, answer_of(call)):
         return None
-    if len(calls) != 1:
-        raise Unknown("another call stands in the same message")
+    for other in calls:
+        if other is not call and not (beside and re.fullmatch(beside, str(other.get("tool_name")))):
+            raise Unknown("another call stands in the same message")
+        if other is not call and accepted and not re.search(accepted, answer_of(other)):
+            raise Unknown("another call of the same message was not accepted")
+        if read and re.search(read, answer_of(other)):
+            raise Unknown("an answer holds something to read first")
     return call
 
 
@@ -227,7 +239,7 @@ def judge(event: dict, call: str, files: list[Path], plugins: list[Path] | None,
     """(what the checks say, why the turn must go on without them or ""). Both empty, and the turn may end."""
     path = event["transcript_path"]
     turn, text, calls = when_written(path, call)
-    if calls != 1:
+    if calls != len(event["tool_calls"]):
         raise Unknown("the message made another call as well")
     if not text:
         raise Unknown("the message holds no text for the user")
@@ -247,6 +259,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--tool", metavar="REGEX", required=True, help="the whole name of the tool whose call may end the turn")
     p.add_argument("--when", metavar="FIELD", help="a field of the tool's input that is true when the turn may end")
     p.add_argument("--accepted", metavar="REGEX", help="what the tool's answer holds when it did all it was asked")
+    p.add_argument("--beside", metavar="REGEX", help="the tools whose calls may stand in the same message")
+    p.add_argument("--read", metavar="REGEX", help="what an answer holds when the session has to read it first")
     p.add_argument("--settings", metavar="FILE", action="append", type=Path,
                    help="read the Stop hooks from this file instead of the usual ones (may be repeated)")
     p.add_argument("--plugin", metavar="FOLDER", action="append", type=Path,
@@ -255,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
     home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     try:
         event = json.load(sys.stdin)
-        call = asked(event, a.tool, a.when, a.accepted)
+        call = asked(event, a.tool, a.when, a.accepted, a.beside, a.read)
         if call is None:
             return 0
         files = a.settings or settings_files(event.get("cwd") or ".", home)
