@@ -56,13 +56,10 @@ ESCAPES = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 KEY_BEGINS = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 KEY_ENDS = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
-#: a line that ends in key text, whatever a logger wrote before it. The first line of a key is long and mixes small and
-#: big letters, which a path or a commit does not, and with digits too it is key text wherever it stands
-_AFTER = r"""(?:\\n)?["'`,+;)]*\s*$"""
-KEY_FIRST = re.compile(r"(?:^|[\s\"'`|>])(?=[a-z0-9+/=]*[A-Z])(?=[A-Z0-9+/=]*[a-z])[A-Za-z0-9+/=]{40,}" + _AFTER)
-KEY_ALONE = re.compile(r"(?:^|[\s\"'`|>])(?=[a-z0-9+/=]*[A-Z])(?=[A-Z0-9+/=]*[a-z])(?=[A-Za-z+/=]*\d)[A-Za-z0-9+/=]{60,}" + _AFTER)
-KEY_BODY = re.compile(r"(?:^|[\s\"'`|>])[A-Za-z0-9+/=]{20,}" + _AFTER)
-KEY_LAST = re.compile(r"(?:^|[\s\"'`|>])[A-Za-z0-9+/=]+" + _AFTER)
+#: letters that key text is written in, in a row. The first line of a key is long and mixes small and big ones, which a commit
+#: does not, and with digits too it is key text wherever it stands
+KEY_TEXT = re.compile(r"[A-Za-z0-9+/=]+")
+KEY_FIRST, KEY_ALONE = 40, 60
 #: how many lines may stand between a key's heading and its text, and between its text and its end
 KEY_GAP = 4
 
@@ -83,28 +80,47 @@ def _clean(line: str) -> str:
     return CONTROL.sub("", ESCAPES.sub("", line.rstrip("\r").rsplit("\r", 1)[-1])).rstrip()
 
 
+def _key_text(line: str, least: int) -> re.Match[str] | None:
+    """Pure. The longest row of key letters in `line`, when it is `least` long and looks like the text of a key."""
+    if len(line) < least:
+        return None
+    m = max(KEY_TEXT.finditer(line), key=lambda m: m.end() - m.start(), default=None)
+    text = m.group() if m else ""
+    return m if len(text) >= least and re.search("[a-z]", text) and re.search("[A-Z]", text) else None
+
+
+def _around(line: str, m: re.Match[str]) -> tuple[str, str]:
+    """Pure. What stands before and behind `m`, without its numbers, so that a time or a line number is always the same."""
+    return re.sub(r"\d+", "0", line[:m.start()]), re.sub(r"\d+", "0", line[m.end():])
+
+
 def _key_lines(lines: list[str]) -> set[int]:
     """Pure. The lines of private keys. A key is a heading with key text behind it, so a heading that a sentence quotes
-    hides nothing, and a key ends where its text ends, so one with no end line hides nothing that comes after it."""
+    hides nothing. Its lines are all of one width and only the last is shorter, so it ends there, with or without an end
+    line, whatever a program wrote before or behind each line (a time, a file's name, the sign of a diff)."""
     found: set[int] = set()
     i = 0
     while i < len(lines):
-        first = None
+        first = text = None
         if "PRIVATE KEY-----" in lines[i] and KEY_BEGINS.search(lines[i]):
-            first = next((j for j in range(i + 1, min(i + 1 + KEY_GAP, len(lines))) if KEY_FIRST.search(lines[j])), None)
-        elif len(lines[i]) >= 60 and KEY_ALONE.search(lines[i]):          # its heading stands before the part that was read
-            first = i
-        if first is None:
+            for j in range(i + 1, min(i + 1 + KEY_GAP, len(lines))):
+                if text := _key_text(lines[j], KEY_FIRST):
+                    first = j
+                    break
+        elif (text := _key_text(lines[i], KEY_ALONE)) and re.search(r"\d", text.group()):
+            first = i                                                     # its heading stands before the part that was read
+        if first is None or text is None:
             i += 1
             continue
-        stop = first
-        while stop < len(lines) and KEY_BODY.search(lines[stop]):
+        width, around = len(text.group()), _around(lines[first], text)
+        stop = first + 1
+        while stop < len(lines) and any(len(m.group()) == width for m in KEY_TEXT.finditer(lines[stop])):
             stop += 1
         end = next((j for j in range(stop, min(stop + KEY_GAP, len(lines))) if KEY_ENDS.search(lines[j])), None)
         if end is not None:
             stop = end + 1
-        elif stop < len(lines) and KEY_LAST.search(lines[stop]) and len(lines[stop].split()) == len(lines[stop - 1].split()):
-            stop += 1                                                     # the last line of a key is often short
+        elif stop < len(lines) and any(len(m.group()) < width and _around(lines[stop], m) == around for m in KEY_TEXT.finditer(lines[stop])):
+            stop += 1
         found.update(range(i, stop))
         i = stop
     return found

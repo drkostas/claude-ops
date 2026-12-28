@@ -1,6 +1,8 @@
 """log_end: how a run ended, in at most 30 lines of its log, with no secret in them."""
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from claude_ops import cli, log_end
@@ -92,17 +94,33 @@ def test_a_secret_is_found_before_the_line_is_cut(tmp_path):
 
 
 BEGIN, KEY_END = "-----BEGIN PRIVATE " + "KEY-----", "-----END PRIVATE " + "KEY-----"
-KEY = ["Ab1" + words(i) * 20 + "x" for i in range(100, 120)]
+KEY = [("Ab1" + words(i) * 30)[:63] + "+" for i in range(100, 120)]
+#: what programs write around each line of a file: a diff, grep, a logger, a mail, a program's own text
+AROUND = ["{}", "2026-01-02T03:04:05 app | {}", "+{}", "-{}", "key.pem-{}", "key.pem:{}", "12:{}", "[app]{}", "> {}", "    {}", "#{}", "KEY={}",
+          '"k": "{}"', "'{}\\n',", "{}  03:04:05", "{}\\"]
 
 
-@pytest.mark.parametrize("front", ["", "2026-01-02T03:04:05 app | "])
+@pytest.mark.parametrize("around", AROUND)
 @pytest.mark.parametrize("ends", [True, False])
-@pytest.mark.parametrize("heading", [[BEGIN], [BEGIN, "Proc-Type: 4,ENCRYPTED", "DEK-Info: AES-256-CBC,0011"], ["the key is " + BEGIN]])
-def test_a_private_key_is_left_out_whole_and_nothing_after_it(tmp_path, front, ends, heading):
-    block = [*heading, *KEY, "c2hvcnQ=", *([KEY_END] if ends else [])]
-    end = log_end.read(write(tmp_path / "a.log", ["before", *(front + line for line in block), "FAIL the next thing", "after", END_1]))
+@pytest.mark.parametrize("heading", [[BEGIN], [BEGIN, "Proc-Type: 4,ENCRYPTED", "DEK-Info: AES-256-CBC,0011"], ["the key is " + BEGIN], []])
+def test_a_private_key_is_left_out_whole_and_nothing_after_it(tmp_path, around, ends, heading):
+    block = [around.replace("{}", line) for line in [*heading, *KEY, "c2hvcnQ=", *([KEY_END] if ends else [])]]
+    end = log_end.read(write(tmp_path / "a.log", ["before", *block, "FAIL the next thing", "after", END_1]))
     assert end.lines == ["before", f"{log_end.HIDDEN} ({len(block)} lines like this)", "FAIL the next thing", "after", END_1]
     assert end.hidden == len(block)
+
+
+def test_a_long_path_after_a_key_is_no_part_of_it(tmp_path):
+    after = ["FAIL /path/to/a/folder/with/a/long/name", "/path/to/another/folder/with/a/name"]
+    end = log_end.read(write(tmp_path / "a.log", [BEGIN, *KEY, "c2hvcnQ=", *after, END_1]))
+    assert end.lines[1:] == [*after, END_1]
+
+
+def test_a_very_long_line_is_read_in_no_time(tmp_path):
+    began = time.process_time()
+    for line in ("Aa1" + "+" * 20000 + "!", "Aa1" + '"' * 20000 + "!", "aB1" * 100000 + "!"):
+        log_end.read(write(tmp_path / "a.log", [line, END_1]))
+    assert time.process_time() - began < 2
 
 
 @pytest.mark.parametrize("front", ["", "03:04:05 app | "])
