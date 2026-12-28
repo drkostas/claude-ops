@@ -475,6 +475,20 @@ The reasons are `bot_check`, `sign_in_or_payment`, `not_found`, `not_a_pdf`, `to
 
 No account is needed and nothing about you is sent. OpenAlex gives requests without a key a small daily allowance shared by everybody on the same network, so set `OPENALEX_API_KEY` when you look for many papers. Every address, each redirect included, has to lead to the public internet, and a file over 64 MB is not saved.
 
+## Split a long instruction file without losing a rule
+
+An instruction file that grew too long becomes a short front page with files beside it. The diff of
+that is thousands of moved lines, where one dropped rule is invisible. `moved-text` names each
+sentence of the old text that stands in none of the new files, with the line it had:
+
+```bash
+claude-ops moved-text main:docs/GUIDE.md docs/GUIDE.md docs/guide/ --index docs/GUIDE.md --added
+```
+
+It also names two sentences of one paragraph that no longer follow each other, and with `--index`
+each new file that the front page does not mention. `--added` prints the new sentences, which is what
+is left to read by eye.
+
 ## Find general code in a private project
 
 A private project built over public packages tends to grow general code of its own, because that is
