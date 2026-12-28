@@ -1,0 +1,392 @@
+"""Keep a session's own acts away from the helpers it starts (a PreToolUse hook).
+
+A session starts a helper (a subagent) for one step of its work. The helper often begins with a short text and on a
+smaller model, so it knows none of the agreements the session works under, and a sentence such as "never send
+anything" in its brief is a request and no lock. This hook is the lock. Claude Code names the helper that makes a call
+(`agent_id`, and its kind in `agent_type`), and the helper cannot change that. The settings say which acts belong to
+the session. In a helper they are refused with words that tell it what to do instead, and in the session itself
+nothing changes at all.
+
+    {"acts": [
+       {"what": "sends a message", "commands": ["^notify send\\\\b"], "tools": "mcp__chat__.*",
+        "but_tools": "mcp__chat__(?:list|read)_.*"},
+       {"what": "changes the live database", "databases": ["production"], "connections": ["LIVE_DSN"]},
+       {"what": "makes a commit", "commands": ["^git commit\\\\b"], "but": ["--dry-run"], "trusted_may": true},
+       {"what": "deletes a file", "deletes_outside": ["/tmp"], "trusted_may": true}],
+     "trusted": {"kinds": ["general-purpose"], "models": "opus"},
+     "way": "Stop here and write in your last message what is needed. The session that started you does it."}
+
+An act has a name (`what`, which ends the sentence "this ...") and one or more ways to know it:
+
+- `commands`: patterns, each searched in one command of the line. The command is written the same way however it was
+  typed: the program without its folder, `git` and `gh` without the options in front of their verb, a script by its
+  file name also behind `bash`, and a Python module as `python -m <module> ...`. `but` names patterns that make a
+  command harmless again. They read it with the variables the line sets in front (`STAGE=test deploy.sh`);
+- `tools`: a pattern for the whole name of a tool, with `but_tools` for the ones that only read;
+- `databases`: the databases that may only be read. A statement for `psql` goes through when it begins with a word
+  that reads (SELECT, SHOW, EXPLAIN and the like) and holds no word that writes. The same holds for a statement that a
+  Python program hands to `execute`, when the program names the database or one of the `connections`, the names its
+  code has for a connection to it;
+- `deletes_outside`: `rm`, `unlink` and `find -delete` may only delete below these folders. A path that cannot be read
+  from the line is refused too, because nobody can say where it leads.
+
+Read as well are the line inside `bash -c`, a script the line starts and what a Python program starts through
+`subprocess` or `os.system`. A script that the checked out commit holds is left alone, because somebody has read it.
+
+An act with `trusted_may` is open to a trusted helper. `trusted` says who that is, by kind and by model, and when both
+stand there both must fit. The model is read from the helper's own transcript, and one that cannot be read is not trusted.
+
+What it does not see: a request that a program makes by itself, a file that a program deletes, a statement or a command
+that a program puts together while it runs, a query that calls a function which writes, and a program in a language other
+than the shell's and Python. A server that a helper must not change needs a lock of its own too.
+
+With no settings nothing is refused. The file is `--config`, else `CLAUDE_OPS_HELPER_ACTS_CONFIG`, else
+`~/.config/claude-ops/helper-acts.json`.
+
+    python3 -P -m claude_ops.hooks.helper_acts [--config FILE]
+"""
+from __future__ import annotations
+
+import ast
+import glob
+import json
+import os
+import re
+import shlex
+import sys
+import warnings
+
+from . import commandline, ending, no_way_back
+from .held_devices import SHELLS, SOURCES, committed, is_shell, read_script, script_of
+
+DEFAULT_CONFIG = "~/.config/claude-ops/helper-acts.json"
+CONFIG_ENV = "CLAUDE_OPS_HELPER_ACTS_CONFIG"
+MAX_DEPTH = 4
+#: how much of a transcript's end is read for the model
+TAIL = 512 * 1024
+#: the first words of a statement that reads, or that only opens and closes a transaction
+READS = {"SELECT", "SHOW", "EXPLAIN", "TABLE", "VALUES", "WITH", "SET", "RESET", "BEGIN", "START", "COMMIT", "ROLLBACK", "END",
+         "ABORT", "FETCH", "DECLARE", "CLOSE", "SAVEPOINT", "RELEASE", "COPY", "DISCARD"}
+#: a statement inside a reading one that writes all the same (`WITH gone AS (DELETE FROM ...) SELECT ...`)
+WRITES = re.compile(r"\b(?:INSERT\s+INTO|UPDATE\s+(?:ONLY\s+)?[\w.\"]+\s+(?:(?:AS\s+)?\w+\s+)?SET|DELETE\s+FROM|MERGE\s+INTO|TRUNCATE)\b"
+                    r"|\bCOPY\s+(?!\s*\()[^;]*?\bFROM\b|\bSELECT\b[^;]*?\bINTO\s+(?:TEMP\w*\s+|UNLOGGED\s+)?(?:TABLE\s+)?[\w.\"]+\s+FROM\b", re.I)
+#: psql's own lines (`\\timing on`), which are no statement
+META = re.compile(r"^\s*\\(?!c(?:onnect)?\b)[^\n]*$", re.M)
+#: what a program hands a statement to a database with
+EXECUTES = {"execute", "executemany", "executescript", "execute_batch", "execute_values", "copy_expert"}
+#: what a program starts another program with
+STARTS = {"run", "call", "check_call", "check_output", "Popen", "getoutput", "getstatusoutput", "system", "popen",
+          "create_subprocess_exec", "create_subprocess_shell"}
+
+
+def settings(argv: list[str]) -> dict:
+    """The settings, from `--config`, the environment or the default file; {} when none is readable."""
+    path = argv[argv.index("--config") + 1] if "--config" in argv[:-1] else os.environ.get(CONFIG_ENV) or DEFAULT_CONFIG
+    try:
+        with open(os.path.expanduser(path), encoding="utf-8") as f:
+            return ending.mapping(json.load(f))
+    except (OSError, ValueError) as e:
+        ending.unread(e, path, DEFAULT_CONFIG)
+        return {}
+
+
+def texts(value: object) -> list[str]:
+    return [value] if isinstance(value, str) else [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+
+def found(patterns: object, text: str) -> bool:
+    """Whether one of these patterns stands in the text. One that does not compile is a fault, and the others count."""
+    for p in texts(patterns):
+        try:
+            if re.search(p, text):
+                return True
+        except re.error:
+            ending.fault("a pattern in its settings does not compile")
+    return False
+
+
+def named(pattern: object, name: str) -> bool:
+    return bool(texts(pattern)) and found([rf"^(?:{p})$" for p in texts(pattern)], name)
+
+
+# --- who asks -----------------------------------------------------------------------------------------------------
+
+def model_of(payload: dict) -> str:
+    """The model the helper runs on, from the newest answer in its own transcript, or "" when that cannot be read."""
+    ident, path = str(payload.get("agent_id") or ""), str(payload.get("transcript_path") or "")
+    if not re.fullmatch(r"[\w-]+", ident) or not path:
+        return ""
+    if os.path.basename(path) != f"agent-{ident}.jsonl":
+        inside = glob.glob(os.path.join(glob.escape(os.path.splitext(path)[0]), "subagents", "**", f"agent-{ident}.jsonl"), recursive=True)
+        path = inside[0] if inside else ""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, os.path.getsize(path) - TAIL))
+            lines = f.read().splitlines()
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        if b'"assistant"' not in line:
+            continue
+        try:
+            said = json.loads(line)
+        except ValueError:                                        # the first line may be cut, the last one half written
+            continue
+        model = (said.get("message") or {}).get("model") if isinstance(said, dict) and said.get("type") == "assistant" else None
+        if isinstance(model, str) and not model.startswith("<"):
+            return model
+    return ""
+
+
+def trusted(payload: dict, cfg: dict) -> bool:
+    who = cfg.get("trusted")
+    if not isinstance(who, dict) or not (who.get("kinds") or who.get("models")):
+        return False
+    if "kinds" in who and str(payload.get("agent_type") or "") not in texts(who["kinds"]):
+        return False
+    return "models" not in who or found(who["models"], model_of(payload))
+
+
+# --- one command --------------------------------------------------------------------------------------------------
+
+def spelled(words: list[str], here: str, names: dict) -> str:
+    """The command as the patterns read it, the same for each way to type it."""
+    program = os.path.basename(words[0])
+    if program == "git":
+        inv = commandline.parse_git(words[1:], here, names)
+        return " ".join(["git", inv["sub"], *inv["args"]]) if inv else " ".join(words)
+    if program == "gh":
+        at = next((i for i, w in enumerate(words[1:], 1) if w in ("-R", "--repo") or w.startswith("--repo=")), None)
+        if at is not None:                                        # the repository may stand in front of the verb
+            words = words[:at] + words[at + (1 if "=" in words[at] else 2):]
+        return " ".join(["gh", *words[1:]])
+    run = commandline.module_run(words)
+    if run:
+        return " ".join(["python -m", run[0], *run[1]])
+    if program in ("bash", "sh", "zsh", "dash", "ksh", "source", "."):
+        name = commandline.script_file(words)
+        if name:
+            return " ".join([os.path.basename(name), *words[words.index(name) + 1:]])
+    return " ".join([program, *words[1:]])
+
+
+def writes_to(cmd: dict, here: str, given: str, bases: list[str]) -> bool:
+    """Whether this `psql` hands a statement that writes to one of these databases."""
+    program = os.path.basename(cmd["words"][0])
+    if program not in ("psql", "dropdb", "createdb", "pg_restore"):
+        return False
+    valued = "psql" if program == "psql" else "pg_restore" if program == "pg_restore" else "dropdb"
+    opts, free = no_way_back.options(valued, [commandline.expand(a, cmd["names"]) for a in cmd["words"][1:]])
+    last = dict(opts)
+    if program in ("dropdb", "createdb"):
+        return bool(free) and free[0] in bases
+    if "dbname" not in last and free and program == "psql":
+        last["dbname"] = free[0]
+    said = {k: cmd["env"].get(k) or cmd["names"].get(k) or "" for k in ("PGDATABASE", "PGUSER")}
+    connected = no_way_back.database(last.get("dbname", "")) or said["PGDATABASE"] or last.get("username") or said["PGUSER"]
+    if program == "pg_restore":
+        return connected in bases
+    files = [*cmd["stdin"], *(os.path.join(here, v) for o, v in opts if o == "file")]
+    sql = ";\n".join([cmd["heredoc"] or "", given, *(v for o, v in opts if o == "command"), *(no_way_back.text_of(f) for f in files)])
+    return any(base in bases and writing(part) for base, part in no_way_back.by_database(sql, connected))
+
+
+def writing(sql: str) -> bool:
+    text = META.sub("", no_way_back.NOT_SQL.sub(lambda m: "''" if m.group(0).startswith("'") else " ", sql))
+    for statement in text.split(";"):
+        first = re.match(r"[\s(]*([A-Za-z]+)", statement)
+        if first and first[1] != "X" and (first[1].upper() not in READS or WRITES.search(statement)):   # X: not known
+            return True
+    return False
+
+
+def deletes(words: list[str], here: str, names: dict, given: dict, allowed: list[str]) -> bool:
+    """Whether this deletes something that is not below one of the allowed folders, or that nobody can read here."""
+    program, args = os.path.basename(words[0]), words[1:]
+    if program in ("rm", "unlink", "rmdir"):
+        end = args.index("--") if "--" in args else len(args)
+        targets = [a for a in args[:end] if not a.startswith("-")] + args[end + 1:]
+    elif program == "find":
+        if "-delete" not in args and not any(a in ("-exec", "-execdir", "-ok") and os.path.basename(b) in ("rm", "unlink")
+                                             for a, b in zip(args, args[1:])):
+            return False
+        while args and re.fullmatch(r"-[HLPEXdsx]+", args[0]):
+            args = args[1:]
+        first = next((i for i, a in enumerate(args) if a.startswith(("-", "(", "!", "\\"))), len(args))
+        targets = args[:first] or ["."]
+    else:
+        return False
+    tops = [os.path.realpath(os.path.expanduser(t)) for t in allowed]
+    for word in (w for t in targets for w in no_way_back.spelled(t, names, given)):
+        unread = re.search(r"[$`]", word)
+        if unread:                                                # only the folder in front of it is known
+            word = word[:unread.start()].rpartition("/")[0]
+            if not word:
+                return True
+        full = os.path.join(here, word)
+        where = glob.glob(full) or [re.split(r"[*?\[]", full)[0]]
+        for p in (no_way_back.real(w) for w in where):
+            if not any((rest := no_way_back.under(p, top)) or (rest == "" and unread) for top in tops):
+                return True
+    return False
+
+
+# --- a line, a script, a program ----------------------------------------------------------------------------------
+
+def parsed(code: str) -> ast.AST | None:
+    try:
+        with warnings.catch_warnings():                           # what Python says of odd text is not this hook's answer
+            warnings.simplefilter("ignore")
+            return ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+
+
+def text_in(node: ast.AST) -> str | None:
+    """The text a piece of code stands for, with an X for each part that is not known, or None when it is no text."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        return "".join(str(v.value) if isinstance(v, ast.Constant) else "X" for v in node.values)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
+        left = text_in(node.left)
+        return None if left is None else left if isinstance(node.op, ast.Mod) else left + (text_in(node.right) or "X")
+    return None
+
+
+def called(tree: ast.AST, names: set[str]) -> list[ast.Call]:
+    """The calls of one of these functions that hand something over, however the function is reached (`run`, `subprocess.run`)."""
+    out = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and node.args:
+            f = node.func
+            if (f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else "") in names:
+                out.append(node)
+    return out
+
+
+def started(tree: ast.AST) -> list[str]:
+    """The command lines that a Python program starts, as far as they stand in it as texts."""
+    out = []
+    for call in called(tree, STARTS):
+        first = call.args[0]
+        items = first.elts if isinstance(first, (ast.List, ast.Tuple)) else call.args if text_in(first) and len(call.args) > 1 else None
+        if items is not None:
+            out.append(" ".join(shlex.quote(text_in(i) or "X") for i in items))
+        elif text_in(first):
+            out.append(text_in(first))
+    return out
+
+
+def changes(tree: ast.AST, bases: list[str], connections: list[str]) -> bool:
+    """Whether this program hands a statement that writes to a database it names, by its name or by a connection's."""
+    known = {n.id if isinstance(n, ast.Name) else n.attr if isinstance(n, ast.Attribute) else n.name for n in ast.walk(tree)
+             if isinstance(n, (ast.Name, ast.Attribute, ast.alias))}
+    if not known & set(connections) and not any(
+            isinstance(n, ast.Constant) and isinstance(n.value, str) and len(n.value) < 500 and no_way_back.database(n.value) in bases
+            for n in ast.walk(tree)):
+        return False
+    return any(writing(text_in(c.args[0]) or "") for c in called(tree, EXECUTES))
+
+
+def in_code(code: str, here: str, acts: list[dict], outer: dict, depth: int) -> dict | None:
+    """The first act in a Python program, or None."""
+    tree = parsed(code)
+    if tree is None:
+        return None
+    set_here = front(outer)
+    for act in acts:
+        if texts(act.get("databases")) and not found(act.get("but"), set_here) and changes(
+                tree, texts(act["databases"]), texts(act.get("connections"))):
+            return act
+    return next((h for line in started(tree) if (h := judge(line, here, acts, outer, depth + 1))), None)
+
+
+def front(names: dict) -> str:
+    return " ".join(f"{k}={v}" for k, v in names.items() if k != "PWD") + " "
+
+
+def judge(command: str, cwd: str, acts: list[dict], outer: dict | None = None, depth: int = 0) -> dict | None:
+    """The first act on this line that belongs to the session, or None. `outer` are the variables that the line
+    around this one handed on."""
+    if depth > MAX_DEPTH or not command.strip():
+        return None
+    given, text, fresh = no_way_back.loops(command), "", None
+    for cmd, here in commandline.steps(command, cwd):
+        names, piped = cmd["names"], text if cmd["piped"] else ""
+        words = [commandline.expand(w, names) if "$" in w or w.startswith("~") else w for w in cmd["words"]]
+        text = cmd["said"] or ""
+        line, set_here = spelled(words, here, names), {**(outer or {}), **names, **cmd["env"]}
+        harmless = front(set_here) + line
+        for act in acts:
+            hit = found(act.get("commands"), line) or (texts(act.get("databases")) and writes_to(cmd, here, piped, texts(act["databases"])))
+            if hit and not found(act.get("but"), harmless):
+                return act
+            if texts(act.get("deletes_outside")) and deletes(cmd["words"], here, names, given, texts(act["deletes_outside"])):
+                return act
+        program = os.path.basename(words[0])
+        inner = commandline.inner_line(cmd)
+        if not inner and piped and program in SHELLS and all(w.startswith("-") for w in words[1:]):
+            inner = piped                                         # `echo '<line>' | bash`
+        if program == "claude-ops" and words[1:2] == ["detach"] and "--" in words:
+            inner = shlex.join(words[words.index("--") + 1:])     # the command that goes on by itself
+        hit = judge(inner, here, acts, set_here, depth + 1) if inner else None
+        python = commandline.PYTHON.match(program)
+        if hit is None and python:
+            codes = [cmd["heredoc"]] if cmd.get("heredoc") else []
+            codes += [words[i + 1] for i, w in enumerate(words[:-1]) if w == "-c"]
+            hit = next((h for c in codes if (h := in_code(c, here, acts, set_here, depth))), None)
+        if hit is None and (python or program in SHELLS | SOURCES or "/" in words[0]):
+            if fresh is None:                                     # a file that this same line writes before it starts it
+                fresh = dict(commandline.writes(command, cwd, edits=False))
+            path = next((p for w in words[:4] if (p := os.path.normpath(os.path.join(here, w))) in fresh), None)
+            body = fresh.get(path, "")
+            if path is None and (path := script_of(words, here, names)):
+                body = read_script(path)
+            if body and path:
+                shell = is_shell(path, body, program)
+                hit = judge(body, here, acts, set_here, depth + 1) if shell else in_code(body, here, acts, set_here, depth)
+                if hit and path not in fresh and committed(path):
+                    hit = None
+        if hit:
+            return hit
+    return None
+
+
+def check(payload: dict, cfg: dict) -> str | None:
+    """Why this call is refused, or None. A call of the session itself is never judged."""
+    if not payload.get("agent_id"):
+        return None
+    acts = [a for a in cfg.get("acts") or [] if isinstance(a, dict) and a.get("what")]
+    tool = str(payload.get("tool_name") or "")
+
+    def first(among: list[dict]) -> dict | None:
+        if tool == "Bash":
+            command = str((payload.get("tool_input") or {}).get("command") or "")
+            return judge(command, str(payload.get("cwd") or os.getcwd()), among)
+        return next((a for a in among if named(a.get("tools"), tool) and not named(a.get("but_tools"), tool)), None)
+
+    act = first(acts)
+    if act and act.get("trusted_may") is True and trusted(payload, cfg):
+        act = first([a for a in acts if a.get("trusted_may") is not True])
+    if act is None:
+        return None
+    way = str(act.get("way") or cfg.get("way") or "Stop here and write in your last message what is needed.").strip()
+    return f"this {act['what']}, and a helper leaves that to the session that started it. {way}"
+
+
+@ending.ends
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    payload = json.load(sys.stdin)
+    if not payload.get("agent_id"):
+        return 0
+    why = check(payload, settings(args))
+    if why:
+        print(f"Blocked: {why}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
