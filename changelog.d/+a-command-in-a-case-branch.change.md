@@ -1,0 +1,1 @@
+The command line reader of the hooks (`claude_ops.hooks.commandline.parse`) now gives each command in a branch of a `case` by itself. Before, the first one was read as words of the `case`, so `case $x in a) kill -1;; esac` was checked by no hook.

@@ -121,6 +121,10 @@ def _tokens(command: str) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
         return None
 
 
+#: what ends a branch of a `case`, so a pattern or `esac` comes next
+_BRANCH_ENDS = {";;", ";&", ";;&", ";|"}
+
+
 def parse(command: str) -> list[dict]:
     """The command line as simple commands (split on &&, ||, ;, |, & and newlines), each as
     {"words": [...], "writes": [files its output is redirected into],
@@ -130,6 +134,8 @@ def parse(command: str) -> list[dict]:
     "piped": whether a pipe feeds it, "after": the operator that ends it (`&&`, `||`, `|`, `;`, `&`,
     a newline as "\\n", or "" for the last command), "frames": the subshells it runs in, each `(` or
     `$(` as its own number, outermost first}.
+    A command of a `case` branch is one of its own: the patterns in front of it are no words of it, and
+    those of the first branch stay with the `case`.
     Line continuations are joined, here-document bodies are kept apart from the words, and
     redirections and subshell parentheses are not words. A quote whose end is not found gives [], and the hook that
     asked has then not judged the call (`ending.fault`): the shell reads some such lines all the same, since the `)` of a
@@ -148,6 +154,9 @@ def parse(command: str) -> list[dict]:
     opened: list[int] = []                    # the subshells open at this token, outermost first
     count = 0
     pending: str | None = None                # the redirection whose target word comes next
+    cases: list[int] = []                     # for each open `case`, how many subshells were open around it
+    asked: int | None = None                  # the same for a `case` whose `in` has not come yet
+    pattern: int | None = None                # how many words stood before the pattern being read, or None
     for t in tokens:
         if pending is not None:
             mark = HEREDOC_MARK.fullmatch(t)
@@ -167,7 +176,22 @@ def parse(command: str) -> list[dict]:
                 out[-1]["heredoc"] = t + "\n"
             pending = None
             continue
+        if pattern is not None and len(opened) == cases[-1]:
+            words = out[-1]["words"]
+            if t == ")":                         # the pattern ends here, and the branch begins
+                out[-1]["after"] = ";"
+                if pattern == 0:
+                    out.pop()
+                out.append(fresh())
+                pattern = None
+                continue
+            if t == "|" or t == "\n" or t == "(" and len(words) == pattern:
+                continue
+            if t == "esac" and len(words) == pattern:
+                pattern = None
         if t and set(t) <= SEPARATORS:
+            if cases and t.replace("\n", "") in _BRANCH_ENDS:
+                pattern = 0
             op = t.replace("\n", "") or "\n"     # shlex joins `;` and the newline after it in one token
             if op == "|&":                       # a pipe that carries the errors too
                 op = "|"
@@ -194,7 +218,17 @@ def parse(command: str) -> list[dict]:
                 out[-1]["frames"] = tuple(opened)
             if "__heredoc_" in t:                # a here-document inside a word: "$(cat <<EOF ...)"
                 t = HEREDOC_MARK.sub(lambda m: bodies[int(m.group(1))], t)
-            out[-1]["words"].append(t)
+            words = out[-1]["words"]
+            if t in ("case", "esac", "in"):
+                leads = all(w in WRAPPERS or ASSIGNMENT.match(w) for w in words)
+                if t == "case" and leads:
+                    asked = len(opened)
+                elif t == "esac" and leads and cases:
+                    cases.pop()
+                elif t == "in" and asked == len(opened):
+                    cases.append(asked)
+                    asked, pattern = None, len(words) + 1
+            words.append(t)
     return [c for c in out if c["words"]]
 
 
@@ -561,6 +595,8 @@ def steps(command: str, cwd: str):
             reads += groups.pop()
             handed = reads
             closed = texts.pop()
+            if [*front, *words][0] == "esac":     # which branch ran is not known, so what one of them set is not either
+                names = {k: v for k, v in names.items() if k == "PWD" or closed[2].get(k) == v}
             if not words and cmd["writes"]:       # a `}` runs nothing, and its output file is written all the same
                 words, front = front[:1], []
             elif not words and cmd["after"] != "|":
