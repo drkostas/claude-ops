@@ -105,6 +105,40 @@ def test_an_exception_that_leaves_its_rule_is_named():
     assert mt.compare({"old": OLD}, {"a": OLD.replace(" It has an exception.", "")}).parted == []
 
 
+LIST = "Never delete a backup, except in these cases:\n\n- It is empty.\n  - Look twice.\n- A newer one exists.\n\nAsk first."
+
+
+@pytest.mark.parametrize("new, parted", [
+    ({"a": LIST}, []),
+    ({"a": LIST.replace("- ", "* ").replace("\n\n- It", "\n- It")}, []),
+    ({"a": "Never delete a backup, except in these cases:", "b": "- It is empty.\n  - Look twice.\n- A newer one exists.\n\nAsk first."},
+     [("Never delete a backup, except in these cases:", "It is empty.")]),
+    ({"a": LIST.replace("- A newer one exists.\n", ""), "b": "- A newer one exists."}, [("Look twice.", "A newer one exists.")]),
+    # the paragraph after the list is no part of it
+    ({"a": LIST.replace("\n\nAsk first.", ""), "b": "Ask first."}, []),
+])
+def test_a_list_that_leaves_its_sentence_is_named(new, parted):
+    r = mt.compare({"old": LIST}, new)
+    assert r.missing == [] and [(a.text, b.text) for a, b in r.parted] == parted
+
+
+def test_a_colon_holds_what_stands_deeper_than_itself():
+    old = "- **These:**\n  - one\n- two\n\nRun:\n```\nx\ny\n```\nSee:\n| a |\n| b |\n\nLast:\n\nWords."
+    pairs = [(a.text, b.text) for a, b in mt._under_a_colon(mt.paragraphs(old))]
+    assert pairs == [("**These:**", "one"), ("Run:", "x"), ("x", "y"), ("See:", "| a |"), ("| a |", "| b |")]
+    # two files of one side are no neighbours, and a list under a list is linked once
+    assert mt._under_a_colon(mt.paragraphs("Run:", "a") + mt.paragraphs("- x", "b")) == []
+    assert len(mt._under_a_colon(mt.paragraphs("All:\n- these:\n  - x"))) == 2
+    assert mt._under_a_colon(mt.paragraphs("---\nname:\nkind: x\n---\nText")) == []
+    assert mt._under_a_colon(mt.paragraphs("See:\n> a quote\n\n# All:\n## Part")) == []
+    assert len(mt._under_a_colon(mt.paragraphs("Do:\n1) this\n2. that"))) == 2
+
+
+def test_the_parted_ones_are_in_the_order_of_the_text():
+    r = mt.compare({"old": "Do:\n- x\n\nA. B."}, {"a": "Do:\n\nA.", "b": "- x\n- B."})
+    assert [(a.line, b.text) for a, b in r.parted] == [(1, "x"), (4, "B.")]
+
+
 def test_a_file_the_index_does_not_name():
     front = "See rules.md and more-notes.md."
     r = mt.compare({}, {"g/front.md": front, "g/rules.md": "x", "g/notes.md": "y"}, front)
@@ -141,6 +175,16 @@ def test_the_command_reads_a_revision_and_folders(tmp_path, monkeypatch, capsys)
     (tmp_path / "docs" / "GUIDE.md").write_text("One. See old.md, two.md.\n\nTwo.\n")
     assert mt.main(["HEAD:docs/GUIDE.md", ".", "--index", "docs/GUIDE.md"]) == 0
     assert "added  " not in capsys.readouterr().out
+
+
+def test_a_file_that_is_named_twice_is_read_once(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "old.md").write_text("Never.\n\nNever.\n")
+    (tmp_path / "new").mkdir()
+    (tmp_path / "new" / "front.md").write_text("Never.\n")
+    (tmp_path / "link.md").symlink_to(tmp_path / "new" / "front.md")
+    assert mt.main(["old.md", "new", "./new/front.md", str(tmp_path / "new" / "front.md"), "link.md"]) == 1
+    assert "1 missing" in (said := capsys.readouterr().out) and "read in 1 new files" in said
 
 
 @pytest.mark.parametrize("args, why", [
