@@ -1244,6 +1244,21 @@ r = cap("/path/to/app.log", max_bytes=10 * 2**20, keep_bytes=2 * 2**20)   # r.cu
 A program that writes at its own offset instead (a file opened without `O_APPEND`) would leave a hole of zero
 bytes at the top after the cut, so use it only on logs opened for appending.
 
+### How a long command ended
+
+A chat that waited for a long command opens its log, searches it for what failed, and reads its last lines. `log-end` gives those lines at once, at most 30 of them, short enough to put into the message that wakes the chat:
+
+```bash
+claude-ops log-end /path/to/run.log
+```
+
+```python
+from claude_ops import log_end
+end = log_end.read("/path/to/run.log", start=size_before_the_run)   # end.lines, end.how ("exit 1"), end.total, end.hidden
+```
+
+It shows the first lines that report a failure and then the last lines, and says how many are left out between them. When there is not room for all of them, the last lines get what the failures and the very last line leave. `end.how` is the exit or the signal that `claude-ops detach` writes at the end of its log. A line that shows a password or a key is left out, as `claude-ops secret-lines` finds it, so one with no name beside it can stay.
+
 ## One heavy job at a time
 
 ```bash
