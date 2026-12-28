@@ -80,6 +80,17 @@ REFUSED = {
     "a file nobody can name": "rm -rf \"$WHERE\"",
     "a file by find": "find . -name '*.txt' -delete",
     "the scratch folder itself": "rm -rf scratch",
+    "a file whose name is piped in": "ls | xargs rm",
+    "a file that find hands to a shell": "find . -type f -exec sh -c 'rm $1' _ {} \\;",
+    "a file by a program": "python3 -c 'import shutil; shutil.rmtree(\"keep.txt\")'",
+    "a file by a name in a program": "python3 - <<'E'\nimport os\np = 'keep.txt'\nos.remove(p)\nE",
+    "a command behind xargs": "echo 5 | xargs -n 1 notify.sh send",
+    "a command behind find": "find . -name x -exec notify.sh send {} +",
+    "a command behind another starter": "uv run --with x python -c 'import os; os.system(\"notify.sh send hi\")'",
+    "a command in backticks": "echo \"it is `notify.sh send hi`\"",
+    "an option that only the message names": "git commit -m 'explain --dry-run'",
+    "a message about the help": "notify.sh send 'say what --help prints'",
+    "a statement a program holds in a name": "python3 - <<'E'\nimport psycopg\nq = 'delete from t'\npsycopg.connect('dbname=production').execute(q)\nE",
     "a way out of the scratch folder": "rm scratch/../keep.txt",
 }
 PASSES = {
@@ -107,6 +118,13 @@ PASSES = {
     "a file in the scratch folder": "rm -rf scratch/a scratch/old.txt",
     "a file in the scratch folder by its pattern": "rm -f scratch/*.txt scratch/none-*",
     "a file whose end is not known": "rm -f scratch/a/$NAME",
+    "a text with backticks": "echo 'run `notify.sh send hi` for it' > scratch/plan.txt",
+    "a text with backticks in a document": "cat > scratch/plan.md <<'E'\nrun `notify.sh send hi`\nE",
+    "a text with backticks behind a backslash": "echo \"run \\`notify.sh send hi\\` for it\"",
+    "a file of the scratch folder by a program": "python3 -c 'import os; os.remove(\"scratch/old.txt\")'",
+    "a list that loses a text": "python3 -c 'names = [\"keep.txt\"]; names.remove(\"keep.txt\")'",
+    "reading behind xargs": "ls | xargs grep -l send",
+    "finding files and reading them": "find . -name '*.txt' -exec cat {} +",
     "finding files": "find . -name '*.txt'",
 }
 
@@ -148,6 +166,26 @@ def test_only_a_trusted_helper_may_do_what_is_open_to_it(place):
 def test_a_trusted_helper_is_still_kept_from_the_rest(place):
     assert "sends a message" in ask(place, "git commit -m x && notify.sh send hi", ident="big1")
     assert ask(place, "launchctl bootout x", ident="big1")
+
+
+def test_an_unread_model_fits_no_pattern(place):
+    for models in (".*", "", ["opus", ".*"]):
+        assert ask(place, "git commit -m x", ident="gone1", cfg={**CFG, "trusted": {"models": models, "kinds": ["general-purpose"]}})
+
+
+def test_a_python_file_reads_as_its_module(place):
+    package = place / "app/tools"
+    package.mkdir(parents=True)
+    for folder in (place / "app", package):
+        (folder / "__init__.py").write_text("")
+    (package / "send.py").write_text("print(1)\n")
+    (place / "lone.py").write_text("print(1)\n")
+    cfg = {"acts": [{"what": "sends", "commands": [r"^python -m app\.tools\.send now\b", r"^lone\.py now\b"]}]}
+    for line in ("python3 app/tools/send.py now", "cd app/tools && python3 -P send.py now", "python3 -m app.tools.send now",
+                 "app/tools/send.py now", "python3 -X dev lone.py now", "./lone.py now"):
+        assert ask(place, line, cfg=cfg), line
+    for line in ("python3 app/tools/send.py later", "python3 -c 1 lone.py now", "cat lone.py now"):
+        assert ask(place, line, cfg=cfg) is None, line
 
 
 def test_nobody_is_trusted_without_a_word_on_who(place):
