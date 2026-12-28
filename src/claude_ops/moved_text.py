@@ -17,10 +17,14 @@ Each may be a path or `<revision>:<path>` of the git repository of the current f
 - A line of a code block, a row of a table and a heading each count as one sentence.
 - Two sentences that followed each other in one paragraph and do so no longer are named as parted,
   because an exception that is moved away from its rule reads as a rule of its own.
+- A list, a table or a code block that no longer follows its sentence with the colon is named as
+  parted too, and so is a point that left such a list or changed its place in it.
 - `--index FILE` names each new file that FILE does not mention, which nobody would find.
 - `--added` prints the sentences that are new, which is all that is left to read by eye.
 
 It cannot tell whether a sentence means the same under another heading, or what "above" points at.
+It also does not say that the points of a list without such a sentence stand in another order, or that
+a rule stands only inside a code block now, where it reads as an example.
 Exit 0 when nothing is missing and every file is in the index, 1 when something is, 2 when a text
 could not be read.
 """
@@ -38,6 +42,8 @@ from typing import NamedTuple, Optional
 _HEADING = re.compile(r"\s*#{1,6}\s")
 _FENCE = re.compile(r"\s*(?:```|~~~)")
 _MARK = re.compile(r"\s*(?:#{1,6}\s+|>\s?|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+)")
+_POINT = re.compile(r"\s*(?:[-*+]|\d+[.)])\s")
+_COLON = re.compile(r":[\"'*_`)\]”’]*$")
 _END = re.compile(r"[.!?][\"'*_`)\]”’]*(?=\s)")
 
 
@@ -45,6 +51,8 @@ class Sentence(NamedTuple):
     file: str
     line: int
     text: str
+    #: how far the point of a list is indented, and for a line of a table or of code deeper than any
+    point: Optional[int] = None
 
 
 def paragraphs(text: str, file: str = "") -> list[list[Sentence]]:
@@ -52,6 +60,7 @@ def paragraphs(text: str, file: str = "") -> list[list[Sentence]]:
     of code or row of a table."""
     out: list[list[Sentence]] = []
     words: list[tuple[int, str]] = []
+    point: Optional[int] = None
 
     def close() -> None:
         if words:
@@ -64,7 +73,7 @@ def paragraphs(text: str, file: str = "") -> list[list[Sentence]]:
                 said = joined[at:end].strip()
                 if said:
                     begins = at + len(joined[at:end]) - len(joined[at:end].lstrip())
-                    found.append(Sentence(file, max(ln for pos, ln in starts if pos <= begins), said))
+                    found.append(Sentence(file, max(ln for pos, ln in starts if pos <= begins), said, point))
                 at = end
             out.append(found)
             words.clear()
@@ -83,11 +92,12 @@ def paragraphs(text: str, file: str = "") -> list[list[Sentence]]:
         if code or front or line.startswith("|"):
             close()
             if line:
-                out.append([Sentence(file, n, line)])
+                out.append([Sentence(file, n, line, sys.maxsize)])
             continue
         mark = _MARK.match(raw)
         if mark or not line:
             close()
+            point = len(raw) - len(raw.lstrip()) if _POINT.match(raw) else None
         said = raw
         while mark:                                      # a quoted point of a list has two marks
             said = said[mark.end():]
@@ -132,6 +142,22 @@ def _without(some: list[list[Sentence]], others: list[list[Sentence]]) -> list[S
     return out
 
 
+def _under_a_colon(some: list[list[Sentence]]) -> list[tuple[Sentence, Sentence]]:
+    """A sentence with a colon and the list, table or code under it, and the points of that, each with
+    the sentence before it."""
+    linked = {}
+    for i, p in enumerate(some):
+        if not _COLON.search(p[-1].text):
+            continue
+        above = -1 if p[-1].point is None else p[-1].point
+        for j in range(i + 1, len(some)):
+            here = some[j][0]
+            if here.file != p[0].file or here.point is None or here.point <= above:
+                break
+            linked[j] = (some[j - 1][-1], here)
+    return [linked[j] for j in sorted(linked)]
+
+
 def compare(old: dict[str, str], new: dict[str, str], index: Optional[str] = None) -> Result:
     """What became of the sentences of `old` ({file: text}) in `new`. `index` is the text that has to
     name every other file of `new`."""
@@ -139,13 +165,19 @@ def compare(old: dict[str, str], new: dict[str, str], index: Optional[str] = Non
     now = [p for name, text in new.items() for p in paragraphs(text, name)]
     out = Result(sum(map(len, was)), _without(was, now), [], _without(now, was))
     gone = set(out.missing)
-    beside = Counter((a.text, b.text) for p in now for a, b in zip(p, p[1:]))
-    for p in was:
-        for a, b in zip(p, p[1:]):
+
+    def inside(some: list[list[Sentence]]) -> list[tuple[Sentence, Sentence]]:
+        return [(a, b) for p in some for a, b in zip(p, p[1:])]
+
+    follow = [(p[-1], q[0]) for p, q in zip(now, now[1:]) if p[0].file == q[0].file]
+    for pairs, still in ((inside(was), inside(now)), (_under_a_colon(was), follow)):
+        beside = Counter((a.text, b.text) for a, b in still)
+        for a, b in pairs:
             if beside[a.text, b.text]:
                 beside[a.text, b.text] -= 1
             elif a not in gone and b not in gone:
                 out.parted.append((a, b))
+    out.parted.sort(key=lambda pair: (pair[0].file, pair[0].line))
     if index is not None:
         out.unnamed = [name for name, text in new.items()
                        if text != index and not re.search(rf"(?<![\w-]){re.escape(Path(name).name)}(?!\w)", index)]
@@ -181,11 +213,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         old = read(a.old)
         new: dict[str, str] = {}
+        seen = set()                     # a file that is named in two ways would hide a lost sentence
         for spec in a.new:
             here = read(spec)
             if not here:
                 raise ValueError(f"{spec} holds no .md file")
-            new.update(here)
+            for name, text in here.items():
+                real = Path(name).resolve()
+                if real not in seen:
+                    seen.add(real)
+                    new[name] = text
         if not any(map(str.strip, old.values())):
             raise ValueError(f"{a.old} holds no text")
         index = None if a.index is None else "\n".join(read(a.index).values())
