@@ -1616,6 +1616,30 @@ claude-ops model-prices --efforts             # which effort levels each model h
 
 `how` is measured, published or calculated. Each number names who found it, on what, its source and its unit, and a measured one also its range and the number of cases. When a new value is outside the range of the last one, it is kept and named, because then the range or the limit was not what you thought. A day without a result (`"value": null` with `why`) keeps the last good number with its own date. In Python these are `model_numbers.keep` and `model_numbers.value`.
 
+## Which model does this job
+
+A cheap model does many small jobs as well as a large one, and a test says whether it did. `pick-worker` gives each job to the worker that costs least on average, and to the next one when the check fails. No model decides in it. Every result changes the next choice, so a model that gets worse at one kind of job loses it after a few failures and gets one job in ten to come back.
+
+```bash
+claude-ops pick-worker before card.json --folder copy     # the check has to fail before the work begins, or it proves nothing
+claude-ops pick-worker choose card.json                   # the worker, its model and effort, and why, with the numbers
+claude-ops pick-worker after card.json --folder copy --worker small --price 0.36   # runs the check and keeps the result
+claude-ops pick-worker choose card.json                   # done, or the next worker, who starts in a fresh copy
+claude-ops pick-worker show                               # how each worker does in each kind of job
+```
+
+A card is one JSON object:
+
+```json
+{"id": "job-1", "kind": "small-code", "what": "Round half up in total()", "where": ["shop"], "writes": ["shop/total.py"],
+ "from": "4f1c2d9e", "done_when": "A total of 0.5 is 1", "not_allowed": ["a change of the test"],
+ "check": {"name": "pytest", "args": ["tests/test_total.py"]}, "tests": ["tests/test_total.py"], "waits": false, "tokens": 900}
+```
+
+Your config names the workers, the kinds of jobs and the checks (`python3 -m pydoc claude_ops.pick_worker` has every field). It can keep files and words away from cheap models, ask for a trial with at least half right before a model may write code, and name conditions that you confirm at each call with `--held`. A card can only name a check from your config, never bring a command. Whatever is missing or unknown in a card never goes to a cheap model. For code, a changed test or a change outside `writes` is a failed try, even when the check passes.
+
+`choose` only answers. It starts nothing, and you start the worker in whatever way you do that. The result of a job counts as right when its check passes, so `pick-worker to-read` lists the ones that somebody should still read, and `read --wrong` turns one around.
+
 ## How much of your limit is used, in tenths of a point
 
 ```bash

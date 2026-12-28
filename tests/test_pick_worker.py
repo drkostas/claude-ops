@@ -1,0 +1,302 @@
+"""Which worker gets a job: from results, from the card's own facts, and never a cheap one where something is unknown."""
+import copy
+import json
+import subprocess
+import sys
+
+import pytest
+
+from claude_ops import cli
+from claude_ops import pick_worker as pw
+
+CONFIG = {
+    "workers": {"small": {"model": "model-s", "effort": "medium", "price": 1}, "free": {"price": 0, "most_tokens": 4000,
+                "needs": ["room"], "never": ["code", "waited"]}, "middle": {"model": "model-m", "price": 6},
+                "strong": {"model": "model-l", "effort": "high", "price": 10}, "asker": {}},
+    "checks": {"test": {"run": [sys.executable, "{*}"]}, "words": {"run": ["grep", "-qF", "-e", "{0}", "{1}"], "arg": r"[\w ./]+"}},
+    "code_files": ["*.py"], "last": "strong", "unclear": "asker",
+    "stays": {"files": ["pay/*"], "name_words": ["login"], "words": [r"\bpasswords?\b"]},
+    "kinds": {"code": {"code": True, "cheap": ["small"], "test_first": True, "proof": 0.5, "needs": ["helpers-are-checked"],
+                       "trial": {"small": {"right": 7, "of": 10}}, "read": "every"},
+              "find": {"cheap": ["free", "small", "middle"], "tries": 2}},
+}
+HELD = {"helpers-are-checked": (True, ""), "room": (True, "")}
+
+
+def find(id="f1", **more):
+    return {"id": id, "kind": "find", "what": "find the port", "where": ["notes"], "writes": [], "done_when": "the words stand there",
+            "not_allowed": ["nothing"], "check": {"name": "words", "args": ["port 80", "notes/a.txt"]}, "waits": False, "tokens": 900, **more}
+
+
+@pytest.fixture
+def config():
+    return copy.deepcopy(CONFIG)
+
+
+@pytest.fixture
+def file(tmp_path):
+    return tmp_path / "results.jsonl"
+
+
+@pytest.fixture
+def job(tmp_path):
+    """A checkout with a fault, its test, and the card for the repair."""
+    d = tmp_path / "work"
+    (d / "tests").mkdir(parents=True)
+    (d / "total.py").write_text("def total(x):\n    return x - 1\n")
+    (d / "tests/check.py").write_text("import sys\nsys.path.insert(0, '.')\nsys.dont_write_bytecode = True\nfrom total import total\n"
+                                      "sys.exit(0 if total(1) == 2 else 1)\n")
+    git = ["git", "-C", str(d), "-c", "user.name=a", "-c", "user.email=a@example.org"]
+    for a in (["init", "-q"], ["add", "."], ["commit", "-qm", "start"]):
+        subprocess.run([*git, *a], check=True)
+    head = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    return d, {"id": "c1", "kind": "code", "what": "add one", "where": ["."], "writes": ["total.py"], "done_when": "1 gives 2",
+               "not_allowed": ["a change of the test"], "from": head, "check": {"name": "test", "args": ["tests/check.py"]},
+               "tests": ["tests/check.py"], "waits": False, "tokens": 800}
+
+
+def feed(file, worker, rights, kind="find", price=1.0):
+    for i, r in enumerate(rights):
+        pw.record(file, {"id": f"{worker}-{i}-{len(pw.load(file))}", "kind": kind}, worker=worker, right=bool(r), price=price)
+
+
+# ---- the sum ----
+
+def test_the_order_with_the_lowest_average_cost_wins():
+    assert pw.cheapest({"a": (0.5, 1)}, 10, 1) == (("a",), 6.0)
+    assert pw.cheapest({"a": (0.09, 1)}, 10, 1) == ((), 10)             # 1 + 0.91 * 10 is more than 10
+    assert pw.cheapest({"a": (0.11, 1)}, 10, 1)[0] == ("a",)            # and just above one in ten it pays
+    assert pw.cheapest({"a": (0.5, 4), "b": (0.5, 1)}, 10, 2)[0] == ("b", "a")
+    assert pw.cheapest({"a": (0.5, 4), "b": (0.5, 1)}, 10, 1)[0] == ("b",)
+
+
+# ---- learning ----
+
+def test_failures_move_the_next_job_to_another_worker_and_right_ones_bring_it_back(config, file):
+    config["kinds"]["find"]["cheap"] = ["small"]
+    assert pw.choose(find(), config, file).worker == "small"
+    feed(file, "small", [0] * 8)
+    c = pw.choose(find(), config, file)
+    assert c.worker == "strong" and "more than it saves" in c.left_out["small"]
+    feed(file, "small", [1] * 3)
+    c = pw.choose(find(), config, file)
+    assert c.worker == "small" and "11 real jobs" in c.why
+
+
+def test_a_newer_result_weighs_more_than_an_older_one(config, file, tmp_path):
+    feed(file, "small", [0, 0, 0, 1, 1, 1])
+    feed(tmp_path / "other", "small", [1, 1, 1, 0, 0, 0])
+    up, down = (pw.expected(config, pw.results(pw.load(f)), "find", "small")[0] for f in (file, tmp_path / "other"))
+    assert up > 0.5 > down
+
+
+def test_the_price_follows_the_real_jobs(config, file):
+    feed(file, "small", [1] * 30, price=3.0)
+    assert pw.expected(config, pw.results(pw.load(file)), "find", "small")[1] == pytest.approx(3.0, abs=0.2)
+
+
+def test_a_worker_that_fell_out_gets_one_job_in_ten_again_but_never_code_or_a_waited_one(config, file):
+    feed(file, "small", [0] * 9)
+    feed(file, "strong", [1] * 9, price=10)
+    config["kinds"]["find"]["cheap"] = ["small"]
+    assert pw.choose(find(), config, file).worker == "strong"
+    feed(file, "strong", [1], price=10)
+    c = pw.choose(find(), config, file)
+    assert c.worker == "small" and "after 10 jobs" in c.why and c.then == ["strong"]
+    assert pw.choose(find(waits=True), config, file).worker == "strong"
+    config["kinds"]["find"]["code"] = True
+    assert pw.choose(find(), config, file).worker == "strong"
+
+
+def test_another_rule_can_learn_in_its_place(config, file):
+    seen = []
+    def learn(config, rows, kind, worker):
+        seen.append(worker)
+        return (0.99, 1) if worker == "middle" else (0.01, 10)
+    assert pw.choose(find(), config, file, learn=learn).worker == "middle" and "strong" in seen
+
+
+# ---- after a failed check ----
+
+def test_a_failed_check_goes_to_the_next_worker_and_a_right_one_ends_the_job(config, file):
+    c = pw.choose(find(), config, file, held=HELD)
+    assert (c.worker, c.then) == ("free", ["small", "strong"])
+    pw.record(file, find(), worker="free", right=False, price=0)
+    assert pw.choose(find(), config, file, held=HELD).worker == "small"
+    pw.record(file, find(), worker="small", right=False, price=1)
+    c = pw.choose(find(), config, file, held=HELD)
+    assert c.worker == "strong" and "free and small failed" in c.why
+    pw.record(file, find(), worker="strong", right=False, price=10)
+    c = pw.choose(find(), config, file, held=HELD)
+    assert c.worker is None and not c.done and "goes back" in c.why
+    pw.record(file, find("f2"), worker="free", right=True, price=0)
+    assert pw.choose(find("f2"), config, file, held=HELD).done
+
+
+def test_a_reader_who_finds_it_wrong_turns_the_result_and_the_job_goes_on(config, file):
+    pw.record(file, find(), worker="small", right=True, price=1)
+    before = pw.expected(config, pw.results(pw.load(file)), "find", "small")[0]
+    pw.read(file, "f1", "small", right=False, by="somebody")
+    assert pw.expected(config, pw.results(pw.load(file)), "find", "small")[0] < before
+    c = pw.choose(find(), config, file)
+    assert not c.done and c.worker != "small"
+    with pytest.raises(ValueError):
+        pw.read(file, "f1", "middle", right=False, by="somebody")
+
+
+# ---- what never goes to a cheap worker ----
+
+@pytest.mark.parametrize("change, word, to", [
+    ({"kind": "poem"}, "nobody knows the kind", "asker"), ({"done_when": " "}, "done_when", "asker"),
+    ({"not_allowed": []}, "not_allowed", "asker"), ({"writes": None}, "writes", "asker"), ({"hurry": 1}, "hurry", "asker"),
+    ({"check": {"name": "rm", "args": ["-rf"]}}, "no check", "asker"), ({"check": ["true"]}, "no check", "asker"),
+    ({"check": {"name": "words", "args": ["port;x", "a"]}}, "no check", "asker"),
+    ({"check": {"name": "words", "args": ["port", "a", "b"]}}, "no check", "asker"),
+    ({"check": {"name": "words", "args": ["port", "-f"]}}, "no check", "asker"),
+    ({"where": ["pay/rates.txt"]}, "pay/*", "strong"), ({"where": ["src/LoginPage.tsx"]}, "login", "strong"),
+    ({"where": ["../x"]}, "leaves its folder", "strong"), ({"writes": ["/etc/hosts"]}, "leaves its folder", "strong"),
+    ({"what": "find the Password"}, "Password", "strong"), ({"writes": ["a.py"]}, "is code", "strong"),
+])
+def test_a_strange_card_or_a_guarded_file_never_reaches_a_cheap_worker(config, file, change, word, to):
+    c = pw.choose(find(**change), config, file, held=HELD)
+    assert c.worker == to and word in c.why
+
+
+@pytest.mark.parametrize("near", [{"where": ["payload/a.txt"]}, {"where": ["src/blogin.txt"]}, {"what": "find the passwordless door"},
+                                  {"writes": ["a.pyx"]}])
+def test_a_near_miss_of_those_lists_stays_cheap(config, file, near):
+    assert pw.choose(find(**near), config, file).worker == "small"
+
+
+def test_a_card_without_an_id_is_refused(config, file):
+    with pytest.raises(ValueError):
+        pw.choose(find(id=""), config, file)
+
+
+def test_a_condition_nobody_spoke_of_does_not_hold(config, file):
+    assert "nobody said" in pw.choose(find(), config, file).left_out["free"]
+    assert pw.choose(find(), config, file, held={"room": (False, "7 GB")}).left_out["free"] == "room: 7 GB"
+    for unknown in ((None, "it could not be read"), (False, "")):
+        assert "free" in pw.choose(find(), config, file, held={"room": unknown}).left_out
+
+
+def test_a_card_that_is_too_large_asks_for_a_split(config, file):
+    config["kinds"]["find"]["cheap"] = ["free"]
+    c = pw.choose(find(tokens=4001), config, file, held=HELD)
+    assert c.worker == "strong" and c.split and pw.choose(find(tokens=4000), config, file, held=HELD).worker == "free"
+
+
+def test_when_somebody_waits_only_a_worker_with_eight_of_ten_real_jobs_begins(config, file):
+    config["kinds"]["find"]["trial"] = {"small": {"right": 10, "of": 10}}
+    assert pw.choose(find(waits=True), config, file, held=HELD).worker == "strong"       # a trial is no real job
+    feed(file, "small", [1] * 8)
+    assert pw.choose(find(waits=True), config, file).worker == "strong"                  # eight of eight are not ten jobs
+    feed(file, "small", [0])
+    assert pw.choose(find(waits=True), config, file).worker == "strong"
+    feed(file, "small", [1])
+    c = pw.choose(find(waits=True), config, file, held=HELD)
+    assert c.worker == "small" and "waits" in c.left_out["free"]
+    del (card := find())["waits"]
+    feed(file, "small", [0])
+    assert pw.choose(card, config, file).worker == "strong"                             # not said is the same as waiting
+
+
+# ---- code ----
+
+def test_code_needs_the_condition_the_trial_and_a_check_that_failed_first(config, file, job):
+    folder, card = job
+    assert "seen its check fail" in pw.choose(card, config, file, held=HELD).why
+    assert pw.before(card, config, file, folder)["red"]
+    assert pw.choose(card, config, file, held=HELD).worker == "small"
+    assert pw.choose(card, config, file).worker == "strong"
+    config["kinds"]["code"]["trial"]["small"] = {"right": 4, "of": 10}
+    assert "4 of 10" in pw.choose(card, config, file, held=HELD).left_out["small"]
+    config["kinds"]["code"]["trial"]["small"] = {"right": 5, "of": 10}
+    assert pw.choose(card, config, file, held=HELD).worker == "small"
+    config["kinds"]["code"]["trial"] = {}
+    assert "no trial" in pw.choose(card, config, file, held=HELD).left_out["small"]
+
+
+def test_code_goes_to_the_last_worker_after_one_failure(config, file, job):
+    folder, card = job
+    pw.before(card, config, file, folder)
+    assert not pw.after(card, config, file, folder, worker="small", price=0.3)["right"]          # nothing was repaired
+    c = pw.choose(card, config, file, held=HELD)
+    assert c.worker == "strong" and c.effort == "high"
+
+
+def test_half_of_the_last_ten_has_to_stay_right_for_code(config, file, job):
+    folder, card = job
+    pw.before(card, config, file, folder)
+    feed(file, "small", [0, 0, 0, 0], kind="code")
+    c = pw.choose(card, config, file, held=HELD)
+    assert c.worker == "strong" and "of its last 10" in c.left_out["small"]
+
+
+def test_a_right_repair_passes_and_somebody_has_to_read_it(config, file, job):
+    folder, card = job
+    pw.before(card, config, file, folder)
+    (folder / "total.py").write_text("def total(x):\n    return x + 1\n")
+    assert pw.after(card, config, file, folder, worker="small", price=0.3)["right"]
+    assert [r["id"] for r in pw.to_read(config, file)] == ["c1"]
+    pw.read(file, "c1", "small", right=True, by="somebody")
+    assert pw.to_read(config, file) == []
+
+
+@pytest.mark.parametrize("path, text, word", [("tests/check.py", "", "changed the test"), ("other.py", "x = 1\n", "outside the card")])
+def test_a_changed_test_or_another_file_is_a_failed_try_even_when_the_check_passes(config, file, job, path, text, word):
+    folder, card = job
+    pw.before(card, config, file, folder)
+    (folder / "total.py").write_text("def total(x):\n    return x + 1\n")
+    (folder / path).write_text(text)
+    r = pw.after(card, config, file, folder, worker="small", price=0.3)
+    assert not r["right"] and word in r["why"]
+
+
+def test_a_check_that_proves_nothing_is_said_so(config, file, job):
+    folder, card = job
+    assert "starts from" in pw.before({**card, "from": "0" * 40}, config, file, folder)["why"]
+    gone = {**card, "tests": ["tests/none.py"], "check": {"name": "test", "args": ["tests/none.py"]}}
+    assert "no such test" in pw.before(gone, config, file, folder)["why"]
+    assert "ended with 2" in pw.before({**card, "check": {"name": "test", "args": ["nowhere.py"]}}, config, file, folder)["why"]
+    (folder / "total.py").write_text("def total(x):\n    return x + 1\n")
+    assert "already has changes" in pw.before(card, config, file, folder)["why"]
+    with pytest.raises(ValueError):
+        pw.after(card, config, file, folder, worker="small", price=0.3)          # the newest look did not see it fail
+
+
+def test_a_check_that_passes_already_and_one_that_never_ends(config, file, job):
+    folder, card = job
+    config["checks"]["test"]["run"] = [sys.executable, "-c", "pass"]
+    config["checks"]["test"]["run"] += ["{*}"]
+    assert "passes already" in pw.before(card, config, file, folder)["why"]
+    config["checks"]["test"]["run"][2] = "import time; time.sleep(60)"
+    assert "in time" in pw.before(card, config, file, folder, seconds=0.5)["why"]
+
+
+# ---- reading, the config, the command ----
+
+def test_the_first_results_are_read_and_then_some_by_lot(config, file):
+    feed(file, "small", [1] * 220)
+    n = len(pw.to_read(config, file))
+    assert 25 <= n <= 60 and n < 220
+    assert pw.to_read(config, file) == pw.to_read(config, file)
+
+
+@pytest.mark.parametrize("break_it", [lambda c: c.update(last="nobody"), lambda c: c["kinds"]["find"].update(cheap=["nobody"]),
+                                      lambda c: c["kinds"]["code"].update(trial={"small": {"right": 3, "of": 0}})])
+def test_a_config_that_cannot_be_is_refused(config, file, break_it):
+    break_it(config)
+    with pytest.raises(pw.BadConfig):
+        pw.choose(find(), config, file)
+
+
+def test_the_command_chooses_keeps_why_and_shows(config, file, tmp_path, capsys):
+    (tmp_path / "c.json").write_text(json.dumps(config))
+    (tmp_path / "card.json").write_text(json.dumps(find()))
+    base = ["--config", str(tmp_path / "c.json"), "--results", str(file)]
+    assert cli.main(["pick-worker", "choose", str(tmp_path / "card.json"), *base, "--held", "room"]) == 0
+    assert json.loads(capsys.readouterr().out)["worker"] == "free"
+    assert pw.load(file)[-1]["event"] == "choice" and "cheapest" in pw.load(file)[-1]["why"]
+    assert cli.main(["pick-worker", "show", *base]) == 0
+    assert "trial 7 of 10" in capsys.readouterr().out
