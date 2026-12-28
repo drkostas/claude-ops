@@ -70,7 +70,7 @@ MAX_DEPTH = 4
 TAIL = 512 * 1024
 #: the first words of a statement that reads, or that only opens and closes a transaction
 READS = {"SELECT", "SHOW", "EXPLAIN", "TABLE", "VALUES", "WITH", "SET", "RESET", "BEGIN", "START", "COMMIT", "ROLLBACK", "END",
-         "ABORT", "FETCH", "DECLARE", "CLOSE", "SAVEPOINT", "RELEASE", "COPY", "DISCARD"}
+         "ABORT", "FETCH", "DECLARE", "CLOSE", "LISTEN", "UNLISTEN", "SAVEPOINT", "RELEASE", "COPY", "DISCARD"}
 #: a statement inside a reading one that writes all the same (`WITH gone AS (DELETE FROM ...) SELECT ...`)
 WRITES = re.compile(r"\b(?:INSERT\s+INTO|UPDATE\s+(?:ONLY\s+)?[\w.\"]+\s+(?:(?:AS\s+)?\w+\s+)?SET|DELETE\s+FROM|MERGE\s+INTO|TRUNCATE)\b"
                     r"|\bCOPY\s+(?!\s*\()[^;]*?\bFROM\b|\bSELECT\b[^;]*?\bINTO\s+(?:TEMP\w*\s+|UNLOGGED\s+)?(?:TABLE\s+)?[\w.\"]+\s+FROM\b", re.I)

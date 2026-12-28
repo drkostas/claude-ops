@@ -101,7 +101,7 @@ PASSES = {
     "a text about it": "echo 'run notify.sh send hi' > scratch/plan.txt",
     "a search for it": "grep -rn 'notify.sh send' .",
     "reading the database": "psql -d production -c \"select 'update t set a=1' from t -- delete from t\"",
-    "reading in a transaction": "psql -d production -c 'begin; set statement_timeout=5; explain select 1; rollback' -c '\\timing on'",
+    "reading in a transaction": "psql -d production -c 'begin; set statement_timeout=5; explain select 1; rollback; unlisten *' -c '\\timing on'",
     "a common table": "psql -d production -c 'with g as (select 1) select * from g'",
     "another database": "psql -d try_test -c 'update t set a=1'",
     "a connection that cannot write": "PGOPTIONS='-c default_transaction_read_only=on' psql -d production -c 'create temp table x(a int)'",
