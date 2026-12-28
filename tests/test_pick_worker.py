@@ -197,7 +197,7 @@ def test_when_somebody_waits_only_a_worker_with_eight_of_ten_real_jobs_begins(co
     c = pw.choose(find(waits=True), config, file, held=HELD)
     assert c.worker == "small" and "waits" in c.left_out["free"]
     del (card := find())["waits"]
-    feed(file, "small", [0])
+    feed(file, "small", [0, 0])
     assert pw.choose(card, config, file).worker == "strong"                             # not said is the same as waiting
 
 
