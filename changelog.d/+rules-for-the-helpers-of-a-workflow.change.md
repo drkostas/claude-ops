@@ -1,0 +1,1 @@
+`claude_ops.kept_rules` now puts the instructions in front of the task of every helper that a workflow's script starts, as it does for a helper of the Agent tool. Before, such a helper was only told which file to read, and small models skipped it. A workflow started by its name still gets that line, and its helpers cannot end before they have read the file whole.

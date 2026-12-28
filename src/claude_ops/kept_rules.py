@@ -17,7 +17,8 @@ Three things would be lost without the hooks that the settings file names (`clau
 - Claude Code reads the copy once, when the program starts. After a compaction and at a restart the hook adds the lines
   that changed since.
 - A helper that gets CLAUDE.md does not get its parent's system prompt. The hook puts the copy before the helper's task,
-  and points a helper that a workflow started to the file.
+  and of every helper that a workflow's script starts. A script it cannot see (one started by its name) gets a pointer
+  to the file for its helpers, and they cannot end before they have read it whole.
 - A resumed conversation keeps the system prompt it had until its next compaction. Claude Code tells it that the
   files were removed, so until then it has no instructions. The hook leaves a file with the conversation's id in
   `folder/loaded` when the text has really arrived. Give a running conversation this start line only together with a
@@ -147,7 +148,7 @@ _RUN = "import sys; sys.path[:] = [p for p in sys.path if p]; from claude_ops.ho
 
 def settings_of(copy: Path, sources: Sequence[Path | str], *, skip: Sequence[str] = (), python: str = sys.executable,
                 pythonpath: str | None = None, leave_out: Sequence[Path | str] = ()) -> dict:
-    """The settings of a session that has `copy`: its files left out, and the three hooks."""
+    """The settings of a session that has `copy`: its files left out, and the four hooks."""
     words = [python, "-c", _RUN, "--copy", str(copy)]
     for s in sources:
         words += ["--source", str(s)]
@@ -156,7 +157,7 @@ def settings_of(copy: Path, sources: Sequence[Path | str], *, skip: Sequence[str
     line = (f"PYTHONPATH={shlex.quote(pythonpath)} " if pythonpath else "") + shlex.join(words)
     hook = {"hooks": [{"type": "command", "command": line, "timeout": 20}]}
     return {"claudeMdExcludes": [str(s) for s in [*sources, *leave_out]],
-            "hooks": {"SessionStart": [hook], "SubagentStart": [hook], "PreToolUse": [{"matcher": "Agent|Task", **hook}]}}
+            "hooks": {"SessionStart": [hook], "SubagentStart": [hook], "SubagentStop": [hook], "PreToolUse": [{"matcher": "Agent|Task|Workflow", **hook}]}}
 
 
 def keep(sources: Sequence[Path | str], folder: Path | str, *, skip: Sequence[str] = (), today: dt.date | None = None,
