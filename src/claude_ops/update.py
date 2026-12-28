@@ -842,7 +842,8 @@ def resume_line(args: str | None, chat_id: str, mode: str | None = None,
     `ultracode` is whether ultracode was on (`ultracode_of`): True starts it with ultracode on again,
     False without, and None keeps what its command line said. A chat with a settings file of its own
     keeps that file and is not given ultracode, since a second settings flag would replace it. A chat
-    that keeps its instructions in the system prompt (`kept_rules`) keeps that, and has a file for each."""
+    that keeps its instructions in the system prompt (`kept_rules`) keeps that, and has a file for each. When
+    its copy is gone, the line comes back without it, and the chat reads the files again."""
     argv = (args or "").split()
     out = ["claude"]
     if argv and Path(argv[0]).name == "claude":
@@ -873,7 +874,14 @@ def resume_line(args: str | None, chat_id: str, mode: str | None = None,
         had_ultracode = True
 
     # a chat with its instructions in the system prompt has a settings file for that alone, which names no model
-    kept = kept_rules.FILE_FLAG in out and "--settings" in out
+    kept = kept_rules.FILE_FLAG in out and "--settings" in out and kept_rules.ours(out[out.index("--settings") + 1])
+    # without its files it would not start at all, so it reads its instructions as every other chat does
+    if kept and not all(Path(out[out.index(f) + 1]).is_file() for f in (kept_rules.FILE_FLAG, "--settings")):
+        for f, words in ((kept_rules.FILE_FLAG, 2), ("--settings", 2), (kept_rules.SHARE_FLAG, 1)):
+            if f in out:
+                k = out.index(f)
+                del out[k:k + words]
+        kept = False
     if kept and ultracode is not None:
         k = out.index("--settings") + 1
         out[k] = kept_rules.with_ultracode(out[k], ultracode)

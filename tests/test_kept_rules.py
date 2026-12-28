@@ -92,6 +92,41 @@ def test_a_restart_keeps_the_copy_with_its_settings_the_model_and_ultracode(tmp_
     assert k.settings in update.resume_line(on, "ID", ultracode=False) and k.ultracode in update.resume_line(on, "ID")
 
 
+def test_another_settings_file_beside_an_added_prompt_names_its_own_model():
+    line = update.resume_line("claude --settings /x/local.json --append-system-prompt-file /y/own.md", "ID", model="opus", effort="high", ultracode=True)
+    assert line == "claude --settings /x/local.json --append-system-prompt-file /y/own.md --resume ID"
+
+
+@pytest.mark.parametrize("gone", ["file", "settings"])
+def test_a_chat_whose_copy_is_gone_starts_again_and_reads_the_files(tmp_path, rules, gone):
+    k = kept(tmp_path, rules)
+    line = chat.claude_command("a", None, remote_control=False, kept=k)
+    Path(getattr(k, gone)).unlink()
+    assert update.resume_line(line, "ID", model="opus") == "claude -n a --model opus --resume ID"
+
+
+def test_an_included_file_that_nobody_named_is_refused(tmp_path, rules):
+    more, deep = tmp_path / "MORE.md", tmp_path / "deep dir" / "x.md"
+    deep.parent.mkdir()
+    deep.write_text("- Never delete a photo.\n")
+    more.write_text("- See @deep\\ dir/x.md.\n")
+    rules.write_text("@MORE.md\n\nAsk @human or @types/node, me@example.org\n\n`@CLAUDE.md` and ``a ` @MORE.md``\n\n```\n@deep/x.md\n```\n")
+    assert kr.includes(rules) == [more] and kr.includes(more) == [deep]
+    with pytest.raises(ValueError, match="MORE.md"):
+        kept(tmp_path, rules)
+    with pytest.raises(ValueError, match="x.md"):
+        kr.keep([rules, more], tmp_path / "kept", today=DAY)
+    assert "photo" in Path(kr.keep([rules, more, deep], tmp_path / "kept", today=DAY).file).read_text()
+    assert kept(tmp_path, rules, leave_out=[more]).file
+
+
+def test_a_changed_line_that_begins_with_dashes_or_pluses_is_told(tmp_path, rules):
+    rules.write_text("- One.\n--dry-run first, always\n---\n- Two.\n")
+    k = kept(tmp_path, rules)
+    rules.write_text("- One.\n- Two.\n++new rule\n")
+    assert kr.changed(k.file, [rules]).splitlines()[1:] == ["---dry-run first, always", "----", "+++new rule"]
+
+
 @pytest.mark.parametrize("source, marked", [("startup", True), ("clear", True), ("compact", True), ("resume", False)])
 def test_a_conversation_counts_as_having_it_only_when_the_prompt_was_built(tmp_path, rules, monkeypatch, capsys, source, marked):
     k = kept(tmp_path, rules)

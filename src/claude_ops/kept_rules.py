@@ -74,8 +74,52 @@ def text_of(sources: Iterable[Path | str]) -> str:
     return "\n\n".join(parts) + "\n"
 
 
+#: `@path` as Claude Code reads it: at a word's start, a space in the path behind a backslash, never in code
+_FENCED = re.compile(r"^ {0,3}(`{3,}|~{3,}).*?(?:^ {0,3}\1[`~]*[ \t]*$|\Z)", re.M | re.S)
+_SPAN = re.compile(r"(`+)(?!`).+?(?<!`)\1(?!`)", re.S)
+_INCLUDE = re.compile(r"(?<!\S)@((?:\\ |\S)+)")
+
+
+def includes(source: Path | str) -> list[Path]:
+    """The files that `source` includes with `@path`, as Claude Code reads it. A word such as @someone names no file."""
+    here = Path(source)
+    text = _SPAN.sub(" ", _FENCED.sub("", here.read_text(encoding="utf-8")))
+    out = []
+    for word in _INCLUDE.findall(text):
+        word = word.replace("\\ ", " ")
+        for name in dict.fromkeys((word, word.rstrip(".,;:!?)"))):         # a sentence may end behind the path
+            try:
+                p = here.parent / Path(name).expanduser()
+                found = p.is_file()
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if name and found:
+                out.append(p)
+                break
+    return out
+
+
+def _whole(sources: Sequence[Path | str], leave_out: Sequence[Path | str]) -> None:
+    """Refuse a set that includes a file nobody named. The copy keeps the line `@MORE.md` and not the text behind it, and
+    the settings take away the file that would have loaded it, so its rules would be gone without a word."""
+    known = {Path(p).expanduser().resolve() for p in (*sources, *leave_out)}
+    for s in sources:
+        for p in includes(s):
+            if p.resolve() not in known:
+                raise ValueError(f"{s} includes {p}, which is neither among the sources nor in leave_out")
+
+
 def _sha(text: str, letters: int) -> str:
     return hashlib.sha256(text.encode()).hexdigest()[:letters]
+
+
+#: the names `keep` gives its settings files
+_SETTINGS = re.compile(r"^(.*)-(settings|ultracode)-[0-9a-f]{8}\.json$")
+
+
+def ours(settings: str) -> bool:
+    """Whether this settings file is one that `keep` writes. It names no model, where another file may."""
+    return bool(_SETTINGS.match(Path(settings).name))
 
 
 def _write(path: Path, text: str) -> None:
@@ -106,9 +150,12 @@ def keep(sources: Sequence[Path | str], folder: Path | str, *, skip: Sequence[st
     """The copy that a start of today takes, written when today has none yet.
 
     `skip` names more kinds of helper that never read these files. `leave_out` names files that the session does not
-    read any more and that are not in the copy. A copy is never changed or deleted, because running sessions name it."""
+    read any more and that are not in the copy. A file that a source includes with `@path` has to be in one of the two,
+    or this raises. A copy is never changed or deleted, because running sessions name it, so `folder` is one that no
+    clean-up empties, and its path holds no space (`update.resume_line` reads a command line word by word)."""
     folder, day = Path(folder), (today or dt.date.today()).isoformat()
     folder.mkdir(parents=True, exist_ok=True)
+    _whole(sources, leave_out)
     now = text_of(sources)
     first = f"{day}-{_sha(chr(10).join(str(s) for s in sources), 6)}"        # another set of files is another copy
     copy = next(iter(sorted(folder.glob(f"{first}-*.md"))), None)
@@ -128,7 +175,7 @@ def keep(sources: Sequence[Path | str], folder: Path | str, *, skip: Sequence[st
 def with_ultracode(settings: str, on: bool) -> str:
     """The settings file beside this one, with ultracode on or off, or `settings` when there is none."""
     p = Path(settings)
-    m = re.match(r"^(.*)-(settings|ultracode)-[0-9a-f]{8}\.json$", p.name)
+    m = _SETTINGS.match(p.name)
     if not m or (m[2] == "ultracode") == on:
         return settings
     want = {k: v for k, v in json.loads(p.read_text(encoding="utf-8")).items() if k != "ultracode"}
@@ -144,10 +191,10 @@ def changed(copy: Path | str, sources: Sequence[Path | str]) -> str:
     old, now = Path(copy).read_text(encoding="utf-8"), text_of(sources)
     if old == now:
         return ""
-    lines = [ln for ln in difflib.unified_diff(old.splitlines(), now.splitlines(), lineterm="", n=0)
-             if ln[:1] in "+-" and ln[:3] not in ("+++", "---")]
+    diff = list(difflib.unified_diff(old.splitlines(), now.splitlines(), lineterm="", n=0))[2:]     # without the two names
+    lines = [ln for ln in diff if ln[:1] in "+-"]
     said = ("Your instructions changed since this session was started. A line that begins with - no longer holds, and a line "
-            "that begins with + holds from now on.\n" + "\n".join(lines))
+            "that begins with + holds from now on. When a new line names a file as @path, read that file too.\n" + "\n".join(lines))
     if len(said) <= MOST:
         return said
     return ("Your instructions changed since this session was started, by more than fits here. Read these files whole before "
