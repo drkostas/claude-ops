@@ -485,9 +485,9 @@ sentence of the old text that stands in none of the new files, with the line it 
 claude-ops moved-text main:docs/GUIDE.md docs/GUIDE.md docs/guide/ --index docs/GUIDE.md --added
 ```
 
-It also names two sentences of one paragraph that no longer follow each other, and with `--index`
-each new file that the front page does not mention. `--added` prints the new sentences, which is what
-is left to read by eye.
+It also names two sentences of one paragraph that no longer follow each other, a list that left its
+sentence with the colon, and with `--index` each new file that the front page does not mention.
+`--added` prints the new sentences, which is what is left to read by eye.
 
 ## Find general code in a private project
 
