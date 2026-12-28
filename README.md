@@ -1257,7 +1257,7 @@ from claude_ops import log_end
 end = log_end.read("/path/to/run.log", start=size_before_the_run)   # end.lines, end.how ("exit 1"), end.total, end.hidden
 ```
 
-It shows the first lines that report a failure and then the last lines, and says how many are left out between them. `end.how` is the exit or the signal that `claude-ops detach` writes at the end of its log. A line that shows a password or a key is left out, as `claude-ops secret-lines` finds it, so one with no name beside it can stay.
+It shows the first lines that report a failure and then the last lines, and says how many are left out between them. When there is not room for all of them, the last lines get what the failures and the very last line leave. `end.how` is the exit or the signal that `claude-ops detach` writes at the end of its log. A line that shows a password or a key is left out, as `claude-ops secret-lines` finds it, so one with no name beside it can stay.
 
 ## One heavy job at a time
 

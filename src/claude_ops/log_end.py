@@ -23,6 +23,7 @@ first lines in which it reported a failure, because a test run says its failures
 from __future__ import annotations
 
 import argparse
+import itertools
 import os
 import re
 import sys
@@ -55,14 +56,21 @@ ESCAPES = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 KEY_BEGINS = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 KEY_ENDS = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
-#: a whole line of key text, for a private key whose first line stands before the part that was read
-KEY_TEXT = re.compile(r"^\s*(?=\S*\d)(?=\S*[A-Za-z])[A-Za-z0-9+/=]{60,}\s*$")
+#: a line that ends in key text, whatever a logger wrote before it. The first line of a key is long and mixes small and
+#: big letters, which a path or a commit does not, and with digits too it is key text wherever it stands
+_AFTER = r"""(?:\\n)?["'`,+;)]*\s*$"""
+KEY_FIRST = re.compile(r"(?:^|[\s\"'`|>])(?=[a-z0-9+/=]*[A-Z])(?=[A-Z0-9+/=]*[a-z])[A-Za-z0-9+/=]{40,}" + _AFTER)
+KEY_ALONE = re.compile(r"(?:^|[\s\"'`|>])(?=[a-z0-9+/=]*[A-Z])(?=[A-Z0-9+/=]*[a-z])(?=[A-Za-z+/=]*\d)[A-Za-z0-9+/=]{60,}" + _AFTER)
+KEY_BODY = re.compile(r"(?:^|[\s\"'`|>])[A-Za-z0-9+/=]{20,}" + _AFTER)
+KEY_LAST = re.compile(r"(?:^|[\s\"'`|>])[A-Za-z0-9+/=]+" + _AFTER)
+#: how many lines may stand between a key's heading and its text, and between its text and its end
+KEY_GAP = 4
 
 
 @dataclass(frozen=True)
 class LogEnd:
-    """What `read` found. `total` counts the run's lines in the part that was read, and `written_at` is when the file was
-    last written, in seconds since 1970."""
+    """What `read` found. `total` counts the run's lines in the part that was read, `hidden` the lines that `lines` leaves
+    out for a secret, and `written_at` is when the file was last written, in seconds since 1970."""
     lines: list[str]
     how: str | None
     total: int
@@ -75,17 +83,31 @@ def _clean(line: str) -> str:
     return CONTROL.sub("", ESCAPES.sub("", line.rstrip("\r").rsplit("\r", 1)[-1])).rstrip()
 
 
-def _hide(lines: list[str]) -> list[str]:
-    """Pure. The lines with each one that shows a secret replaced."""
-    out, in_key = [], False
-    for line in lines:
-        if KEY_BEGINS.search(line):
-            in_key = True
-        secret = in_key or bool(KEY_TEXT.match(line)) or bool(kind_of(line))
-        if KEY_ENDS.search(line):
-            secret, in_key = True, False
-        out.append(HIDDEN if secret else line)
-    return out
+def _key_lines(lines: list[str]) -> set[int]:
+    """Pure. The lines of private keys. A key is a heading with key text behind it, so a heading that a sentence quotes
+    hides nothing, and a key ends where its text ends, so one with no end line hides nothing that comes after it."""
+    found: set[int] = set()
+    i = 0
+    while i < len(lines):
+        first = None
+        if "PRIVATE KEY-----" in lines[i] and KEY_BEGINS.search(lines[i]):
+            first = next((j for j in range(i + 1, min(i + 1 + KEY_GAP, len(lines))) if KEY_FIRST.search(lines[j])), None)
+        elif len(lines[i]) >= 60 and KEY_ALONE.search(lines[i]):          # its heading stands before the part that was read
+            first = i
+        if first is None:
+            i += 1
+            continue
+        stop = first
+        while stop < len(lines) and KEY_BODY.search(lines[stop]):
+            stop += 1
+        end = next((j for j in range(stop, min(stop + KEY_GAP, len(lines))) if KEY_ENDS.search(lines[j])), None)
+        if end is not None:
+            stop = end + 1
+        elif stop < len(lines) and KEY_LAST.search(lines[stop]) and len(lines[stop].split()) == len(lines[stop - 1].split()):
+            stop += 1                                                     # the last line of a key is often short
+        found.update(range(i, stop))
+        i = stop
+    return found
 
 
 def _shape(line: str) -> str:
@@ -111,37 +133,46 @@ def _folded(lines: list[str]) -> list[tuple[str, int]]:
     return out
 
 
-def choose(lines: list[str], *, most_lines: int = MOST_LINES, width: int = WIDTH, most_chars: int = MOST_CHARS) -> list[str]:
-    """Pure. The lines of a run that say how it ended: its last ones, and before them the first that report a failure."""
-    folded = _folded(lines)
+def choose(lines: list[str], *, most_lines: int = MOST_LINES, width: int = WIDTH, most_chars: int = MOST_CHARS) -> tuple[list[str], int]:
+    """Pure. (the lines of a run that say how it ended, how many lines they leave out for a secret). They are its last line,
+    the first ones that report a failure, and as many of the last ones as there is room for after that."""
+    keys = _key_lines(lines)
+    folded = _folded([HIDDEN if i in keys else line for i, line in enumerate(lines)])
+    seen: dict[int, tuple[str, int]] = {}
 
-    def shown(i: int) -> str:
-        line, n = folded[i]
-        cut = line if len(line) <= width else line[:width] + "..."
-        return cut + (f" ({n} lines like this)" if n > 1 else "")
-    last = len(folded)
-    if last > most_lines:
-        failures = min(MOST_FAILURES, most_lines // 4)
-        tail = last - (most_lines - 2 * failures - 1)      # each line from before may need a mark for the gap behind it
-        keep = [i for i in range(tail) if FAILED.search(folded[i][0]) and not PASSED.match(folded[i][0])][:failures]
-        # what the failures did not use goes to the last lines
-        tail -= 2 * (failures - len(keep))
-        keep = [i for i in keep if i < tail] + list(range(tail, last))
-    else:
-        keep = list(range(last))
-    # the last lines count most, so a text that is too long loses lines from its beginning
-    room, kept = most_chars, []
-    for i in reversed(keep):
-        room -= len(shown(i)) + 1
-        if room < 0 and kept:
-            break
-        kept.append(i)
-    out, before = [], -1
-    for i in reversed(kept):
-        gap = sum(n for _line, n in folded[before + 1:i])
-        out += ([f"[{gap} line{'s' if gap != 1 else ''}]"] if gap else []) + [shown(i)]
-        before = i
-    return out
+    def shown(i: int) -> tuple[str, int]:
+        if i not in seen:                    # the search for a secret costs the most, so only what is shown is searched
+            line, n = folded[i]
+            secret = line == HIDDEN or bool(kind_of(line))
+            text = HIDDEN if secret else line if len(line) <= width else line[:width] + "..."
+            seen[i] = (text + (f" ({n} lines like this)" if n > 1 else ""), n if secret else 0)
+        return seen[i]
+
+    def written(kept: set[int]) -> list[str]:
+        out, before = [], -1
+        for i in sorted(kept):
+            gap = sum(n for _line, n in folded[before + 1:i]) if i - before > 1 else 0
+            out += ([f"[{gap} line{'s' if gap != 1 else ''}]"] if gap else []) + [shown(i)[0]]
+            before = i
+        return out
+
+    def fits(kept: set[int]) -> bool:
+        out = written(kept)
+        return len(out) <= most_lines and sum(len(line) + 1 for line in out) <= most_chars
+    if not folded:
+        return [], 0
+    last = len(folded) - 1
+    kept = {last}
+    failed = (i for i, (line, _n) in enumerate(folded) if FAILED.search(line) and not PASSED.match(line))
+    for i in itertools.islice(failed, max(1, min(MOST_FAILURES, most_lines // 4))):
+        if fits(kept | {i}):
+            kept.add(i)
+    for i in range(last - 1, -1, -1):
+        if i not in kept:
+            if not fits(kept | {i}):
+                break
+            kept.add(i)
+    return written(kept), sum(shown(i)[1] for i in kept)
 
 
 def read(path: Path | str, *, start: int = 0, inode: int | None = None, most_lines: int = MOST_LINES,
@@ -163,8 +194,8 @@ def read(path: Path | str, *, start: int = 0, inode: int | None = None, most_lin
             m = HOW.match(line)
             how = m.group(1) if m else None
             break
-    chosen = choose(_hide(lines), most_lines=most_lines, width=width, most_chars=most_chars)
-    return LogEnd(lines=chosen, how=how, total=len(lines), hidden=sum(line.startswith(HIDDEN) for line in chosen),
+    chosen, hidden = choose(lines, most_lines=most_lines, width=width, most_chars=most_chars)
+    return LogEnd(lines=chosen, how=how, total=len(lines), hidden=hidden,
                   written_at=st.st_mtime)
 
 

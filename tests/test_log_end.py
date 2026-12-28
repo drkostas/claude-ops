@@ -91,15 +91,52 @@ def test_a_secret_is_found_before_the_line_is_cut(tmp_path):
     assert end.hidden == 1
 
 
-def test_a_private_key_is_left_out_whole_also_when_its_first_line_is_not_read(tmp_path, monkeypatch):
-    key = ["Ab1" + words(i) * 30 for i in range(100, 120)]
-    log = write(tmp_path / "a.log", ["-----BEGIN PRIVATE " + "KEY-----", *key, "c2hvcnQ=", "-----END PRIVATE " + "KEY-----", "after", END_1])
-    end = log_end.read(log)
-    assert not any(k[:20] in line for k in [*key, "c2hvcnQ="] for line in end.lines)
-    assert end.lines[-2:] == ["after", END_1]
+BEGIN, KEY_END = "-----BEGIN PRIVATE " + "KEY-----", "-----END PRIVATE " + "KEY-----"
+KEY = ["Ab1" + words(i) * 20 + "x" for i in range(100, 120)]
+
+
+@pytest.mark.parametrize("front", ["", "2026-01-02T03:04:05 app | "])
+@pytest.mark.parametrize("ends", [True, False])
+@pytest.mark.parametrize("heading", [[BEGIN], [BEGIN, "Proc-Type: 4,ENCRYPTED", "DEK-Info: AES-256-CBC,0011"], ["the key is " + BEGIN]])
+def test_a_private_key_is_left_out_whole_and_nothing_after_it(tmp_path, front, ends, heading):
+    block = [*heading, *KEY, "c2hvcnQ=", *([KEY_END] if ends else [])]
+    end = log_end.read(write(tmp_path / "a.log", ["before", *(front + line for line in block), "FAIL the next thing", "after", END_1]))
+    assert end.lines == ["before", f"{log_end.HIDDEN} ({len(block)} lines like this)", "FAIL the next thing", "after", END_1]
+    assert end.hidden == len(block)
+
+
+@pytest.mark.parametrize("front", ["", "03:04:05 app | "])
+def test_key_text_is_left_out_when_its_heading_is_not_read(tmp_path, monkeypatch, front):
+    log = write(tmp_path / "a.log", [front + line for line in [BEGIN, *KEY, "c2hvcnQ=", KEY_END]] + ["after", END_1])
     monkeypatch.setattr(log_end, "READ_BYTES", 900)
     end = log_end.read(log)
-    assert not any(k[:20] in line for k in key for line in end.lines) and end.lines[-2:] == ["after", END_1]
+    assert not any(k[:20] in line for k in [*KEY, "c2hvcnQ="] for line in end.lines) and end.lines[-2:] == ["after", END_1]
+
+
+def test_a_quoted_key_heading_hides_nothing_after_it(tmp_path):
+    lines = [f"ok a line with '{BEGIN}' in it is found", *(f"step {words(i)}" for i in range(20)), "FAIL the last check", END_1]
+    end = log_end.read(write(tmp_path / "a.log", lines))
+    assert end.lines == lines and end.hidden == 0
+    # a commit, a path and a hash are no key text
+    lines = [f"found {BEGIN} in", "0d0e0f101111" * 4, "/path/to/a/folder/with/a/long/name/and/no/dots/in/it/at/all/here", "FAIL x", END_1]
+    assert log_end.read(write(tmp_path / "b.log", lines)).lines == lines
+
+
+@pytest.mark.parametrize("at", [0, 5, 40, 58])
+def test_long_last_lines_leave_the_failure_in(tmp_path, at):
+    lines = [f"{words(i)} " + "y " * 200 for i in range(60)]
+    lines[at] = "FAIL the one that counts"
+    end = log_end.read(write(tmp_path / "a.log", [*lines, END_1]))
+    assert "FAIL the one that counts" in end.lines and end.lines[-1] == END_1
+    assert sum(len(line) + 1 for line in end.lines) <= log_end.MOST_CHARS and len(end.lines) <= log_end.MOST_LINES
+    assert len(end.lines) > 12                      # the rest of the room goes to the last lines
+
+
+def test_only_the_lines_that_are_shown_are_searched_for_a_secret(tmp_path, monkeypatch):
+    asked = []
+    monkeypatch.setattr(log_end, "kind_of", lambda line: asked.append(line))
+    log_end.read(write(tmp_path / "a.log", [f"step {words(i)}" for i in range(5000)] + [END_1]))
+    assert len(asked) <= log_end.MOST_LINES + log_end.MOST_FAILURES
 
 
 def test_progress_lines_are_one_and_failures_are_not(tmp_path):
@@ -121,7 +158,7 @@ def test_colours_and_overwritten_progress_are_taken_out(tmp_path):
 
 def test_the_text_has_a_size(tmp_path):
     end = log_end.read(write(tmp_path / "a.log", ["y " * 2500 + words(i) for i in range(40)] + [END_1]))
-    assert sum(len(line) + 1 for line in end.lines) <= log_end.MOST_CHARS + 20
+    assert sum(len(line) + 1 for line in end.lines) <= log_end.MOST_CHARS
     assert end.lines[-1] == END_1 and end.lines[-2].endswith("...")
 
 
