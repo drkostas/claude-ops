@@ -274,6 +274,51 @@ def test_a_check_that_passes_already_and_one_that_never_ends(config, file, job):
     assert "in time" in pw.before(card, config, file, folder, seconds=0.5)["why"]
 
 
+def test_a_check_that_could_not_answer_keeps_no_result(config, file, job):
+    folder, card = job
+    pw.before(card, config, file, folder)
+    (folder / "total.py").write_text("import sys\nsys.exit(2)\n")
+    assert "ended with 2" in pw.after(card, config, file, folder, worker="small", price=0.3)["why"]
+    config["checks"]["test"]["no_answer"] = [2]
+    n = len(pw.load(file))
+    with pytest.raises(ValueError, match="says nothing"):
+        pw.after(card, config, file, folder, worker="small", price=0.3)
+    assert len(pw.load(file)) == n
+
+
+def test_a_check_brings_its_own_codes_and_its_own_time(config, file, job):
+    folder, card = job
+    config["checks"]["test"].update(run=[sys.executable, "-c", "import sys; sys.exit(3)", "{*}"])
+    assert "ended with 3" in pw.before(card, config, file, folder)["why"]
+    config["checks"]["test"]["red"] = [3]
+    assert pw.before(card, config, file, folder)["red"]
+    config["checks"]["test"].update(run=[sys.executable, "-c", "import time; time.sleep(60)", "{*}"], seconds=0.5)
+    assert "in time" in pw.before(card, config, file, folder)["why"]
+
+
+def test_a_kind_has_its_own_price_until_results_come(config, file):
+    config["kinds"]["find"]["prices"] = {"small": 4}
+    assert pw.expected(config, [], "find", "small")[1] == 4 and pw.expected(config, [], "code", "small")[1] == 1
+    feed(file, "small", [1] * 3, price=2)
+    assert pw.expected(config, pw.results(pw.load(file)), "find", "small")[1] < 4
+
+
+@pytest.mark.parametrize("given, word", [
+    ([{"file": "notes/a.txt", "words": "port\n 80 is open"}], None), ([{"file": "notes/a.txt", "words": "port 81"}], "do not stand"),
+    ([{"file": "answer.json", "words": "port 80"}], "none of the named"), ([{"file": "notes/../b.txt", "words": "port 80"}], "none of"),
+    ([{"file": "notes/none.txt", "words": "port"}], "could not be read"), ([], "no list"), ([{"file": "notes/a.txt", "words": " "}], "no words"),
+    ([{"file": "notes/a.txt", "words": "port 80"}, "x"], "no file")])
+def test_a_quote_has_to_stand_in_a_named_place(tmp_path, monkeypatch, capsys, given, word):
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes/a.txt").write_text("The port 80 is\nopen.\n")
+    (tmp_path / "b.txt").write_text("port 80")
+    (tmp_path / "answer.json").write_text(json.dumps(given))
+    monkeypatch.chdir(tmp_path)
+    assert pw.main(["quotes", "answer.json", "notes"]) == (1 if word else 0)
+    assert (word or "every quote") in capsys.readouterr().out
+    assert pw.main(["quotes", "answer.json", "notes", "answer.json"]) == (1 if word else 0)
+
+
 # ---- reading, the config, the command ----
 
 def test_the_first_results_are_read_and_then_some_by_lot(config, file):

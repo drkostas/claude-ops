@@ -1636,7 +1636,7 @@ A card is one JSON object:
  "check": {"name": "pytest", "args": ["tests/test_total.py"]}, "tests": ["tests/test_total.py"], "waits": false, "tokens": 900}
 ```
 
-Your config names the workers, the kinds of jobs and the checks (`python3 -m pydoc claude_ops.pick_worker` has every field). It can keep files and words away from cheap models, ask for a trial with at least half right before a model may write code, and name conditions that you confirm at each call with `--held`. A card can only name a check from your config, never bring a command. Whatever is missing or unknown in a card never goes to a cheap model. For code, a changed test or a change outside `writes` is a failed try, even when the check passes.
+Your config names the workers, the kinds of jobs and the checks (`python3 -m pydoc claude_ops.pick_worker` has every field). It can keep files and words away from cheap models, ask for a trial with at least half right before a model may write code, and name conditions that you confirm at each call with `--held`. A card can only name a check from your config, never bring a command. Whatever is missing or unknown in a card never goes to a cheap model. A job that only looks something up can be checked as well. The worker writes the exact words and their file as JSON, and `claude-ops pick-worker quotes answer.json docs` says whether they stand there. For code, a changed test or a change outside `writes` is a failed try, even when the check passes.
 
 `choose` only answers. It starts nothing, and you start the worker in whatever way you do that. The result of a job counts as right when its check passes, so `pick-worker to-read` lists the ones that somebody should still read, and `read --wrong` turns one around.
 

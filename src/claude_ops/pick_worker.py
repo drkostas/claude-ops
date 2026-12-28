@@ -20,9 +20,12 @@ THE CONFIG is one JSON object:
 - `workers`: name -> {"model", "effort", "price" (one job, any unit, the same for all), "most_tokens", "needs", "never": what it
   never gets, of "code" and "waited"}
 - `checks`: name -> {"run": the command, where "{*}" stands for the arguments of the card and "{0}" for the first, "arg": a pattern
-  that each argument has to match whole}. A card only names a check. It can not bring a command of its own.
+  that each argument has to match whole, "red": the exit codes of a failed test (1), "no_answer": the codes that say nothing about
+  the work, such as a tool that refused to run, "seconds": how long it may take (600)}. A card only names a check. It can not bring
+  a command of its own.
 - `kinds`: name -> {"cheap": the workers that may try, "last": the worker for everything else, "tries": how many cheap tries one
-  job gets (1), "code", "needs", "trial", "proof", "test_first", "read"}
+  job gets (1), "code", "needs", "prices", "trial", "proof", "test_first", "read"}
+  - `prices`: worker -> what one job of this kind costs, until its own results say it better
   - `code`: a job that writes program files. A card of another kind that writes one of `code_files` goes to the last worker
   - `trial`: worker -> {"right", "of", "price"}, what a trial found before the first real job. It counts for less with each result.
   - `proof`: the share that must be right, in the trial and in the last ten jobs, before a cheap worker may do this kind (0.5)
@@ -158,7 +161,7 @@ def expected(config: dict, rows: list[dict], kind: str, worker: str) -> tuple[fl
     trial = min(t.get("of", 0), TRIAL_WEIGHS) * keep ** len(live)
     right = 0.5 + sum(w * r["right"] for w, r in zip(weights, live)) + (trial * t["right"] / t["of"] if trial else 0)
     chance = right / (1 + sum(weights) + trial)
-    first = t.get("price", config["workers"][worker].get("price"))
+    first = t.get("price", config["kinds"][kind].get("prices", {}).get(worker, config["workers"][worker].get("price")))
     if first is None and not live:
         return chance, None
     base = 0 if first is None else max(trial, 1e-6 if live else 1)
@@ -172,7 +175,7 @@ def _check_config(config: dict) -> None:
     named = [("last", config.get("last")), ("unclear", config.get("unclear", config.get("last")))]
     for k, spec in (config.get("kinds") or {}).items():
         named += [(f"{k}.last", spec.get("last", config.get("last")))] + [(f"{k}.cheap", w) for w in spec.get("cheap", [])]
-        named += [(f"{k}.trial", w) for w in spec.get("trial", {})]
+        named += [(f"{k}.{f}", w) for f in ("trial", "prices") for w in spec.get(f, {})]
         for w, t in spec.get("trial", {}).items():
             if not 0 <= t.get("right", -1) <= t.get("of", 0) or not t.get("of"):
                 raise BadConfig(f"{k}.trial.{w} needs right and of, with right not above of")
@@ -422,12 +425,13 @@ def _proved(lines: list[dict], card: dict, config: dict) -> "dict | None":
     return x if x and x["red"] and x["check"] == command(card, config) and set(x["tests"]) == set(card.get("tests", [])) else None
 
 
-def before(card: dict, config: dict, file: "Path | str", folder: "Path | str", *, seconds: float = 600, env: "dict | None" = None) -> dict:
-    """Run the check in the untouched folder. It has to fail with one of the codes in `red` (1), because a check that passes
+def before(card: dict, config: dict, file: "Path | str", folder: "Path | str", *, seconds: "float | None" = None,
+           env: "dict | None" = None) -> dict:
+    """Run the check in the untouched folder. It has to fail with one of the codes in `red`, because a check that passes
     already, or that cannot even start, says nothing about the job. Do it again in every fresh copy."""
     if strange := unclear(card, config):
         raise ValueError(strange)
-    folder, spec, argv = Path(folder), config["kinds"][card["kind"]], command(card, config)
+    folder, argv, how = Path(folder), command(card, config), config["checks"][card["check"]["name"]]
     tests, why, commit = _hashes(folder, card.get("tests", [])), "", None
     if missing := [p for p, h in tests.items() if h is None]:
         why = f"no such test: {', '.join(missing)}"
@@ -445,12 +449,12 @@ def before(card: dict, config: dict, file: "Path | str", folder: "Path | str", *
     code = None
     if not why:
         try:
-            code = _run(argv, folder, seconds, env)
+            code = _run(argv, folder, seconds or how.get("seconds", 600), env)
         except OSError as e:
             why = f"the check could not start ({type(e).__name__})"
         else:
             why = ("the check did not end in time" if code is None else "the check passes already" if code == 0 else
-                   "" if code in spec.get("red", [1]) else f"the check ended with {code}, which is no failed test")
+                   "" if code in how.get("red", [1]) else f"the check ended with {code}, which is no failed test")
     return _add(file, {"event": "before", "id": card["id"], "kind": card["kind"], "red": not why, "why": why, "exit": code,
                        "commit": commit, "check": argv, "tests": tests})
 
@@ -465,12 +469,13 @@ def _inside(path: str, where: list[str]) -> bool:
 
 
 def after(card: dict, config: dict, file: "Path | str", folder: "Path | str", *, worker: str, price: float,
-          seconds: float = 600, took: "float | None" = None, env: "dict | None" = None) -> dict:
+          seconds: "float | None" = None, took: "float | None" = None, env: "dict | None" = None) -> dict:
     """Run the check on what the worker left in the folder and keep the result. For a kind with `test_first`, a changed test or a
     change outside `writes` is wrong before the check even runs."""
     folder, why, argv = Path(folder), "", command(card, config)
     if argv is None:
         raise ValueError("the card names no check that this program knows")
+    how = config["checks"][card["check"]["name"]]
     if config["kinds"][card["kind"]].get("test_first"):
         was = _proved(load(file), card, config)
         if not was:
@@ -481,11 +486,43 @@ def after(card: dict, config: dict, file: "Path | str", folder: "Path | str", *,
                f"it changed files outside the card: {', '.join(outside[:5])}" if outside else "")
     if not why:
         try:
-            code = _run(argv, folder, seconds, env)
+            code = _run(argv, folder, seconds or how.get("seconds", 600), env)
         except OSError as e:
             raise ValueError(f"the check could not start ({type(e).__name__}), so nothing is known about the work") from e
+        if code in how.get("no_answer", []):
+            raise ValueError(f"the check ended with {code}, which says nothing about the work. Run it again")
         why = "the check did not end in time" if code is None else f"the check ended with {code}" if code else ""
     return record(file, card, worker=worker, right=not why, price=price, seconds=took, why=why)
+
+
+def quotes(answer: "Path | str", places: "list[Path | str]", root: "Path | str" = ".") -> list[str]:
+    """What is wrong with the quotes a worker gave as proof: a JSON list of {"file", "words"}. Each has to stand word for word in
+    its file, and the file in one of `places`, so that an answer cannot prove itself. Whether they fit the question, no program sees."""
+    root, bad = Path(root).resolve(), []
+    try:
+        given = json.loads((root / answer).read_text())
+    except (OSError, ValueError) as e:
+        return [f"{answer} could not be read ({type(e).__name__})"]
+    if not isinstance(given, list) or not given:
+        return [f"{answer} holds no list of quotes"]
+    allowed, itself = [(root / p).resolve() for p in places], (root / answer).resolve()
+    for q in given:
+        name, words = (q.get("file"), q.get("words")) if isinstance(q, dict) else (None, None)
+        if not isinstance(name, str) or not isinstance(words, str) or not words.split():
+            bad.append("a quote names no file or no words")
+            continue
+        path = (root / name).resolve()
+        if path == itself or not any(path == a or a in path.parents for a in allowed):
+            bad.append(f"{name} is none of the named places")
+            continue
+        try:
+            text = path.read_text(errors="replace")
+        except OSError as e:
+            bad.append(f"{name} could not be read ({type(e).__name__})")
+            continue
+        if " ".join(words.split()) not in " ".join(text.split()):
+            bad.append(f"these words do not stand in {name}: {words[:80]}")
+    return bad
 
 
 # ---- for a person or a shell ----
@@ -506,19 +543,26 @@ def show(config: dict, file: "Path | str") -> str:
 
 def main(argv: "list[str] | None" = None) -> int:
     ap = argparse.ArgumentParser(prog="claude-ops pick-worker", description=__doc__.split("\n")[0])
-    ap.add_argument("do", choices=("choose", "before", "after", "read", "to-read", "show"))
-    ap.add_argument("card", nargs="?", help="the card's JSON file (- for a pipe), or the job's id for `read`")
+    ap.add_argument("do", choices=("choose", "before", "after", "read", "to-read", "show", "quotes"))
+    ap.add_argument("card", nargs="?", help="the card's JSON file (- for a pipe), or the job's id for `read`, or the answer's file for `quotes`")
+    ap.add_argument("places", nargs="*", help="for `quotes`: the files and folders a quote may come from")
     ap.add_argument("--config", default="~/.config/claude-ops/pick-worker.json")
     ap.add_argument("--results", default="~/.local/state/claude-ops/pick-worker.jsonl")
     ap.add_argument("--folder", default=".", help="the copy the worker works in")
     ap.add_argument("--worker")
     ap.add_argument("--price", type=float, help="what this try cost")
-    ap.add_argument("--timeout", type=float, default=600, help="seconds the check may take")
+    ap.add_argument("--timeout", type=float, help="seconds the check may take, in place of the config's")
     ap.add_argument("--held", action="append", default=[], metavar="CONDITION", help="a condition that holds now, may be repeated")
     ap.add_argument("--right", action="store_true")
     ap.add_argument("--wrong", action="store_true")
     ap.add_argument("--by", help="who read the result")
     a = ap.parse_args(argv)
+    if a.do == "quotes":
+        if not a.card or not a.places:
+            ap.error("quotes needs the answer's file and at least one place")
+        bad = quotes(a.card, a.places)
+        print("\n".join(bad) or "every quote stands where it says")
+        return 1 if bad else 0
     config, file = json.loads(Path(a.config).expanduser().read_text()), Path(a.results).expanduser()
     if a.do not in ("show", "to-read") and not a.card:
         ap.error(f"{a.do} needs a card")
