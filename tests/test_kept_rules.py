@@ -188,8 +188,12 @@ def test_the_command_in_the_settings_file_runs(tmp_path, rules):
     src = str(Path(claude_ops.__file__).parents[1])
     k = kept(tmp_path, rules, pythonpath=src)
     line = json.loads(Path(k.settings).read_text())["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+    here = tmp_path / "project"                      # a file of the project never runs in the hook's place
+    here.mkdir()
+    for name in ("json.py", "claude_ops.py"):
+        (here / name).write_text("raise SystemExit('a file of the project ran')\n")
     r = subprocess.run(["/bin/sh", "-c", line], input=json.dumps({"hook_event_name": "SessionStart", "source": "clear", "session_id": "s"}),
-                       capture_output=True, text=True, env={k2: v for k2, v in os.environ.items() if k2 != "PYTHONPATH"}, timeout=60)
+                       capture_output=True, text=True, env={k2: v for k2, v in os.environ.items() if k2 != "PYTHONPATH"}, timeout=60, cwd=here)
     assert (r.returncode, r.stdout, r.stderr) == (0, "", "") and kr.loaded(tmp_path / "kept", "s") == k.file
     assert re.fullmatch(r"2026-03-02-[0-9a-f]{6}-[0-9a-f]{12}\.md", Path(k.file).name)
 

@@ -131,10 +131,15 @@ def _write(path: Path, text: str) -> None:
     os.replace(new, path)
 
 
+#: `python -P -m claude_ops.hooks.kept_rules` for every Python this package runs on, since -P came with 3.11. The folder
+#: that the session works in must not be searched for modules, because a json.py there would run in the hook's place
+_RUN = "import sys; sys.path[:] = [p for p in sys.path if p]; from claude_ops.hooks.kept_rules import main; sys.exit(main())"
+
+
 def settings_of(copy: Path, sources: Sequence[Path | str], *, skip: Sequence[str] = (), python: str = sys.executable,
                 pythonpath: str | None = None, leave_out: Sequence[Path | str] = ()) -> dict:
     """The settings of a session that has `copy`: its files left out, and the three hooks."""
-    words = [python, "-P", "-m", "claude_ops.hooks.kept_rules", "--copy", str(copy)]
+    words = [python, "-c", _RUN, "--copy", str(copy)]
     for s in sources:
         words += ["--source", str(s)]
     for s in skip:
