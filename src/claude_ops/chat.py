@@ -26,6 +26,7 @@ from pathlib import Path
 
 from . import frame as _frame
 from .inject import TMUX, tmux_sessions
+from .kept_rules import Kept
 
 from .paths import PROJECTS, project_names  # noqa: E402
 
@@ -305,10 +306,15 @@ def _mcp(mcp_config: str | None, strict: bool = True) -> list[str]:
     return (["--strict-mcp-config"] if strict else []) + ["--mcp-config", mcp_config]
 
 
+def _one_settings(settings: str | None, kept: Kept | None) -> None:
+    if settings and kept:
+        raise ValueError("a chat takes one settings file: `settings` or the one of `kept`, never both")
+
+
 def claude_command(name: str, mode: str | None, *, remote_control: bool = True,
                    settings: str | None = None, mcp_config: str | None = None,
                    mcp_strict: bool = True, model: str | None = None,
-                   effort: str | None = None) -> str:
+                   effort: str | None = None, kept: Kept | None = None) -> str:
     """The command that starts a named chat: `claude -n <name>`, with Remote Control under the same
     name (it works inside tmux), and `--permission-mode <mode>` when a mode is given.
 
@@ -328,11 +334,17 @@ def claude_command(name: str, mode: str | None, *, remote_control: bool = True,
     `model` and `effort` start the chat on that model and effort level (`--model`, `--effort`) in
     place of the settings' default, as `resume_command` reopens one. With `settings`, the settings
     file decides the model, so neither is added. A restart keeps them, since `update.model_of` reads
-    both back from the conversation."""
+    both back from the conversation.
+
+    `kept` (`kept_rules.keep`) starts the chat with its instruction files in the system prompt, where
+    a compaction leaves them cached. Not with `settings`, since a second settings flag would replace
+    the first."""
+    _one_settings(settings, kept)
     parts = (["claude"] + (["--settings", settings] if settings else []) + _mcp(mcp_config, mcp_strict)
              + ["-n", name])
     if not settings:
         parts += (["--model", model] if model else []) + (["--effort", effort] if effort else [])
+    parts += kept.flags() if kept else []
     if remote_control:
         parts += ["--remote-control", name]
     if mode:
@@ -348,19 +360,21 @@ ULTRACODE_SETTINGS = '{"ultracode":true}'
 def resume_command(name: str, chat_id: str, mode: str | None, *, remote_control: bool = True,
                    settings: str | None = None, model: str | None = None,
                    effort: str | None = None, mcp_config: str | None = None,
-                   mcp_strict: bool = True, ultracode: bool = False) -> str:
+                   mcp_strict: bool = True, ultracode: bool = False, kept: Kept | None = None) -> str:
     """The command that reopens conversation `chat_id` under the same name, in the mode given
     (read a running chat's mode with `update.permission_mode` before ending it). `model` and
     `effort` reopen it on what it last ran on (`update.model_of`). With `settings`, the settings
     file decides the model, so neither is added. `mcp_config` and `mcp_strict` are as in
     `claude_command`. `ultracode` reopens it with ultracode on (`update.ultracode_of`), which a
     resume otherwise drops, since Claude Code keeps it for the session only; not with `settings`,
-    where a second settings flag would replace the file."""
+    where a second settings flag would replace the file. `kept` is as in `claude_command`. A conversation
+    that did not have it before gets the text only at its next compaction (`claude_ops.kept_rules`)."""
+    _one_settings(settings, kept)
     parts = (["claude"] + (["--settings", settings] if settings else []) + _mcp(mcp_config, mcp_strict)
              + ["--resume", chat_id, "-n", name])
     if not settings:
         parts += (["--model", model] if model else []) + (["--effort", effort] if effort else [])
-        parts += ["--settings", ULTRACODE_SETTINGS] if ultracode else []
+        parts += kept.flags(ultracode) if kept else ["--settings", ULTRACODE_SETTINGS] if ultracode else []
     if remote_control:
         parts += ["--remote-control", name]
     if mode:
