@@ -91,6 +91,11 @@ def test_a_start_only_setting_is_no_reason_to_restart(tmp_path):
     # turning Remote Control on at start does nothing to a running session
     assert both(remoteControlAtStartup=True)[0] == restart
     assert both(remoteControlAtStartup=True)[1] != start
+    # the length of the skill list is taken up at the next compaction, with no restart
+    assert both(skillListingMaxDescChars=120)[0] == restart
+    assert both(skillListingMaxDescChars=120)[1] != start
+    # and a near miss: the budget of the same list is not known to be read again
+    assert both(skillListingBudgetFraction=0.02)[0] != restart
     # a setting a session reads at start still counts, and leaves the start-only part alone
     assert both(model="sonnet") == (both(model="sonnet")[0], start) and both(model="sonnet")[0] != restart
     # the plain fingerprint keeps every key, as before
