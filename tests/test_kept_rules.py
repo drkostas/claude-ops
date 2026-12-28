@@ -25,6 +25,11 @@ def rules(tmp_path):
     return p
 
 
+def write(path, text):
+    path.write_text(text)
+    return path
+
+
 def kept(tmp_path, rules, **more):
     return kr.keep([rules], tmp_path / "kept", **{"today": DAY, **more})
 
@@ -51,6 +56,28 @@ def test_every_start_of_a_day_shares_one_copy_and_the_next_day_has_the_new_text(
     assert kept(tmp_path, rules) == first
     after = kept(tmp_path, rules, today=DAY + dt.timedelta(days=1))
     assert after.file != first.file and "A new rule" in Path(after.file).read_text() and Path(first.file).is_file()
+
+
+def test_a_change_too_long_for_the_hook_makes_a_new_copy_the_same_day(tmp_path, rules):
+    first, before = kept(tmp_path, rules), rules.read_text()
+    assert kr.fits(first.file, [rules])
+    rules.write_text(before + "- Another rule.\n" * 900)
+    assert not kr.fits(first.file, [rules])
+    second = kept(tmp_path, rules)
+    assert second.file != first.file and "Another rule" in Path(second.file).read_text() and Path(first.file).is_file()
+    rules.write_text(rules.read_text() + "- One more.\n")
+    assert kept(tmp_path, rules).file == second.file          # a short change shares the newest one that it fits
+    rules.write_text(before)
+    assert kept(tmp_path, rules).file == first.file           # and taken back, the first one holds again
+
+
+def test_the_limit_is_the_one_at_which_the_hook_stops_telling_the_lines(tmp_path, rules):
+    k, before = kept(tmp_path, rules), rules.read_text()
+    room = kr.MOST - len(kr.changed(k.file, [write(rules, before + "x\n")])) + 1
+    assert kr.fits(k.file, [write(rules, before + "x" * room + "\n")]) and "xxx" in kr.changed(k.file, [rules])
+    assert not kr.fits(k.file, [write(rules, before + "x" * (room + 1) + "\n")]) and "xxx" not in kr.changed(k.file, [rules])
+    Path(k.file).unlink()
+    assert not kr.fits(k.file, [write(rules, before)])
 
 
 def test_another_set_of_files_is_another_copy(tmp_path, rules):
