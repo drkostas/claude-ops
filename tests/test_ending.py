@@ -18,6 +18,7 @@ HALF = "\ud83d"                              # half of a character of two parts,
 OTHERS = {"ask_what_you_need": "a Stop hook", "raise_gate": "a Stop hook", "context_monitor": "warns after a tool ran",
           "zulu_time": "adds the time after a tool ran", "open_question": "keeps a question's text",
           "permission_request": "answers a permission prompt", "gone_folders": "adds what it knows, refuses nothing", "chain": "runs the others",
+          "end_turn": "runs after a tool and may end the turn, refuses no call",
           "kept_rules": "gives a session its instructions, refuses nothing"}
 
 
