@@ -63,6 +63,9 @@
     "merge_gate": {
       "status": "in_use"
     },
+    "named_start": {
+      "status": "experimental"
+    },
     "no_restore": {
       "status": "in_use"
     },

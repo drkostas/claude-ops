@@ -1,0 +1,1 @@
+`claude_ops.hooks.named_start` is a new UserPromptSubmit hook. A program that starts Claude Code (`claude -p`, an SDK) says in its environment who it is, why it starts and what it may cost. Without them the start is refused before a model reads anything. Each start is one line in a log, and `"mode": "count"` writes the lines and refuses nothing.
