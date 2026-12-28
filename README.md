@@ -1607,6 +1607,15 @@ model_prices.rates("claude-haiku-5-5", prompt=150_000).output                   
 
 It has the five prices of each model the page names (input, loading the cache for 5 minutes or an hour, reading it again, output) and the steps of a model whose price depends on the length of the prompt. When the page cannot be read or looks different, the old table stays as a whole, and the answer says why and how old it is. A model that is not in it raises `UnknownModel`. An effort level has no price of its own, since it only changes how many tokens are written. Fast mode, batches and a fixed region are not in the table.
 
+Some numbers stand on no price page, for example what a dollar of each model takes from a subscription limit. The same file keeps them, and refuses one that does not say how it is known:
+
+```bash
+claude-ops model-prices --keep numbers.json   # {"limit/opus": {"value": 60, "low": 55, "high": 65, "unit": "...", "how": "measured", ...}}
+claude-ops model-prices --efforts             # which effort levels each model has in Claude Code, and where it starts
+```
+
+`how` is measured, published or calculated. Each number names who found it, on what, its source and its unit, and a measured one also its range and the number of cases. When a new value is outside the range of the last one, it is kept and named, because then the range or the limit was not what you thought. A day without a result (`"value": null` with `why`) keeps the last good number with its own date. In Python these are `model_numbers.keep` and `model_numbers.value`.
+
 ## How much of your limit is used, in tenths of a point
 
 ```bash
