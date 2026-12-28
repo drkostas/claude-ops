@@ -407,8 +407,9 @@ def test_a_listing_that_read_hands_to_the_kill_is_a_pattern_kill(command):
     "lsof -ti:4321 | while read p; do kill $p; done",
     "while read p; do kill $p; done < app.pid",
     "while read p; do kill $p; done < <(lsof -ti:4321)",
+    "ps ax -o pid=,command= | while read p c; do if echo $c | grep -q mine; then kill $p; fi; done",
     "ps ax -o pid=,command= | while read p c; do case $c in *mine*) kill $p;; esac; done",      # the body chooses
-    'echo "a <(pgrep server) b"; P=$(cat app.pid); kill $P',      # text, since it stands between quotes
+    'read P < app.pid; echo "a <(pgrep server) b"; kill $P',      # text, since it stands between quotes
     "pgrep server | while read p; do echo 'kill $p'; done",
 ])
 def test_a_loop_that_only_shows_or_reads_something_narrow_is_left_alone(command):
