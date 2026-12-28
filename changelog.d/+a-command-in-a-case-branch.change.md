@@ -1,0 +1,1 @@
+The command line reader of the hooks (`claude_ops.hooks.commandline.parse`) now gives each command in a branch of a `case`, and the first command of a function's body, by itself. Before, they were read as words of the `case` or of the function's name, so `case $x in a) kill -1;; esac` and `f() { killall node; }` were checked by no hook.
