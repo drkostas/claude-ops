@@ -110,6 +110,28 @@ def test_a_chat_whose_copy_is_gone_starts_again_and_reads_the_files(tmp_path, ru
     assert kr.loaded(tmp_path / "kept", "ID") is None                                           # and now nothing says it has one
 
 
+def test_a_mark_that_cannot_be_taken_away_does_not_stop_the_restart(tmp_path, rules, monkeypatch):
+    k = kept(tmp_path, rules)
+    line = chat.claude_command("a", None, remote_control=False, kept=k)
+    Path(k.file).unlink()
+
+    def refused(*_):
+        raise PermissionError(13, "Permission denied")
+    monkeypatch.setattr(kr, "forget", refused)
+    assert update.resume_line(line, "ID") == "claude -n a --resume ID"
+
+
+def test_a_session_whose_own_copy_is_gone_is_told_to_read_the_files(tmp_path, rules, monkeypatch, capsys):
+    old = kept(tmp_path, rules)
+    start = lambda k, source: says(k, rules, monkeypatch, capsys, hook_event_name="SessionStart", source=source, session_id="s-1")  # noqa: E731
+    assert start(old, "startup") is None
+    rules.write_text(rules.read_text() + "- Never delete a photo.\n")
+    new = kept(tmp_path, rules, today=DAY + dt.timedelta(days=1))
+    Path(old.file).unlink()
+    said = start(new, "resume")["additionalContext"]
+    assert f"Read {rules} whole" in said and "cannot be told" in said
+
+
 @pytest.mark.parametrize("gone", ["file", "settings"])
 def test_a_chat_whose_copy_is_gone_keeps_ultracode_when_nobody_knows(tmp_path, rules, gone):
     k = kept(tmp_path, rules)
@@ -191,7 +213,7 @@ def test_a_change_too_long_for_a_hook_names_the_file_to_read(tmp_path, rules, mo
 def test_files_that_went_away_are_said_and_the_helper_gets_the_copy(tmp_path, rules, monkeypatch, capsys):
     k = kept(tmp_path, rules)
     rules.unlink()
-    assert "could not be read" in says(k, rules, monkeypatch, capsys, hook_event_name="SessionStart", source="compact", session_id="s")["additionalContext"]
+    assert "cannot be told" in says(k, rules, monkeypatch, capsys, hook_event_name="SessionStart", source="compact", session_id="s")["additionalContext"]
     out = says(k, rules, monkeypatch, capsys, hook_event_name="PreToolUse", tool_name="Agent", tool_input={"prompt": "Do it."})
     assert "Never push to main." in out["updatedInput"]["prompt"]
     assert k.file in says(k, rules, monkeypatch, capsys, hook_event_name="SubagentStart", agent_type="workflow-subagent")["additionalContext"]

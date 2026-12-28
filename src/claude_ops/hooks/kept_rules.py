@@ -43,7 +43,10 @@ def answer(payload: dict, copy: str, sources: list[str], skip: list[str]) -> dic
         try:
             said = kr.changed(has, sources)
         except (OSError, ValueError) as e:
-            said = f"Your instruction files could not be read ({e}), so you have them as they were when this session started."
+            there = [s for s in sources if Path(s).is_file()]
+            said = (f"What changed in your instruction files since this session was started cannot be told ({e}). "
+                    + (f"Read {' and '.join(there)} whole with the Read tool (allow_large true) before anything else, and follow that text "
+                       "where it differs." if there else "You have them as they were then."))
         if built:
             mark = kr._mark(copy, session)
             mark.parent.mkdir(parents=True, exist_ok=True)
