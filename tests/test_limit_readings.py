@@ -104,7 +104,7 @@ def test_the_loop_waits_long_after_a_failure_and_says_an_outage_once():
         if answers.pop(0) == "down":
             raise limit_readings.NoReading("Claude Code answered without its limits")
     limit_readings.keep_taking(90, say=said.append, wait=waits.append, stop=lambda: not answers, take=take)
-    assert [round(w) for w in waits] == [90, 600, 600, 90, 90]
+    assert [round(w) for w in waits] == [60, 90, 600, 600, 90, 90]
     assert said == ["no reading of the limits: Claude Code answered without its limits. Asked again in 10 minutes", "the limits are read again"]
 
 
@@ -115,10 +115,20 @@ def test_the_loop_never_asks_more_than_once_a_minute_and_outlives_any_error():
         left.pop()
         raise ValueError("the store is gone")
     limit_readings.keep_taking(1, say=lambda _: None, wait=waits.append, stop=lambda: not left, take=take)
-    assert [round(w) for w in waits] == [600, 600]
+    assert [round(w) for w in waits] == [60, 600, 600]
     left[:] = [1]
     limit_readings.keep_taking(1, say=lambda _: None, wait=waits.append, stop=lambda: not left, take=left.pop)
-    assert round(waits[-1]) == 60
+    assert [round(w) for w in waits[3:]] == [60, 60]
+
+
+def test_the_first_reading_waits_a_minute_after_the_start():
+    """A service manager may start the collector again and again, and each start would ask at once."""
+    done = []
+
+    def take():
+        done.append("asked")
+    limit_readings.keep_taking(90, say=lambda _: None, wait=lambda s: done.append(round(s)), stop=lambda: "asked" in done, take=take)
+    assert done == [60, "asked", 90]
 
 
 def test_the_collector_reads_the_limits_only_when_asked_and_once_its_port_is_open(tmp_path, monkeypatch):

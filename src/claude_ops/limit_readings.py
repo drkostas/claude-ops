@@ -16,9 +16,14 @@ the account Claude Code is signed in to, and another account cannot be asked wit
 Claude Code's config file, read before and after, and a reading during which it changed is not kept, because nobody can tell
 whose it is.
 
+⚠️ That does not catch every switch. A tool that changes the sign-in and only then the config leaves a moment in which the old
+account's name stands beside the new account's numbers. So whoever switches accounts leaves out the rows from a minute before a
+switch to a minute after it. A wrong row also shows by itself, because each account's limit resets at its own time (`resets_at`).
+
 The request is Claude Code's own and is not documented, so any version may change it. An answer without the fields is a failed
 reading with its reason and never a zero. After a failure the collector waits ten minutes, so that a refused request is not
-repeated into a longer refusal.
+repeated into a longer refusal. After its own start it waits a minute, so that a collector that is started again and again does
+not ask each time.
 """
 from __future__ import annotations
 
@@ -122,9 +127,10 @@ def take(*, db: "Path | str | None" = None, config=accounts.CLAUDE_JSON, now=tim
 
 
 def keep_taking(every: float, *, say, wait=time.sleep, stop=lambda: False, take=take, **how) -> None:
-    """One reading every `every` seconds until `stop` says so. The first failure of a run of them is said, and the reading that
+    """One reading every `every` seconds until `stop` says so, the first of them a minute after the start. The first failure of a run of them is said, and the reading that
     ends it, so an outage makes two lines."""
     every, failed = max(SHORTEST_S, every), None
+    wait(SHORTEST_S)
     while not stop():
         began = time.monotonic()
         try:
