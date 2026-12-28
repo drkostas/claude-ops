@@ -1,0 +1,1 @@
+`claude_ops.hooks.helper_acts` now also reads what a Python program deletes through `pathlib` (`Path("/a/b").unlink()`), and it no longer takes a text in single quotes for a command when the quote begins inside a word (`git log --grep='`...`'`).

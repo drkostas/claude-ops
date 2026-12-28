@@ -217,7 +217,7 @@ def ticked(words: list[str], command: str) -> list[str]:
     line = " ".join(words)
     if line.count("`") < 2 or "\\`" in command:
         return []
-    literal = [w for w in words if "`" in w and f"'{w}'" in command]
+    literal = [w for w in words if "`" in w and any(f"{w[:i]}'{w[i:]}'" in command for i in range(w.index("`") + 1))]
     return [t for t in TICKS.findall(line) if not any(f"`{t}`" in w for w in literal)]
 
 
@@ -342,9 +342,33 @@ def told(node: ast.AST, tree: ast.AST) -> str | None:
     return text_in(node)
 
 
+def path_in(node: ast.AST, tree: ast.AST) -> str | None:
+    """The path that a `pathlib` expression stands for (`Path("/a") / "b"`, `Path.home() / "x"`, or a name that is given one
+    time), or None when its beginning cannot be read. A later part that cannot be read becomes X."""
+    if isinstance(node, ast.Name):
+        given = [n.value for n in ast.walk(tree) if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == node.id for t in n.targets)]
+        return path_in(given[0], tree) if len(given) == 1 and not isinstance(given[0], ast.Name) else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        left = path_in(node.left, tree)
+        return None if left is None else os.path.join(left, told(node.right, tree) or "X")
+    if not isinstance(node, ast.Call):
+        return None
+    f = node.func
+    name = f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else ""
+    if name in ("Path", "PosixPath"):
+        parts = [told(a, tree) for a in node.args]
+        return os.path.join(*(p or "X" for p in parts)) if parts and parts[0] else None
+    if name in ("home", "cwd"):
+        return os.path.expanduser("~") if name == "home" else "."
+    inside = path_in(f.value, tree) if name in ("expanduser", "resolve", "absolute") and isinstance(f, ast.Attribute) else None
+    return os.path.expanduser(inside) if inside and name == "expanduser" else inside
+
+
 def removed(tree: ast.AST) -> list[str]:
-    """The paths that stand as texts where this program deletes with `os` or `shutil`."""
-    return [t for c in called(tree, REMOVES) if isinstance(c.func, ast.Attribute) and isinstance(c.func.value, ast.Name)
+    """The paths that stand as texts where this program deletes with `os`, `shutil` or `pathlib`."""
+    through = [path_in(n.func.value, tree) for n in ast.walk(tree)
+               if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("unlink", "rmdir")]
+    return [t for t in through if t] + [t for c in called(tree, REMOVES) if isinstance(c.func, ast.Attribute) and isinstance(c.func.value, ast.Name)
             and c.func.value.id in ("os", "shutil") and (t := told(c.args[0], tree))]
 
 
