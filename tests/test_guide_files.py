@@ -1,5 +1,6 @@
 import io
 import json
+import os
 
 import pytest
 
@@ -11,6 +12,7 @@ TEXT = "---\nname: charts\ndescription: How to draw a chart\n---\n\n# Charts\n\n
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("CLAUDE_OPS_GUIDE_FILES", raising=False)
     return tmp_path
 
 
@@ -31,15 +33,20 @@ def test_a_guide_is_answered_with_its_file(home):
     assert str(p) in said and "Read tool" in said
 
 
-def test_the_projects_own_skill_comes_first(home):
-    skill(home / "home", "charts")
-    mine = skill(home / "project", "charts")
+def test_the_persons_own_skill_comes_before_the_projects_as_in_claude_code(home):
+    theirs = skill(home / "project", "charts")
+    assert str(theirs) in g.check(call(cwd=home / "project"))
+    mine = skill(home / "home", "charts")
     assert str(mine) in g.check(call(cwd=home / "project"))
 
 
 @pytest.mark.parametrize("text", [
     TEXT.replace("Use one", "Draw $ARGUMENTS with one"),
     TEXT.replace("Use one", "Now it is !`date`. Use one"),
+    TEXT.replace("Use one", "See ${CLAUDE_SKILL_DIR}/axes.md. Use one"),
+    TEXT.replace("Use one", "${CLAUDE_SESSION_ID} uses one"),
+    TEXT + "\n```!\ndate\n```\n",
+    TEXT.replace("---\n\n#", "arguments: [month]\n---\n\n#"),
     TEXT.replace("---\n\n#", "context: fork\n---\n\n#"),
     TEXT.replace("---\n\n#", "allowed-tools: Bash(git *)\n---\n\n#"),
     TEXT.replace("---\n\n#", "effort: medium\n---\n\n#"),
@@ -82,3 +89,49 @@ def test_the_hook_refuses_with_the_reason(home, monkeypatch, capsys):
     assert capsys.readouterr().err.startswith("Blocked: the guide charts")
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(call())))
     assert g.main(["--keep", "charts"]) == 0
+
+
+def run(monkeypatch, capsys, payload, *argv):
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    rc = g.main(list(argv))
+    said = capsys.readouterr()
+    return rc, said.out, said.err
+
+
+def started(session, source="compact"):
+    return {"hook_event_name": "SessionStart", "source": source, "session_id": session}
+
+
+def test_after_a_compaction_the_files_of_this_conversation_are_named(home, monkeypatch, capsys):
+    charts, trips = skill(home / "home", "charts"), skill(home / "home", "trips")
+    for name in ("charts", "trips", "charts"):
+        assert run(monkeypatch, capsys, {**call(name), "session_id": "s-1"})[0] == 2
+    rc, out, _ = run(monkeypatch, capsys, started("s-1"))
+    line = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    assert rc == 0 and line.count(str(charts)) == 1 and line.index(str(trips)) < line.index(str(charts))
+    assert "Read one again if its job still goes on" in line
+
+
+def test_nothing_is_said_where_nothing_was_read_as_a_file(home, monkeypatch, capsys):
+    p = skill(home / "home", "charts")
+    run(monkeypatch, capsys, {**call(), "session_id": "s-1"})
+    assert run(monkeypatch, capsys, started("s-2")) == (0, "", "")
+    assert run(monkeypatch, capsys, started("s-1", "resume")) == (0, "", "")
+    assert run(monkeypatch, capsys, started("../s-1")) == (0, "", "")
+    p.unlink()
+    assert run(monkeypatch, capsys, started("s-1")) == (0, "", "")
+
+
+def test_a_skill_that_opens_as_before_is_not_noted(home, monkeypatch, capsys):
+    skill(home / "home", "rules")
+    assert run(monkeypatch, capsys, {**call("rules"), "session_id": "s-1"}, "--keep", "rules")[0] == 0
+    assert run(monkeypatch, capsys, started("s-1")) == (0, "", "")
+
+
+def test_old_notes_are_removed(home, monkeypatch, capsys):
+    skill(home / "home", "charts")
+    run(monkeypatch, capsys, {**call(), "session_id": "old"})
+    old = g.notes("old")
+    os.utime(old, (0, 0))
+    run(monkeypatch, capsys, {**call(), "session_id": "new"})
+    assert not old.exists() and g.notes("new").is_file()

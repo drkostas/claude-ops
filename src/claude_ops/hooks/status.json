@@ -34,6 +34,10 @@
     "guarded_labels": {
       "status": "in_use"
     },
+    "guide_files": {
+      "status": "conditional",
+      "reason": "it changes how a session opens a skill, so each setup decides whether it wants that"
+    },
     "helper_acts": {
       "status": "conditional",
       "reason": "it refuses nothing until its settings name the acts that belong to the session"
