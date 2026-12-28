@@ -101,8 +101,24 @@ def test_another_settings_file_beside_an_added_prompt_names_its_own_model():
 def test_a_chat_whose_copy_is_gone_starts_again_and_reads_the_files(tmp_path, rules, gone):
     k = kept(tmp_path, rules)
     line = chat.claude_command("a", None, remote_control=False, kept=k)
+    mark = tmp_path / "kept" / "loaded" / "ID"
+    mark.parent.mkdir()
+    mark.write_text(k.file)
+    assert update.resume_line(line, "ID") and kr.loaded(tmp_path / "kept", "ID") == k.file      # it keeps its copy, so the mark is true
     Path(getattr(k, gone)).unlink()
     assert update.resume_line(line, "ID", model="opus") == "claude -n a --model opus --resume ID"
+    assert kr.loaded(tmp_path / "kept", "ID") is None                                           # and now nothing says it has one
+
+
+@pytest.mark.parametrize("gone", ["file", "settings"])
+def test_a_chat_whose_copy_is_gone_keeps_ultracode_when_nobody_knows(tmp_path, rules, gone):
+    k = kept(tmp_path, rules)
+    line = update.resume_line(chat.claude_command("a", None, remote_control=False, kept=k), "ID", ultracode=True)
+    on = Path(kr.with_ultracode(k.settings, True))
+    assert str(on) in line and kr.has_ultracode(on) and not kr.has_ultracode(k.settings)
+    (on if gone == "settings" else Path(k.file)).unlink()
+    assert chat.ULTRACODE_SETTINGS in shlex.split(update.resume_line(line, "ID"))
+    assert chat.ULTRACODE_SETTINGS not in shlex.split(update.resume_line(line, "ID", ultracode=False))
 
 
 def test_an_included_file_that_nobody_named_is_refused(tmp_path, rules):

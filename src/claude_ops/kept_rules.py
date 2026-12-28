@@ -123,6 +123,12 @@ def ours(settings: str) -> bool:
     return bool(_SETTINGS.match(Path(settings).name))
 
 
+def has_ultracode(settings: str) -> bool:
+    """Whether this settings file of `keep` is the one with ultracode on, read from its name, so also once it is gone."""
+    m = _SETTINGS.match(Path(settings).name)
+    return bool(m) and m[2] == "ultracode"
+
+
 def _write(path: Path, text: str) -> None:
     """The whole file or none of it, and nothing when it stands there already."""
     if path.is_file() and path.read_text(encoding="utf-8") == text:
