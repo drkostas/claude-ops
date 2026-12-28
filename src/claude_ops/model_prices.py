@@ -265,14 +265,6 @@ def changing(file: Path):
 OTHERS = ("numbers", "efforts")
 
 
-def _others(file: Path) -> dict:
-    try:
-        now = load(file)
-    except NoTable:
-        return {}
-    return {k: now[k] for k in OTHERS if k in now}
-
-
 def _write(file: Path, table: dict) -> None:
     file.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=file.parent, prefix=file.name + ".")
@@ -289,38 +281,49 @@ def update(file: "Path | str | None" = None, *, get: Callable[[], str] = fetch, 
     """Read the page and keep its table. A page that cannot be read or understood changes nothing but `last_try`."""
     file = Path(file or path())
     stamp = (now or dt.datetime.now().astimezone()).isoformat(timespec="seconds")
+    new, why = None, ""
     try:
-        old = load(file)
+        load(file)
     except NoTable as e:
         if file.exists():           # a damaged file is a person's to look at: its history would be lost by writing over it
             return Update(False, str(e))
-        old = None
-    known = (old or {}).get("models", {})
     try:
         new = parse(get())
-        gone = [m for m, e in known.items() if e.get("listed", True) and m not in new]
-        if len(gone) * 2 > sum(e.get("listed", True) for e in known.values()):
-            raise PageChanged(f"{len(gone)} models of the last table are not on the page")
     except PageChanged as e:
         why = f"the price page looks different: {e}"
     except Exception as e:          # noqa: BLE001 - whatever stops the reading, the old table stays and says so
         why = f"the price page could not be read ({type(e).__name__}: {e})"
-    else:
-        changes = compare(known, new) if old else []
-        models = {m: {**e, "listed": True, "since": stamp if _flat(known.get(m)) != _flat(e) else known[m]["since"]}
-                  for m, e in new.items()}
-        models |= {m: {**e, "listed": False} for m, e in known.items() if m not in new}
-        table = {"source": PAGE, "read_at": stamp, "unit": UNIT, "scope": SCOPE, "effort": EFFORT, "models": models,
-                 "changes": (old or {}).get("changes", []) + [{"at": stamp, **c} for c in changes],
-                 "last_try": {"at": stamp, "ok": True}}
-        with changing(file):
-            _write(file, {**table, **_others(file)})
-        return Update(True, "", changes, table, first=old is None)
-    if old:
-        old = {**old, "last_try": {"at": stamp, "ok": False, "why": why}}
-        with changing(file):
-            _write(file, {**old, **_others(file)})
-    return Update(False, why, [], old)
+    # the fetch took a while, so the table is read again here: another reading may have brought newer prices meanwhile
+    with changing(file):
+        return _take(file, new, why, stamp)
+
+
+def _take(file: Path, new: "dict | None", why: str, stamp: str) -> Update:
+    try:
+        old = load(file)
+    except NoTable as e:
+        if file.exists():
+            return Update(False, str(e))
+        old = None
+    known = (old or {}).get("models", {})
+    if new is not None:
+        gone = [m for m, e in known.items() if e.get("listed", True) and m not in new]
+        if len(gone) * 2 > sum(e.get("listed", True) for e in known.values()):
+            new, why = None, f"the price page looks different: {len(gone)} models of the last table are not on the page"
+    if new is None:
+        if old:
+            old = {**old, "last_try": {"at": stamp, "ok": False, "why": why}}
+            _write(file, old)
+        return Update(False, why, [], old)
+    changes = compare(known, new) if old else []
+    models = {m: {**e, "listed": True, "since": stamp if _flat(known.get(m)) != _flat(e) else known[m]["since"]}
+              for m, e in new.items()}
+    models |= {m: {**e, "listed": False} for m, e in known.items() if m not in new}
+    table = {**{k: old[k] for k in OTHERS if old and k in old}, "source": PAGE, "read_at": stamp, "unit": UNIT, "scope": SCOPE,
+             "effort": EFFORT, "models": models, "changes": (old or {}).get("changes", []) + [{"at": stamp, **c} for c in changes],
+             "last_try": {"at": stamp, "ok": True}}
+    _write(file, table)
+    return Update(True, "", changes, table, first=old is None)
 
 
 # ------------------------------------------------------------------------------ asking it

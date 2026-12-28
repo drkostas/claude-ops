@@ -126,6 +126,24 @@ def test_a_reading_of_the_prices_keeps_the_numbers_also_one_that_failed_or_ran_m
     assert set(mp.load(file)["numbers"]) == {"a", "meanwhile", "later"}
 
 
+@pytest.mark.parametrize("slow_one", ["fails", "sees the same", "sees the page before"])
+def test_a_slow_reading_never_puts_older_prices_back(file, slow_one):
+    dearer = PAGE.replace(OPUS, OPUS.replace("$20", "$25"))
+
+    def slow():
+        assert [c["after"] for c in mp.update(file, get=lambda: dearer, now=later(hours=1)).changes] == ["25"]
+        if slow_one == "fails":
+            raise OSError("no network")
+        return dearer if slow_one == "sees the same" else PAGE
+    got = mp.update(file, get=slow, now=later(hours=2))
+    table = mp.load(file)
+    if slow_one == "sees the page before":      # a page that really goes back is a change like any other, and is written down
+        assert [(c["before"], c["after"]) for c in table["changes"]] == [("20", "25"), ("25", "20")]
+        return
+    assert mp.rates("claude-opus-9-1", table=table).output == 25 and [c["after"] for c in table["changes"]] == ["25"]
+    assert got.changes == [] and got.ok == (slow_one != "fails") and table["last_try"]["ok"] == got.ok
+
+
 def test_two_programs_at_once_lose_nothing(file):
     jobs = [threading.Thread(target=mn.keep, args=({f"n{i}": ROW}, file)) for i in range(12)]
     [j.start() for j in jobs]
