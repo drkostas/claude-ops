@@ -30,6 +30,12 @@ An act has a name (`what`, which ends the sentence "this ...") and one or more w
   that reads (SELECT, SHOW, EXPLAIN and the like) and holds no word that writes. The same holds for a statement that a
   Python program hands to `execute`, when the program names the database or one of the `connections`, the names its
   code has for a connection to it;
+- `opened_to_write`: the databases that are opened for reading only. A `psql` on one of them goes through when the line
+  gives the connection `default_transaction_read_only=on` (in `PGOPTIONS` or in the address), because then the server
+  itself refuses a write, also one inside a file or a function that nobody can read here. The same setting as the first
+  statement does too, in a `-c` of its own or in front of the others on standard input. A statement that takes it back
+  is refused. A Python program that names the database, or one of the `connections`, and calls `execute`
+  needs the same setting, or a connection it makes read only;
 - `deletes_outside`: `rm`, `unlink` and `find -delete` may only delete below these folders, and so may a Python program
   through `os` and `shutil`. A path that cannot be read from the line is refused too, because nobody can say where it
   leads.
@@ -47,7 +53,7 @@ stand there both must fit. The model is the one Claude Code names in the call, o
 when it names none, and one that cannot be read is not trusted.
 
 What it does not see: a request that a program makes by itself, a path, a statement or a command that a program puts
-together while it runs, what a function of another file does, a query that calls a function which writes, and a program in a language other
+together while it runs, what a function of another file does, a query that calls a function which writes (`opened_to_write` does), and a program in a language other
 than the shell's and Python. A server that a helper must not change needs a lock of its own too.
 
 With no settings nothing is refused. The file is `--config`, else `CLAUDE_OPS_HELPER_ACTS_CONFIG`, else
@@ -65,6 +71,7 @@ import re
 import shlex
 import sys
 import warnings
+from urllib.parse import unquote
 
 from . import commandline, ending, no_way_back
 from .wide_kill import XARGS_VALUE
@@ -85,8 +92,18 @@ READS = {"SELECT", "SHOW", "EXPLAIN", "TABLE", "VALUES", "WITH", "SET", "RESET",
 #: a statement inside a reading one that writes all the same (`WITH gone AS (DELETE FROM ...) SELECT ...`)
 WRITES = re.compile(r"\b(?:INSERT\s+INTO|UPDATE\s+(?:ONLY\s+)?[\w.\"]+\s+(?:(?:AS\s+)?\w+\s+)?SET|DELETE\s+FROM|MERGE\s+INTO|TRUNCATE)\b"
                     r"|\bCOPY\s+(?!\s*\()[^;]*?\bFROM\b|\bSELECT\b[^;]*?\bINTO\s+(?:TEMP\w*\s+|UNLOGGED\s+)?(?:TABLE\s+)?[\w.\"]+\s+FROM\b", re.I)
+#: what opens a connection that cannot write, and what takes that back
+READ_ONLY = re.compile(r"\bdefault_transaction_read_only\s*=\s*'?(\w+)", re.I)
+MADE_READ_ONLY = re.compile(r"SET\s+(?:SESSION\s+)?(?:default_transaction_read_only\s*(?:=|TO\b)\s*'?(?:on|true|yes|1)\b"
+                            r"|CHARACTERISTICS\s+AS\s+TRANSACTION\s+READ\s+ONLY\b)", re.I)
+IN_CODE_OPTIONS = re.compile(r"\bPGOPTIONS\b['\"]?\]?\s*[:=]\s*f?['\"]([^'\"\n]*)")
+CODE_READ_ONLY = re.compile(r"\bdefault_transaction_read_only\s*(?:=|\bTO\b)\s*'?(?:on|true|yes|1)\b|\bread_?only\s*=\s*True\b"
+                            r"|\bset_read_only\(\s*True\b|\bTRANSACTION\s+READ\s+ONLY\b", re.I)
+WRITABLE = re.compile(r"\bREAD\s+WRITE\b|\btransaction_read_only\b['\"]?\s*(?:=|\bTO\b|,)\s*['\"]?(?:off|false|no|0)\b"
+                      r"|\bdefault_transaction_read_only\b['\"]?\s*(?:=|\bTO\b|,)\s*['\"]?(?:off|false|no|0)\b|\bread_?only\s*=\s*False\b", re.I)
 #: psql's own lines (`\\timing on`), which are no statement
 META = re.compile(r"^\s*\\(?!c(?:onnect)?\b)[^\n]*$", re.M)
+EXPORTED = re.compile(r"\b(?:export|declare\s+-\w*x\w*|typeset\s+-\w*x\w*)\s[^\n;|&]*\bPGOPTIONS\b|\bset\s+-\w*a|\bset\s+-o\s+allexport\b")
 #: what a program hands a statement to a database with
 EXECUTES = {"execute", "executemany", "executescript", "execute_batch", "execute_values", "copy_expert"}
 #: what a program starts another program with
@@ -260,8 +277,9 @@ def spelled(words: list[str], here: str, names: dict) -> str:
     return " ".join([program, *words[1:]])
 
 
-def writes_to(cmd: dict, here: str, given: str, bases: list[str]) -> bool:
-    """Whether this `psql` hands a statement that writes to one of these databases."""
+def writes_to(cmd: dict, here: str, given: str, bases: list[str], options: str | None = None) -> bool:
+    """Whether this `psql` hands a statement that writes to one of these databases. With `options`, the PGOPTIONS it
+    starts with, the question is whether it could write there, so whether its connection is opened for more than reading."""
     program = os.path.basename(cmd["words"][0])
     if program not in ("psql", "dropdb", "createdb", "pg_restore"):
         return False
@@ -278,7 +296,27 @@ def writes_to(cmd: dict, here: str, given: str, bases: list[str]) -> bool:
         return connected in bases
     files = [*cmd["stdin"], *(os.path.join(here, v) for o, v in opts if o == "file")]
     sql = ";\n".join([cmd["heredoc"] or "", given, *(v for o, v in opts if o == "command"), *(no_way_back.text_of(f) for f in files)])
-    return any(base in bases and writing(part) for base, part in no_way_back.by_database(sql, connected))
+    parts = no_way_back.by_database(sql, connected)
+    if options is None:
+        return any(base in bases and writing(part) for base, part in parts)
+    address = unquote(last.get("dbname", ""))                     # its own options take the place of PGOPTIONS
+    found_in = READ_ONLY.findall(address if "options=" in address else options)
+    held = bool(found_in) and found_in[-1].lower() in ("on", "true", "yes", "1") and not WRITABLE.search(sql)
+    if not held and len({base for base, _part in parts}) < 2 and not {"single-transaction", "1"} & set(last) and not WRITABLE.search(sql):
+        held = begins_read_only([(o, v) for o, v in opts if o in ("command", "file")], here, cmd["heredoc"] or given or "".join(map(no_way_back.text_of, cmd["stdin"])))
+    return not held and (connected in bases or any(base in bases for base, _part in parts))
+
+
+def begins_read_only(told_in: list[tuple[str, str]], here: str, stdin: str) -> bool:
+    """Whether the first statement makes the session read only. It holds from the next transaction on, and all of one
+    `-c` is one transaction, so there it has to stand alone."""
+    option, value = told_in[0] if told_in else ("stdin", stdin)
+    text = no_way_back.text_of(os.path.join(here, value)) if option == "file" else value
+    statements = [p.strip() for p in META.sub("", no_way_back.NOT_SQL.sub(lambda m: m.group(0) if m.group(0).startswith("'") else " ", text)).split(";") if p.strip()]
+    if option == "command":
+        return len(statements) == 1 and len(told_in) > 1 and bool(MADE_READ_ONLY.match(statements[0]))
+    first = next((p for p in statements if MADE_READ_ONLY.match(p) or not re.match(r"SET\s", p, re.I)), "")
+    return bool(MADE_READ_ONLY.match(first))
 
 
 def writing(sql: str) -> bool:
@@ -478,15 +516,19 @@ def started(tree: ast.AST) -> list[str]:
     return out
 
 
-def changes(tree: ast.AST, bases: list[str], connections: list[str]) -> bool:
-    """Whether this program hands a statement that writes to a database it names, by its name or by a connection's."""
+def changes(tree: ast.AST, bases: list[str], connections: list[str], opened: str | None = None) -> bool:
+    """Whether this program hands a statement that writes to a database it names, by its name or by a connection's. With
+    `opened`, its code behind the PGOPTIONS it starts with, any statement counts that is not on a read only connection."""
     known = {n.id if isinstance(n, ast.Name) else n.attr if isinstance(n, ast.Attribute) else n.name for n in ast.walk(tree)
              if isinstance(n, (ast.Name, ast.Attribute, ast.alias))}
     if not known & set(connections) and not any(
             isinstance(n, ast.Constant) and isinstance(n.value, str) and len(n.value) < 500 and no_way_back.database(n.value) in bases
             for n in ast.walk(tree)):
         return False
-    return any(writing(told(c.args[0], tree) or "") for c in called(tree, EXECUTES))
+    handed = called(tree, EXECUTES)
+    if opened is not None:
+        return bool(handed) and (not CODE_READ_ONLY.search(opened) or bool(WRITABLE.search(opened)))
+    return any(writing(told(c.args[0], tree) or "") for c in handed)
 
 
 def in_code(code: str, here: str, acts: list[dict], outer: dict, depth: int) -> dict | None:
@@ -496,8 +538,11 @@ def in_code(code: str, here: str, acts: list[dict], outer: dict, depth: int) -> 
         return None
     set_here = front(outer)
     for act in acts:
-        if (texts(act.get("databases")) or texts(act.get("connections"))) and not found(act.get("but"), set_here) and changes(
+        if (texts(act.get("databases")) or texts(act.get("connections")) and not texts(act.get("opened_to_write"))) and not found(act.get("but"), set_here) and changes(
                 tree, texts(act.get("databases")), texts(act.get("connections"))):
+            return act
+        if texts(act.get("opened_to_write")) and not found(act.get("but"), set_here) and changes(
+                tree, texts(act["opened_to_write"]), texts(act.get("connections")), f"{(outer or {}).get('PGOPTIONS', '')}\n{code}"):
             return act
         if texts(act.get("deletes_outside")) and any(
                 deletes(["rm", "--", p], here, {}, {}, texts(act["deletes_outside"])) for p in removed(tree)):
@@ -508,6 +553,8 @@ def in_code(code: str, here: str, acts: list[dict], outer: dict, depth: int) -> 
                 targets = commandline.code_write_targets("python3", code)
             if replaces(targets + put(tree), here, {}, {}, texts(act["replaces_inside"])):
                 return act
+    if given := IN_CODE_OPTIONS.findall(code):                    # `env={**os.environ, "PGOPTIONS": "..."}` for what it starts
+        outer = {**(outer or {}), "PGOPTIONS": given[-1]}
     return next((h for line in started(tree) if (h := judge(line, here, acts, outer, depth + 1))), None)
 
 
@@ -529,9 +576,12 @@ def judge(command: str, cwd: str, acts: list[dict], outer: dict | None = None, d
             continue
         text = cmd["said"] or ""
         line, set_here = spelled(words, here, names), {**(outer or {}), **names, **cmd["env"]}
+        if "PGOPTIONS" in names and "PGOPTIONS" not in cmd["env"] and not EXPORTED.search(command):
+            set_here["PGOPTIONS"] = (outer or {}).get("PGOPTIONS", "")   # set for the shell alone, so no program gets it
         harmless = front(set_here) + spelled(["_" if re.search(r"\s", w) else w for w in words], here, names)
         for act in acts:
-            hit = found(act.get("commands"), line) or (texts(act.get("databases")) and writes_to(cmd, here, piped, texts(act["databases"])))
+            hit = found(act.get("commands"), line) or (texts(act.get("databases")) and writes_to(cmd, here, piped, texts(act["databases"]))) or (
+                texts(act.get("opened_to_write")) and writes_to(cmd, here, piped, texts(act["opened_to_write"]), set_here.get("PGOPTIONS", "")))
             if hit and not found(act.get("but"), harmless):
                 return act
             if texts(act.get("deletes_outside")) and deletes(cmd["words"], here, names, given, texts(act["deletes_outside"])):

@@ -1,0 +1,1 @@
+`claude_ops.hooks.helper_acts` has the new key `opened_to_write`, the databases that a helper may open for reading only. A `psql` or a Python program on one of them goes through when its connection has `default_transaction_read_only=on`, so that the server refuses a write inside a function or a file too.
