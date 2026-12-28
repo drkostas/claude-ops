@@ -157,3 +157,10 @@ def test_the_command_in_the_settings_file_runs(tmp_path, rules):
                        capture_output=True, text=True, env={k2: v for k2, v in os.environ.items() if k2 != "PYTHONPATH"}, timeout=60)
     assert (r.returncode, r.stdout, r.stderr) == (0, "", "") and kr.loaded(tmp_path / "kept", "s") == k.file
     assert re.fullmatch(r"2026-03-02-[0-9a-f]{6}-[0-9a-f]{12}\.md", Path(k.file).name)
+
+
+def test_a_hook_that_cannot_work_is_loud(tmp_path, monkeypatch):
+    """A helper without its instructions must not look like one that has them."""
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"hook_event_name": "PreToolUse", "tool_input": {"prompt": "x"}})))
+    with pytest.raises(OSError):
+        hook.main(["--copy", str(tmp_path / "gone.md"), "--source", str(tmp_path / "gone too.md")])

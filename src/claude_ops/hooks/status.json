@@ -44,6 +44,10 @@
     "kept_out": {
       "status": "in_use"
     },
+    "kept_rules": {
+      "status": "conditional",
+      "reason": "the settings file that kept_rules.keep writes names it, for the sessions started with that file"
+    },
     "mail_guard": {
       "status": "conditional",
       "reason": "Wired only where outbound mail is enabled. It lets a draft through and gates a send on a rule or a one-time approval, so a setup with no mail capability has nothing for it to guard."

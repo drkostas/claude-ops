@@ -7,7 +7,10 @@
     PreToolUse      on Agent, puts the copy before the helper's task, unless the helper's kind never had these files
     SubagentStart   points a helper that has no copy in its task, one that a workflow started, to the file
 
-It refuses nothing. When the files cannot be read it says so to the session, because it then has the older text.
+It refuses nothing. To change a helper's task it has to answer "allow", and a deny or ask rule in the settings still goes
+before that. When the files cannot be read it says so to the session, because it then has the older text. Any other error
+ends the program with its message, which Claude Code shows. A silent end would leave a helper without its instructions,
+and nobody would know.
 """
 from __future__ import annotations
 
@@ -18,7 +21,6 @@ import sys
 from pathlib import Path
 
 from .. import kept_rules as kr
-from . import ending
 
 #: the starts at which Claude Code builds the system prompt anew. A resume takes the one it had
 BUILT = ("startup", "clear", "compact")
@@ -58,7 +60,6 @@ def answer(payload: dict, copy: str, sources: list[str], skip: list[str]) -> dic
     return None
 
 
-@ending.ends
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--copy", required=True)
