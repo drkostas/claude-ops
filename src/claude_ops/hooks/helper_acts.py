@@ -37,7 +37,8 @@ Read as well are the line inside `bash -c` or backticks, the command behind `xar
 script the line starts and what a Python program starts through `subprocess` or `os.system`. A script that the checked out commit holds is left alone, because somebody has read it.
 
 An act with `trusted_may` is open to a trusted helper. `trusted` says who that is, by kind and by model, and when both
-stand there both must fit. The model is read from the helper's own transcript, and one that cannot be read is not trusted.
+stand there both must fit. The model is the one Claude Code names in the call, or the one in the helper's own transcript
+when it names none, and one that cannot be read is not trusted.
 
 What it does not see: a request that a program makes by itself, a path, a statement or a command that a program puts
 together while it runs, what a function of another file does, a query that calls a function which writes, and a program in a language other
@@ -122,7 +123,11 @@ def named(pattern: object, name: str) -> bool:
 # --- who asks -----------------------------------------------------------------------------------------------------
 
 def model_of(payload: dict) -> str:
-    """The model the helper runs on, from the newest answer in its own transcript, or "" when that cannot be read."""
+    """The model the helper runs on, or "" when that cannot be read. Claude Code names it in each call since 2.1.345. An
+    older one is read from the newest answer in the helper's own transcript, where the first call finds none yet."""
+    named = payload.get("model")
+    if isinstance(named, str) and named:
+        return named
     ident, path = str(payload.get("agent_id") or ""), str(payload.get("transcript_path") or "")
     if not re.fullmatch(r"[\w-]+", ident) or not path:
         return ""

@@ -37,11 +37,13 @@ def place(tmp_path):
     return tmp_path
 
 
-def ask(place, command=None, tool="Bash", ident="small1", kind="general-purpose", cfg=None, **given):
+def ask(place, command=None, tool="Bash", ident="small1", kind="general-purpose", cfg=None, model=None, **given):
     payload = {"tool_name": tool, "tool_input": {"command": command} if command is not None else given, "cwd": str(place),
                "transcript_path": str(place / "s1.jsonl")}
     if ident:
         payload.update(agent_id=ident, agent_type=kind)
+    if model is not None:
+        payload["model"] = model
     text = json.dumps(CFG if cfg is None else cfg).replace("{tmp}", str(place))
     return hook.check(payload, json.loads(text))
 
@@ -164,6 +166,17 @@ def test_only_a_trusted_helper_may_do_what_is_open_to_it(place):
     assert ask(place, commit, ident="gone1"), "a helper whose model cannot be read"
     assert ask(place, commit, ident="../s1/subagents/agent-big1"), "a number that is no number"
     assert ask(place, tool="mcp__github__create_pull_request", ident="big1") is None
+
+
+def test_the_model_named_in_the_call_comes_before_the_transcript(place):
+    commit = "git commit -m x"
+    assert ask(place, commit, ident="gone1", model="claude-opus-9-9") is None, "the first call, when no answer is written yet"
+    assert ask(place, commit, ident="gone1", model="claude-opus-9-9[1m]") is None
+    assert ask(place, commit, ident="gone1", model="claude-haiku-9-9")
+    assert ask(place, commit, ident="big1", model="claude-haiku-9-9"), "a helper that goes on with a smaller model"
+    assert ask(place, commit, ident="small1", model="claude-opus-9-9") is None
+    for nothing in ("", 7, {"id": "claude-opus-9-9"}):
+        assert ask(place, commit, ident="big1", model=nothing) is None and ask(place, commit, ident="small1", model=nothing)
 
 
 def test_a_trusted_helper_is_still_kept_from_the_rest(place):
