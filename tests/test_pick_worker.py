@@ -15,7 +15,7 @@ CONFIG = {
                 "strong": {"model": "model-l", "effort": "high", "price": 10}, "asker": {}},
     "checks": {"test": {"run": [sys.executable, "{*}"]}, "words": {"run": ["grep", "-qF", "-e", "{0}", "{1}"], "arg": r"[\w ./]+"}},
     "code_files": ["*.py"], "last": "strong", "unclear": "asker",
-    "stays": {"files": ["pay/*"], "name_words": ["login"], "words": [r"\bpasswords?\b"]},
+    "stays": {"files": ["pay/*"], "written": ["rules/*"], "name_words": ["login"], "words": [r"\bpasswords?\b"]},
     "kinds": {"code": {"code": True, "cheap": ["small"], "test_first": True, "proof": 0.5, "needs": ["helpers-are-checked"],
                        "trial": {"small": {"right": 7, "of": 10}}, "read": "every"},
               "find": {"cheap": ["free", "small", "middle"], "tries": 2}},
@@ -156,6 +156,7 @@ def test_a_reader_who_finds_it_wrong_turns_the_result_and_the_job_goes_on(config
     ({"where": ["pay/rates.txt"]}, "pay/*", "strong"), ({"where": ["src/LoginPage.tsx"]}, "login", "strong"),
     ({"where": ["../x"]}, "leaves its folder", "strong"), ({"writes": ["/etc/hosts"]}, "leaves its folder", "strong"),
     ({"what": "find the Password"}, "Password", "strong"), ({"writes": ["a.py"]}, "is code", "strong"),
+    ({"writes": ["rules/a.md"]}, "rules/*", "strong"),
 ])
 def test_a_strange_card_or_a_guarded_file_never_reaches_a_cheap_worker(config, file, change, word, to):
     c = pw.choose(find(**change), config, file, held=HELD)
@@ -163,7 +164,7 @@ def test_a_strange_card_or_a_guarded_file_never_reaches_a_cheap_worker(config, f
 
 
 @pytest.mark.parametrize("near", [{"where": ["payload/a.txt"]}, {"where": ["src/blogin.txt"]}, {"what": "find the passwordless door"},
-                                  {"writes": ["a.pyx"]}])
+                                  {"writes": ["a.pyx"]}, {"where": ["rules/a.md"]}])
 def test_a_near_miss_of_those_lists_stays_cheap(config, file, near):
     assert pw.choose(find(**near), config, file).worker == "small"
 

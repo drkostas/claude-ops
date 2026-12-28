@@ -31,7 +31,8 @@ THE CONFIG is one JSON object:
   - `proof`: the share that must be right, in the trial and in the last ten jobs, before a cheap worker may do this kind (0.5)
   - `test_first`: the check has to fail before the job begins, and the test files may not change
   - `read`: "every", or {"first": 20, "then_one_in": 10}: which right results somebody still reads
-- `last`: the strongest worker, for a job whose files are on the list `stays`: {"files", "name_words", "words"}
+- `last`: the strongest worker, for a job whose files are on the list `stays`: {"files", "written"
+  (files that a cheap worker may read and not change), "name_words", "words"}
 - `unclear`: who gets a card without a known kind or check, or with something missing. Whoever wrote it knows why (else `last`)
 - `waited`: {"right": 8, "of": 10}, what a worker needs in real jobs before it may do one that somebody waits for
 - `newer` (0.9): what a result is worth once the next one is there. `again_every` (10): a worker that was left out gets one job again
@@ -241,6 +242,9 @@ def stays(card: dict, config: dict) -> "str | None":
         if ".." in Path(p).parts or Path(p).is_absolute() and p in card["writes"]:
             return f"{p} leaves its folder"
         if hit := _touches(p, spec):
+            return hit
+    for p in card["writes"]:
+        if hit := _touches(p, {"files": spec.get("written", [])}):
             return hit
     if not config["kinds"][card["kind"]].get("code"):
         for p in card["writes"]:
