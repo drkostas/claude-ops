@@ -717,6 +717,7 @@ TOOLS = {"union": ("union", "settle a rebase conflict where both sides only adde
          "adb-log": ("adb_log", "cut the adb server's log when it is over a size, while the server runs"),
          "log-cap": ("log_cap", "cut logs that are over a size, keeping each one's end, while their writers run"),
          "log-end": ("log_end", "how a command ended, from its log: the failures and the last lines, no secret"),
+         "model-prices": ("model_prices", "what every Claude model costs, read from the public price page and kept as one table"),
          "messages": ("messages", "what the person typed into chats, and the conversation around it"),
          "tracebacks": ("tracebacks", "Python tracebacks in log files, new since an offset, grouped"),
          "changelog": ("changelog", "the pull requests merged between two commits, oldest first"),

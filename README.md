@@ -1590,6 +1590,23 @@ level or work item, in dollars at list price and in tokens, and counts the young
 counted is named under `uncounted` and never read as zero. In Python, `claude_ops.meter_slots.totals(cuts, by=...)`
 takes any moments to cut at, for example the midnights of a week.
 
+## What every Claude model costs, in one table
+
+Prices written into a script go stale without anybody noticing. `model-prices` reads Anthropic's public price page, with no key, and keeps the numbers in one file that every script can ask:
+
+```bash
+claude-ops model-prices --update   # read the page now. Once a day is enough
+claude-ops model-prices            # the table, how old it is and what changed
+```
+
+```python
+from claude_ops import model_prices
+model_prices.cost("claude-opus-5-6", input=1200, read=90_000, write_1h=3000, output=800)   # one request, in dollars
+model_prices.rates("claude-haiku-5-5", prompt=150_000).output                              # its price for long prompts
+```
+
+It has the five prices of each model the page names (input, loading the cache for 5 minutes or an hour, reading it again, output) and the steps of a model whose price depends on the length of the prompt. When the page cannot be read or looks different, the old table stays as a whole, and the answer says why and how old it is. A model that is not in it raises `UnknownModel`. An effort level has no price of its own, since it only changes how many tokens are written. Fast mode, batches and a fixed region are not in the table.
+
 ## What each kind of token costs your weekly limit
 
 ```
