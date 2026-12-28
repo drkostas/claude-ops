@@ -86,7 +86,7 @@ def test_the_hook_refuses_with_the_reason(home, monkeypatch, capsys):
     skill(home / "home", "charts")
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(call())))
     assert g.main([]) == 2
-    assert capsys.readouterr().err.startswith("Blocked: the guide charts")
+    assert capsys.readouterr().err.startswith("Blocked: the guide 'charts'")
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(call())))
     assert g.main(["--keep", "charts"]) == 0
 
