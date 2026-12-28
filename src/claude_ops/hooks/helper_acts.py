@@ -20,24 +20,28 @@ An act has a name (`what`, which ends the sentence "this ...") and one or more w
 
 - `commands`: patterns, each searched in one command of the line. The command is written the same way however it was
   typed: the program without its folder, `git` and `gh` without the options in front of their verb, a script by its
-  file name also behind `bash`, and a Python module as `python -m <module> ...`. `but` names patterns that make a
-  command harmless again. They read it with the variables the line sets in front (`STAGE=test deploy.sh`);
+  file name also behind `bash` or `python3`, and a Python module as `python -m <module> ...`, also when the line names
+  the module's file. `but` names patterns that make a command harmless again. They read it with the variables the line
+  sets in front (`STAGE=test deploy.sh`), and a word that holds a space, such as a message, reads as `_` there, since
+  an option that a text talks about changes nothing;
 - `tools`: a pattern for the whole name of a tool, with `but_tools` for the ones that only read;
 - `databases`: the databases that may only be read. A statement for `psql` goes through when it begins with a word
   that reads (SELECT, SHOW, EXPLAIN and the like) and holds no word that writes. The same holds for a statement that a
   Python program hands to `execute`, when the program names the database or one of the `connections`, the names its
   code has for a connection to it;
-- `deletes_outside`: `rm`, `unlink` and `find -delete` may only delete below these folders. A path that cannot be read
-  from the line is refused too, because nobody can say where it leads.
+- `deletes_outside`: `rm`, `unlink` and `find -delete` may only delete below these folders, and so may a Python program
+  through `os` and `shutil`. A path that cannot be read from the line is refused too, because nobody can say where it
+  leads.
 
-Read as well are the line inside `bash -c`, a script the line starts and what a Python program starts through
-`subprocess` or `os.system`. A script that the checked out commit holds is left alone, because somebody has read it.
+Read as well are the line inside `bash -c` or backticks, the command behind `xargs`, `find -exec`, `npx` or `uv run`, a
+script the line starts and what a Python program starts through `subprocess` or `os.system`. A script that the checked out commit holds is left alone, because somebody has read it.
 
 An act with `trusted_may` is open to a trusted helper. `trusted` says who that is, by kind and by model, and when both
-stand there both must fit. The model is read from the helper's own transcript, and one that cannot be read is not trusted.
+stand there both must fit. The model is the one Claude Code names in the call, or the one in the helper's own transcript
+when it names none, and one that cannot be read is not trusted.
 
-What it does not see: a request that a program makes by itself, a file that a program deletes, a statement or a command
-that a program puts together while it runs, a query that calls a function which writes, and a program in a language other
+What it does not see: a request that a program makes by itself, a path, a statement or a command that a program puts
+together while it runs, what a function of another file does, a query that calls a function which writes, and a program in a language other
 than the shell's and Python. A server that a helper must not change needs a lock of its own too.
 
 With no settings nothing is refused. The file is `--config`, else `CLAUDE_OPS_HELPER_ACTS_CONFIG`, else
@@ -57,6 +61,7 @@ import sys
 import warnings
 
 from . import commandline, ending, no_way_back
+from .wide_kill import XARGS_VALUE
 from .held_devices import SHELLS, SOURCES, committed, is_shell, read_script, script_of
 
 DEFAULT_CONFIG = "~/.config/claude-ops/helper-acts.json"
@@ -66,7 +71,7 @@ MAX_DEPTH = 4
 TAIL = 512 * 1024
 #: the first words of a statement that reads, or that only opens and closes a transaction
 READS = {"SELECT", "SHOW", "EXPLAIN", "TABLE", "VALUES", "WITH", "SET", "RESET", "BEGIN", "START", "COMMIT", "ROLLBACK", "END",
-         "ABORT", "FETCH", "DECLARE", "CLOSE", "SAVEPOINT", "RELEASE", "COPY", "DISCARD"}
+         "ABORT", "FETCH", "DECLARE", "CLOSE", "LISTEN", "UNLISTEN", "SAVEPOINT", "RELEASE", "COPY", "DISCARD"}
 #: a statement inside a reading one that writes all the same (`WITH gone AS (DELETE FROM ...) SELECT ...`)
 WRITES = re.compile(r"\b(?:INSERT\s+INTO|UPDATE\s+(?:ONLY\s+)?[\w.\"]+\s+(?:(?:AS\s+)?\w+\s+)?SET|DELETE\s+FROM|MERGE\s+INTO|TRUNCATE)\b"
                     r"|\bCOPY\s+(?!\s*\()[^;]*?\bFROM\b|\bSELECT\b[^;]*?\bINTO\s+(?:TEMP\w*\s+|UNLOGGED\s+)?(?:TABLE\s+)?[\w.\"]+\s+FROM\b", re.I)
@@ -77,6 +82,12 @@ EXECUTES = {"execute", "executemany", "executescript", "execute_batch", "execute
 #: what a program starts another program with
 STARTS = {"run", "call", "check_call", "check_output", "Popen", "getoutput", "getstatusoutput", "system", "popen",
           "create_subprocess_exec", "create_subprocess_shell"}
+#: what a program deletes a file or a folder with, each only as `os.` or `shutil.`, since a list has a `remove` too
+REMOVES = {"remove", "unlink", "rmdir", "removedirs", "rmtree"}
+#: programs that start the command behind them, and their options that take a value
+STARTERS = {"xargs": XARGS_VALUE, "uv run": {"--with", "--python", "-p", "--project", "--directory", "--extra", "--group"},
+            "npx": {"-p", "--package"}, "bunx": {"-p", "--package"}, "pnpm dlx": {"--package"}, "uvx": {"--from", "--with", "--python", "-p"}}
+TICKS = re.compile(r"`([^`]+)`")
 
 
 def settings(argv: list[str]) -> dict:
@@ -112,7 +123,11 @@ def named(pattern: object, name: str) -> bool:
 # --- who asks -----------------------------------------------------------------------------------------------------
 
 def model_of(payload: dict) -> str:
-    """The model the helper runs on, from the newest answer in its own transcript, or "" when that cannot be read."""
+    """The model the helper runs on, or "" when that cannot be read. Claude Code names it in each call since 2.1.345. An
+    older one is read from the newest answer in the helper's own transcript, where the first call finds none yet."""
+    named = payload.get("model")
+    if isinstance(named, str) and named:
+        return named
     ident, path = str(payload.get("agent_id") or ""), str(payload.get("transcript_path") or "")
     if not re.fullmatch(r"[\w-]+", ident) or not path:
         return ""
@@ -144,10 +159,67 @@ def trusted(payload: dict, cfg: dict) -> bool:
         return False
     if "kinds" in who and str(payload.get("agent_type") or "") not in texts(who["kinds"]):
         return False
-    return "models" not in who or found(who["models"], model_of(payload))
+    model = model_of(payload) if "models" in who else ""
+    return "models" not in who or bool(model) and found(who["models"], model)
 
 
 # --- one command --------------------------------------------------------------------------------------------------
+
+def only_checked(words: list[str]) -> bool:
+    """`bash -n FILE`: the shell reads the script for mistakes and runs none of it."""
+    if os.path.basename(words[0]) not in ("bash", "sh", "zsh", "dash", "ksh"):
+        return False
+    for w in words[1:]:
+        if not re.fullmatch(r"-\w+|--[\w-]+", w) or w in ("-c", "-o"):
+            return False
+        if w[1] != "-" and "n" in w:
+            return "c" not in w
+    return False
+
+
+def by_file(path: str) -> str:
+    """How a Python file reads in a command: as `python -m <module>` when a package holds it, else by its name."""
+    folder, name = os.path.split(os.path.normpath(path))
+    parts = [os.path.splitext(name)[0]]
+    while os.path.isfile(os.path.join(folder, "__init__.py")) and len(parts) < 20:
+        folder, top = os.path.split(folder)
+        parts.insert(0, top)
+    return "python -m " + ".".join(parts) if len(parts) > 1 else name
+
+
+def behind(words: list[str]) -> list[list[str]]:
+    """The commands that this one starts with its last words (`xargs git push`, `find . -exec git add {} +`)."""
+    program = os.path.basename(words[0])
+    if program == "find":
+        out = []
+        for i, w in enumerate(words):
+            if w in ("-exec", "-execdir", "-ok", "-okdir"):
+                end = next((j for j in range(i + 1, len(words)) if words[j] in (";", "+")), len(words))
+                if os.path.basename(words[i + 1] if i + 1 < end else "") not in ("", "rm", "unlink"):   # `deletes` reads those
+                    out.append(["$INPUT" if w == "{}" else w for w in words[i + 1:end]])   # nobody knows here what it finds
+        return out
+    two = " ".join([program, *words[1:2]])
+    name = two if two in STARTERS else program if program in STARTERS else None
+    if name is None:
+        return []
+    i = len(name.split())
+    while i < len(words) and words[i].startswith("-"):
+        i += 1
+        if words[i - 1] == "--":
+            break
+        i += words[i - 1] in STARTERS[name]
+    return [words[i:]] if i < len(words) else []
+
+
+def ticked(words: list[str], command: str) -> list[str]:
+    """The lines in backticks that the shell runs before this command. A text in single quotes or behind a backslash is
+    not run."""
+    line = " ".join(words)
+    if line.count("`") < 2 or "\\`" in command:
+        return []
+    literal = [w for w in words if "`" in w and f"'{w}'" in command]
+    return [t for t in TICKS.findall(line) if not any(f"`{t}`" in w for w in literal)]
+
 
 def spelled(words: list[str], here: str, names: dict) -> str:
     """The command as the patterns read it, the same for each way to type it."""
@@ -163,6 +235,14 @@ def spelled(words: list[str], here: str, names: dict) -> str:
     run = commandline.module_run(words)
     if run:
         return " ".join(["python -m", run[0], *run[1]])
+    if program.endswith(".py"):
+        return " ".join([by_file(os.path.join(here, words[0])), *words[1:]])
+    if commandline.PYTHON.match(program):
+        at = 1
+        while at < len(words) and words[at].startswith("-") and words[at] not in ("-", "-c"):
+            at += 2 if words[at] in commandline.PYTHON_WITH_VALUE else 1
+        if at < len(words) and not words[at].startswith("-"):
+            return " ".join([by_file(os.path.join(here, words[at])), *words[at + 1:]])
     if program in ("bash", "sh", "zsh", "dash", "ksh", "source", "."):
         name = commandline.script_file(words)
         if name:
@@ -254,6 +334,20 @@ def text_in(node: ast.AST) -> str | None:
     return None
 
 
+def told(node: ast.AST, tree: ast.AST) -> str | None:
+    """The same, and for a name the text that the program gives it, when it gives it one time."""
+    if isinstance(node, ast.Name):
+        given = [n.value for n in ast.walk(tree) if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == node.id for t in n.targets)]
+        return text_in(given[0]) if len(given) == 1 else None
+    return text_in(node)
+
+
+def removed(tree: ast.AST) -> list[str]:
+    """The paths that stand as texts where this program deletes with `os` or `shutil`."""
+    return [t for c in called(tree, REMOVES) if isinstance(c.func, ast.Attribute) and isinstance(c.func.value, ast.Name)
+            and c.func.value.id in ("os", "shutil") and (t := told(c.args[0], tree))]
+
+
 def called(tree: ast.AST, names: set[str]) -> list[ast.Call]:
     """The calls of one of these functions that hand something over, however the function is reached (`run`, `subprocess.run`)."""
     out = []
@@ -273,8 +367,8 @@ def started(tree: ast.AST) -> list[str]:
         items = first.elts if isinstance(first, (ast.List, ast.Tuple)) else call.args if text_in(first) and len(call.args) > 1 else None
         if items is not None:
             out.append(" ".join(shlex.quote(text_in(i) or "X") for i in items))
-        elif text_in(first):
-            out.append(text_in(first))
+        elif told(first, tree):
+            out.append(told(first, tree))
     return out
 
 
@@ -286,7 +380,7 @@ def changes(tree: ast.AST, bases: list[str], connections: list[str]) -> bool:
             isinstance(n, ast.Constant) and isinstance(n.value, str) and len(n.value) < 500 and no_way_back.database(n.value) in bases
             for n in ast.walk(tree)):
         return False
-    return any(writing(text_in(c.args[0]) or "") for c in called(tree, EXECUTES))
+    return any(writing(told(c.args[0], tree) or "") for c in called(tree, EXECUTES))
 
 
 def in_code(code: str, here: str, acts: list[dict], outer: dict, depth: int) -> dict | None:
@@ -296,8 +390,11 @@ def in_code(code: str, here: str, acts: list[dict], outer: dict, depth: int) -> 
         return None
     set_here = front(outer)
     for act in acts:
-        if texts(act.get("databases")) and not found(act.get("but"), set_here) and changes(
-                tree, texts(act["databases"]), texts(act.get("connections"))):
+        if (texts(act.get("databases")) or texts(act.get("connections"))) and not found(act.get("but"), set_here) and changes(
+                tree, texts(act.get("databases")), texts(act.get("connections"))):
+            return act
+        if texts(act.get("deletes_outside")) and any(
+                deletes(["rm", "--", p], here, {}, {}, texts(act["deletes_outside"])) for p in removed(tree)):
             return act
     return next((h for line in started(tree) if (h := judge(line, here, acts, outer, depth + 1))), None)
 
@@ -315,9 +412,12 @@ def judge(command: str, cwd: str, acts: list[dict], outer: dict | None = None, d
     for cmd, here in commandline.steps(command, cwd):
         names, piped = cmd["names"], text if cmd["piped"] else ""
         words = [commandline.expand(w, names) if "$" in w or w.startswith("~") else w for w in cmd["words"]]
+        if only_checked(words):
+            text = ""
+            continue
         text = cmd["said"] or ""
         line, set_here = spelled(words, here, names), {**(outer or {}), **names, **cmd["env"]}
-        harmless = front(set_here) + line
+        harmless = front(set_here) + spelled(["_" if re.search(r"\s", w) else w for w in words], here, names)
         for act in acts:
             hit = found(act.get("commands"), line) or (texts(act.get("databases")) and writes_to(cmd, here, piped, texts(act["databases"])))
             if hit and not found(act.get("but"), harmless):
@@ -325,6 +425,9 @@ def judge(command: str, cwd: str, acts: list[dict], outer: dict | None = None, d
             if texts(act.get("deletes_outside")) and deletes(cmd["words"], here, names, given, texts(act["deletes_outside"])):
                 return act
         program = os.path.basename(words[0])
+        for more in [shlex.join(w) + (' "$INPUT"' if program == "xargs" else "") for w in behind(words)] + ticked(cmd["words"], command):
+            if hit := judge(more, here, acts, set_here, depth + 1):
+                return hit
         inner = commandline.inner_line(cmd)
         if not inner and piped and program in SHELLS and all(w.startswith("-") for w in words[1:]):
             inner = piped                                         # `echo '<line>' | bash`

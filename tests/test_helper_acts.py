@@ -37,11 +37,13 @@ def place(tmp_path):
     return tmp_path
 
 
-def ask(place, command=None, tool="Bash", ident="small1", kind="general-purpose", cfg=None, **given):
+def ask(place, command=None, tool="Bash", ident="small1", kind="general-purpose", cfg=None, model=None, **given):
     payload = {"tool_name": tool, "tool_input": {"command": command} if command is not None else given, "cwd": str(place),
                "transcript_path": str(place / "s1.jsonl")}
     if ident:
         payload.update(agent_id=ident, agent_type=kind)
+    if model is not None:
+        payload["model"] = model
     text = json.dumps(CFG if cfg is None else cfg).replace("{tmp}", str(place))
     return hook.check(payload, json.loads(text))
 
@@ -49,6 +51,8 @@ def ask(place, command=None, tool="Bash", ident="small1", kind="general-purpose"
 REFUSED = {
     "a script by its path": "/opt/x/notify.sh send --text hi",
     "a script behind a shell": "bash /opt/x/notify.sh send --text hi",
+    "a script behind options of the shell": "bash -x /opt/x/notify.sh send",
+    "a script whose own option is -n": "bash /opt/x/notify.sh send -n",
     "a module": "cd /opt && PYTHONPATH=. /usr/bin/python3 -P -m notes.send hi",
     "after another command": "ls && notify.sh send hi",
     "inside a string for a shell": "bash -c 'notify.sh send hi'",
@@ -80,6 +84,17 @@ REFUSED = {
     "a file nobody can name": "rm -rf \"$WHERE\"",
     "a file by find": "find . -name '*.txt' -delete",
     "the scratch folder itself": "rm -rf scratch",
+    "a file whose name is piped in": "ls | xargs rm",
+    "a file that find hands to a shell": "find . -type f -exec sh -c 'rm $1' _ {} \\;",
+    "a file by a program": "python3 -c 'import shutil; shutil.rmtree(\"keep.txt\")'",
+    "a file by a name in a program": "python3 - <<'E'\nimport os\np = 'keep.txt'\nos.remove(p)\nE",
+    "a command behind xargs": "echo 5 | xargs -n 1 notify.sh send",
+    "a command behind find": "find . -name x -exec notify.sh send {} +",
+    "a command behind another starter": "uv run --with x python -c 'import os; os.system(\"notify.sh send hi\")'",
+    "a command in backticks": "echo \"it is `notify.sh send hi`\"",
+    "an option that only the message names": "git commit -m 'explain --dry-run'",
+    "a message about the help": "notify.sh send 'say what --help prints'",
+    "a statement a program holds in a name": "python3 - <<'E'\nimport psycopg\nq = 'delete from t'\npsycopg.connect('dbname=production').execute(q)\nE",
     "a way out of the scratch folder": "rm scratch/../keep.txt",
 }
 PASSES = {
@@ -88,7 +103,7 @@ PASSES = {
     "a text about it": "echo 'run notify.sh send hi' > scratch/plan.txt",
     "a search for it": "grep -rn 'notify.sh send' .",
     "reading the database": "psql -d production -c \"select 'update t set a=1' from t -- delete from t\"",
-    "reading in a transaction": "psql -d production -c 'begin; set statement_timeout=5; explain select 1; rollback' -c '\\timing on'",
+    "reading in a transaction": "psql -d production -c 'begin; set statement_timeout=5; explain select 1; rollback; unlisten *' -c '\\timing on'",
     "a common table": "psql -d production -c 'with g as (select 1) select * from g'",
     "another database": "psql -d try_test -c 'update t set a=1'",
     "a connection that cannot write": "PGOPTIONS='-c default_transaction_read_only=on' psql -d production -c 'create temp table x(a int)'",
@@ -107,6 +122,14 @@ PASSES = {
     "a file in the scratch folder": "rm -rf scratch/a scratch/old.txt",
     "a file in the scratch folder by its pattern": "rm -f scratch/*.txt scratch/none-*",
     "a file whose end is not known": "rm -f scratch/a/$NAME",
+    "a text with backticks": "echo 'run `notify.sh send hi` for it' > scratch/plan.txt",
+    "a text with backticks in a document": "cat > scratch/plan.md <<'E'\nrun `notify.sh send hi`\nE",
+    "a text with backticks behind a backslash": "echo \"run \\`notify.sh send hi\\` for it\"",
+    "a file of the scratch folder by a program": "python3 -c 'import os; os.remove(\"scratch/old.txt\")'",
+    "a list that loses a text": "python3 -c 'names = [\"keep.txt\"]; names.remove(\"keep.txt\")'",
+    "a script that is only checked for mistakes": "bash -n /opt/x/notify.sh send; /bin/zsh -xn notify.sh send",
+    "reading behind xargs": "ls | xargs grep -l send",
+    "finding files and reading them": "find . -name '*.txt' -exec cat {} +",
     "finding files": "find . -name '*.txt'",
 }
 
@@ -145,9 +168,40 @@ def test_only_a_trusted_helper_may_do_what_is_open_to_it(place):
     assert ask(place, tool="mcp__github__create_pull_request", ident="big1") is None
 
 
+def test_the_model_named_in_the_call_comes_before_the_transcript(place):
+    commit = "git commit -m x"
+    assert ask(place, commit, ident="gone1", model="claude-opus-9-9") is None, "the first call, when no answer is written yet"
+    assert ask(place, commit, ident="gone1", model="claude-opus-9-9[1m]") is None
+    assert ask(place, commit, ident="gone1", model="claude-haiku-9-9")
+    assert ask(place, commit, ident="big1", model="claude-haiku-9-9"), "a helper that goes on with a smaller model"
+    assert ask(place, commit, ident="small1", model="claude-opus-9-9") is None
+    for nothing in ("", 7, {"id": "claude-opus-9-9"}):
+        assert ask(place, commit, ident="big1", model=nothing) is None and ask(place, commit, ident="small1", model=nothing)
+
+
 def test_a_trusted_helper_is_still_kept_from_the_rest(place):
     assert "sends a message" in ask(place, "git commit -m x && notify.sh send hi", ident="big1")
     assert ask(place, "launchctl bootout x", ident="big1")
+
+
+def test_an_unread_model_fits_no_pattern(place):
+    for models in (".*", "", ["opus", ".*"]):
+        assert ask(place, "git commit -m x", ident="gone1", cfg={**CFG, "trusted": {"models": models, "kinds": ["general-purpose"]}})
+
+
+def test_a_python_file_reads_as_its_module(place):
+    package = place / "app/tools"
+    package.mkdir(parents=True)
+    for folder in (place / "app", package):
+        (folder / "__init__.py").write_text("")
+    (package / "send.py").write_text("print(1)\n")
+    (place / "lone.py").write_text("print(1)\n")
+    cfg = {"acts": [{"what": "sends", "commands": [r"^python -m app\.tools\.send now\b", r"^lone\.py now\b"]}]}
+    for line in ("python3 app/tools/send.py now", "cd app/tools && python3 -P send.py now", "python3 -m app.tools.send now",
+                 "app/tools/send.py now", "python3 -X dev lone.py now", "./lone.py now"):
+        assert ask(place, line, cfg=cfg), line
+    for line in ("python3 app/tools/send.py later", "python3 -c 1 lone.py now", "cat lone.py now"):
+        assert ask(place, line, cfg=cfg) is None, line
 
 
 def test_nobody_is_trusted_without_a_word_on_who(place):
