@@ -318,8 +318,10 @@ def test_a_script_in_a_file_is_read_and_one_from_an_earlier_run_is_not_changed_t
     assert flow(k, rules, monkeypatch, capsys, scriptPath=earlier, resumeFromRunId="wf_abcdef") is None
 
 
-@pytest.mark.parametrize("given", [{"name": "saved"}, {"scriptPath": "nowhere.js"}, {"script": "return 1"}, {"script": "export const meta = {name: 'x'"}])
-def test_a_workflow_whose_script_cannot_be_read_is_left_as_it_is(tmp_path, rules, monkeypatch, capsys, given):
+@pytest.mark.parametrize("given", [{"name": "saved"}, {"scriptPath": "nowhere.js"}, {"script": "return 1"}, {"script": "export const meta = {name: 'x'"},
+                                   {"script": "export const meta = {name: 'x'}\nconst agent = 1"},
+                                   {"script": "export const meta = {name: 'x'}\n//" + "x" * hook.LONGEST}])
+def test_a_workflow_whose_script_cannot_be_changed_is_left_as_it_is(tmp_path, rules, monkeypatch, capsys, given):
     assert flow(kept(tmp_path, rules), rules, monkeypatch, capsys, **given) is None
 
 
@@ -345,6 +347,11 @@ def test_a_helper_cannot_end_before_it_has_read_the_rules_whole(tmp_path, rules,
     assert ends(k, rules, monkeypatch, capsys, [user("Do it."), whole]) is None
     assert ends(k, rules, monkeypatch, capsys, [user(f"<rules>\n{rules.read_text()}</rules>\n\nYour task:\nDo it.")]) is None
     assert ends(k, rules, monkeypatch, capsys, [user("Do it.")], kind="Explore") is None
+    # Claude Code's own helper of a compaction has no kind, and its transcript is not there
+    for path in (tmp_path / "gone.jsonl", rules.parent / "agent.jsonl"):
+        assert says(k, rules, monkeypatch, capsys, hook_event_name="SubagentStop", agent_type="", agent_transcript_path=str(path)) is None
+    with pytest.raises(FileNotFoundError):
+        says(k, rules, monkeypatch, capsys, hook_event_name="SubagentStop", agent_type="general-purpose", agent_transcript_path="/nowhere")
     # a kind that cannot read a file ends at last, and the person hears it
     asked = [user(out["reason"])] * hook.TRIES
     assert ends(k, rules, monkeypatch, capsys, asked[1:])["decision"] == "block"

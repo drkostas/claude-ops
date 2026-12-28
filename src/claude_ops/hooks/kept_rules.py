@@ -10,12 +10,13 @@
     SubagentStart   points a helper that has no copy in its task to the files. That is one of a workflow started by its
                     name, or by another workflow, because this hook never sees that script
     SubagentStop    sends such a helper back when it wants to end and has not read the files whole. Small models skip the
-                    reading (2 of 4 did in a trial). After TRIES times it may end, and the person at the session is told
+                    reading (2 of 4 did in a trial). After TRIES times it may end, and the person at the session is told.
+                    Claude Code's own helper of a compaction ends here too, with an empty kind, and is left alone
 
 It refuses no tool. To change a helper's task it has to answer "allow", and a deny or ask rule in the settings still goes
-before that. For a workflow it does not answer "allow", so whoever is asked about a workflow today is still asked. When the files cannot be read it says so to the session, because it then has the older text. Any other error
-ends the program with its message, which Claude Code shows. A silent end would leave a helper without its instructions,
-and nobody would know.
+before that. For a workflow it does not answer "allow", so whoever is asked about a workflow today is still asked. When the
+files cannot be read it says so to the session, because it then has the older text. Any other error ends the program with
+its message, which Claude Code shows. A silent end would leave a helper without its instructions, and nobody would know.
 """
 from __future__ import annotations
 
@@ -35,8 +36,8 @@ SENT_BACK = "You have not read the instructions of the person you work for."
 #: a file counts as read when this part of its lines stood in what the helper was given. A line is compared by its start,
 #: because the Read tool cuts a very long one, and the files may have changed by a few lines since
 READ, START = 0.95, 120
-
-
+#: how long a script the Workflow tool takes. A longer one would be refused, so it runs as it is, with the line for its helpers
+LONGEST = 524_288
 #: what a script of ours begins with after its `meta`, and what its last line begins with
 WRAP, TEXT = "; const __agent = agent;", "function __before() { return "
 
@@ -75,12 +76,14 @@ def _workflow(given: dict, cwd: str, before: str, without: set[str]) -> dict | N
         if given.get("resumeFromRunId"):
             return None
         script = script[:script.rindex(f"\n{TEXT}") + 1] + last
-    elif (at := _after_meta(script)) is None:
-        return None
+    elif (at := _after_meta(script)) is None or re.search(r"\b(?:const|let|var|class|function)\s+agent\b", script):
+        return None                         # a second name `agent` beside ours would be a syntax error
     else:
         script = (f"{script[:at]}{WRAP} return await (async agent => {{{script[at:].removeprefix(';')}\n}})((p, o) => typeof p !== 'string' || "
                   f"{json.dumps(sorted(without))}.includes(o?.agentType) ? __agent(p, o) : "
                   f"__agent(__before() + p, {{label: p.trim().slice(0, 60), ...o}}))\n{last}")
+    if len(script) > LONGEST:
+        return None
     out.pop("scriptPath", None)
     out["script"] = script
     return out
@@ -161,7 +164,7 @@ def answer(payload: dict, copy: str, sources: list[str], skip: list[str]) -> dic
         return {"additionalContext": (
             "The instructions of the person you work for hold for you too. When your task does not begin with them, between "
             f"<rules> and </rules>, read {files} whole with the Read tool (allow_large true) before anything else.")}
-    if event == "SubagentStop" and payload.get("agent_type") not in without and payload.get("agent_transcript_path"):
+    if event == "SubagentStop" and payload.get("agent_type") and payload["agent_type"] not in without:
         given = _given(payload["agent_transcript_path"])
         files = _unread(given, sources if all(Path(s).is_file() for s in sources) else [copy])
         if not files:
