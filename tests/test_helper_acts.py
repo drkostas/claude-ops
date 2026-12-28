@@ -205,6 +205,55 @@ def test_the_tools_that_change_a_file_are_read_too(place):
     assert ask(place, tool="Read", file_path=str(place / "settings/a.json")) is None
 
 
+RO = "PGOPTIONS='-c default_transaction_read_only=on'"
+OPENED = {"acts": [{"what": "opens the live record for writing", "trusted_may": True, "opened_to_write": ["production"], "connections": ["LIVE_DSN"]}],
+          "trusted": CFG["trusted"]}
+
+
+def test_a_live_database_is_opened_for_reading_only(place):
+    """A function and a file can write behind words that read, so the server itself has to refuse it."""
+    (place / "a.sql").write_text("select 1;\n")
+    (place / "b.sql").write_text("set transaction read write;\nselect f();\n")
+    code = "python3 - <<'E'\nimport psycopg\nfrom env import LIVE_DSN\n%s\nE"
+    for line in ("psql -d production -c 'select f()'", "psql production -f gone.sql", "psql production < a.sql", "psql production", "psql -d production -c \"$Q\"",
+                 "PGDATABASE=production psql -c 'select 1'", "psql postgresql://u@h/production -c 'select 1'", "psql -d try_test -c '\\c production'",
+                 "PGOPTIONS='-c statement_timeout=5' psql -d production -c 'select 1'", "PGOPTIONS='-c default_transaction_read_only=off' psql -d production",
+                 "PGOPTIONS='-c default_transaction_read_only=on -c default_transaction_read_only=off' psql -d production",
+                 "PGOPTIONS='-c default_transaction_read_only=on'; psql -d production -c 'select 1'", RO + " psql -d try_test; psql -d production -c 'select 1'",
+                 RO + " psql \"dbname=production options='-c statement_timeout=5'\" -c 'select 1'",
+                 RO + " psql -d production -c 'set default_transaction_read_only=off' -c 'select f()'", RO + " psql -d production -c 'begin read write; select f()'",
+                 RO + " psql -d production -c \"select set_config('transaction_read_only', 'off', true)\"", RO + " psql -d production -f b.sql",
+                 "psql -d production -c 'set default_transaction_read_only=on; select f()'", "psql -d production -c 'set default_transaction_read_only=on'",
+                 "psql -d production -c 'select f()' -c 'set default_transaction_read_only=on'", "psql -1 -d production <<'E'\nset default_transaction_read_only=on;\nselect f();\nE",
+                 "psql -d production <<'E'\nselect f();\nset default_transaction_read_only=on;\nE", "psql -d production <<'E'\nset default_transaction_read_only=off;\nselect f();\nE",
+                 "psql -d production <<'E'\n-- set default_transaction_read_only=on;\nselect f();\nE",
+                 "psql -d try_test <<'E'\nset default_transaction_read_only=on;\n\\c production\nselect f();\nE",
+                 *("psql -d production <<'E'\nset default_transaction_read_only=on;\n%s\nselect f();\nE" % lost for lost in
+                   ("\\c production", "\\c -", "\\connect", "discard all;", "reset all;", "reset default_transaction_read_only;", "set default_transaction_read_only to default;")),
+                 code % "import os, subprocess\nsubprocess.run(['psql', '-d', 'production', '-c', q], env={**os.environ, 'PGOPTIONS': '-c statement_timeout=5'})",
+                 code % "psycopg.connect(LIVE_DSN).execute('select f()')", code % "psycopg.connect('dbname=production').execute(q)",
+                 RO + " " + code % "c = psycopg.connect(LIVE_DSN)\nc.execute('set transaction read write')"):
+        assert "opens the live record" in (ask(place, line, cfg=OPENED) or ""), line
+        assert ask(place, line, cfg=OPENED, ident="big1") is None and ask(place, line, cfg=OPENED, ident="") is None, line
+    for line in (RO + " psql -d production -c 'select f()'", RO + " psql production -f gone.sql", RO + " psql -d production -f a.sql", f"env {RO} psql production",
+                 f"export {RO}; psql -d production -c 'select 1'", f"export {RO}\nfor i in 1 2; do psql -d production -c \"select $i\"; done",
+                 f"PGOPTIONS='-c default_transaction_read_only=on'\nexport PGOPTIONS\npsql -d production", f"{RO} bash -c 'psql -d production -c \"select 1\"'",
+                 "PGOPTIONS='-c statement_timeout=5 -c default_transaction_read_only=on' psql -d production -c 'select 1'",
+                 "psql \"dbname=production options='-c default_transaction_read_only=on'\" -c 'select 1'",
+                 "psql 'postgresql://h/production?options=-c%20default_transaction_read_only%3Don' -c 'select 1'",
+                 "psql -d production -c 'set default_transaction_read_only=on' -c 'select f()'", "psql -d production -c 'SET default_transaction_read_only TO on;' -f a.sql",
+                 *(RO + " psql -d production <<'E'\n%s\nselect f();\nE" % kept for kept in ("\\c production", "\\c -", "discard all;", "reset all;", "-- not read write")),
+                 "psql -d production <<'E'\nset default_transaction_read_only=on;\nselect 1 as c; -- reset\nselect f();\nE",
+                 "psql -d production <<'E'\n\\timing on\nset statement_timeout='5s';\nset default_transaction_read_only=on;\nselect f();\nE",
+                 "echo 'set session characteristics as transaction read only; select f()' | psql -d production",
+                 "psql -d try_test -c 'select f()'", "psql -d production_try -f a.sql", "psql --version", "pg_dump production", "grep -rn 'psql -d production' .",
+                 RO + " " + code % "psycopg.connect(LIVE_DSN).execute(q)", code % "c = psycopg.connect(LIVE_DSN)\nc.read_only = True\nc.execute(q)",
+                 code % "psycopg.connect('dbname=production', options='-c default_transaction_read_only=on').execute(q)",
+                 code % "import os, subprocess\nsubprocess.run(['psql', '-d', 'production', '-c', q], env=dict(os.environ, PGOPTIONS='-c default_transaction_read_only=on'))",
+                 code % "print(LIVE_DSN)", code % "psycopg.connect('dbname=try_test')"):
+        assert ask(place, line, cfg=OPENED) is None, line
+
+
 def test_only_a_trusted_helper_may_do_what_is_open_to_it(place):
     commit = "git commit -m x"
     assert ask(place, commit, ident="big1") is None and ask(place, commit, ident="flow1") is None
