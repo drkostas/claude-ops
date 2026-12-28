@@ -160,6 +160,18 @@ def trusted(payload: dict, cfg: dict) -> bool:
 
 # --- one command --------------------------------------------------------------------------------------------------
 
+def only_checked(words: list[str]) -> bool:
+    """`bash -n FILE`: the shell reads the script for mistakes and runs none of it."""
+    if os.path.basename(words[0]) not in ("bash", "sh", "zsh", "dash", "ksh"):
+        return False
+    for w in words[1:]:
+        if not re.fullmatch(r"-\w+|--[\w-]+", w) or w in ("-c", "-o"):
+            return False
+        if w[1] != "-" and "n" in w:
+            return "c" not in w
+    return False
+
+
 def by_file(path: str) -> str:
     """How a Python file reads in a command: as `python -m <module>` when a package holds it, else by its name."""
     folder, name = os.path.split(os.path.normpath(path))
@@ -395,6 +407,9 @@ def judge(command: str, cwd: str, acts: list[dict], outer: dict | None = None, d
     for cmd, here in commandline.steps(command, cwd):
         names, piped = cmd["names"], text if cmd["piped"] else ""
         words = [commandline.expand(w, names) if "$" in w or w.startswith("~") else w for w in cmd["words"]]
+        if only_checked(words):
+            text = ""
+            continue
         text = cmd["said"] or ""
         line, set_here = spelled(words, here, names), {**(outer or {}), **names, **cmd["env"]}
         harmless = front(set_here) + spelled(["_" if re.search(r"\s", w) else w for w in words], here, names)

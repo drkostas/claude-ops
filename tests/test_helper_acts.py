@@ -49,6 +49,8 @@ def ask(place, command=None, tool="Bash", ident="small1", kind="general-purpose"
 REFUSED = {
     "a script by its path": "/opt/x/notify.sh send --text hi",
     "a script behind a shell": "bash /opt/x/notify.sh send --text hi",
+    "a script behind options of the shell": "bash -x /opt/x/notify.sh send",
+    "a script whose own option is -n": "bash /opt/x/notify.sh send -n",
     "a module": "cd /opt && PYTHONPATH=. /usr/bin/python3 -P -m notes.send hi",
     "after another command": "ls && notify.sh send hi",
     "inside a string for a shell": "bash -c 'notify.sh send hi'",
@@ -123,6 +125,7 @@ PASSES = {
     "a text with backticks behind a backslash": "echo \"run \\`notify.sh send hi\\` for it\"",
     "a file of the scratch folder by a program": "python3 -c 'import os; os.remove(\"scratch/old.txt\")'",
     "a list that loses a text": "python3 -c 'names = [\"keep.txt\"]; names.remove(\"keep.txt\")'",
+    "a script that is only checked for mistakes": "bash -n /opt/x/notify.sh send; /bin/zsh -xn notify.sh send",
     "reading behind xargs": "ls | xargs grep -l send",
     "finding files and reading them": "find . -name '*.txt' -exec cat {} +",
     "finding files": "find . -name '*.txt'",
