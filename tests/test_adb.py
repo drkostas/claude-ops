@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import errno
 import os
 import socket
@@ -278,6 +279,24 @@ def test_the_second_pass_ends_at_its_budget():
     assert scan(link, range(5000), timeout=0.01, retry_concurrency=10, retry_budget=0.5) == []
     assert time.monotonic() - t < 4
     assert sum(link.asked.values()) - 5000 < 1000
+
+
+def test_a_scan_ends_at_its_budget_when_the_stop_is_lost():
+    """Before Python 3.12 `asyncio.wait_for` drops a cancel that comes in the same moment as the answer.
+    A connect that swallows the cancel does the same on every version."""
+    asked: list[int] = []
+
+    async def deaf(host, port):
+        if port == 0:
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
+        asked.append(port)
+        if asked.count(port) == 1:
+            await asyncio.sleep(3600)
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.sleep(0.05)
+        raise ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
+    assert scan(deaf, range(1000), timeout=0.01, retry_concurrency=10, retry_budget=0.5) == []
+    assert len(asked) - 999 < 250                    # all 999 again would be the whole second pass
 
 
 def test_the_second_pass_waits_at_least_four_seconds_by_default():
