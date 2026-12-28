@@ -35,8 +35,9 @@ An act has a name (`what`, which ends the sentence "this ...") and one or more w
   leads.
 - `replaces_inside`: folders whose files a helper leaves as they are, such as the settings of other programs. Refused is
   a line that writes, moves or links onto a file below them, or moves one away, by a redirection, `tee`, `sed -i`, `cp`,
-  `mv`, `ln`, `install`, `rsync`, `touch`, `truncate`, `dd` or `curl -o`, or by a write call of a Python program. A copy
-  out of them goes through, and so does a path whose beginning cannot be read.
+  `mv`, `ln`, `install`, `rsync`, `touch`, `truncate`, `dd`, `curl -o`, `plutil`, `tar`, `unzip` or `chmod`, or by a
+  write call of a Python program. The tools Write, Edit, MultiEdit and NotebookEdit are read too, when the hook is given their calls. A
+  copy out of the folders goes through, and so does a path whose beginning cannot be read.
 
 Read as well are the line inside `bash -c` or backticks, the command behind `xargs`, `find -exec`, `npx` or `uv run`, a
 script the line starts and what a Python program starts through `subprocess` or `os.system`. A script that the checked out commit holds is left alone, because somebody has read it.
@@ -74,6 +75,10 @@ CONFIG_ENV = "CLAUDE_OPS_HELPER_ACTS_CONFIG"
 MAX_DEPTH = 4
 #: how much of a transcript's end is read for the model
 TAIL = 512 * 1024
+#: the tools that change a file, and the field each names it in
+FILE_TOOLS = {"Write": "file_path", "Edit": "file_path", "MultiEdit": "file_path", "NotebookEdit": "notebook_path"}
+#: the short options that take a value, so that the letters behind one in the same word are its value (`-Hfoo`)
+TAKES = {"curl": "AbcCdDeEFhHKmoPQrtTuUwxXyYz", "wget": "aABDeiIlOoPQRtTUwX", "tar": "bCfIKNTVX", "unzip": "dPxt"}
 #: the first words of a statement that reads, or that only opens and closes a transaction
 READS = {"SELECT", "SHOW", "EXPLAIN", "TABLE", "VALUES", "WITH", "SET", "RESET", "BEGIN", "START", "COMMIT", "ROLLBACK", "END",
          "ABORT", "FETCH", "DECLARE", "CLOSE", "LISTEN", "UNLISTEN", "SAVEPOINT", "RELEASE", "COPY", "DISCARD"}
@@ -316,6 +321,16 @@ def deletes(words: list[str], here: str, names: dict, given: dict, allowed: list
     return False
 
 
+def valued(program: str, args: list[str], letter: str) -> list[str]:
+    """What a short option is given, alone (`-o FILE`), at the end of others (`-so FILE`) or in one word (`-oFILE`)."""
+    out = []
+    for i, a in enumerate(args):
+        m = re.match(rf"-[^-{TAKES[program]}]*{letter}(.*)$", a, re.S)
+        if m:
+            out += [m[1]] if m[1] else args[i + 1:i + 2]
+    return out
+
+
 def written(cmd: dict, words: list[str]) -> list[str]:
     """What this command writes, moves or links onto, as it names it. `mv` counts what it moves away too."""
     program, args, out = os.path.basename(words[0]), words[1:], list(cmd["writes"])
@@ -324,12 +339,22 @@ def written(cmd: dict, words: list[str]) -> list[str]:
         out += plain
     elif program in ("cp", "ln", "install", "rsync") and len(plain) > 1:
         out += plain[-1:]
+    elif program in ("chmod", "chown", "chflags"):
+        out += plain[1:]
     elif program == "dd":
         out += [a[3:] for a in args if a.startswith("of=")]
     elif program in ("curl", "wget"):
-        short = "-o" if program == "curl" else "-O"
-        out += [b for a, b in zip(args, args[1:]) if a in (short, "--output", "--output-document")]
-        out += [a.partition("=")[2] for a in args if a.startswith(("--output=", "--output-document="))]
+        out += valued(program, args, "o" if program == "curl" else "O")
+        out += [b for a, b in zip(args, args[1:]) if a in ("--output", "--output-dir", "--output-document")]
+        out += [a.partition("=")[2] for a in args if a.startswith(("--output=", "--output-dir=", "--output-document="))]
+        if program == "curl" and any(a == "--remote-name" or re.match(rf"-[^-{TAKES['curl']}]*O", a) for a in args):
+            out.append(".")                                       # `curl -O` names the file itself, in this folder
+    elif program == "plutil" and any(a in ("-replace", "-insert", "-remove", "-convert") for a in args):
+        out += plain[-1:]
+    elif program == "tar" and args and (args[0] in ("--extract", "--get") or re.match(rf"-?[^-{TAKES['tar']}]*x", args[0])):
+        out += valued(program, args, "C") or ["."]
+    elif program == "unzip" and not any(re.match(r"-[a-z]*[lptvZ]", a) for a in args):
+        out += valued(program, args, "d") or ["."]
     if program in ("cp", "ln", "install", "mv"):                  # `cp -t FOLDER FILE...`
         out += [b for a, b in zip(args, args[1:]) if a in ("-t", "--target-directory")]
         out += [a.partition("=")[2] for a in args if a.startswith("--target-directory=")]
@@ -410,6 +435,25 @@ def removed(tree: ast.AST) -> list[str]:
             and c.func.value.id in ("os", "shutil") and (t := told(c.args[0], tree))]
 
 
+def put(tree: ast.AST) -> list[str]:
+    """The paths where this program writes through a `pathlib` expression, or opens one to write."""
+    out = []
+    for n in ast.walk(tree):
+        if not isinstance(n, ast.Call):
+            continue
+        method = n.func.attr if isinstance(n.func, ast.Attribute) else ""
+        opens = method == "open" or isinstance(n.func, ast.Name) and n.func.id == "open"
+        if method in commandline.PATH_METHOD_WRITES:
+            out += [path_in(n.func.value, tree)] + [path_in(a, tree) for a in n.args[:1] if method in commandline.PATH_METHOD_TARGETS]
+        elif opens:
+            through = path_in(n.func.value, tree) if method else None
+            rest = n.args if through else n.args[1:]
+            mode = rest[0] if rest else next((k.value for k in n.keywords if k.arg == "mode"), None)
+            if isinstance(mode, ast.Constant) and isinstance(mode.value, str) and commandline.WRITE_MODE.search(mode.value):
+                out.append(through or (path_in(n.args[0], tree) if n.args else None))
+    return [p for p in out if p]
+
+
 def called(tree: ast.AST, names: set[str]) -> list[ast.Call]:
     """The calls of one of these functions that hand something over, however the function is reached (`run`, `subprocess.run`)."""
     out = []
@@ -462,7 +506,7 @@ def in_code(code: str, here: str, acts: list[dict], outer: dict, depth: int) -> 
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 targets = commandline.code_write_targets("python3", code)
-            if replaces(targets, here, {}, {}, texts(act["replaces_inside"])):
+            if replaces(targets + put(tree), here, {}, {}, texts(act["replaces_inside"])):
                 return act
     return next((h for line in started(tree) if (h := judge(line, here, acts, outer, depth + 1))), None)
 
@@ -537,6 +581,11 @@ def check(payload: dict, cfg: dict) -> str | None:
         if tool == "Bash":
             command = str((payload.get("tool_input") or {}).get("command") or "")
             return judge(command, str(payload.get("cwd") or os.getcwd()), among)
+        path = (payload.get("tool_input") or {}).get(FILE_TOOLS.get(tool, ""))
+        if isinstance(path, str) and path:
+            where = str(payload.get("cwd") or os.getcwd())
+            if hit := next((a for a in among if texts(a.get("replaces_inside")) and replaces([path], where, {}, {}, texts(a["replaces_inside"]))), None):
+                return hit
         return next((a for a in among if named(a.get("tools"), tool) and not named(a.get("but_tools"), tool)), None)
 
     act = first(acts)
