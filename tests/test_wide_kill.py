@@ -368,6 +368,60 @@ def test_a_listing_that_can_reach_the_kill_still_counts(command):
     assert run(command, lines=list("123456"))
 
 
+@pytest.mark.parametrize("command", [
+    "pgrep server | while read p; do kill $p; done",
+    'pgrep server | while IFS= read -r p; do kill -9 "$p"; done',
+    f"{LISTING} | while read -r p; do kill $p; done",
+    "pgrep server | sort | while read p; do echo $p; kill $p; done",
+    "pgrep server |\n  while read p\n  do\n    kill $p\n  done",
+    "pgrep server | until ! read p; do kill $p; done",
+    "pgrep server | { read p; kill $p; }",
+    "pgrep server | (while read p; do kill $p; done)",
+    "pgrep server | while read; do kill $REPLY; done",
+    "pgrep server | while read p; do q=$p; kill $q; done",
+    "pgrep -l server | while read line; do kill $(echo $line | cut -d' ' -f1); done",
+    "pgrep server | while read p; do echo $p | xargs kill; done",
+    "pgrep server | while read p; do for i in 1 2; do sleep 1; done; kill $p; done",       # the inner done closes the inner loop
+    "pgrep server | while read p; do P=\"$P $p\"; done; kill $P",      # zsh runs the loop in the same shell
+    "pgrep server | while read p; do if [ -n \"$p\" ]; then kill $p; fi; done",
+    "ps ax | while read p rest; do kill $p; done",                     # a bare listing, and nothing chooses among its lines
+    "ls; ps ax -o pid= | while read p\ndo\nkill $p\ndone",
+    "while read p; do kill $p; done < <(pgrep server)",
+    f"while read p; do kill $p; done < <({LISTING})",
+    "mapfile -t P < <(pgrep server); kill ${P[@]}",
+    "while read p; do kill $p; done <<< \"$(pgrep server)\"",
+    "echo <(kill -1)",
+])
+def test_a_listing_that_read_hands_to_the_kill_is_a_pattern_kill(command):
+    assert run(command, lines=list("123456"))
+
+
+@pytest.mark.parametrize("command", [
+    "pgrep server | while read p; do echo $p; done; kill 4242",
+    "pgrep server | while read p; do ps -o command= -p $p; done; P=$(cat app.pid); kill $P",
+    "pgrep server | while read p; do echo $p; done; for p in $(cat app.pid); do kill $p; done",      # the same name, used again
+    "for p in 41 42; do kill $p; done; pgrep server | while read p; do echo $p; done",
+    "pgrep server | while read p; do for i in 1 2; do echo $i; done; done; kill $p",
+    "pgrep server | while read p; do echo $p; kill $!; done",
+    "cat app.pid | while read p; do kill $p; done",
+    "lsof -ti:4321 | while read p; do kill $p; done",
+    "while read p; do kill $p; done < app.pid",
+    "while read p; do kill $p; done < <(lsof -ti:4321)",
+    "ps ax -o pid=,command= | while read p c; do case $c in *mine*) kill $p;; esac; done",      # the body chooses
+    'echo "a <(pgrep server) b"; P=$(cat app.pid); kill $P',      # text, since it stands between quotes
+    "pgrep server | while read p; do echo 'kill $p'; done",
+])
+def test_a_loop_that_only_shows_or_reads_something_narrow_is_left_alone(command):
+    assert run(command, lines=list("123456")) is None
+
+
+def test_a_loop_over_few_processes_is_allowed_unless_one_is_protected():
+    line = "pgrep server | while read p; do kill $p; done"
+    assert run(line, lines=["a", "b"]) is None
+    assert "sshd" in run(line, lines=["/usr/sbin/sshd -D"])
+    assert run("pgrep server | head -1 | while read p; do kill $p; done", lines=list("123456")) is None
+
+
 @pytest.mark.parametrize("give,refused", [("echo $A{}", False), ("python3 keep.py $A{}", True)])
 def test_a_very_long_line_is_read_in_time(give, refused):
     """A hook that runs out of time checks nothing. Following each of 200 variables by itself took seconds here."""

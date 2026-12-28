@@ -10,8 +10,8 @@ shapes and has no approval path, because a person who is away cannot give one:
   is one `claude-ops detach` recorded for this session while its leader is still the process it started,
   and a negative pid built from a variable (only `-$!` is let through; write the group's number);
 - `killall`, `killall5`, `skill`, `pkill -u`/`-U` (a whole user) and `pkill -v` (everything else);
-- a pattern kill (`pkill`, or `pgrep`, `ps` or `pidof` feeding `kill` through `$(...)`, backticks or
-  `xargs`) whose pattern matches a protected process, or matches more than a few processes. The
+- a pattern kill (`pkill`, or `pgrep`, `ps` or `pidof` feeding `kill` through `$(...)`, backticks,
+  `xargs` or a `read`, as in `pgrep x | while read p; do kill $p; done`) whose pattern matches a protected process, or matches more than a few processes. The
   matching processes are read with `pgrep`, and a pattern that is read as a regular expression is also
   tried against the protected names, labels and paths, so a pattern that would reach one is refused
   even when it is not running. Every pattern of the line counts, since a process that matches one of them
@@ -377,8 +377,8 @@ def producers(steps: list[list[str]], cfg: dict, resolve: Resolver, strict: bool
 
 
 def split_substitutions(command: str) -> tuple[str, list[str]]:
-    """The command with each `$(...)` and backtick substitution replaced by a marker word, and the
-    text of each. Single-quoted text and here-document bodies are data and are never read."""
+    """The command with each `$(...)`, `<(...)` and backtick substitution replaced by a marker word, and
+    the text of each. Single-quoted text and here-document bodies are data and are never read."""
     command = commandline.without_heredoc_bodies(command)
     out: list[str] = []
     subs: list[str] = []
@@ -397,7 +397,8 @@ def split_substitutions(command: str) -> tuple[str, list[str]]:
             single = True
         elif c == '"':
             double = not double
-        elif command.startswith("$(", i) and not command.startswith("$((", i):
+        elif command.startswith("$(", i) and not command.startswith("$((", i) or \
+                command.startswith("<(", i) and not double and not command.startswith("<((", i):
             depth, j = 1, i + 2
             while j < n and depth:
                 depth += (command[j] == "(") - (command[j] == ")")
@@ -559,6 +560,88 @@ def flows(steps: list[dict], targets: list[str], subs: list[str] = (), command: 
     return found | _handed_on(steps, subs, given, unseen)
 
 
+#: words that open a loop, and the ones that can stand before a command of a body
+_OPENS = {"while", "until", "for", "select"}
+_LEADS = _OPENS | {"do", "then", "else", "elif", "if", "{", "(", "!", "time"}
+
+
+def _depth_after(words: list[str], depth: int) -> int:
+    """How many loops are open after a command, when `depth` were open before it."""
+    if words[:1] == ["done"]:
+        return depth - 1
+    for w in words:
+        if w not in _LEADS:
+            break
+        depth += w in _OPENS
+    return depth
+
+
+def _named_by(texts: list[str], subs: list[str], given: dict[str, list[str]]) -> set[str]:
+    """Every variable that `texts` names, by itself, inside a substitution or through what another one was given."""
+    found: set[str] = set()
+    read: set[int] = set()
+    todo = list(texts)
+    while todo:
+        text = todo.pop()
+        for n in {int(n) for n in re.findall(r"__sub(\d+)__", text)} - read:
+            read.add(n)
+            if n < len(subs):
+                todo.append(_without_single_quoted(subs[n]))
+        for name in set(_NAME.findall(text)) - found:
+            found.add(name)
+            todo += given.get(name, [])
+    return found
+
+
+def read_kills(steps: list[dict], subs: list[str], cfg: dict, resolve: Resolver) -> str | None:
+    """Why a listing that a pipe hands to `read` selects too much, when a `kill` gets what was read
+    (`pgrep x | while read p; do kill $p; done`). It ends with the loop, so the same name used for something else
+    further on does not count, unless a variable set inside the loop takes it out. A bare process listing is refused
+    only when the kill is the first command of the body, since one that stands before it may choose among the lines."""
+    if not any(st["piped"] and (commandline.unwrap(st["words"]) or [""])[0] == "read" for st in steps):
+        return None
+    kills: list[tuple[int, list[str]]] = []    # each kill, by its place, with the texts its targets come from
+    for i, step in enumerate(steps):
+        words = commandline.unwrap(step["words"])
+        prog = os.path.basename((words or [""])[0])
+        if prog == "kill":
+            kills.append((i, kill_targets(words[1:])))
+        elif prog == "xargs" and any(os.path.basename(w) == "kill" for w in words):
+            k = i
+            while k > 0 and steps[k]["piped"] and (commandline.unwrap(steps[k]["words"]) or [""])[0] != "read":
+                k -= 1
+            kills.append((i, [w for st in steps[k:i] for w in st["words"]]))
+    for i, step in enumerate(steps):
+        words = commandline.unwrap(step["words"])
+        if not step["piped"] or words[:1] != ["read"]:
+            continue
+        names = {w for w in words[1:] if re.fullmatch(r"[A-Za-z_]\w*", w)} or {"REPLY"}
+        end, depth = i + 1, _depth_after(step["words"], 0)
+        if depth:
+            while end < len(steps) and (depth := _depth_after(steps[end]["words"], depth)) > 0:
+                end += 1
+        else:
+            end = len(steps)
+        given: dict[str, list[str]] = {}
+        for st in steps[i + 1:end]:
+            for w in st["words"]:
+                if m := _GIVES.fullmatch(w):
+                    given.setdefault(m.group(1), []).append(m.group(2))
+        fed = [at for at, texts in kills if at > i and
+               names & (_named_by(texts, subs, given) if at < end else
+                        _named_by([g for n in _named_by(texts, subs, {}) for g in given.get(n, [])], subs, given))]
+        if not fed:
+            continue
+        k = i
+        while k > 0 and steps[k]["piped"]:
+            k -= 1
+        first = next((j for j in range(i + 1, len(steps)) if commandline.unwrap(steps[j]["words"])), None)
+        why = producers([st["words"] for st in steps[k:i]], cfg, resolve, direct=first in fed)
+        if why:
+            return why
+    return None
+
+
 def shell_script(words: list[str]) -> str | None:
     """The script given to `bash -c`, `sh -c`, `zsh -c` or `eval`, or None."""
     if not words:
@@ -619,6 +702,8 @@ def check_command(command: str, cfg: dict, resolve: Resolver, depth: int = 0,
             why = check_command(script, cfg, resolve, depth + 1, owns) if script else None
         if why:
             return why
+    if kills and (why := read_kills(steps, subs, cfg, resolve)):
+        return why
     reached = flows(steps, by_name, subs, command)
     for n, sub in enumerate(subs):
         why = check_command(sub, cfg, resolve, depth + 1, owns)
