@@ -25,7 +25,9 @@ page (no key, no account), keeps the numbers in one file with the day they were 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
+import fcntl
 import json
 import os
 import re
@@ -250,6 +252,27 @@ def compare(old: dict[str, dict], new: dict[str, dict]) -> list[dict]:
     return out
 
 
+@contextlib.contextmanager
+def changing(file: Path):
+    """Hold the table for one read and write, so that two programs that change different parts of it lose nothing."""
+    file.parent.mkdir(parents=True, exist_ok=True)
+    with open(file.with_name(file.name + ".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+#: parts of the file that other readings keep (`model_numbers`)
+OTHERS = ("numbers", "efforts")
+
+
+def _others(file: Path) -> dict:
+    try:
+        now = load(file)
+    except NoTable:
+        return {}
+    return {k: now[k] for k in OTHERS if k in now}
+
+
 def _write(file: Path, table: dict) -> None:
     file.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=file.parent, prefix=file.name + ".")
@@ -290,11 +313,13 @@ def update(file: "Path | str | None" = None, *, get: Callable[[], str] = fetch, 
         table = {"source": PAGE, "read_at": stamp, "unit": UNIT, "scope": SCOPE, "effort": EFFORT, "models": models,
                  "changes": (old or {}).get("changes", []) + [{"at": stamp, **c} for c in changes],
                  "last_try": {"at": stamp, "ok": True}}
-        _write(file, table)
+        with changing(file):
+            _write(file, {**table, **_others(file)})
         return Update(True, "", changes, table, first=old is None)
     if old:
         old = {**old, "last_try": {"at": stamp, "ok": False, "why": why}}
-        _write(file, old)
+        with changing(file):
+            _write(file, {**old, **_others(file)})
     return Update(False, why, [], old)
 
 
@@ -366,12 +391,17 @@ def show(table: dict, now: "dt.datetime | None" = None) -> str:
             f"For {table['scope']}.", table["effort"]]
     if last.get("ok") is False:
         out.append(f"The last try, {last['at']}, brought nothing: {last['why']}")
-    return "\n".join(out + [f"{c['at'][:10]}  {in_words(c)}" for c in table["changes"][-10:]])
+    from claude_ops import model_numbers            # noqa: PLC0415 - it reads this module
+    out += [f"{c['at'][:10]}  {in_words(c)}" for c in table["changes"][-10:]]
+    more = model_numbers.show(table)
+    return "\n".join(out + ([""] + more if more else []))
 
 
 def main(argv: "list[str] | None" = None) -> int:
     ap = argparse.ArgumentParser(prog="claude-ops model-prices", description=__doc__.split("\n")[0])
     ap.add_argument("--update", action="store_true", help="read the page now, and exit 1 when the old table had to stay")
+    ap.add_argument("--efforts", action="store_true", help="read Claude Code's page about effort levels, and say what changed")
+    ap.add_argument("--keep", metavar="FILE", help="put the numbers of a JSON file into the table, each with its origin (- for a pipe)")
     ap.add_argument("--json", action="store_true", help="print the table's file")
     ap.add_argument("--file", help="another file than the usual one")
     a = ap.parse_args(argv)
@@ -380,14 +410,27 @@ def main(argv: "list[str] | None" = None) -> int:
         result = update(file)
         code = 0 if result.ok else 1
         print("\n".join(said(result)), file=sys.stderr)
+    from claude_ops import model_numbers            # noqa: PLC0415 - it reads this module
     try:
+        if a.efforts:
+            ok, words = model_numbers.update_efforts(file)
+            code = code if ok else 1
+            print("\n".join(words or ["Read the effort levels. Nothing changed."]), file=sys.stderr)
+        if a.keep:
+            kept = model_numbers.keep(json.loads(sys.stdin.read() if a.keep == "-" else Path(a.keep).read_text()), file)
+            print(f"Kept {len(kept.names)} numbers.", file=sys.stderr)
+            for n in kept.left:
+                print(f"{n['name']} is {n['value']} now, outside the {n['low']} to {n['high']} of {n['at'][:10]}.", file=sys.stderr)
         table = load(file)
     except NoTable as e:
         print(e, file=sys.stderr)
         return 2
+    except (OSError, ValueError, AttributeError) as e:
+        print(f"nothing was kept: {e}", file=sys.stderr)
+        return 1
     if a.json:
         print(json.dumps(table, indent=1))
-    elif not a.update:
+    elif not (a.update or a.efforts or a.keep):
         print(show(table))
     return code
 
