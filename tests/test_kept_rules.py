@@ -1,0 +1,159 @@
+"""Instructions that stay loaded: the copy, the start line, what the hook adds, and that nobody is left without them."""
+import datetime as dt
+import io
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+import claude_ops
+from claude_ops import chat, kept_rules as kr, update
+from claude_ops.hooks import kept_rules as hook
+
+DAY = dt.date(2026, 3, 2)
+
+
+@pytest.fixture
+def rules(tmp_path):
+    p = tmp_path / "CLAUDE.md"
+    p.write_text("# Rules\n\n- Answer in whole sentences.\n- Never push to main.\n")
+    return p
+
+
+def kept(tmp_path, rules, **more):
+    return kr.keep([rules], tmp_path / "kept", **{"today": DAY, **more})
+
+
+def says(k, rules, monkeypatch, capsys, skip=(), **payload):
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    argv = ["--copy", k.file, "--source", str(rules)] + [w for s in skip for w in ("--skip", s)]
+    assert hook.main(argv) == 0
+    out = capsys.readouterr().out
+    return json.loads(out)["hookSpecificOutput"] if out else None
+
+
+def test_the_copy_holds_every_line_and_the_settings_leave_the_file_out(tmp_path, rules):
+    k = kept(tmp_path, rules, leave_out=["/x/OLD.md"])
+    assert rules.read_text().rstrip() in Path(k.file).read_text() and str(rules) in Path(k.file).read_text()
+    s = json.loads(Path(k.settings).read_text())
+    assert s["claudeMdExcludes"] == [str(rules), "/x/OLD.md"] and set(s["hooks"]) == {"SessionStart", "SubagentStart", "PreToolUse"}
+    assert json.loads(Path(k.ultracode).read_text()) == {**s, "ultracode": True}
+
+
+def test_every_start_of_a_day_shares_one_copy_and_the_next_day_has_the_new_text(tmp_path, rules):
+    first = kept(tmp_path, rules)
+    rules.write_text(rules.read_text() + "- A new rule.\n")
+    assert kept(tmp_path, rules) == first
+    after = kept(tmp_path, rules, today=DAY + dt.timedelta(days=1))
+    assert after.file != first.file and "A new rule" in Path(after.file).read_text() and Path(first.file).is_file()
+
+
+def test_another_set_of_files_is_another_copy(tmp_path, rules):
+    more = tmp_path / "tools.md"
+    more.write_text("Tools.\n")
+    k = kr.keep([rules, more], tmp_path / "kept", today=DAY)
+    assert k.file != kept(tmp_path, rules).file and "Tools." in Path(k.file).read_text()
+
+
+@pytest.mark.parametrize("wrong", ["missing", "empty", "none"])
+def test_no_copy_is_made_of_instructions_that_are_not_there(tmp_path, rules, wrong):
+    if wrong == "missing":
+        rules.unlink()
+    elif wrong == "empty":
+        rules.write_text("\n")
+    with pytest.raises((OSError, ValueError)):
+        kr.keep([] if wrong == "none" else [rules], tmp_path / "kept", today=DAY)
+
+
+def test_the_start_and_the_resume_line_carry_it(tmp_path, rules):
+    k = kept(tmp_path, rules)
+    more = f"--settings {k.settings} --append-system-prompt-file {k.file} --exclude-dynamic-system-prompt-sections"
+    assert chat.claude_command("a", None, remote_control=False, model="opus", kept=k) == f"claude -n a --model opus {more}"
+    assert chat.resume_command("a", "ID", None, remote_control=False, effort="high", kept=k) == f"claude --resume ID -n a --effort high {more}"
+    assert k.ultracode in chat.resume_command("a", "ID", None, ultracode=True, kept=k)
+    for build in (lambda: chat.claude_command("a", None, settings="/s", kept=k), lambda: chat.resume_command("a", "ID", None, settings="/s", kept=k)):
+        with pytest.raises(ValueError):
+            build()
+
+
+def test_a_restart_keeps_the_copy_with_its_settings_the_model_and_ultracode(tmp_path, rules):
+    k = kept(tmp_path, rules)
+    line = chat.claude_command("a", None, remote_control=False, model="opus", kept=k)
+    again = shlex.split(update.resume_line(line, "ID", model="sonnet", effort="low"))
+    assert again[again.index(kr.FILE_FLAG) + 1] == k.file and again[again.index("--settings") + 1] == k.settings
+    assert kr.SHARE_FLAG in again and again[again.index("--model") + 1] == "sonnet" and again[again.index("--effort") + 1] == "low"
+    on = update.resume_line(line, "ID", ultracode=True)
+    assert k.ultracode in on and k.settings not in on and on.count("--settings") == 1
+    assert k.settings in update.resume_line(on, "ID", ultracode=False) and k.ultracode in update.resume_line(on, "ID")
+
+
+@pytest.mark.parametrize("source, marked", [("startup", True), ("clear", True), ("compact", True), ("resume", False)])
+def test_a_conversation_counts_as_having_it_only_when_the_prompt_was_built(tmp_path, rules, monkeypatch, capsys, source, marked):
+    k = kept(tmp_path, rules)
+    assert says(k, rules, monkeypatch, capsys, hook_event_name="SessionStart", source=source, session_id="s-1") is None
+    assert (kr.loaded(tmp_path / "kept", "s-1") == k.file) is marked and kr.loaded(tmp_path / "kept", "s-2") is None
+    kr.forget(tmp_path / "kept", "s-1")
+    kr.forget(tmp_path / "kept", "s-1")
+    assert kr.loaded(tmp_path / "kept", "s-1") is None
+
+
+def test_a_helper_and_a_strange_id_mark_nothing(tmp_path, rules, monkeypatch, capsys):
+    k = kept(tmp_path, rules)
+    says(k, rules, monkeypatch, capsys, hook_event_name="SessionStart", source="compact", session_id="s-1", agent_id="x")
+    says(k, rules, monkeypatch, capsys, hook_event_name="SessionStart", source="compact", session_id="../s-1")
+    assert not (tmp_path / "kept" / "loaded").exists() and not (tmp_path / "kept" / "s-1").exists()
+
+
+def test_after_a_compaction_the_changed_lines_are_added_and_nothing_else(tmp_path, rules, monkeypatch, capsys):
+    k = kept(tmp_path, rules)
+    rules.write_text(rules.read_text().replace("- Never push to main.", "- Never push to main or to release."))
+    said = says(k, rules, monkeypatch, capsys, hook_event_name="SessionStart", source="compact", session_id="s")["additionalContext"]
+    assert "-- Never push to main.\n+- Never push to main or to release." in said and "whole sentences" not in said
+
+
+def test_a_change_too_long_for_a_hook_names_the_file_to_read(tmp_path, rules, monkeypatch, capsys):
+    k = kept(tmp_path, rules)
+    rules.write_text("- Another rule.\n" * 900)
+    said = says(k, rules, monkeypatch, capsys, hook_event_name="SessionStart", source="compact", session_id="s")["additionalContext"]
+    assert str(rules) in said and len(said) < kr.MOST and "Another rule" not in said
+
+
+def test_files_that_went_away_are_said_and_the_helper_gets_the_copy(tmp_path, rules, monkeypatch, capsys):
+    k = kept(tmp_path, rules)
+    rules.unlink()
+    assert "could not be read" in says(k, rules, monkeypatch, capsys, hook_event_name="SessionStart", source="compact", session_id="s")["additionalContext"]
+    out = says(k, rules, monkeypatch, capsys, hook_event_name="PreToolUse", tool_name="Agent", tool_input={"prompt": "Do it."})
+    assert "Never push to main." in out["updatedInput"]["prompt"]
+    assert k.file in says(k, rules, monkeypatch, capsys, hook_event_name="SubagentStart", agent_type="workflow-subagent")["additionalContext"]
+
+
+def test_a_helper_gets_the_rules_of_now_before_its_task_and_keeps_the_rest(tmp_path, rules, monkeypatch, capsys):
+    k = kept(tmp_path, rules)
+    rules.write_text(rules.read_text() + "- A new rule.\n")
+    given = {"prompt": "Do it.", "subagent_type": "general-purpose", "model": "opus"}
+    new = says(k, rules, monkeypatch, capsys, hook_event_name="PreToolUse", tool_name="Agent", tool_input=given)["updatedInput"]
+    assert new["prompt"].startswith("<rules>\n") and "A new rule." in new["prompt"] and new["prompt"].endswith("Your task:\nDo it.")
+    assert {**new, "prompt": 0} == {**given, "prompt": 0}
+
+
+@pytest.mark.parametrize("kind", ["Explore", "Plan", "fork", "reader"])
+def test_a_kind_that_never_had_them_is_left_alone(tmp_path, rules, monkeypatch, capsys, kind):
+    k = kept(tmp_path, rules)
+    for more in ({"hook_event_name": "PreToolUse", "tool_input": {"prompt": "x", "subagent_type": kind}},
+                 {"hook_event_name": "SubagentStart", "agent_type": kind}):
+        assert says(k, rules, monkeypatch, capsys, skip=["reader"], **more) is None
+
+
+def test_the_command_in_the_settings_file_runs(tmp_path, rules):
+    src = str(Path(claude_ops.__file__).parents[1])
+    k = kept(tmp_path, rules, pythonpath=src)
+    line = json.loads(Path(k.settings).read_text())["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+    r = subprocess.run(["/bin/sh", "-c", line], input=json.dumps({"hook_event_name": "SessionStart", "source": "clear", "session_id": "s"}),
+                       capture_output=True, text=True, env={k2: v for k2, v in os.environ.items() if k2 != "PYTHONPATH"}, timeout=60)
+    assert (r.returncode, r.stdout, r.stderr) == (0, "", "") and kr.loaded(tmp_path / "kept", "s") == k.file
+    assert re.fullmatch(r"2026-03-02-[0-9a-f]{6}-[0-9a-f]{12}\.md", Path(k.file).name)

@@ -40,6 +40,7 @@ from . import chat as _chat
 from . import config as _config
 from . import frame as _frame
 from . import inject as _inject
+from . import kept_rules
 from . import waiting as _waiting
 
 SHELLS = {"zsh", "bash", "sh", "fish"}
@@ -434,7 +435,8 @@ def permission_mode(screen: str | None) -> str | None:
 KEEP_FLAGS = {"--allow-dangerously-skip-permissions": False, "--dangerously-skip-permissions": False,
               "-n": True, "--name": True, "--remote-control": True, "--model": True,
               "--add-dir": True, "--effort": True, "--settings": True,
-              "--strict-mcp-config": False, "--mcp-config": True}
+              "--strict-mcp-config": False, "--mcp-config": True,
+              kept_rules.FILE_FLAG: True, kept_rules.SHARE_FLAG: False}
 #: the two flags that give a chat its own MCP servers: only the servers in one file
 MCP_FLAGS = ("--strict-mcp-config", "--mcp-config")
 
@@ -839,7 +841,8 @@ def resume_line(args: str | None, chat_id: str, mode: str | None = None,
 
     `ultracode` is whether ultracode was on (`ultracode_of`): True starts it with ultracode on again,
     False without, and None keeps what its command line said. A chat with a settings file of its own
-    keeps that file and is not given ultracode, since a second settings flag would replace it."""
+    keeps that file and is not given ultracode, since a second settings flag would replace it. A chat
+    that keeps its instructions in the system prompt (`kept_rules`) keeps that, and has a file for each."""
     argv = (args or "").split()
     out = ["claude"]
     if argv and Path(argv[0]).name == "claude":
@@ -869,6 +872,12 @@ def resume_line(args: str | None, chat_id: str, mode: str | None = None,
         del out[k:k + 2]
         had_ultracode = True
 
+    # a chat with its instructions in the system prompt has a settings file for that alone, which names no model
+    kept = kept_rules.FILE_FLAG in out and "--settings" in out
+    if kept and ultracode is not None:
+        k = out.index("--settings") + 1
+        out[k] = kept_rules.with_ultracode(out[k], ultracode)
+
     if name:
         if "--name" in out:
             out[out.index("--name") + 1] = name
@@ -877,9 +886,9 @@ def resume_line(args: str | None, chat_id: str, mode: str | None = None,
         if "--remote-control" in out and out.index("--remote-control") + 1 < len(out) \
                 and not out[out.index("--remote-control") + 1].startswith("-"):
             out[out.index("--remote-control") + 1] = name
-    if model and "--settings" not in out:
+    if model and (kept or "--settings" not in out):
         put("--model", model)
-    if effort and "--settings" not in out:
+    if effort and (kept or "--settings" not in out):
         put("--effort", effort)
     if remote_control and "--remote-control" not in out:
         name = remote_control if isinstance(remote_control, str) else next(
