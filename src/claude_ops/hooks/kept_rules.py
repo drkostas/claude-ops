@@ -3,7 +3,8 @@
 `kept_rules.keep` writes the settings file that names this hook, so nobody installs it by hand. It answers three events:
 
     SessionStart    notes that the conversation has the copy when Claude Code has just built the system prompt (a new
-                    conversation, /clear or a compaction), and adds the lines that changed in the files since the copy
+                    conversation, /clear or a compaction), and adds the lines that changed in the files since the copy.
+                    At a resume it adds them for the copy that the conversation has
     PreToolUse      on Agent, puts the copy before the helper's task, unless the helper's kind never had these files
     SubagentStart   points a helper that has no copy in its task, one that a workflow started, to the file
 
@@ -32,15 +33,21 @@ def answer(payload: dict, copy: str, sources: list[str], skip: list[str]) -> dic
     without = {*kr.WITHOUT, *skip}
     if event == "SessionStart":
         session = str(payload.get("session_id") or "")
-        if payload.get("source") not in BUILT or payload.get("agent_id") or not re.fullmatch(r"[\w-]+", session):
+        if payload.get("agent_id") or not re.fullmatch(r"[\w-]+", session):
+            return None
+        built = payload.get("source") in BUILT
+        # a resumed conversation still has the copy its prompt was built with, which may be older than the one named here
+        has = copy if built else kr.loaded(Path(copy).parent, session)
+        if not has:
             return None
         try:
-            said = kr.changed(copy, sources)
+            said = kr.changed(has, sources)
         except (OSError, ValueError) as e:
             said = f"Your instruction files could not be read ({e}), so you have them as they were when this session started."
-        mark = kr._mark(copy, session)
-        mark.parent.mkdir(parents=True, exist_ok=True)
-        mark.write_text(copy + "\n", encoding="utf-8")
+        if built:
+            mark = kr._mark(copy, session)
+            mark.parent.mkdir(parents=True, exist_ok=True)
+            mark.write_text(copy + "\n", encoding="utf-8")
         return {"additionalContext": said} if said else None
     if event == "PreToolUse":
         given = payload.get("tool_input") or {}

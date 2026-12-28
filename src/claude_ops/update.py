@@ -877,6 +877,9 @@ def resume_line(args: str | None, chat_id: str, mode: str | None = None,
     kept = kept_rules.FILE_FLAG in out and "--settings" in out and kept_rules.ours(out[out.index("--settings") + 1])
     # without its files it would not start at all, so it reads its instructions as every other chat does
     if kept and not all(Path(out[out.index(f) + 1]).is_file() for f in (kept_rules.FILE_FLAG, "--settings")):
+        # what is known of it goes with it: it no longer has a copy, and it may have had ultracode on
+        kept_rules.forget(Path(out[out.index(kept_rules.FILE_FLAG) + 1]).parent, chat_id)
+        had_ultracode = kept_rules.has_ultracode(out[out.index("--settings") + 1])
         for f, words in ((kept_rules.FILE_FLAG, 2), ("--settings", 2), (kept_rules.SHARE_FLAG, 1)):
             if f in out:
                 k = out.index(f)

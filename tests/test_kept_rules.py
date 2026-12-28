@@ -101,8 +101,24 @@ def test_another_settings_file_beside_an_added_prompt_names_its_own_model():
 def test_a_chat_whose_copy_is_gone_starts_again_and_reads_the_files(tmp_path, rules, gone):
     k = kept(tmp_path, rules)
     line = chat.claude_command("a", None, remote_control=False, kept=k)
+    mark = tmp_path / "kept" / "loaded" / "ID"
+    mark.parent.mkdir()
+    mark.write_text(k.file)
+    assert update.resume_line(line, "ID") and kr.loaded(tmp_path / "kept", "ID") == k.file      # it keeps its copy, so the mark is true
     Path(getattr(k, gone)).unlink()
     assert update.resume_line(line, "ID", model="opus") == "claude -n a --model opus --resume ID"
+    assert kr.loaded(tmp_path / "kept", "ID") is None                                           # and now nothing says it has one
+
+
+@pytest.mark.parametrize("gone", ["file", "settings"])
+def test_a_chat_whose_copy_is_gone_keeps_ultracode_when_nobody_knows(tmp_path, rules, gone):
+    k = kept(tmp_path, rules)
+    line = update.resume_line(chat.claude_command("a", None, remote_control=False, kept=k), "ID", ultracode=True)
+    on = Path(kr.with_ultracode(k.settings, True))
+    assert str(on) in line and kr.has_ultracode(on) and not kr.has_ultracode(k.settings)
+    (on if gone == "settings" else Path(k.file)).unlink()
+    assert chat.ULTRACODE_SETTINGS in shlex.split(update.resume_line(line, "ID"))
+    assert chat.ULTRACODE_SETTINGS not in shlex.split(update.resume_line(line, "ID", ultracode=False))
 
 
 def test_an_included_file_that_nobody_named_is_refused(tmp_path, rules):
@@ -135,6 +151,20 @@ def test_a_conversation_counts_as_having_it_only_when_the_prompt_was_built(tmp_p
     kr.forget(tmp_path / "kept", "s-1")
     kr.forget(tmp_path / "kept", "s-1")
     assert kr.loaded(tmp_path / "kept", "s-1") is None
+
+
+def test_a_resumed_conversation_hears_what_changed_since_its_own_copy(tmp_path, rules, monkeypatch, capsys):
+    old = kept(tmp_path, rules)
+    start = lambda k, source: says(k, rules, monkeypatch, capsys, hook_event_name="SessionStart", source=source, session_id="s-1")  # noqa: E731
+    assert start(old, "compact") is None and start(old, "resume") is None
+    rules.write_text(rules.read_text() + "- Never delete a photo.\n")
+    new = kept(tmp_path, rules, today=DAY + dt.timedelta(days=1))                   # the next day's start line names a new copy
+    assert "+- Never delete a photo." in start(new, "resume")["additionalContext"]
+    assert kr.loaded(tmp_path / "kept", "s-1") == old.file                          # and its prompt is still the old one
+    assert start(new, "compact") is None and start(new, "resume") is None and kr.loaded(tmp_path / "kept", "s-1") == new.file
+    kr.forget(tmp_path / "kept", "s-1")
+    rules.write_text("- Another.\n")
+    assert start(new, "resume") is None                                             # it has no copy, so nothing is said
 
 
 def test_a_helper_and_a_strange_id_mark_nothing(tmp_path, rules, monkeypatch, capsys):

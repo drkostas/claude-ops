@@ -14,7 +14,8 @@ the files as before, and a copy that is missing stops the start with an error. N
 
 Three things would be lost without the hooks that the settings file names (`claude_ops.hooks.kept_rules`):
 
-- Claude Code reads the copy once, when the program starts. After a compaction the hook adds the lines that changed since.
+- Claude Code reads the copy once, when the program starts. After a compaction and at a restart the hook adds the lines
+  that changed since.
 - A helper that gets CLAUDE.md does not get its parent's system prompt. The hook puts the copy before the helper's task,
   and points a helper that a workflow started to the file.
 - A resumed conversation keeps the system prompt it had until its next compaction. Claude Code tells it that the
@@ -120,6 +121,12 @@ _SETTINGS = re.compile(r"^(.*)-(settings|ultracode)-[0-9a-f]{8}\.json$")
 def ours(settings: str) -> bool:
     """Whether this settings file is one that `keep` writes. It names no model, where another file may."""
     return bool(_SETTINGS.match(Path(settings).name))
+
+
+def has_ultracode(settings: str) -> bool:
+    """Whether this settings file of `keep` is the one with ultracode on, read from its name, so also once it is gone."""
+    m = _SETTINGS.match(Path(settings).name)
+    return bool(m) and m[2] == "ultracode"
 
 
 def _write(path: Path, text: str) -> None:
