@@ -228,6 +228,8 @@ def test_a_live_database_is_opened_for_reading_only(place):
                  "psql -d production <<'E'\nselect f();\nset default_transaction_read_only=on;\nE", "psql -d production <<'E'\nset default_transaction_read_only=off;\nselect f();\nE",
                  "psql -d production <<'E'\n-- set default_transaction_read_only=on;\nselect f();\nE",
                  "psql -d try_test <<'E'\nset default_transaction_read_only=on;\n\\c production\nselect f();\nE",
+                 *("psql -d production <<'E'\nset default_transaction_read_only=on;\n%s\nselect f();\nE" % lost for lost in
+                   ("\\c production", "\\c -", "\\connect", "discard all;", "reset all;", "reset default_transaction_read_only;", "set default_transaction_read_only to default;")),
                  code % "import os, subprocess\nsubprocess.run(['psql', '-d', 'production', '-c', q], env={**os.environ, 'PGOPTIONS': '-c statement_timeout=5'})",
                  code % "psycopg.connect(LIVE_DSN).execute('select f()')", code % "psycopg.connect('dbname=production').execute(q)",
                  RO + " " + code % "c = psycopg.connect(LIVE_DSN)\nc.execute('set transaction read write')"):
@@ -240,6 +242,8 @@ def test_a_live_database_is_opened_for_reading_only(place):
                  "psql \"dbname=production options='-c default_transaction_read_only=on'\" -c 'select 1'",
                  "psql 'postgresql://h/production?options=-c%20default_transaction_read_only%3Don' -c 'select 1'",
                  "psql -d production -c 'set default_transaction_read_only=on' -c 'select f()'", "psql -d production -c 'SET default_transaction_read_only TO on;' -f a.sql",
+                 *(RO + " psql -d production <<'E'\n%s\nselect f();\nE" % kept for kept in ("\\c production", "\\c -", "discard all;", "reset all;", "-- not read write")),
+                 "psql -d production <<'E'\nset default_transaction_read_only=on;\nselect 1 as c; -- reset\nselect f();\nE",
                  "psql -d production <<'E'\n\\timing on\nset statement_timeout='5s';\nset default_transaction_read_only=on;\nselect f();\nE",
                  "echo 'set session characteristics as transaction read only; select f()' | psql -d production",
                  "psql -d try_test -c 'select f()'", "psql -d production_try -f a.sql", "psql --version", "pg_dump production", "grep -rn 'psql -d production' .",

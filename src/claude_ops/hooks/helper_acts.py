@@ -34,7 +34,7 @@ An act has a name (`what`, which ends the sentence "this ...") and one or more w
   gives the connection `default_transaction_read_only=on` (in `PGOPTIONS` or in the address), because then the server
   itself refuses a write, also one inside a file or a function that nobody can read here. The same setting as the first
   statement does too, in a `-c` of its own or in front of the others on standard input. A statement that takes it back
-  is refused. A Python program that names the database, or one of the `connections`, and calls `execute`
+  is refused, and with the first statement also a reconnect or a reset, which only the connection's own setting outlives. A Python program that names the database, or one of the `connections`, and calls `execute`
   needs the same setting, or a connection it makes read only;
 - `deletes_outside`: `rm`, `unlink` and `find -delete` may only delete below these folders, and so may a Python program
   through `os` and `shutil`. A path that cannot be read from the line is refused too, because nobody can say where it
@@ -97,6 +97,8 @@ READ_ONLY = re.compile(r"\bdefault_transaction_read_only\s*=\s*'?(\w+)", re.I)
 MADE_READ_ONLY = re.compile(r"SET\s+(?:SESSION\s+)?(?:default_transaction_read_only\s*(?:=|TO\b)\s*'?(?:on|true|yes|1)\b"
                             r"|CHARACTERISTICS\s+AS\s+TRANSACTION\s+READ\s+ONLY\b)", re.I)
 IN_CODE_OPTIONS = re.compile(r"\bPGOPTIONS\b['\"]?\]?\s*[:=]\s*f?['\"]([^'\"\n]*)")
+#: what makes a session forget that statement, and not what its connection was opened with
+LOST = re.compile(r"(?:^|\s|;)\\c(?:onnect)?\b|\bDISCARD\s+ALL\b|\bRESET\b|_read_only\s*(?:=|TO\b)\s*DEFAULT\b", re.I)
 CODE_READ_ONLY = re.compile(r"\bdefault_transaction_read_only\s*(?:=|\bTO\b)\s*'?(?:on|true|yes|1)\b|\bread_?only\s*=\s*True\b"
                             r"|\bset_read_only\(\s*True\b|\bTRANSACTION\s+READ\s+ONLY\b", re.I)
 WRITABLE = re.compile(r"\bREAD\s+WRITE\b|\btransaction_read_only\b['\"]?\s*(?:=|\bTO\b|,)\s*['\"]?(?:off|false|no|0)\b"
@@ -301,8 +303,9 @@ def writes_to(cmd: dict, here: str, given: str, bases: list[str], options: str |
         return any(base in bases and writing(part) for base, part in parts)
     address = unquote(last.get("dbname", ""))                     # its own options take the place of PGOPTIONS
     found_in = READ_ONLY.findall(address if "options=" in address else options)
+    sql = no_way_back.NOT_SQL.sub(lambda m: " " if m.group(0).startswith(("--", "/*")) else m.group(0), sql)
     held = bool(found_in) and found_in[-1].lower() in ("on", "true", "yes", "1") and not WRITABLE.search(sql)
-    if not held and len({base for base, _part in parts}) < 2 and not {"single-transaction", "1"} & set(last) and not WRITABLE.search(sql):
+    if not held and not LOST.search(sql) and not {"single-transaction", "1"} & set(last) and not WRITABLE.search(sql):
         held = begins_read_only([(o, v) for o, v in opts if o in ("command", "file")], here, cmd["heredoc"] or given or "".join(map(no_way_back.text_of, cmd["stdin"])))
     return not held and (connected in bases or any(base in bases for base, _part in parts))
 
