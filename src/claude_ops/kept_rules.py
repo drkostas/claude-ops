@@ -14,7 +14,8 @@ the files as before, and a copy that is missing stops the start with an error. N
 
 Three things would be lost without the hooks that the settings file names (`claude_ops.hooks.kept_rules`):
 
-- Claude Code reads the copy once, when the program starts. After a compaction the hook adds the lines that changed since.
+- Claude Code reads the copy once, when the program starts. After a compaction and at a restart the hook adds the lines
+  that changed since.
 - A helper that gets CLAUDE.md does not get its parent's system prompt. The hook puts the copy before the helper's task,
   and points a helper that a workflow started to the file.
 - A resumed conversation keeps the system prompt it had until its next compaction. Claude Code tells it that the

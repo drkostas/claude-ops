@@ -137,6 +137,20 @@ def test_a_conversation_counts_as_having_it_only_when_the_prompt_was_built(tmp_p
     assert kr.loaded(tmp_path / "kept", "s-1") is None
 
 
+def test_a_resumed_conversation_hears_what_changed_since_its_own_copy(tmp_path, rules, monkeypatch, capsys):
+    old = kept(tmp_path, rules)
+    start = lambda k, source: says(k, rules, monkeypatch, capsys, hook_event_name="SessionStart", source=source, session_id="s-1")  # noqa: E731
+    assert start(old, "compact") is None and start(old, "resume") is None
+    rules.write_text(rules.read_text() + "- Never delete a photo.\n")
+    new = kept(tmp_path, rules, today=DAY + dt.timedelta(days=1))                   # the next day's start line names a new copy
+    assert "+- Never delete a photo." in start(new, "resume")["additionalContext"]
+    assert kr.loaded(tmp_path / "kept", "s-1") == old.file                          # and its prompt is still the old one
+    assert start(new, "compact") is None and start(new, "resume") is None and kr.loaded(tmp_path / "kept", "s-1") == new.file
+    kr.forget(tmp_path / "kept", "s-1")
+    rules.write_text("- Another.\n")
+    assert start(new, "resume") is None                                             # it has no copy, so nothing is said
+
+
 def test_a_helper_and_a_strange_id_mark_nothing(tmp_path, rules, monkeypatch, capsys):
     k = kept(tmp_path, rules)
     says(k, rules, monkeypatch, capsys, hook_event_name="SessionStart", source="compact", session_id="s-1", agent_id="x")
