@@ -360,7 +360,14 @@ def cmd_meter(a) -> int:
     if a.what == "statusline":
         return meter.statusline_main()
     if a.what == "serve":
-        meter.serve(port=a.port)
+        meter.serve(port=a.port, limits_every=a.limits_every)
+        return 0
+    if a.what == "limits":
+        from . import limit_readings
+        try:
+            print(json.dumps(limit_readings.take(), indent=1))
+        except limit_readings.NoReading as e:
+            raise SystemExit(f"meter limits: {e}")
         return 0
     if a.what == "read":
         since = time.time() - a.days * 86400 if a.days else None
@@ -635,7 +642,10 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("meter", help="what each chat spends: keep the status line, read the transcripts, "
                                      "collect telemetry, report")
     s.add_argument("what", choices=["statusline", "serve", "read", "env", "on", "prune", "report", "standing", "items", "fit",
-                                     "keep", "spent"])
+                                     "keep", "spent", "limits"])
+    s.add_argument("--limits-every", type=float, metavar="SECONDS",
+                   help="serve: also keep how much of the limits is used, in tenths of a point, asked of Claude Code this often "
+                        "(60 at least)")
     s.add_argument("--session", help="items: the conversation whose spend is split by the work items its turns name")
     s.add_argument("--folder", help="standing: read what a chat started in this folder loads (default: this folder)")
     s.add_argument("--days", type=float, default=1.0, help="report over this many days, or read only files written "

@@ -736,7 +736,7 @@ def test_prune_keeps_the_responses(tmp_path):
     conn.executemany(meter._SAVE, [{"message_id": "m1", "session_id": "s-1", "at": NOW - 60 * 86400, "model": "x", "input": 1, "output": 1, "cache_read": 1, "cache_write": 1, "subagent": 0, "cwd": None}])
     conn.commit()
     conn.close()
-    assert meter.prune(db=db, now=NOW) == {"statusline": 1, "telemetry": 0, "standing": 0}
+    assert meter.prune(db=db, now=NOW) == {"statusline": 1, "telemetry": 0, "standing": 0, "limits": 0}
     assert len(rows(db, "SELECT 1 FROM responses")) == 1
 
 

@@ -1607,6 +1607,15 @@ model_prices.rates("claude-haiku-5-5", prompt=150_000).output                   
 
 It has the five prices of each model the page names (input, loading the cache for 5 minutes or an hour, reading it again, output) and the steps of a model whose price depends on the length of the prompt. When the page cannot be read or looks different, the old table stays as a whole, and the answer says why and how old it is. A model that is not in it raises `UnknownModel`. An effort level has no price of its own, since it only changes how many tokens are written. Fast mode, batches and a fixed region are not in the table.
 
+## How much of your limit is used, in tenths of a point
+
+```bash
+claude-ops meter limits                      # one reading, kept and printed
+claude-ops meter serve --limits-every 90     # the collector keeps one every 90 seconds as well
+```
+
+A status line shows whole points of the weekly limit, and one point can be hours of work. Claude Code itself knows tenths, and this asks it with its own request for the usage. That uses no model, so it costs nothing of the limit, and takes about a second. The readings stand in the table `limits` of the meter's store, beside the tokens of each minute, with the account and the time. It reads no sign-in, so only the account Claude Code is signed in to has readings. The request is not documented, so a new version of Claude Code may change it. A reading that fails is said in the collector's log with its reason and never kept as a number.
+
 ## What each kind of token costs your weekly limit
 
 ```
