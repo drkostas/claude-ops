@@ -170,10 +170,19 @@ KEPT = ["echo x > settings/a.json", "cd settings && cp ../keep.txt a.json", "cp 
         "mv keep.txt settings/", "ln -sf /x settings/a.json", "echo x | tee -a settings/a.json", "sed -i '' s/a/b/ settings/a.json",
         "S=settings; install -m 600 keep.txt $S/a.json", "for f in a b; do cp $f settings/$f; done", "curl -s https://example.org -o settings/a.json",
         "dd if=/dev/null of=settings/a.json", "touch settings/a.json", "bash -c 'echo x > settings/a.json'",
-        "python3 -c 'open(\"settings/a.json\", \"w\").write(\"x\")'", "python3 -c 'import os; os.replace(\"x\", \"settings/a.json\")'"]
+        "python3 -c 'open(\"settings/a.json\", \"w\").write(\"x\")'", "python3 -c 'import os; os.replace(\"x\", \"settings/a.json\")'",
+        "python3 -c 'from pathlib import Path; (Path.cwd() / \"settings\" / \"a.json\").write_text(\"x\")'",
+        "python3 -c 'from pathlib import Path; p = Path.cwd() / \"settings/a.json\"; open(p, \"w\").write(\"x\")'",
+        "python3 -c 'from pathlib import Path; (Path.cwd() / \"settings/a.json\").open(\"a\")'",
+        "curl -so settings/a.json https://example.org", "curl -sSLosettings/a.json https://example.org", "wget -qO settings/a.json https://example.org",
+        "cd settings && curl -sO https://example.org/a.json", "plutil -replace a -string b settings/a.plist", "tar -xzf x.tgz -C settings",
+        "tar xzf x.tgz -C settings", "cd settings && tar -xf ../x.tar", "unzip -qo x.zip -d settings", "chmod 600 settings/a.json"]
 LEFT = ["cp settings/a.json scratch/b.json", "cp -R settings /tmp/zz", "cat settings/a.json > scratch/b.json", "sed -n 1p settings/a.json",
         "ln -s settings/a.json", "grep x settings/a.json 2>/dev/null", "echo 'x > settings/a.json'", "echo x > settings-of-mine.json",
-        "T=$(mktemp -d); cp keep.txt $T/a.json", "python3 -c 'print(open(\"settings/a.json\").read())'"]
+        "T=$(mktemp -d); cp keep.txt $T/a.json", "python3 -c 'print(open(\"settings/a.json\").read())'",
+        "python3 -c 'from pathlib import Path; print((Path.cwd() / \"settings/a.json\").read_text(), open(Path.cwd() / \"settings/a.json\"))'",
+        "curl -s -H settings/a.json https://example.org", "curl -sHosettings/a.json https://example.org", "curl -so scratch/a.json -d @settings/a.json https://example.org",
+        "plutil -p settings/a.plist", "tar -czf scratch/x.tgz -C settings .", "tar -tzf settings/x.tgz", "unzip -l settings/x.zip", "unzip settings/x.zip -d scratch"]
 
 
 def test_a_file_in_a_kept_folder_is_not_replaced(place):
@@ -183,6 +192,17 @@ def test_a_file_in_a_kept_folder_is_not_replaced(place):
         assert ask(place, line, ident="big1") is None and ask(place, line, ident="") is None, line
     for line in LEFT:
         assert ask(place, line) is None, line
+
+
+def test_the_tools_that_change_a_file_are_read_too(place):
+    (place / "settings").mkdir()
+    for tool, field in (("Write", "file_path"), ("Edit", "file_path"), ("MultiEdit", "file_path"), ("NotebookEdit", "notebook_path")):
+        inside, outside = str(place / "settings/new/a.json"), str(place / "settings-of-mine.json")
+        assert "changes a setting" in (ask(place, tool=tool, **{field: inside}) or ""), tool
+        assert "changes a setting" in (ask(place, tool=tool, **{field: "settings/a.json"}) or ""), tool
+        assert ask(place, tool=tool, ident="big1", **{field: inside}) is None and ask(place, tool=tool, ident="", **{field: inside}) is None, tool
+        assert ask(place, tool=tool, **{field: outside}) is None and ask(place, tool=tool, **{field: 7}) is None, tool
+    assert ask(place, tool="Read", file_path=str(place / "settings/a.json")) is None
 
 
 def test_only_a_trusted_helper_may_do_what_is_open_to_it(place):
