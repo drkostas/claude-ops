@@ -60,6 +60,8 @@ KEY_ENDS = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
 #: does not, and with digits too it is key text wherever it stands
 KEY_TEXT = re.compile(r"[A-Za-z0-9+/=]+")
 KEY_FIRST, KEY_ALONE = 40, 60
+#: what may stand behind key text that has no heading: signs, numbers and a time, but no word, as behind a long path
+NO_WORD = re.compile(r"(?:\\[nr]|[^A-Za-z]|(?<=\d)[TZ])*")
 #: how many lines may stand between a key's heading and its text, and between its text and its end
 KEY_GAP = 4
 
@@ -107,7 +109,8 @@ def _key_lines(lines: list[str]) -> set[int]:
                 if text := _key_text(lines[j], KEY_FIRST):
                     first = j
                     break
-        elif (text := _key_text(lines[i], KEY_ALONE)) and re.search(r"\d", text.group()):
+        elif (text := _key_text(lines[i], KEY_ALONE)) and re.search(r"\d", text.group()) \
+                and NO_WORD.fullmatch(lines[i], text.end()):
             first = i                                                     # its heading stands before the part that was read
         if first is None or text is None:
             i += 1

@@ -97,7 +97,7 @@ BEGIN, KEY_END = "-----BEGIN PRIVATE " + "KEY-----", "-----END PRIVATE " + "KEY-
 KEY = [("Ab1" + words(i) * 30)[:63] + "+" for i in range(100, 120)]
 #: what programs write around each line of a file: a diff, grep, a logger, a mail, a program's own text
 AROUND = ["{}", "2026-01-02T03:04:05 app | {}", "+{}", "-{}", "key.pem-{}", "key.pem:{}", "12:{}", "[app]{}", "> {}", "    {}", "#{}", "KEY={}",
-          '"k": "{}"', "'{}\\n',", "{}  03:04:05", "{}\\"]
+          '"k": "{}"', "'{}\\n',", "{}  03:04:05", "{} 2026-01-02T03:04:05Z", "{}\\"]
 
 
 @pytest.mark.parametrize("around", AROUND)
@@ -114,6 +114,12 @@ def test_a_long_path_after_a_key_is_no_part_of_it(tmp_path):
     after = ["FAIL /path/to/a/folder/with/a/long/name", "/path/to/another/folder/with/a/name"]
     end = log_end.read(write(tmp_path / "a.log", [BEGIN, *KEY, "c2hvcnQ=", *after, END_1]))
     assert end.lines[1:] == [*after, END_1]
+
+
+@pytest.mark.parametrize("behind", [".app", "_copy', 'x'", " (see the file)", ".log --quiet"])
+def test_a_long_path_is_no_key(tmp_path, behind):
+    line = "started /path/to/My-1" + "/Folder/with/Capital/Letters/and/a/number/9" * 2 + behind
+    assert log_end.read(write(tmp_path / "a.log", [line, line, END_1])).hidden == 0
 
 
 def test_a_very_long_line_is_read_in_no_time(tmp_path):
