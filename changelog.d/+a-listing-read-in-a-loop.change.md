@@ -1,0 +1,1 @@
+`claude_ops.hooks.wide_kill` now also follows a list of processes that `read` hands to `kill`, through a pipe (`pgrep x | while read p; do kill $p; done`) or through `< <(pgrep x)`. A loop that only prints, and a list of the processes on one port, still go through.
