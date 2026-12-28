@@ -24,7 +24,9 @@ Three things would be lost without the hooks that the settings file names (`clau
   compaction right after it, and look with `loaded` before it works on.
 
 All sessions share the text only while it is the same to the letter. So `keep` gives one copy to every start of a day, and
-a change of that day reaches a session through the hook. The next day's first start writes a new copy.
+a change of that day reaches a session through the hook. The next day's first start writes a new copy, and so does a start
+after a change that is too long for the hook. A session with an older copy then reads the files whole after each compaction.
+`fits` says so, and the way out is a new start on the new copy, together with a compaction.
 """
 from __future__ import annotations
 
@@ -159,7 +161,7 @@ def settings_of(copy: Path, sources: Sequence[Path | str], *, skip: Sequence[str
 
 def keep(sources: Sequence[Path | str], folder: Path | str, *, skip: Sequence[str] = (), today: dt.date | None = None,
          python: str = sys.executable, pythonpath: str | None = None, leave_out: Sequence[Path | str] = ()) -> Kept:
-    """The copy that a start of today takes, written when today has none yet.
+    """The copy that a start of today takes, written when today has none yet, or none whose changes since fit in the hook.
 
     `skip` names more kinds of helper that never read these files. `leave_out` names files that the session does not
     read any more and that are not in the copy. A file that a source includes with `@path` has to be in one of the two,
@@ -170,7 +172,8 @@ def keep(sources: Sequence[Path | str], folder: Path | str, *, skip: Sequence[st
     _whole(sources, leave_out)
     now = text_of(sources)
     first = f"{day}-{_sha(chr(10).join(str(s) for s in sources), 6)}"        # another set of files is another copy
-    copy = next(iter(sorted(folder.glob(f"{first}-*.md"))), None)
+    copies = sorted(folder.glob(f"{first}-*.md"), key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+    copy = next((c for c in copies if fits(c, sources)), None)
     if copy is None:
         copy = folder / f"{first}-{_sha(now, 12)}.md"
         _write(copy, now)
@@ -198,15 +201,28 @@ def with_ultracode(settings: str, on: bool) -> str:
     return str(other) if other.is_file() else settings
 
 
-def changed(copy: Path | str, sources: Sequence[Path | str]) -> str:
-    """What a session that has `copy` must know of the files now, or "" when they are the same."""
+def _lines_since(copy: Path | str, sources: Sequence[Path | str]) -> str:
+    """Every line that changed since `copy`, with how to read it, however long, or "" when they are the same."""
     old, now = Path(copy).read_text(encoding="utf-8"), text_of(sources)
     if old == now:
         return ""
     diff = list(difflib.unified_diff(old.splitlines(), now.splitlines(), lineterm="", n=0))[2:]     # without the two names
     lines = [ln for ln in diff if ln[:1] in "+-"]
-    said = ("Your instructions changed since this session was started. A line that begins with - no longer holds, and a line "
+    return ("Your instructions changed since this session was started. A line that begins with - no longer holds, and a line "
             "that begins with + holds from now on. When a new line names a file as @path, read that file too.\n" + "\n".join(lines))
+
+
+def fits(copy: Path | str, sources: Sequence[Path | str]) -> bool:
+    """Whether the hook can tell a session with `copy` every line that changed since. A copy that is gone never fits.
+    When this is False, the session reads the files whole after each compaction until it is started on a new copy."""
+    if not Path(copy).is_file():
+        return False
+    return len(_lines_since(copy, sources)) <= MOST
+
+
+def changed(copy: Path | str, sources: Sequence[Path | str]) -> str:
+    """What a session that has `copy` must know of the files now, or "" when they are the same."""
+    said = _lines_since(copy, sources)
     if len(said) <= MOST:
         return said
     return ("Your instructions changed since this session was started, by more than fits here. Read these files whole before "
