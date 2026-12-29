@@ -107,6 +107,10 @@
     "rtk_rewrite": {
       "status": "in_use"
     },
+    "rule_at_act": {
+      "status": "conditional",
+      "reason": "it brings nothing until its settings name the moments and the rules that belong to them"
+    },
     "stale_status": {
       "status": "in_use"
     },

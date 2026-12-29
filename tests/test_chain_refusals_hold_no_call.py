@@ -89,6 +89,9 @@ SOON = (dt.datetime.now() + dt.timedelta(minutes=5)).strftime("%H:%M")
 NOTES = {"tools": {"mcp__notes__add": ["text"]}}
 CASES = {
     "clock_ahead": lambda tmp, w: (tool(f"{w} read at {SOON} {w}"), NOTES),
+    "rule_at_act": lambda tmp, w: ((tmp / "rules.json").write_text(json.dumps({"a": "Read it once more."})),
+                                   ({**bash(f"notify {w}"), "session_id": "s-1"},
+                                    {"rules": "rules.json", "moments": [{"name": "message", "bare": "^notify", "rules": ["a"]}]}))[1],
     "conflict_markers": conflict_markers,
     "guarded_labels": lambda tmp, w: (bash(f"gh pr edit 12 -R example-org/{w} --add-label {w}"),
                                       {"rules": [{"labels": [w], "message": "Ask."}]}),

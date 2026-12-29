@@ -32,6 +32,35 @@ def test_a_line_with_no_heredoc_is_unchanged():
         assert commandline.without_heredoc_bodies(line) == line
 
 
+@pytest.mark.parametrize("line", [
+    "echo 'git push'",
+    'echo "git push"',
+    "echo $'git push'",
+    "cat <<EOF\ngit push\nEOF",
+    "echo hi # git push",
+    'echo "it\'s git push"',
+    "echo 'git push",
+])
+def test_text_in_quotes_comments_and_heredocs_is_not_a_command(line):
+    assert "git push" not in commandline.without_quoted(line)
+
+
+@pytest.mark.parametrize("line", [
+    "git push",
+    "echo 'a' && git push",
+    "git push 'a'",
+    'echo "$(git push)"',
+    "cat <<EOF\nx\nEOF\ngit push",
+])
+def test_a_real_command_next_to_quotes_or_heredocs_is_found(line):
+    assert "git push" in commandline.without_quoted(line)
+
+
+def test_a_line_with_no_quotes_comments_or_heredocs_is_unchanged():
+    line = "git push origin main && open -a Safari"
+    assert commandline.without_quoted(line) == line
+
+
 def test_written_paths_names_every_file_the_line_writes_or_edits(tmp_path):
     def got(line):
         return {os.path.relpath(p, tmp_path) for p in commandline.written_paths(line, str(tmp_path))}
