@@ -26,6 +26,15 @@ sentence: `openings` names how such a line may start, so with "I raised" both "I
 nothing, because the refusal was right" pass. A session that judged a fault not worth an item has
 still done the thinking and has to say why.
 
+A line in a message is a claim, and nobody has to believe it. With `raised_command` the hook asks where the
+items and notes are kept instead, and the message needs no line at all. The command gets two more arguments,
+the session's id and the time the turn began (ISO 8601), and prints what the session recorded since then, one JSON
+string a line. A failed tool counts as raised when one of these texts names it (`mcp__service__list_all` is
+`list_all`, a command is its program) and holds one of `fault_words`, so an item about something else is no
+report of the fault. The fault that was the session's own mistake is said the same way, in a note. When the
+command fails, prints anything else or takes longer than ten seconds, nothing is known, and the line is asked
+for as without it.
+
 What it reads, from a JSON file:
 
     {
@@ -35,7 +44,9 @@ What it reads, from a JSON file:
       "programs": ["toolA", "toolB"],
       "modules": ["tool_a", "tool_b"],
       "bash_shapes": ["Traceback (most recent call last)", "usage:", "error:", "Blocked:"],
-      "ignore": ["was not in your prompt", "Blocked: sleep"]
+      "ignore": ["was not in your prompt", "Blocked: sleep"],
+      "raised_command": ["notes", "recorded-since"],
+      "fault_words": ["fault", "fail", "refus", "error"]
     }
 
 The file is `--config`, else `CLAUDE_OPS_RAISE_GATE_CONFIG`, else `~/.config/claude-ops/raise-gate.json`.
@@ -60,6 +71,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 
 from . import commandline
@@ -71,6 +83,9 @@ CONFIG_ENV = "CLAUDE_OPS_RAISE_GATE_CONFIG"
 DEFAULT_HEADING = "Raised upstream"
 ITEM_ID = re.compile(r"(?<![0-9a-f])(?=[0-9a-f]*\d)[0-9a-f]{8}(?![0-9a-f])", re.I)
 NONE = re.compile(r"^\W*(?:none|nothing|no items?)\b\W*(.*)$", re.I)
+#: the beginnings of the words by which a text says that something went wrong
+FAULT_WORDS = ("fault", "fail", "refus", "error", "broke", "crash", "mistake", "timed out", "wrong", "bug")
+COMMAND_TIMEOUT_S = 10
 NEXT_HEADING = re.compile(r"^\s{0,3}(?:#{1,6}\s|\d+\.\s+\*{2}|\*{2}[^*]+\*{2}\s*$|---\s*$)")
 
 
@@ -86,6 +101,8 @@ class Config:
         self.modules = words("modules")
         self.bash_shapes = words("bash_shapes")
         self.ignore = words("ignore")
+        self.raised_command = words("raised_command")
+        self.fault_words = tuple(w for w in words("fault_words") if w.strip()) or FAULT_WORDS
 
     def watches_anything(self) -> bool:
         return bool(self.tool_prefixes or self.programs or self.modules)
@@ -116,25 +133,35 @@ def _turn_start(records: list[dict]) -> int:
     return 0
 
 
-def runs_watched(command: str, cfg: Config) -> bool:
-    """True when a simple command of `command` runs a watched program, or `python -m` a watched module."""
+def watched(command: str, cfg: Config) -> str:
+    """The watched program that a simple command of `command` runs, or the watched module of a `python -m`, or ""."""
     for words in commandline.simple_commands(command):
         words = commandline.unwrap(words)
         if not words:
             continue
         if os.path.basename(words[0]) in cfg.programs:
-            return True
+            return os.path.basename(words[0])
         if "-m" in words[1:] and os.path.basename(words[0]).startswith("python"):
             i = words.index("-m")
             if i + 1 < len(words) and words[i + 1].split(".")[0] in cfg.modules:
-                return True
-    return False
+                return words[i + 1].split(".")[0]
+    return ""
+
+
+def runs_watched(command: str, cfg: Config) -> bool:
+    """True when a simple command of `command` runs a watched program, or `python -m` a watched module."""
+    return bool(watched(command, cfg))
 
 
 def faults(records: list[dict], cfg: Config) -> list[tuple[str, str]]:
     """(tool, error text) for each watched call of the turn that failed."""
+    return [(tool, text) for tool, text, _name in named_faults(records, cfg)]
+
+
+def named_faults(records: list[dict], cfg: Config) -> list[tuple[str, str, str]]:
+    """`faults`, each with the name a person gives the tool: an MCP tool without its server, a command's program."""
     calls: dict[str, tuple[str, dict]] = {}
-    found: list[tuple[str, str]] = []
+    found: list[tuple[str, str, str]] = []
     for rec in records[_turn_start(records):]:
         content = (rec.get("message") or {}).get("content")
         if not isinstance(content, list):
@@ -150,10 +177,10 @@ def faults(records: list[dict], cfg: Config) -> list[tuple[str, str]]:
                 if any(s in text for s in cfg.ignore):
                     continue
                 if cfg.tool_prefixes and name.startswith(cfg.tool_prefixes):
-                    found.append((name, text))
+                    found.append((name, text, name.split("__")[-1]))
                 elif name == "Bash" and isinstance(inp.get("command"), str) \
-                        and any(s in text for s in cfg.bash_shapes) and runs_watched(inp["command"], cfg):
-                    found.append((name, text))
+                        and any(s in text for s in cfg.bash_shapes) and (program := watched(inp["command"], cfg)):
+                    found.append((name, text, program))
     return found
 
 
@@ -200,14 +227,53 @@ def satisfied(message: str, heading: str, openings: tuple[str, ...] = ()) -> boo
     return any(_says(body) for start in (heading, *openings) for body in raised_lines(message, start))
 
 
-def check(records: list[dict], cfg: Config) -> str | None:
+def recorded(cfg: Config, session: str, since: str) -> list[str] | None:
+    """The texts `raised_command` says this session recorded since then, or None when it gives no answer."""
+    if not (cfg.raised_command and session and since):
+        return None
+    argv = [os.path.expanduser(a) for a in cfg.raised_command]
+    try:
+        r = subprocess.run([*argv, session, since], capture_output=True, text=True, timeout=COMMAND_TIMEOUT_S,
+                           stdin=subprocess.DEVNULL)
+        texts = [json.loads(line) for line in r.stdout.splitlines() if line.strip()]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return texts if r.returncode == 0 and all(isinstance(t, str) for t in texts) else None
+
+
+def reports(text: str, name: str, cfg: Config) -> bool:
+    """Does this text name the tool and say that something went wrong with it?"""
+    said = re.search(rf"(?<![\w-]){re.escape(name).replace('_', '[_-]')}(?![\w-])", text, re.I)
+    return bool(said) and any(re.search(rf"\b{re.escape(w)}", text, re.I) for w in cfg.fault_words)
+
+
+def unrecorded(hit: list[tuple[str, str, str]], texts: list[str], cfg: Config) -> str | None:
+    """Why the turn may not end while no text of the record reports one of its failed tools, or None."""
+    left = [f for f in hit if not any(reports(t, f[2], cfg) for t in texts)]
+    if not left:
+        return None
+    names = " and ".join(dict.fromkeys(f"`{name}`" for _tool, _text, name in left))
+    first = " ".join(left[0][1].split())[:160]
+    return (f"From the raise-gate hook. This turn a call to {names} failed, and nothing you recorded in this turn "
+            f"reports it:\n\n    {first}\n\n"
+            f"Send an item to the owner of the tool now, one that names {names} and says what failed (a tool that is "
+            f"not yours is one you are the only witness to). If the fault was your own mistake or not worth an item, "
+            f"say that with the name of the tool in a note on the item you work on. Your message needs no line about it.")
+
+
+def check(records: list[dict], cfg: Config, session: str = "") -> str | None:
     """Why this turn may not end yet, or None when it may."""
     if not cfg.watches_anything():
         return None
-    hit = faults(records, cfg)
-    if not hit or satisfied(final_text(records), cfg.heading, cfg.openings):
+    hit = named_faults(records, cfg)
+    if not hit:
         return None
-    tool, text = hit[0]
+    texts = recorded(cfg, session, str(records[_turn_start(records)].get("timestamp") or ""))
+    if texts is not None:
+        return unrecorded(hit, texts, cfg)
+    if satisfied(final_text(records), cfg.heading, cfg.openings):
+        return None
+    tool, text, _name = hit[0]
     first = " ".join(text.split())[:160]
     named = f"'{cfg.heading}: <item id>'" + "".join(f" or a sentence such as '{o} <item id> about it'" for o in cfg.openings)
     none = f"'{cfg.heading}: none, <the reason>'" + "".join(f" or '{o} nothing, because <the reason>'" for o in cfg.openings)
@@ -231,7 +297,7 @@ def main(argv: list[str] | None = None) -> int:
         event = json.load(sys.stdin)
         if event.get("stop_hook_active") or not event.get("transcript_path"):
             return 0
-        reason = check(ended_turn(event), cfg)
+        reason = check(ended_turn(event), cfg, str(event.get("session_id") or ""))
     except Exception:  # noqa: BLE001 - fail open
         return 0
     if reason:

@@ -1,0 +1,1 @@
+`raise-gate` can ask a command of yours what the session recorded in this turn (`raised_command`). A failed tool then counts as reported when an item or a note names it and says that something went wrong, and the message needs no line about it. A line that names an item nobody recorded no longer passes. When the command gives no answer, the line is asked for as before.

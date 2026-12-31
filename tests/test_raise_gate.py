@@ -3,6 +3,7 @@ was raised about it, and everything else (the session's own mistakes, ordinary s
 reason) goes through."""
 import io
 import json
+import sys
 
 from claude_ops.hooks import raise_gate as rg
 
@@ -172,3 +173,79 @@ def test_a_final_text_that_is_not_in_the_file_yet_is_read_from_the_event(tmp_pat
         return capsys.readouterr().out
     assert "mcp__svc__open" in answer("All done.")
     assert answer("All done.\n\nRaised upstream: 5e186818") == ""
+
+
+# --- asked of the record: the act counts, and no line does ------------------------------------------------
+
+def asking(tmp_path, *texts, code=0, raw=None):
+    """A config whose command writes down its arguments and answers with these texts."""
+    script = tmp_path / "recorded.py"
+    out = raw if raw is not None else "".join(json.dumps(t) + "\n" for t in texts)
+    script.write_text(f"import sys\nopen({str(tmp_path / 'args')!r}, 'w').write(' '.join(sys.argv[1:]))\n"
+                      f"sys.stdout.write({out!r})\nsys.exit({code})\n")
+    return rg.Config({"heading": "Raised upstream", "tool_prefixes": ["mcp__svc__"], "programs": ["toolA"],
+                      "bash_shapes": ["usage:"], "raised_command": [sys.executable, str(script)]})
+
+
+def timed(*middle, final="Done."):
+    records = turn(*middle, final=final)
+    records[0]["timestamp"] = "2026-03-09T13:00:00Z"
+    return records
+
+
+def test_a_recorded_report_of_the_fault_passes_without_a_line(tmp_path):
+    cfg = asking(tmp_path, "Something else.", "The tool open failed on an item that exists.")
+    assert rg.check(timed(*FAULT), cfg, "s-1") is None
+    assert (tmp_path / "args").read_text() == "s-1 2026-03-09T13:00:00Z"
+
+
+def test_a_fault_nobody_recorded_is_held_whatever_the_message_claims(tmp_path):
+    for final in ("Done.", "Raised upstream: 5e186818", "Raised upstream: none, my own typo"):
+        why = rg.check(timed(*FAULT, final=final), asking(tmp_path), "s-1")
+        assert why and "`open`" in why and "refused: no such item" in why, final
+
+
+def test_near_misses_of_a_report_are_held(tmp_path):
+    for text in ("The build failed on two pages.",                     # a fault, of something else
+                 "I will open the page after lunch.",                  # the word, and no fault
+                 "The reopen button failed.", "open-door failed."):    # the word only inside another
+        assert rg.check(timed(*FAULT), asking(tmp_path, text), "s-1"), text
+
+
+def test_each_failed_tool_needs_its_report(tmp_path):
+    both = [*FAULT, call("b", "Bash", command="toolA frob"), result("b", "usage: toolA frob")]
+    why = rg.check(timed(*both), asking(tmp_path, "open refused a good id"), "s-1")
+    assert "`toolA`" in why and "`open`" not in why
+    assert rg.check(timed(*both), asking(tmp_path, "open refused a good id, and toolA has a wrong usage text"), "s-1") is None
+
+
+def test_with_no_answer_the_line_is_asked_for_as_before(tmp_path):
+    good, bad = "Raised upstream: 5e186818", "Done."
+    for cfg in (asking(tmp_path, "open failed", code=1), asking(tmp_path, raw="not json\n"),
+                asking(tmp_path, raw='{"a": 1}\n'),
+                rg.Config({"heading": "Raised upstream", "tool_prefixes": ["mcp__svc__"], "raised_command": ["/no/such"]})):
+        assert rg.check(timed(*FAULT, final=good), cfg, "s-1") is None
+        assert "line" in rg.check(timed(*FAULT, final=bad), cfg, "s-1")
+    # no session, or a turn whose beginning has no time: the command is not asked
+    assert "line" in rg.check(timed(*FAULT), asking(tmp_path, "open failed"), "")
+    assert "line" in rg.check(turn(*FAULT, final="Done."), asking(tmp_path, "open failed"), "s-1")
+
+
+def test_a_slow_command_gives_no_answer(tmp_path, monkeypatch):
+    monkeypatch.setattr(rg, "COMMAND_TIMEOUT_S", 0.2)
+    slow = rg.Config({"tool_prefixes": ["mcp__svc__"], "raised_command": [sys.executable, "-c", "import time; time.sleep(20)"]})
+    assert rg.recorded(slow, "s-1", "2026-03-09T13:00:00Z") is None
+
+
+def test_a_turn_without_a_fault_never_asks(tmp_path):
+    assert rg.check(timed(call("a", "mcp__svc__open"), result("a", "ok", error=False)), asking(tmp_path), "s-1") is None
+    assert not (tmp_path / "args").exists()
+
+
+def test_the_event_gives_the_session(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "t.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in timed(*FAULT)))
+    monkeypatch.setattr(rg, "load", lambda p=None: asking(tmp_path))
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"transcript_path": str(path), "session_id": "s-7"})))
+    assert rg.main([]) == 0
+    assert "nothing you recorded" in capsys.readouterr().out and (tmp_path / "args").read_text().startswith("s-7 ")
