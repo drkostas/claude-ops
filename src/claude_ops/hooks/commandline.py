@@ -24,6 +24,7 @@ import os
 import re
 import shlex
 import subprocess
+import warnings
 
 from . import ending
 
@@ -788,11 +789,18 @@ def inline_scripts(command: str, cwd: str) -> list[tuple[str, str]]:
     return [(code, here) for _program, code, here in inline_programs(command, cwd)]
 
 
+def _code_tree(code: str) -> ast.Module:
+    """The syntax tree of code that stands on a line, without Python's warnings about it on a hook's own output."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return ast.parse(code)
+
+
 def script_literals(code: str) -> list[str]:
     """The string literals in a piece of code: every str constant when it parses as Python (an
     f-string's fixed parts included), else every quoted string on one line."""
     try:
-        tree = ast.parse(code)
+        tree = _code_tree(code)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         # code nested too deeply for the parser (RecursionError) is read the plain way too, so a hook never
         # stops on odd input
@@ -2337,17 +2345,49 @@ def _with_each_value(command: str, cwd: str) -> list[str]:
     return out[:VALUES_MAX]
 
 
+#: the head of a shell function, up to its opening brace
+_FUNCTION_HEAD = re.compile(r"(?:^|(?<=[;&|(\n]))[ \t]*(?:function[ \t]+)?([A-Za-z_][\w-]*)[ \t]*\(\)\s*\{", re.M)
+
+
+def _function_calls(command: str, cwd: str) -> list[str]:
+    """The body of each function the line defines, once for each call of it, with the words of the call where the body
+    says `$1` or `${2}`. The values that the line knows at the call stand in front as assignments."""
+    bodies: dict[str, str] = {}
+    for m in _FUNCTION_HEAD.finditer(command):
+        depth, end = 1, m.end()
+        while end < len(command) and depth:
+            depth += {"{": 1, "}": -1}.get(command[end], 0)
+            end += 1
+        if not depth:
+            bodies[m.group(1)] = command[m.end():end - 1]
+    if not bodies:
+        return []
+    out = []
+    for cmd, here in steps(command, cwd):
+        words = cmd["words"]
+        body = bodies.get(words[0])
+        if body is None or words[1:2] == ["("]:
+            continue
+        said = re.sub(r"\$(?:\{([1-9])\}|([1-9]))", lambda m, words=words: re.sub(r'([\\"`])', r"\\\1", words[n])
+                      if (n := int(m.group(1) or m.group(2))) < len(words) else m.group(0), body)
+        out.append(f"cd {shlex.quote(here)}; " + _with_names(said, cmd["names"]))
+    return list(dict.fromkeys(out))[:VALUES_MAX]
+
+
 def published_from(command: str, cwd: str, files: list | None = None,
                    inside: bool = True) -> list[tuple[str, str, str, str | None]]:
     """`_published_as_written`, the texts of the files the line sends by a name that only a loop, a command's
-    output or `read` gives (see `_with_each_value`), and, unless `inside` is false, what a shell the line starts with a
-    line of its own sends (see `inner_line`)."""
+    output or `read` gives (see `_with_each_value`) or a call gives a function of the line, and, unless `inside` is
+    false, what a shell the line starts with a line of its own sends (see `inner_line`)."""
     found = _published_as_written(command, cwd, files)
     if inside:
         found += _published_inside(command, cwd)
     for line in _with_each_value(command, cwd):
         more = _published_as_written(line, cwd) + (_published_inside(line, cwd) if inside else [])
         found += [t for t in more if t[3] and t not in found]
+    calls = _function_calls(command, cwd)
+    before = dict(writes(command, cwd, edits=False)) if calls else {}
+    found += [t for line in calls for t in _published_as_written(line, cwd, before=before) if t not in found]
     return found
 
 
@@ -2358,23 +2398,138 @@ def _sent_by_value(command: str, cwd: str) -> list[str]:
     return out + [f for cmd, here in steps(command, cwd) for inner in [inner_line(cmd)] if inner for f in _sent_by_value(inner, here)]
 
 
-def unread_files(command: str, cwd: str, found: list[tuple[str, str, str, str | None]]) -> list[tuple[str, list[str]]]:
+#: what code uses to get a text that the line does not show: it lists a folder, runs a program or asks somewhere else
+_CODE_GETS_MORE = {"subprocess", "system", "popen", "Popen", "exec", "eval", "listdir", "scandir", "iterdir", "glob", "rglob", "walk",
+                   "stdin", "input", "urllib", "requests", "socket", "http", "sqlite3", "psycopg", "child_process", "readdir",
+                   "readdirSync", "fetch", "importlib", "__import__", "runpy"}
+
+
+def _code_names(code: str) -> set[str]:
+    """The names a piece of code uses, without the words of its texts."""
+    try:
+        tree = _code_tree(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return set(re.findall(r"\w+", QUOTED_LITERAL.sub(" ", code)))
+    found: set[str] = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name):
+            found.add(n.id)
+        elif isinstance(n, ast.Attribute):
+            found.add(n.attr)
+        elif isinstance(n, ast.Import):
+            found |= {a.name.split(".")[0] for a in n.names}
+        elif isinstance(n, ast.ImportFrom):
+            found |= {(n.module or "").split(".")[0], *(a.name for a in n.names)}
+    return found
+
+
+#: modules that give code no text from elsewhere but the files and variables it names
+_CODE_PLAIN_MODULES = {"re", "json", "sys", "os", "io", "pathlib", "textwrap", "string", "datetime", "time", "math", "collections",
+                       "itertools", "functools", "html", "difflib", "shutil", "typing", "copy", "fs", "path"}
+
+
+def _code_reads_unnamed(code: str) -> bool:
+    """Whether code imports a module that is not known to be plain, or opens a path it puts together from values."""
+    try:
+        tree = _code_tree(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return bool(set(re.findall(r"(?:require\(|from\s+|import\s+)['\"](?:node:)?([\w./@-]+)", code)) - _CODE_PLAIN_MODULES)
+    given = [x.id for x in ast.walk(tree) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)]
+    fixed = {n.targets[0].id for n in ast.walk(tree) if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
+             and isinstance(n.value, ast.Constant) and given.count(n.targets[0].id) == 1}
+    for n in ast.walk(tree):
+        modules = [a.name for a in n.names] if isinstance(n, ast.Import) else [n.module or "."] if isinstance(n, ast.ImportFrom) else []
+        if any(m.split(".")[0] not in _CODE_PLAIN_MODULES for m in modules):
+            return True
+        if isinstance(n, ast.Call) and n.args and (getattr(n.func, "id", "") or getattr(n.func, "attr", "")) in ("open", "Path"):
+            # a folder that one plain assignment names is known: f"{S}/notes.md" after S = "/a/folder"
+            if any(isinstance(x, (ast.FormattedValue, ast.Mod, ast.Call)) and getattr(getattr(x, "func", None), "attr", "") != "expanduser"
+                   and not (isinstance(x, ast.FormattedValue) and getattr(x.value, "id", "") in fixed) for x in ast.walk(n.args[0])):
+                return True
+    return False
+
+
+def _read_by_code(code: str, here: str, names: dict, words: list[str], written: dict) -> list[str] | None:
+    """The code itself and the texts of the files and the variables of the environment that it names (or is given as
+    `words`), which is all it can write, or None when it can get more or names a file that cannot be read."""
+    if _code_names(code) & _CODE_GETS_MORE or _code_reads_unnamed(code):
+        return None
+    said = [x for x in dict.fromkeys([*script_literals(code), *words]) if x and "\n" not in x and len(x) < 400]
+    given = [os.environ[x] for x in said if x in os.environ]
+    folders = [f for f in dict.fromkeys([*names.values(), *given, *said])
+               if f.startswith(("/", "~")) and os.path.isdir(os.path.expanduser(f))]
+    if len(said) > 200 or len(folders) > 9:
+        return None
+    paths = dict.fromkeys(os.path.normpath(os.path.join(here, os.path.expanduser(p)))
+                          for x in said for p in [x, *(f"{f}/{x}" for f in folders)])
+    texts = []
+    for p in paths:
+        text, source = _read_from(p, written)
+        if source and not isinstance(source, Unread) or text:
+            texts.append(text)
+        elif os.path.isfile(p):
+            return None                                 # it is there, and it could not be read
+    if not texts and re.search(r"\bread(?:_text|FileSync|File|lines?)?\s*\(", code):
+        return None                                     # it reads a file, and none that it names is there
+    return [code, *words, *given, *texts]
+
+
+def _made_from(command: str, cwd: str) -> list[tuple[str, str, list[str] | None]]:
+    """(file, code, texts) for what the line shows of the files it makes: a file a step writes and the texts it is made
+    from, or None for texts nobody can see, and with "" for the file the code of a program, which may write any file it names."""
+    written = dict(writes(command, cwd, edits=False))
+    out: list[tuple[str, str, list[str] | None]] = []
+    for cmd, here in steps(command, cwd):
+        words, names = unwrap(cmd["words"]), cmd["names"]
+        if not words:
+            continue
+        prog = os.path.basename(words[0])
+        texts: list[str] | None = None
+        if SCRIPT_PROGRAM.match(prog):
+            codes = [cmd["heredoc"]] if cmd["heredoc"] else [words[i + 1] for i, w in enumerate(words[:-1]) if w in SCRIPT_FLAGS]
+            script = next((w for w in words[1:] if not w.startswith("-")), None)
+            if not codes and script:
+                codes = [_read(os.path.join(here, expand(script, names)), written)]
+            for code in filter(None, codes):
+                texts = _read_by_code(code, here, names, [expand(w, names) for w in words[1:] if w != code], written)
+                out.append(("", code, texts))
+        elif prog == "gh" and words[1:2] and words[1] in ("pr", "issue", "release", "api") and not _sends(words):
+            texts = []                                  # what it reads stands on GitHub already
+        else:
+            read = [_read_from(os.path.join(here, expand(f, names)), written) for f in [*cmd["prints"], *cmd["stdin"]]]
+            texts = [text for text, source in read if source and not isinstance(source, Unread) or text] or None
+        out += [(os.path.normpath(os.path.join(here, expand(target, names))), "", texts) for target in cmd["writes"]
+                if os.path.normpath(os.path.join(here, expand(target, names))) not in written]
+    # code that names a file of which nobody can say what another step puts in it cannot be judged either
+    unknown = {os.path.basename(target) for target, _code, texts in out if target and texts is None}
+    return [(target, code, None if code and any(u in code for u in unknown) else texts) for target, code, texts in out]
+
+
+def unread_files(command: str, cwd: str, found: list[tuple[str, str, str, str | None]]) -> list[tuple[str, list[str] | None]]:
     """(name, texts) for each file a gh or curl call on the line sends and nobody can read yet. `found` is what
-    `published_from` gave for the line. The texts are those of the files it is made from, when a program that only
-    prints what its files hold (`sed`, `cat`, `grep`) writes it on this line, else []. A git message is left out,
-    because a commit is read again when it is pushed, and so is a variable whose value led to a file that was read."""
-    names = [s for where, _target, _text, s in found if isinstance(s, Unread) and not where.endswith(" message")]
+    `published_from` gave for the line. The texts are those the file is made from, when the line shows all of them: a
+    program that only prints what its files hold (`sed`, `cat`, `grep`), code that stands on the line or in a script,
+    or a call that reads GitHub. Else they are None. A git message is left out, because a commit is read again when it
+    is pushed, and so is a variable whose value led to a file that was read."""
+    def unread(given: list[tuple[str, str, str, str | None]]) -> list[str]:
+        return list(dict.fromkeys(s for where, _t, _x, s in given if isinstance(s, Unread) and not where.endswith(" message")))
+
+    names = unread(found)
     if not names:
         return []
     values = _sent_by_value(command, cwd)
-    followed = any(not isinstance(s, Unread) for s in values)
-    made: dict[str, list[str]] = {}
-    for cmd, here in steps(command, cwd):
-        texts = [text for f in [*cmd["prints"], *cmd["stdin"]] for text, source in
-                 [_read_from(os.path.join(here, expand(f, cmd["names"])))] if source and not isinstance(source, Unread)]
-        for target in cmd["writes"]:
-            made.setdefault(os.path.normpath(os.path.join(here, expand(target, cmd["names"]))), []).extend(texts)
-    return [(os.path.basename(s), made.get(s, [])) for s in dict.fromkeys(names) if not (followed and (s in values or "$" in s))]
+    followed = any(not isinstance(s, Unread) for s in values) or any(
+        not unread(_published_as_written(line, cwd)) for line in _with_each_value(command, cwd))
+    called = bool(_function_calls(command, cwd))
+    made = _made_from(command, cwd)
+    out: list[tuple[str, list[str] | None]] = []
+    for s in names:
+        if followed and (s in values or "$" in s) or called and re.search(r"\$\{?[1-9]", s):
+            continue
+        base = os.path.basename(s)
+        makers = [texts for target, code, texts in made if target == s or code and base in code]
+        out.append((base, None if not makers or None in makers else [x for texts in makers for x in texts or ()]))
+    return out
 
 
 def _published_inside(command: str, cwd: str) -> list[tuple[str, str, str, str | None]]:
@@ -2383,14 +2538,15 @@ def _published_inside(command: str, cwd: str) -> list[tuple[str, str, str, str |
             for t in published_from(inner, here)]
 
 
-def _published_as_written(command: str, cwd: str, files: list | None = None) -> list[tuple[str, str, str, str | None]]:
+def _published_as_written(command: str, cwd: str, files: list | None = None, before: dict | None = None) -> list[tuple[str, str, str, str | None]]:
     """`published` with each text's file: the path when the text is what a file the command names
     holds now (a body, notes, message or input file), else None (the text is in the command, or is
     what an earlier command on the line writes into the file). A file nobody can read yet is
     an `Unread` path beside "". `files`, when given, collects a
     pattern for each place the command names a file it sends (see `sent_file_words`)."""
     command, inside = _outputs_as_files(command)
-    written = dict(writes(command, cwd, edits=False))     # a whole file, not an edit's new text
+    # `before` is what the line around this one wrote. A whole file, not an edit's new text
+    written = {**(before or {}), **dict(writes(command, cwd, edits=False))}
     written.update(_what_they_print(command, inside, cwd, written))
     found: list[tuple[str, str, str, str | None]] = []
     for inv in git_invocations(command, cwd):
