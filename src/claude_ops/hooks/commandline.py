@@ -63,6 +63,8 @@ WRAPPER_PROGRAMS = {
     "caffeinate": ({"-t", "-w"}, 0),
     "stdbuf": ({"-i", "-o", "-e"}, 0),
     "ionice": ({"-c", "-n", "-p"}, 0),
+    "time": ({"-o", "-f"}, 0),                    # by its path, `/usr/bin/time -p`. The shell's own `time` is in WRAPPERS
+    "doas": ({"-u", "-C"}, 0),
 }
 WRAPPERS = {"command", "exec", "nohup", "time", "builtin", "{", "}",
             "if", "elif", "then", "else", "while", "until", "do", "!"}

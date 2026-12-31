@@ -146,3 +146,44 @@ def test_refusal_and_header_agree_on_the_failure_model():
             f"direction: it tells a reader a mistake announces itself, when inside a loop or a "
             f"command substitution it does not"
         )
+
+
+# --- a program behind another program ---------------------------------------------------------------
+
+BARE, KEPT = "grep -rn x --include=*.py kernel/", "grep -rn x --include='*.py' kernel/"
+IN_FRONT = ["rtk bypass ", "rtk proxy ", "nice ", "nice -n 10 ", "timeout 60 ", "timeout -k 5 60 ", "ls | xargs ", "ls | xargs -n 1 -P 4 ",
+            "sudo -n ", "env -i A=1 ", "caffeinate -i ", "/usr/bin/time -p ", "time ", "nohup ", "stdbuf -oL ", "command ",
+            "claude-ops detach --log /tmp/x.log -- ", "if true; then ", "timeout 60 rtk bypass "]
+
+
+@pytest.mark.parametrize("front", IN_FRONT)
+def test_a_program_that_only_starts_another_one_hides_nothing(front):
+    end = "; fi" if front.startswith("if ") else ""
+    assert "--include='*.py'" in why(front + BARE + end)
+    assert why(front + KEPT + end) is None
+
+
+def test_a_line_given_to_a_shell_is_read_as_that_shell_reads_it():
+    assert why('bash -c "' + BARE + '"')
+    assert why('bash -c "' + KEPT + '"') is None
+    # the first shell expands nothing inside the quotes, and the second one runs no program with such a flag
+    assert why("bash -c 'echo --include=*.py'") is None
+
+
+@pytest.mark.parametrize("front", ["rtk bypass ", "timeout 60 ", "xargs ", ""])
+def test_a_program_the_table_does_not_name_is_left_alone_behind_another_one_too(front):
+    assert why(front + "somesearch --include=*.py kernel/") is None
+
+
+@pytest.mark.parametrize("command", [
+    "grep -rn x . '--include=*.ts' '--include=*.tsx'",
+    "grep -rn x . '--include=*' '--exclude=*.test.py'",
+    'grep -rn x . "--include=*.ts" "--include=*.tsx"',
+])
+def test_a_quoted_pattern_that_begins_like_another_one_is_quoted(command):
+    assert why(command) is None
+    assert why(command + "; grep -rn y . --include=*.md")
+
+
+def test_a_bare_pattern_beside_a_quoted_flag_that_begins_like_it_is_seen():
+    assert why("grep -rn x . --include=*.ts '--include=*.tsx'")
