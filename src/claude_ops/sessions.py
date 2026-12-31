@@ -12,6 +12,7 @@ restore jobs) give every file a fresh time.
 """
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import re
@@ -26,6 +27,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 
+from . import proclist
 from .paths import PROJECTS as ROOT, chat_of, transcripts  # noqa: E402
 
 
@@ -252,20 +254,17 @@ def programs_left(session: str, claude: int, *, env: Mapping[str, str] | None = 
     detached test run: (process id, name). Ending the session leaves them running, with nobody there to read what they say.
 
     Claude Code gives each command CLAUDE_CODE_SESSION_ID, and every program it starts takes it along. Of a program whose
-    environment the system hides, as macOS does for its own, nothing is known. Raises TimeoutError when `ps` has not answered
-    within PS_S, never an empty list for it."""
-    try:
-        said = subprocess.run(["ps", "-axwwE", "-o", "pid=,ppid=,command="], capture_output=True, text=True, errors="replace", env=env,
-                              timeout=PS_S).stdout
-    except subprocess.TimeoutExpired as e:
-        raise TimeoutError(f"ps did not answer within {PS_S:g} seconds") from e
-    parent, its = {}, {}
-    for line in said.splitlines():
-        words = line.split(None, 2)
-        if len(words) == 3 and words[0].isdigit() and words[1].isdigit():
-            parent[int(words[0])] = int(words[1])
-            if f"CLAUDE_CODE_SESSION_ID={session}" in words[2].split():
-                its[int(words[0])] = Path(words[2].split()[0]).name
+    environment the system hides, as macOS does for its own, nothing is known. The kernel is asked first. Where it gives no list,
+    `ps` is, and one that fails, says nothing or has not answered within PS_S raises OSError, which is never read as no program."""
+    mark = f"CLAUDE_CODE_SESSION_ID={session}"
+    rows = proclist.listing()
+    if rows is None:
+        parent, its = _programs_of_ps(mark, env)
+    else:
+        parent, its, room = {pid: r.ppid for pid, r in rows.items()}, {}, ctypes.create_string_buffer(proclist.ARG_MAX)
+        for pid, r in rows.items():
+            if r.uid == os.getuid() and not r.ended and mark in (proclist.variables(pid, room) or ()):
+                its[pid] = Path((proclist.arguments(pid, room) or ["?"])[0]).name
 
     def under(pid: int) -> bool:
         seen = set()
@@ -277,6 +276,25 @@ def programs_left(session: str, claude: int, *, env: Mapping[str, str] | None = 
         return False
 
     return sorted((pid, name) for pid, name in its.items() if not under(pid))
+
+
+def _programs_of_ps(mark: str, env) -> tuple[dict[int, int], dict[int, str]]:
+    """({process: its parent}, {process: its name, for those with `mark` in their environment}), read from `ps`."""
+    try:
+        got = subprocess.run(["ps", "-axwwE", "-o", "pid=,ppid=,command="], capture_output=True, text=True, errors="replace", env=env,
+                             timeout=PS_S)
+    except subprocess.TimeoutExpired as e:
+        raise TimeoutError(f"ps did not answer within {PS_S:g} seconds") from e
+    if got.returncode or not got.stdout.strip():
+        raise OSError(f"ps gave no list of processes (exit {got.returncode}): {got.stderr.strip()[:200]}")
+    parent, its = {}, {}
+    for line in got.stdout.splitlines():
+        words = line.split(None, 2)
+        if len(words) == 3 and words[0].isdigit() and words[1].isdigit():
+            parent[int(words[0])] = int(words[1])
+            if mark in words[2].split():
+                its[int(words[0])] = Path(words[2].split()[0]).name
+    return parent, its
 
 
 def annotate(idx: list[dict], live: set[str] | None = None, now: float | None = None, *, env: Mapping[str, str] | None = None) -> list[dict]:
