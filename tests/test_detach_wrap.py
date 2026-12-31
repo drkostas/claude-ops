@@ -1,6 +1,7 @@
 """The detach-wrap hook: a detached job that is started through the settings' wrapper."""
 import io
 import json
+import os
 import shlex
 
 import pytest
@@ -12,6 +13,13 @@ CONF = {"programs": ["run_suite.sh", "bash", "example.wrapper"], "wrapper": ["ex
 LOG = "/work/job.log"
 BASE = f"claude-ops detach --log {LOG} -- run_suite.sh"
 HEAD = ["env", "example.wrapper", "--log", LOG]
+HEAD_CWD_AT = len(HEAD)  # the word index of --cwd in a rewritten line
+
+
+def rewrite_line(command, cwd="/home/u/proj", conf=CONF):
+    new = hook.rewrite(command, cwd, conf)
+    assert new is not None, command
+    return new
 
 
 def rewritten(command, cwd="/home/u/proj", conf=CONF):
@@ -202,3 +210,40 @@ def test_a_setting_right_after_the_dashes_is_a_program_name_and_is_left_alone():
     assert detach_wrap.rewrite("claude-ops detach --log L -- C=3 run_suite.sh", "/w", conf) is None
     assert detach_wrap.rewrite('claude-ops detach --log L -- "C=3" run_suite.sh', "/w", conf) is None
     assert "env C=3 run_suite.sh" in detach_wrap.rewrite("claude-ops detach --log L -- env C=3 run_suite.sh", "/w", conf)
+
+
+def test_leading_cd_is_kept_and_its_folder_is_the_cwd():
+    conf = dict(CONF, programs=CONF["programs"] + ["hand_test.sh"])
+    got = rewrite_line(f"cd /w/repo && claude-ops detach --log {LOG} -- bash tools/hand_test.sh a", conf=conf)
+    assert got.startswith("cd /w/repo && ")
+    assert shlex.split(got.split("&& ", 1)[1]) == HEAD + ["--cwd", "/w/repo", "--", "bash", "tools/hand_test.sh", "a"]
+
+
+def test_leading_relative_cd_is_joined_to_the_payload_cwd():
+    got = rewrite_line(f"cd sub && {BASE}", cwd="/w")
+    assert got.startswith("cd sub && ")
+    assert shlex.split(got.split("&& ", 1)[1])[HEAD_CWD_AT:HEAD_CWD_AT + 2] == ["--cwd", "/w/sub"]
+
+
+def test_leading_home_cd_is_expanded_for_the_cwd():
+    got = rewrite_line(f"cd ~/x && {BASE}")
+    assert got.startswith("cd ~/x && ")
+    assert shlex.split(got.split("&& ", 1)[1])[HEAD_CWD_AT:HEAD_CWD_AT + 2] == ["--cwd", os.path.expanduser("~/x")]
+
+
+def test_own_cwd_wins_over_the_leading_cd():
+    got = rewrite_line(f"cd /w/repo && claude-ops detach --log {LOG} --cwd /work -- run_suite.sh")
+    assert shlex.split(got.split("&& ", 1)[1])[HEAD_CWD_AT:HEAD_CWD_AT + 2] == ["--cwd", "/work"]
+
+
+@pytest.mark.parametrize("command", [
+    f"cd /w && cd /x && claude-ops detach --log {LOG} -- run_suite.sh",
+    f"cd /w; claude-ops detach --log {LOG} -- run_suite.sh",
+    f'cd "/w x" && claude-ops detach --log {LOG} -- run_suite.sh',
+    f"cd $D && claude-ops detach --log {LOG} -- run_suite.sh",
+    f"cd /w || claude-ops detach --log {LOG} -- run_suite.sh",
+    f"cd /w claude-ops detach --log {LOG} -- run_suite.sh",
+    f"cd /w && claude-ops detach --log {LOG} -- other.sh",
+])
+def test_other_leading_cd_shapes_left_alone(command):
+    assert hook.rewrite(command, "/home/u/proj", CONF) is None
