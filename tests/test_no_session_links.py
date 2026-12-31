@@ -993,11 +993,14 @@ def test_a_named_pipe_is_not_opened(repo, tmp_path):
     asking = threading.Thread(target=lambda: read.append(nsl.check(bash(line, repo))), daemon=True)
     asking.start()
     asking.join(20)
-    assert read == [None]
+    assert len(read) == 1 and "cannot be read" in read[0]
 
 
-def test_a_name_the_line_does_not_show_stops_nothing(repo):
-    assert nsl.check(bash("F=$(mktemp); date > $F; gh pr comment 5 -R o/r -F $F", repo)) is None
+def test_a_text_no_check_can_read_is_not_sent_even_when_only_a_program_knows_its_name(repo):
+    """It went through until a file nobody can read was refused. What the line itself writes there is read."""
+    why, note = nsl.review(bash("F=$(mktemp); date > $F; gh pr comment 5 -R o/r -F $F", repo))
+    assert "cannot be read" in why and "full name" in note
+    assert nsl.check(bash("F=$(mktemp); echo 'a plain text' > $F; gh pr comment 5 -R o/r -F $F", repo)) is None
 
 
 @pytest.mark.parametrize("reads", [
@@ -1042,3 +1045,103 @@ def test_an_id_a_writing_call_can_send_is_still_refused(line, tmp_path):
 ])
 def test_a_line_only_reads_when_each_gh_call_in_it_does(line, reads):
     assert commandline.gh_only_reads(line, "/") is reads
+
+
+# --- a body nobody can read before the command runs -----------------------------------------------
+
+GH_ISSUE = "gh issue create --repo octo/hello --title t "
+SENDS = [
+    GH_ISSUE + "--body-file {}",
+    GH_ISSUE + "--body-file={}",
+    "gh release create v1 --repo octo/hello --notes-file {}",
+    "gh api repos/octo/hello/issues -F body=@{}",
+    "gh api repos/octo/hello/issues --field body=@{}",
+    "gh api repos/octo/hello/issues --input {}",
+    "curl -X POST https://api.github.com/repos/octo/hello/issues --data-binary @{}",
+    "curl https://api.github.com/repos/octo/hello/issues -d @{}",
+    "curl https://api.github.com/repos/octo/hello/issues -d@{}",
+    "curl --json @{} https://api.github.com/repos/octo/hello/issues",
+    "curl --data-urlencode body@{} https://api.github.com/repos/octo/hello/issues",
+    "curl -F 'body=@{};type=text/plain' https://api.github.com/repos/octo/hello/issues",
+    "curl -T {} 'https://uploads.github.com/repos/octo/hello/releases/1/assets?name=a'",
+]
+
+
+@pytest.mark.parametrize("line", SENDS)
+def test_a_sent_file_is_judged_by_its_text_and_refused_when_it_cannot_be_read(line, tmp_path):
+    (tmp_path / "clean.md").write_text("a plain text")
+    (tmp_path / "leak.md").write_text("see " + FAKE_ID)
+    assert nsl.review(bash(line.format("clean.md"), tmp_path)) == (None, "")
+    assert "the id of a real Claude session" in nsl.check(bash(line.format("leak.md"), tmp_path))
+    why, note = nsl.review(bash("make-notes made.md && " + line.format("made.md"), tmp_path))
+    assert "made.md" in why and "cannot be read" in why and "in one call" in note
+
+
+@pytest.mark.parametrize("line", [
+    "echo 'a plain text' > made.md && " + GH_ISSUE + "--body-file made.md",          # the line shows its text
+    "cat > made.md <<'X'\na plain text\nX\n" + GH_ISSUE + "--body-file made.md",
+    "echo hello | " + GH_ISSUE + "--body-file -",
+    GH_ISSUE + "--body-file cle*.md",                                                # the one file it fits
+    "for f in clean other; do " + GH_ISSUE + "--body-file $f.md; done",
+    "D=. && " + GH_ISSUE + "--body-file $D/clean.md",
+    GH_ISSUE + "--body 'mail me@example.org or @someone about made.md'",             # an @ that names no file
+    "gh api repos/octo/hello/issues -f body=@made.md",                               # -f sends it as it stands
+    "gh api repos/octo/hello/issues -F body=me@example.org",
+    "gh api repos/octo/hello/issues --input /dev/null",
+    "curl https://api.github.com/repos/octo/hello/issues --data-raw @made.md",
+    "curl https://api.github.com/repos/octo/hello/issues -d me@example.org",
+    "curl https://api.github.com/repos/octo/hello -o made.md",
+    "curl https://example.org/upload --data-binary @made.md",                        # not GitHub
+    "gh pr view 5 --repo octo/hello && cat made.md",
+    "git commit --allow-empty -F made.md",                                           # its message is read at the push
+])
+def test_what_can_be_read_or_is_no_file_goes_through(line, tmp_path):
+    for name in ("clean.md", "other.md"):
+        (tmp_path / name).write_text("a plain text")
+    assert nsl.review(bash(line, tmp_path)) == (None, "")
+
+
+def test_a_name_the_line_does_not_show_is_refused_and_a_loop_reads_every_file(tmp_path):
+    (tmp_path / "clean.md").write_text("a plain text")
+    (tmp_path / "leak.md").write_text("see " + FAKE_ID)
+    assert "cannot be read" in nsl.check(bash(GH_ISSUE + "--body-file \"$(newest-file)\"", tmp_path))
+    assert "real Claude session" in nsl.check(bash("for f in clean leak; do " + GH_ISSUE + "--body-file $f.md; done", tmp_path))
+    assert "cannot be read" in nsl.check(bash("for f in gone lost; do " + GH_ISSUE + "--body-file $f.md; done", tmp_path))
+    assert "real Claude session" in nsl.check(bash(GH_ISSUE + "--body-file le*.md", tmp_path))
+
+
+def test_a_file_made_on_the_line_from_files_that_can_be_read_is_judged_by_them(tmp_path):
+    (tmp_path / "clean.md").write_text("a plain text")
+    (tmp_path / "leak.md").write_text("see " + FAKE_ID)
+    for made in ("sed 's/plain/short/' {}.md > made.md", "cat {}.md > made.md", "cat {}.md | sort > made.md"):
+        line = made + " && " + GH_ISSUE + "--body-file made.md"
+        assert nsl.check(bash(line.format("clean"), tmp_path)) is None, line
+        assert nsl.check(bash(line.format("leak"), tmp_path)) is not None, line
+    # a listing is no text of a file, and the names in it may be the ids
+    assert "cannot be read" in nsl.check(bash("ls sessions > made.md && " + GH_ISSUE + "--body-file made.md", tmp_path))
+
+
+def test_a_graphql_document_nobody_can_read_is_not_sent_and_one_that_only_asks_is(tmp_path):
+    (tmp_path / "asks.txt").write_text("query { viewer { login } }")
+    assert nsl.check(bash("gh api graphql -F query=@asks.txt", tmp_path)) is None
+    for line in ("gh api graphql -F query=@made.txt", "gh api graphql --input made.txt"):
+        assert "cannot be read" in nsl.check(bash(line, tmp_path))
+
+
+def test_a_curl_that_types_its_text_is_judged_too(tmp_path):
+    line = "curl https://api.github.com/repos/octo/hello/issues -d '{\"body\": \"see %s\"}'"
+    assert nsl.check(bash(line % FAKE_ID, tmp_path)) is not None
+    assert nsl.check(bash(line % OTHER_ID, tmp_path)) is None
+
+
+def test_a_folder_of_sessions_that_cannot_be_listed_is_an_error_and_a_missing_one_is_not(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_OPS_PROJECTS", str(tmp_path / "none"))
+    monkeypatch.setattr(nsl, "_sessions", None)
+    assert nsl.session_ids() == set()
+    monkeypatch.setattr(nsl, "_sessions", None)
+
+    def denied(_path):
+        raise PermissionError("not allowed")
+    monkeypatch.setattr(nsl.os, "scandir", denied)
+    with pytest.raises(PermissionError):
+        nsl.session_ids()

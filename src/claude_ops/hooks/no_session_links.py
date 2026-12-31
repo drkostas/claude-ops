@@ -34,6 +34,10 @@ yet carries a link, trailer or id in a line, a file name or its message. The com
 `commandline`'s, shared with the public-voice hook, and its names (`commit_lines` among them) stay
 importable from here.
 
+A body, notes or input file that `gh`, or a `curl` to GitHub's API, would send and that cannot be read
+before the command runs is refused too, since its text was not judged: a file a program makes earlier in the
+same call, or a name the line does not show. Written in one call, it can be read and sent in the next.
+
 A refusal for a file the command names says the file was read as it is before the command runs,
 so a command that rewrites the file and sends it in the same call is refused again
 (`commandline.read_note`).
@@ -65,7 +69,7 @@ from .commandline import (  # noqa: F401 - the parser's names stay importable fr
     SHELLS, gh_only_reads, push_plans, published_from, pushed, unescape, without_sent_files,
     WRAPPERS, Git, Row, add_plan, added_lines, change_dir, commit_lines, commit_plan, diff_rows,
     expand, folder, git_invocations, hidden_commit_dirs, may_send, names_sent, parse_git, read_note, recorded, simple_commands,
-    untracked_rows, unwrap, walk,
+    unread_files, untracked_rows, unwrap, walk,
 )
 
 #: a link to a Claude Code session. The pattern is written in two parts so that the whole address
@@ -92,14 +96,17 @@ def session_ids() -> set[str]:
     if _sessions is None:
         found: set[str] = set()
         root = os.environ.get("CLAUDE_OPS_PROJECTS") or os.path.join(config_dir(), "projects")
+        # no folder means no sessions. A folder that is there and cannot be listed is an error, never "no sessions":
+        # nothing could be judged then, and `ending.ends` says so to the hook chain
         try:
-            for d in os.scandir(root):
-                if d.is_dir():
-                    for f in os.scandir(d.path):
-                        if f.name.endswith(".jsonl"):
-                            found.add(f.name[:-6])
-        except OSError:
-            pass
+            folders = [d.path for d in os.scandir(root) if d.is_dir()]
+        except FileNotFoundError:
+            folders = []
+        for path in folders:
+            try:
+                found.update(f.name[:-6] for f in os.scandir(path) if f.name.endswith(".jsonl"))
+            except FileNotFoundError:           # removed since the listing
+                continue
         _sessions = found
     return _sessions
 
@@ -277,6 +284,13 @@ def _why(payload: dict) -> str | tuple[str, str] | None:
                 at = f"from {os.path.basename(source)}" if source else f"in {where}"
                 return (f"this would put {why} {at} into git or GitHub",
                         read_note(source, cmd, cwd) if source else "")
+        # nothing was found, and a text nobody can read was not judged. What it is made from is judged in its place
+        for name, made_from in unread_files(cmd, cwd, sent_texts):
+            if made_from and not any(why_not(text, True) for text in made_from):
+                continue
+            return (f"this would send {name} to GitHub, and that file cannot be read before the command runs, so nobody "
+                    "can say whether it holds a session id",
+                    "Write the file in one call and send it by its full name in the next")
         if any(inv["sub"] == "commit" for inv in invs):
             hits = commit_content(cmd, cwd)
         else:

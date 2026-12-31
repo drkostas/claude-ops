@@ -1819,6 +1819,11 @@ MESSAGE_SUBCOMMANDS = ("commit", "tag", "merge", "notes")
 GH_FILE_FLAGS = {"--body-file", "-F", "--notes-file"}
 #: `git commit|tag` options that name a message file
 GIT_FILE_FLAGS = {"-F", "--file"}
+class Unread(str):
+    """The path of a file a command sends whose text nobody can read before the command runs: it is not there yet, or
+    cannot be opened, or the line does not show its name. It stands where a text's file stands, beside an empty text."""
+
+
 def _read(path: str, written: dict | None = None) -> str:
     """A file's text: what an earlier command on the same line writes into it, else what it holds."""
     return _read_from(path, written)[0]
@@ -1826,17 +1831,23 @@ def _read(path: str, written: dict | None = None) -> str:
 
 def _read_from(path: str, written: dict | None = None) -> tuple[str, str | None]:
     """(a file's text, the path when that text is what the file holds now, else None). The text is
-    what an earlier command on the same line writes into it when the line shows it, else the file's."""
+    what an earlier command on the same line writes into it when the line shows it, else the file's. A file that cannot be
+    read gives "" and its path as `Unread`. A pattern that fits one file is that file, as the shell reads it."""
     path = os.path.normpath(path)
     if written and path in written:
         return written[path], None
-    if not os.path.isfile(path):               # opening a named pipe or a terminal waits for whoever writes to it
+    if path == os.devnull:
         return "", None
+    if not os.path.isfile(path):               # opening a named pipe or a terminal waits for whoever writes to it
+        fits = glob.glob(path) if glob.has_magic(path) else []
+        if len(fits) != 1 or not os.path.isfile(fits[0]):
+            return "", Unread(path)
+        path = fits[0]
     try:
         with open(path, errors="replace") as f:
             return f.read(READ_LIMIT), path
     except OSError:
-        return "", None
+        return "", Unread(path)
 
 
 def _given(heredoc: str | None, stdin: list[str], here: str, written: dict | None,
@@ -1846,8 +1857,10 @@ def _given(heredoc: str | None, stdin: list[str], here: str, written: dict | Non
     of them that was read."""
     if heredoc is not None or not stdin:
         return _with_cat(heredoc or "", here, written, names), None
-    read = [_read_from(os.path.join(here, expand(f, names)), written) for f in stdin]
-    return "\n".join(text for text, _source in read), next((source for _text, source in read if source), None)
+    # any word of the program in front of the pipe may stand in `stdin`, so one that is no file says nothing
+    named = [os.path.join(here, expand(f, names)) for f in stdin]
+    read = [_read_from(f, written) for n in named for f in (sorted(glob.glob(n))[:MAX_FILES] if glob.has_magic(n) else [n])]
+    return "\n".join(text for text, _source in read), next((s for _t, s in read if s and not isinstance(s, Unread)), None)
 
 
 def _message_texts(args: list[str], here: str, stdin: str | None = None,
@@ -2072,7 +2085,8 @@ def _gh_api_sources(words: list[str], here: str, written: dict,
         i += 1
     if slug == UNREAD_TARGET + GRAPHQL:
         shown = _shown_by_graphql(documents, fields, names)
-        return (None, []) if shown is None else (slug, shown)
+        # a document in a file nobody can read may say anything, so that file is named beside the fields
+        return (None, []) if shown is None else (slug, list(dict.fromkeys([*shown, *(t for t in texts if isinstance(t[1], Unread))])))
     if slug is None or not texts or method == "GET":
         return None, []
     return slug, texts
@@ -2142,6 +2156,45 @@ def _gh_file(name: str, cmd: dict, here: str, written: dict, files: list | None 
     if name in STDIN_NAMES:
         return _given(cmd["heredoc"], cmd["stdin"], here, written, cmd["names"])
     return _read_from(os.path.join(here, expand(name, cmd.get("names"))), written)
+
+
+#: `curl` options whose value is sent: as it stands, as it stands unless it starts with `@`, as a form's field
+_CURL_TEXT = {"--data-raw", "--form-string"}
+_CURL_DATA = {"-d", "--data", "--data-ascii", "--data-binary", "--data-urlencode", "--json"}
+_CURL_FORM = {"-F", "--form"}
+_CURL_FILE = {"-T", "--upload-file"}
+_CURL_JOINED = re.compile(r"(-[dFT])(.+)", re.S)
+_GITHUB_API = re.compile(r"https?://(?:api|uploads)\.github\.com/(?:repos/([^/\s]+)/([^/?#\s]+))?")
+
+
+def _curl_sources(words: list[str], here: str, written: dict, heredoc: str | None, names: dict | None,
+                  stdin: list[str] = ()) -> tuple[str | None, list[tuple[str, str | None]]]:
+    """What a `curl` that calls GitHub's API sends it, as `_gh_api_sources` gives it: (the repository, the texts, each
+    with its file). A curl to any other address, or one that sends nothing, gives (None, [])."""
+    address = next((m for w in words[1:] for m in [_GITHUB_API.match(w)] if m), None)
+    if not address:
+        return None, []
+
+    def held(name: str) -> tuple[str, str | None]:
+        if name in STDIN_NAMES:
+            return _given(heredoc, stdin, here, written, names)
+        return _read_from(os.path.join(here, expand(name, names)), written)
+
+    texts: list[tuple[str, str | None]] = []
+    apart = [x for w in words[1:] for m in [_CURL_JOINED.fullmatch(w)] for x in (m.groups() if m else (w,))]
+    for flag, value in zip(apart, apart[1:]):
+        if flag in _CURL_TEXT:
+            texts.append((value, None))
+        elif flag in _CURL_FILE:
+            texts.append(held(value))
+        elif flag in _CURL_FORM:
+            said = value.split("=", 1)[-1]
+            texts.append(held(re.split(r";(?:type|filename|headers|encoder)=", said[1:])[0]) if said[:1] in ("@", "<") else (value, None))
+        elif flag in _CURL_DATA:
+            named = re.match(r"[\w.\[\]-]*@", value) if flag == "--data-urlencode" else re.match("@", value)
+            texts.append(held(value[named.end():]) if named else (value, None))
+    slug = f"{address.group(1)}/{address.group(2)}" if address.group(1) else UNREAD_TARGET + GRAPHQL
+    return (slug, texts) if texts else (None, [])
 
 
 def published(command: str, cwd: str) -> list[tuple[str, str, str]]:
@@ -2298,6 +2351,32 @@ def published_from(command: str, cwd: str, files: list | None = None,
     return found
 
 
+def _sent_by_value(command: str, cwd: str) -> list[str]:
+    """The files the line, or a shell it starts with a line of its own, sends once a variable has one of its values."""
+    out = [t[3] for line in _with_each_value(command, cwd)
+           for t in [*_published_as_written(line, cwd), *_published_inside(line, cwd)] if t[3]]
+    return out + [f for cmd, here in steps(command, cwd) for inner in [inner_line(cmd)] if inner for f in _sent_by_value(inner, here)]
+
+
+def unread_files(command: str, cwd: str, found: list[tuple[str, str, str, str | None]]) -> list[tuple[str, list[str]]]:
+    """(name, texts) for each file a gh or curl call on the line sends and nobody can read yet. `found` is what
+    `published_from` gave for the line. The texts are those of the files it is made from, when a program that only
+    prints what its files hold (`sed`, `cat`, `grep`) writes it on this line, else []. A git message is left out,
+    because a commit is read again when it is pushed, and so is a variable whose value led to a file that was read."""
+    names = [s for where, _target, _text, s in found if isinstance(s, Unread) and not where.endswith(" message")]
+    if not names:
+        return []
+    values = _sent_by_value(command, cwd)
+    followed = any(not isinstance(s, Unread) for s in values)
+    made: dict[str, list[str]] = {}
+    for cmd, here in steps(command, cwd):
+        texts = [text for f in [*cmd["prints"], *cmd["stdin"]] for text, source in
+                 [_read_from(os.path.join(here, expand(f, cmd["names"])))] if source and not isinstance(source, Unread)]
+        for target in cmd["writes"]:
+            made.setdefault(os.path.normpath(os.path.join(here, expand(target, cmd["names"]))), []).extend(texts)
+    return [(os.path.basename(s), made.get(s, [])) for s in dict.fromkeys(names) if not (followed and (s in values or "$" in s))]
+
+
 def _published_inside(command: str, cwd: str) -> list[tuple[str, str, str, str | None]]:
     """What the shells this line starts with a line of their own send."""
     return [t for cmd, here in steps(command, cwd) for inner in [inner_line(cmd)] if inner
@@ -2307,7 +2386,8 @@ def _published_inside(command: str, cwd: str) -> list[tuple[str, str, str, str |
 def _published_as_written(command: str, cwd: str, files: list | None = None) -> list[tuple[str, str, str, str | None]]:
     """`published` with each text's file: the path when the text is what a file the command names
     holds now (a body, notes, message or input file), else None (the text is in the command, or is
-    what an earlier command on the line writes into the file). `files`, when given, collects a
+    what an earlier command on the line writes into the file). A file nobody can read yet is
+    an `Unread` path beside "". `files`, when given, collects a
     pattern for each place the command names a file it sends (see `sent_file_words`)."""
     command, inside = _outputs_as_files(command)
     written = dict(writes(command, cwd, edits=False))     # a whole file, not an edit's new text
@@ -2319,6 +2399,10 @@ def _published_as_written(command: str, cwd: str, files: list | None = None) -> 
                                                  inv["stdin_files"]):
                 found.append((f"the {inv['sub']} message", inv["dir"], _with_cat(text, inv["dir"], written, inv["names"]), source))
     for cmd, here in steps(command, cwd):
+        if os.path.basename(cmd["words"][0]) == "curl":
+            slug, sources = _curl_sources(cmd["words"], here, written, cmd.get("heredoc"), cmd.get("names"), cmd["stdin"])
+            found += [("the call to GitHub", _api_target(slug, here, cmd.get("env")), t, s) for t, s in sources] if slug else []
+            continue
         words, repo = _gh_words(cmd["words"])
         if os.path.basename(words[0]) != "gh" or len(words) < 2:
             continue
