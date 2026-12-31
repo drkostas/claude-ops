@@ -390,7 +390,13 @@ def test_the_fastest_of_five_file_matches_takes_under_50_ms(world, monkeypatch, 
     assert min(timings) < 0.05
 
 
-def test_a_real_call_costs_little_beside_python_start(world):
+# The slow modules that this hook can do without. argparse, ast and subprocess come with the modules it shares with other hooks.
+HEAVY = {"dataclasses", "inspect", "shutil", "tempfile", "claude_ops.hooks.helper_acts",
+         "claude_ops.hooks.protected_checkouts"}
+
+
+def test_a_real_call_loads_no_heavy_module(world):
+    # What makes a hook slow is what it loads, and that is the same on a busy machine. A time is not.
     import sys
 
     cfg = setup(world)
@@ -401,27 +407,21 @@ def test_a_real_call_costs_little_beside_python_start(world):
         {"type": "custom-title", "customTitle": "push-demo"},
     ]) + "\n")
     src = os.path.dirname(os.path.dirname(os.path.dirname(rule_at_act.__file__)))
-    env = {**os.environ, "PYTHONPATH": src}
     code = (
-        "import importlib, sys, time\n"
-        "start = time.process_time()\n"
-        "importlib.import_module('claude_ops.hooks.' + sys.argv[1]).main(sys.argv[2:])\n"
-        "print(time.process_time() - start)\n"
+        "import sys\n"
+        "before = set(sys.modules)\n"
+        "from claude_ops.hooks import rule_at_act\n"
+        "rc = rule_at_act.main(sys.argv[1:])\n"
+        "print(rc, *sorted(set(sys.modules) - before))\n"
     )
-
-    def took(name, *args):
-        run = subprocess.run([sys.executable, "-c", code, name, *args], env=env, capture_output=True, text=True,
-                             input=json.dumps(push(f"{name}-{len(ours)}", transcript_path=str(transcript))))
-        assert run.returncode == 0, run.stderr
-        assert ("Blocked:" in run.stderr) == (name == "rule_at_act")
-        return float(run.stdout)
-
-    # An older hook on the same call, in turn with this one, so a slow or busy machine changes both alike.
-    ours, older = [], []
-    for _ in range(5):
-        older.append(took("guide_files"))
-        ours.append(took("rule_at_act", "--config", str(cfg)))
-    assert min(ours) < 2 * min(older), (ours, older)
+    run = subprocess.run([sys.executable, "-S", "-c", code, "--config", str(cfg)], capture_output=True, text=True,
+                         env={**os.environ, "PYTHONPATH": src},
+                         input=json.dumps(push("t-1", transcript_path=str(transcript))))
+    assert run.returncode == 0, run.stderr
+    rc, *loaded = run.stdout.split()
+    assert rc == "2" and "Blocked:" in run.stderr
+    assert "claude_ops.hooks.rule_moments" in loaded
+    assert not HEAVY & set(loaded), sorted(HEAVY & set(loaded))
 
 
 def said_in(path, *messages):
