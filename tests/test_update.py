@@ -1900,6 +1900,38 @@ def test_prompt_size_gives_the_first_prompt_after_the_compaction(tmp_path):
     assert (got["tokens"], got["after_boundary"]) == (170502, 160002)
 
 
+def test_prompt_size_leaves_out_an_old_answer_written_after_the_compaction(tmp_path):
+    t = _rows(tmp_path / "t.jsonl", [_answer("2030-01-01T09:00:00Z", 500000), BOUNDARY,
+                                     _answer("2030-01-01T09:30:00Z", 320000),
+                                     _answer("2030-01-01T10:01:00Z", 20000, 116000),
+                                     _answer("2030-01-01T10:02:00Z", 280000)])
+    got = cu.prompt_size(t)
+    assert (got["tokens"], got["at"], got["after_boundary"]) == (280002, "2030-01-01T10:02:00Z", 136002)
+
+
+def test_prompt_size_is_unknown_when_only_old_answers_follow_the_compaction(tmp_path):
+    t = _rows(tmp_path / "t.jsonl", [_answer("2030-01-01T09:00:00Z", 500000), BOUNDARY,
+                                     _answer("2030-01-01T09:30:00Z", 320000)])
+    got = cu.prompt_size(t)
+    assert (got["tokens"], got["at"], got["after_boundary"]) == (None, None, None)
+    assert got["boundary"] is not None
+
+
+def test_prompt_size_counts_an_answer_stamped_with_the_compaction_time(tmp_path):
+    t = _rows(tmp_path / "t.jsonl", [_answer("2030-01-01T09:00:00Z", 500000), BOUNDARY,
+                                     _answer("2030-01-01T10:00:00Z", 50000)])
+    got = cu.prompt_size(t)
+    assert (got["tokens"], got["at"], got["after_boundary"]) == (50002, "2030-01-01T10:00:00Z", 50002)
+
+
+@pytest.mark.parametrize("bad", [None, "", "no time", 1893456000, "0001-01-01T00:00:00+05:00"])
+def test_prompt_size_counts_an_answer_whose_time_or_the_compactions_cannot_be_read(tmp_path, bad):
+    answer = _rows(tmp_path / "answer.jsonl", [BOUNDARY, _answer(bad, 50000)])
+    assert cu.prompt_size(answer)["after_boundary"] == 50002
+    boundary = _rows(tmp_path / "boundary.jsonl", [{**BOUNDARY, "timestamp": bad}, _answer("2030-01-01T09:30:00Z", 50000)])
+    assert cu.prompt_size(boundary)["after_boundary"] == 50002
+
+
 def test_prompt_size_skips_a_response_nothing_paid_for_and_says_when_it_cannot_read(tmp_path):
     t = _rows(tmp_path / "t.jsonl", [_answer("2030-01-01T09:00:00Z", 1000), _answer("2030-01-01T09:01:00Z", 0, fresh=0)])
     assert cu.prompt_size(t)["tokens"] == 1002

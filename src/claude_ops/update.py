@@ -1897,12 +1897,12 @@ def prompt_size(path: Path | None, limit: int = PROMPT_SCAN) -> dict | None:
     caller that acts on the size reads it here: a compacted conversation has no known size until it
     next answers, and a second compaction at that moment would pay for nothing. `post` leaves out the
     standing instructions and tools, so it is much smaller than the next prompt. `after_boundary` is
-    the next prompt. A subagent's responses are left out."""
+    the next prompt. An answer written after the compaction with a time before it was kept from before
+    it and is left out. A subagent's responses are left out."""
     if path is None:
         return None
     out: dict = {"tokens": None, "at": None, "boundary": None, "after_boundary": None}
-    seen_response = False
-    earliest = None
+    answers: list = []                # (timestamp, prompt size) of each response, newest first
     try:
         for line in _lines_from_end(Path(path), limit=limit):
             if '"compact_boundary"' not in line and '"usage"' not in line:
@@ -1918,7 +1918,9 @@ def prompt_size(path: Path | None, limit: int = PROMPT_SCAN) -> dict | None:
                 ms = meta.get("durationMs")
                 out["boundary"] = {"at": d.get("timestamp"), "trigger": meta.get("trigger"), "pre": meta.get("preTokens"),
                                    "post": meta.get("postTokens"), "seconds": None if ms is None else round(ms / 1000, 1)}
-                out["after_boundary"] = earliest
+                kept = [a for a in answers if _written_after(a[0], d.get("timestamp"))]
+                out.update(tokens=kept[0][1] if kept else None, at=kept[0][0] if kept else None,
+                           after_boundary=kept[-1][1] if kept else None)
                 return out
             m = d.get("message") if d.get("type") == "assistant" else None
             use = m.get("usage") if isinstance(m, dict) else None
@@ -1927,13 +1929,22 @@ def prompt_size(path: Path | None, limit: int = PROMPT_SCAN) -> dict | None:
             size = _prompt_of(use)
             if not size:                  # the client's own stand-in for a response, which no call paid for
                 continue
-            if not seen_response:
-                seen_response = True
-                out.update(tokens=size, at=d.get("timestamp"))
-            earliest = size
+            answers.append((d.get("timestamp"), size))
     except OSError:
         return None
+    if answers:
+        out.update(tokens=answers[0][1], at=answers[0][0])
     return out
+
+
+def _written_after(at: str | None, boundary_at: str | None) -> bool:
+    """Whether a response stamped `at` counts as written after a compaction at `boundary_at`. A time
+    that cannot be read, on either side, counts as after."""
+    try:
+        t, boundary = _utc(at), _utc(boundary_at)
+    except (AttributeError, OverflowError):      # a time that is no text, or one outside the calendar
+        return True
+    return t is None or boundary is None or t >= boundary
 
 
 #: how much of a transcript's end `tools_called` reads at most; a call older than that is not found
