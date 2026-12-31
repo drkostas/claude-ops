@@ -14,8 +14,9 @@ from . import ending
 STOPS = set(";&|<>`$()\\\n")  # the shell acts on these outside single quotes, and a backslash is never read
 GLOBS = set("*?[~#{")  # outside all quotes the shell expands these or starts a comment
 ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-#: one leading `cd <folder> &&`, the folder one plain word, `~` allowed at its start (as rtk_rewrite)
-_CD = re.compile(r"^cd[ \t]+(~?[A-Za-z0-9_./@+,:=%][A-Za-z0-9_./@+,:=%-]*|~)[ \t]*&&[ \t]*")
+#: one leading `cd <folder> &&`, the folder an absolute path, `~` or `~/...`. A relative folder, `~+`, `~0` or `~name`
+#: can lead the shell somewhere else (CDPATH, named folders), so such a line stays as it is
+_CD = re.compile(r"^cd[ \t]+((?:/|~/)[A-Za-z0-9_./@+,:=%-]*|~)[ \t]*&&[ \t]*")
 NOTE = ("This job starts through the wrapper of your settings, which wakes the session when it ends, "
         "so set no second wake.")
 
@@ -91,9 +92,7 @@ def rewrite(command, cwd, conf):
     try:
         m = _CD.match(command) if isinstance(command, str) else None
         lead = command[:m.end()] if m else ""
-        cd_folder = os.path.expanduser(m.group(1)) if m else None
-        if cd_folder and not os.path.isabs(cd_folder):
-            cd_folder = os.path.normpath(os.path.join(cwd, cd_folder)) if cwd else None
+        cd_folder = os.path.normpath(os.path.expanduser(m.group(1))) if m else None
         if conf is None or (p := parts(command[len(lead):])) is None:
             return None
         argv, log = p["argv"], p["log"]

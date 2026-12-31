@@ -219,10 +219,9 @@ def test_leading_cd_is_kept_and_its_folder_is_the_cwd():
     assert shlex.split(got.split("&& ", 1)[1]) == HEAD + ["--cwd", "/w/repo", "--", "bash", "tools/hand_test.sh", "a"]
 
 
-def test_leading_relative_cd_is_joined_to_the_payload_cwd():
-    got = rewrite_line(f"cd sub && {BASE}", cwd="/w")
-    assert got.startswith("cd sub && ")
-    assert shlex.split(got.split("&& ", 1)[1])[HEAD_CWD_AT:HEAD_CWD_AT + 2] == ["--cwd", "/w/sub"]
+@pytest.mark.parametrize("folder", ["sub", "~+", "~0", "~+/sub", "~root/x", "-"])
+def test_a_cd_the_shell_may_resolve_elsewhere_stays_as_written(folder):
+    assert hook.rewrite(f"cd {folder} && {BASE}", "/w", CONF) is None
 
 
 def test_leading_home_cd_is_expanded_for_the_cwd():
