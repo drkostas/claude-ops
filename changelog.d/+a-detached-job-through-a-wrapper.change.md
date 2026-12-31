@@ -1,0 +1,1 @@
+A hook can now start a job made with `claude-ops detach` through the wrapper named in its settings, so the session is woken when the job ends. The hook is `claude_ops.hooks.detach_wrap`. It only rewrites a plain `claude-ops detach --log LOG -- CMD` line whose program is listed, and any other line runs as written, so the hook never refuses a command.
