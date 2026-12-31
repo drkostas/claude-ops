@@ -14,6 +14,9 @@ from . import ending
 STOPS = set(";&|<>`$()\\\n")  # the shell acts on these outside single quotes, and a backslash is never read
 GLOBS = set("*?[~#{")  # outside all quotes the shell expands these or starts a comment
 ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+#: one leading `cd <folder> &&`, the folder an absolute path, `~` or `~/...`. A relative folder, `~+`, `~0` or `~name`
+#: can lead the shell somewhere else (CDPATH, named folders), so such a line stays as it is
+_CD = re.compile(r"^cd[ \t]+((?:/|~/)[A-Za-z0-9_./@+,:=%-]*|~)[ \t]*&&[ \t]*")
 NOTE = ("This job starts through the wrapper of your settings, which wakes the session when it ends, "
         "so set no second wake.")
 
@@ -87,11 +90,14 @@ def parts(command):
 
 def rewrite(command, cwd, conf):
     try:
-        if conf is None or (p := parts(command)) is None:
+        m = _CD.match(command) if isinstance(command, str) else None
+        lead = command[:m.end()] if m else ""
+        cd_folder = os.path.normpath(os.path.expanduser(m.group(1))) if m else None
+        if conf is None or (p := parts(command[len(lead):])) is None:
             return None
         argv, log = p["argv"], p["log"]
         prog = os.path.basename(argv[1] if argv[0] in ("bash", "sh") and len(argv) > 1 else argv[0])
-        folder = p["cwd"] or cwd
+        folder = p["cwd"] or cd_folder or cwd
         if prog not in conf["programs"] or not folder or (not p["env"] and argv[0] == "env"):
             return None
         line_names = {os.path.basename(w) for w in shlex.split(command)}
@@ -102,7 +108,7 @@ def rewrite(command, cwd, conf):
                 "--log", log, conf["cwd_flag"], folder, "--"]
         if p["env"]:
             head += ["env", *[f"{k}={v}" for k, v in p["env"].items()]]
-        return shlex.join(head + argv)
+        return lead + shlex.join(head + argv)
     except (ValueError, KeyError, TypeError, OSError, IndexError):
         return None
 
