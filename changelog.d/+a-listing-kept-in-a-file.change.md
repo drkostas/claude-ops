@@ -1,0 +1,1 @@
+- `wide_kill` follows a process listing that the line keeps in a file first, as in `pgrep x > f; kill $(cat f)`, `xargs kill < f` and `while read p; do kill $p; done < f`. A file the line only reads, such as a pid file, goes through as before.

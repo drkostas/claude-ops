@@ -454,3 +454,49 @@ def test_a_very_long_line_is_read_in_time(give, refused):
     why = run(f"A0=$({LISTING}); {chain}; P=$(cat app.pid); kill $P", lines=list("123456"))
     assert (bool(why), time.process_time() - begun < 2) == (refused, True)
     assert run(f"A0=$({LISTING}); {chain}; kill $A199", lines=list("123456"))
+
+
+# --- a listing kept in a file ---------------------------------------------------------------------
+
+@pytest.mark.parametrize("command", [
+    "pgrep worker > /tmp/f; kill $(cat /tmp/f)",
+    "pgrep worker > /tmp/f; kill `cat /tmp/f`",
+    "pgrep worker > /tmp/f; kill $(</tmp/f)",
+    "pgrep worker >> '/tmp/f' && for p in $(cat /tmp/f); do kill $p; done",
+    "pgrep worker > /tmp/f && xargs kill < /tmp/f",
+    "pgrep worker > /tmp/f; cat /tmp/f | xargs kill -9",
+    "pgrep worker > /tmp/f; while read p; do kill $p; done < /tmp/f",
+    "pgrep worker | tee /tmp/f; kill $(cat /tmp/f)",
+    "F=/tmp/f; pgrep worker > $F; kill $(cat \"$F\")",
+    "ps ax | grep worker | awk '{print $1}' > /tmp/f; kill $(cat /tmp/f)",
+    "ps ax > /tmp/f; grep worker /tmp/f | awk '{print $1}' | xargs kill",
+    "ps ax > /tmp/f; kill $(grep worker /tmp/f | cut -c1-5)",
+    "bash -c 'pgrep worker > /tmp/f; kill $(cat /tmp/f)'",
+    "xargs kill < <(pgrep worker)",
+    "kill $(cat <(pgrep worker))",
+])
+def test_a_listing_that_reaches_the_kill_through_a_file_is_a_pattern_kill(command):
+    assert run(command, ["worker"] * 9) is not None
+
+
+@pytest.mark.parametrize("command", [
+    "kill $(cat /tmp/server.pid)",                                      # nothing says what it holds
+    "my-server & echo $! > /tmp/f; kill $(cat /tmp/f)",
+    "lsof -ti:4321 > /tmp/f; xargs kill < /tmp/f",
+    "pgrep worker > /tmp/f; kill 4242",
+    "pgrep worker > /tmp/f; grep -c . /tmp/f; kill 4242",
+    "pgrep worker > /tmp/f; wc -l < /tmp/f; kill $(cat /tmp/server.pid)",
+    "pgrep worker > /tmp/f; kill $(cat /tmp/f.pid)",                    # another file whose name only begins the same
+    "kill $(cat /tmp/f); pgrep worker > /tmp/f",                        # written after the kill
+    "ps ax > /tmp/before; kill 4242; ps ax > /tmp/after; diff /tmp/before /tmp/after",
+    "ps -p 4242 > /tmp/f; my-server & P=$!; kill $P",
+])
+def test_a_listing_in_a_file_that_no_kill_takes_goes_through(command):
+    assert run(command, ["worker"] * 9) is None
+
+
+def test_a_long_line_with_many_listings_is_read_in_time():
+    line = "; ".join(f"pgrep worker > /tmp/f{i}; grep a{'b' * 200} /tmp/g{i}" for i in range(400)) + "; kill 4242"
+    before = time.process_time()
+    assert run(line, ["worker"] * 9) is None
+    assert time.process_time() - before < 5
