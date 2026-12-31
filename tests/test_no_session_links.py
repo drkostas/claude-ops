@@ -1145,3 +1145,89 @@ def test_a_folder_of_sessions_that_cannot_be_listed_is_an_error_and_a_missing_on
     monkeypatch.setattr(nsl.os, "scandir", denied)
     with pytest.raises(PermissionError):
         nsl.session_ids()
+
+
+# --- a body the line makes by itself ---------------------------------------------------------------
+
+SEND_MADE = "; " + GH_ISSUE + "--body-file {d}/made.md"
+MAKES = [
+    "python3 - <<'X'\ns = open('{d}/{src}.md').read()\nopen('{d}/made.md', 'w').write(s.replace('plain', 'short'))\nX\n:",
+    "python3 - <<'X'\nfrom pathlib import Path\nD = Path('{d}')\n(D / 'made.md').write_text((D / '{src}.md').read_text())\nX\n:",
+    "D={d}; python3 - $D/{src}.md <<'X' > $D/made.md\nimport sys, json\nprint(json.dumps(open(sys.argv[1]).read()))\nX\n:",
+    "python3 - <<'X'\nS = '{d}'\nopen(f'{S}/made.md', 'w').write(open(f'{S}/{src}.md').read())\nX\n:",
+    "cat > {d}/make.py <<'X'\nopen('{d}/made.md', 'w').write(open('{d}/{src}.md').read())\nX\npython3 {d}/make.py",
+    "python3 -c \"open('{d}/made.md','w').write(open('{d}/{src}.md').read())\"",
+]
+
+
+@pytest.mark.parametrize("make", MAKES)
+def test_a_body_that_code_on_the_line_makes_is_judged_by_the_files_the_code_names(make, tmp_path):
+    (tmp_path / "clean.md").write_text("a plain text about executors, requests and the input")
+    (tmp_path / "leak.md").write_text("see " + FAKE_ID)
+    line = (make + SEND_MADE).replace("{d}", str(tmp_path))
+    assert nsl.review(bash(line.replace("{src}", "clean"), tmp_path)) == (None, "")
+    assert "cannot be read" in nsl.check(bash(line.replace("{src}", "leak"), tmp_path))
+
+
+@pytest.mark.parametrize("code", [
+    "import os\nopen('{d}/made.md', 'w').write(str(os.listdir('/tmp')))",
+    "import subprocess\nopen('{d}/made.md', 'w').write(subprocess.run(['ls'], capture_output=True, text=True).stdout)",
+    "from glob import glob\nopen('{d}/made.md', 'w').write(' '.join(glob('/tmp/*')))",
+])
+def test_code_that_can_get_a_text_the_line_does_not_show_stays_refused(code, tmp_path):
+    line = ("python3 - <<'X'\n" + code + "\nX\n:" + SEND_MADE).replace("{d}", str(tmp_path))
+    assert "cannot be read" in nsl.check(bash(line, tmp_path))
+    # and a second program may not hide behind the first one
+    both = "python3 -c \"open('{d}/made.md','w').write('a plain text')\"; ls /tmp >> {d}/made.md"
+    assert "cannot be read" in nsl.check(bash((both + SEND_MADE).replace("{d}", str(tmp_path)), tmp_path))
+
+
+def test_a_variable_of_the_environment_that_code_writes_is_judged(tmp_path, monkeypatch):
+    line = "python3 -c \"import os; open('made.md','w').write(os.environ['CHAT_NAME'])\"; " + GH_ISSUE + "--body-file made.md"
+    monkeypatch.setenv("CHAT_NAME", "a plain name")
+    assert nsl.check(bash(line, tmp_path)) is None
+    monkeypatch.setenv("CHAT_NAME", FAKE_ID)
+    assert nsl.check(bash(line, tmp_path)) is not None
+
+
+def test_a_function_of_the_line_sends_what_each_call_names(tmp_path):
+    for name in ("one", "two"):
+        (tmp_path / f"{name}.md").write_text("a plain text")
+    mk = "mk() { gh issue create --repo octo/hello --title \"$1\" --body-file \"${2}\" | tail -1; }; "
+    calls = f"D={tmp_path}; " + mk + "A=$(mk 'the first' $D/one.md); mk 'the second' $D/two.md"
+    assert nsl.review(bash(calls, tmp_path)) == (None, "")
+    (tmp_path / "two.md").write_text("see " + FAKE_ID)
+    assert "real Claude session" in nsl.check(bash(calls, tmp_path))
+    # a file the line writes before the call is read there, and one nobody can read is refused by its name
+    wrote = "cat > new.md <<'X'\n{}\nX\n" + mk + "mk 'a title' new.md"
+    assert nsl.check(bash(wrote.replace("{}", "a plain text", 1), tmp_path)) is None
+    assert nsl.check(bash(wrote.replace("{}", "see " + FAKE_ID, 1), tmp_path)) is not None
+    assert "gone.md" in nsl.check(bash(mk + "make-notes gone.md; mk 'a title' gone.md", tmp_path))
+
+
+def test_what_gh_reads_from_github_may_go_back_there(tmp_path):
+    line = "gh pr view 5 --repo octo/hello --json body --jq .body > made.md; sed -i '' 's/a/b/' made.md; " + GH_ISSUE + "--body-file made.md"
+    assert nsl.check(bash(line, tmp_path)) is None
+
+
+@pytest.mark.parametrize("line", [
+    # a function of the line excuses only the words of its own calls
+    "mk() { gh issue view \"$1\"; }; mk 5; " + GH_ISSUE + "--body-file $ELSEWHERE",
+    # code that reads a file of an unknown program, a file that is not there, or a path it puts together
+    "make-notes > {d}/x.md; python3 -c \"open('{d}/made.md','w').write(open('{d}/x.md').read())\"" + SEND_MADE,
+    "python3 -c \"open('{d}/made.md','w').write(open('{d}/gone.md').read())\"" + SEND_MADE,
+    "python3 - <<'X'\nfor n in ('plain', 'other'): open('{d}/made.md','a').write(open(f'{d}/{n}.md').read())\nX\n:" + SEND_MADE,
+    # a module nobody knows here, and what other programs print
+    "python3 -c \"import notes; open('{d}/made.md','w').write(notes.text())\"" + SEND_MADE,
+    "git log -3 > {d}/made.md" + SEND_MADE,
+    "gh auth status > {d}/made.md" + SEND_MADE,
+])
+def test_a_body_with_a_part_nobody_can_see_stays_refused(line, tmp_path):
+    (tmp_path / "plain.md").write_text("a plain text")
+    assert "cannot be read" in nsl.check(bash(line.replace("{d}", str(tmp_path)), tmp_path))
+
+
+def test_an_id_in_the_code_itself_is_seen(tmp_path):
+    line = "python3 -c \"open('made.md','w').write('see " + FAKE_ID + "')\"; " + GH_ISSUE + "--body-file made.md"
+    assert nsl.check(bash(line, tmp_path)) is not None
+    assert nsl.check(bash(line.replace(FAKE_ID, "a plain text"), tmp_path)) is None

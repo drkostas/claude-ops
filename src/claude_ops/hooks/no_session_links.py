@@ -286,7 +286,7 @@ def _why(payload: dict) -> str | tuple[str, str] | None:
                         read_note(source, cmd, cwd) if source else "")
         # nothing was found, and a text nobody can read was not judged. What it is made from is judged in its place
         for name, made_from in unread_files(cmd, cwd, sent_texts):
-            if made_from and not any(why_not(text, True) for text in made_from):
+            if made_from is not None and not any(why_not(text, True) for text in made_from):
                 continue
             return (f"this would send {name} to GitHub, and that file cannot be read before the command runs, so nobody "
                     "can say whether it holds a session id",
