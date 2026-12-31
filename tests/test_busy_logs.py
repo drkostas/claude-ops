@@ -45,14 +45,57 @@ def test_the_second_read_is_refused_with_a_wake(place):
     code, words = twice(place)
     assert code == 2 and words.startswith("Blocked: make has run since ") and "\n" not in words
     assert "A wake waits" in words and "10 minutes" in words and "earlier run" not in words
-    assert bl.check(call(place), "true", now=T + 599)[0] == 2
+    assert words.endswith(" The same call may be sent again when you need it now.")
     assert bl.check(call(place), "true", now=T + 600) == (0, "")          # a refusal did not count as a read
+
+
+def test_the_refusal_comes_once_and_the_call_sent_again_passes(place):
+    assert twice(place)[0] == 2                                           # refused at T + 60
+    assert bl.check(call(place), "true", now=T + 61) == (0, "")           # the same call sent again
+    assert bl.check(call(place, command="cat build.log"), "true", now=T + 400) == (0, "")
+    assert bl.check(call(place), "true", now=T + 659) == (0, "")          # still within ten minutes of the refusal
+    assert bl.check(call(place), "true", now=T + 661)[0] == 2             # a new ten minutes, a new refusal
+    assert bl.check(call(place, session="s2"), "true", now=T + 662) == (0, "")
+
+
+def test_the_wake_check_knows_the_session(place, monkeypatch):
+    asked = []
+
+    def run(argv, **how):
+        asked.append((argv, (how.get("env") or {}).get("CLAUDE_OPS_SESSION_ID")))
+        return subprocess.CompletedProcess(argv, 1)
+
+    monkeypatch.setattr(bl.subprocess, "run", run)
+    twice(place, "waker", session="s7")
+    assert asked == [(["waker", str(place / "build.log")], "s7")]
+
+
+def test_each_refusal_and_each_call_sent_again_is_counted(place, capsys):
+    job(place, "a", T - 60, 111, ["python3", "/w/run.py", "--key", "s3cret"])
+    assert twice(place)[0] == 2
+    assert bl.check(call(place), "true", now=T + 70) == (0, "")
+    assert bl.check(call(place), "true", now=T + 80) == (0, "")
+    with open(bl.COUNT()) as f:
+        text = f.read()
+    rows = [json.loads(line) for line in text.splitlines()]
+    assert [(r["kind"], r["program"]) for r in rows] == [("refused", "run.py"), ("sent again", "run.py"),
+        ("sent again", "run.py")]
+    assert all(set(r) == {"at", "kind", "program"} for r in rows)
+    assert "s3cret" not in text and "build.log" not in text and "tail" not in text
+    assert os.stat(bl.COUNT()).st_mode & 0o777 == 0o600
+    assert bl.main(["--count"]) == 0 and capsys.readouterr().out == "refused 1\nsent again 2\n"
+    assert bl.count("2999-01-01T00:00:00Z") == {"refused": 0, "sent again": 0}
+    assert bl.count("2000-01-01T00:00:00") == {"refused": 1, "sent again": 2}
 
 
 @pytest.mark.parametrize("wake", [None, "false", "", "/no/such/program", "'unfinished"])
 def test_without_a_wake_it_passes_with_the_facts(place, wake):
     code, words = twice(place, wake)
-    assert code == 0 and "make has run since" in words and "--wake-check" in words
+    assert code == 0 and "make has run since" in words
+    if wake is None:
+        assert "--wake-check" in words
+    else:                                       # the session cannot change the hook's settings, so it is not told to
+        assert "--wake-check" not in words and "No wake waits for it" in words and "told when the job ends" in words
 
 
 def test_after_ten_minutes_and_in_another_session_it_passes(place):
@@ -138,7 +181,7 @@ def test_a_wake_check_that_hangs_means_no_wake(place, monkeypatch):
 
     monkeypatch.setattr(bl.subprocess, "run", hang)
     code, words = twice(place, "waker --for")
-    assert code == 0 and "--wake-check" in words
+    assert code == 0 and "No wake waits for it" in words
     assert asked == [(["waker", "--for", str(place / "build.log")], 5.0)]
 
 
