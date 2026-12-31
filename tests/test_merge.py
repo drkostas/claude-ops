@@ -704,6 +704,8 @@ def test_an_update_that_cannot_be_made_merges_nothing_and_says_why():
     gh = NoDiff()
     code, said_, _ = aged(gh, "15:00:00")
     assert code == 4 and not updates(gh) and not gh.prs["1"].merged, said_
+    assert "--refresh-checks-after" in said_, "a diff GitHub never gives must not close the way for good"
+    assert aged(NoDiff(), "15:00:00", after=36000)[0] == 0
 
     class NoCommits(Aged):
         def _api(self, path):
@@ -711,6 +713,19 @@ def test_an_update_that_cannot_be_made_merges_nothing_and_says_why():
     gh = NoCommits()
     code, said_, _ = aged(gh, "13:00:00")
     assert code == 4 and not gh.prs["1"].merged and "whether the base moved" in said_, said_
+    assert len([c for c in gh.calls if "/commits?" in c[1]]) == 2, "it is asked twice, and no more"
+
+
+@pytest.mark.parametrize("err, asked, merged", [("Server Error (HTTP 502)", 2, True), ("Not Found (HTTP 404)", 1, False)])
+def test_one_failed_read_of_the_base_is_tried_again_and_a_refusal_is_not(err, asked, merged):
+    class Once(Aged):
+        def _api(self, path):
+            first = len([c for c in self.calls if "/commits?" in c[1]]) == 1
+            return run(1, err=err) if "/commits?" in path and first else super()._api(path)
+    gh = Once()
+    code, said_, _ = aged(gh, "13:00:00")
+    assert (code == 0) is merged is gh.prs["1"].merged, said_
+    assert len([c for c in gh.calls if "/commits?" in c[1]]) == asked
 
 
 def test_the_age_is_a_setting():

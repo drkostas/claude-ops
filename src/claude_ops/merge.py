@@ -561,6 +561,9 @@ def merge_when_green(number: str, repo: str | None = None, *, method: str = "mer
             break
         if code == 0:
             moved = _base_moved(repo, pr, gh, now())
+            if isinstance(moved, Unreadable) and moved.retry:
+                sleep(poll_s)                  # one failed read must not throw away the wait for the checks
+                moved = _base_moved(repo, pr, gh, now())
             if isinstance(moved, Unreadable):
                 return 4, f"not merged: it could not be read whether the base moved since the checks: {moved.reason}"
             aged = moved.said if moved.commits else ""
@@ -571,6 +574,9 @@ def merge_when_green(number: str, repo: str | None = None, *, method: str = "mer
         code, said, expect_head = _bring_up_to_date(number, repo, pr["headRefOid"], pr["baseRefName"], end=end,
                                                     poll_s=poll_s, gh=gh, sleep=sleep, clock=clock)
         if code != 0:
+            if code == 4 and why:
+                said += (". When a person has looked at it, a longer --refresh-checks-after (refresh_after_s) merges it on "
+                         "the checks it has")
             break
     if code != 0:
         return code, f"{said}. It was not merged on its old checks: {why}" if why else said
