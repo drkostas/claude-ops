@@ -1,11 +1,12 @@
 import json
 import os
 import subprocess
+import sys
 from datetime import datetime
 
 import pytest
 
-from claude_ops import sessions
+from claude_ops import proclist, sessions
 
 
 def test_index_reads_identity_title_and_last_activity(chat_tree, tmp_path):
@@ -116,6 +117,44 @@ def test_live_folders_asks_lsof_once_for_every_process(monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda cmd, **k: calls.append(cmd) or subprocess.CompletedProcess(cmd, 1, "", ""))
     calls.clear()
     assert sessions.live_folders() == set() and [c[0] for c in calls] == ["pgrep"]
+
+
+def test_a_program_that_the_session_left_running_is_named_and_what_its_claude_still_holds_is_not(monkeypatch):
+    mine, other = "CLAUDE_CODE_SESSION_ID=abc", "CLAUDE_CODE_SESSION_ID=abcd"
+    said = "\n".join((f"  10     1 claude --resume abc {mine}", f"  11    10 /bin/server --x {mine}", f"  12    11 deep {mine}",
+                      f"  20     1 /opt/bin/python3 -m tests {mine} A=1", f"  21    20 bash run.sh {mine}",
+                      f"  30     1 python3 {other}", "  31     1 sleep 5", "ps: a line of its own"))
+    monkeypatch.setattr(proclist, "listing", lambda: None)
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, said, ""))
+    assert sessions.programs_left("abc", 10) == [(20, "python3"), (21, "bash")]
+    assert sessions.programs_left("abcd", 99) == [(30, "python3")] and sessions.programs_left("x", 1) == []
+
+    for code, words in ((1, said), (0, ""), (0, "\n")):
+        monkeypatch.setattr(subprocess, "run", lambda cmd, c=code, w=words, **k: subprocess.CompletedProcess(cmd, c, w, "no"))
+        with pytest.raises(OSError, match="no list"):
+            sessions.programs_left("abc", 10)
+
+    def stuck(cmd, **k):
+        raise subprocess.TimeoutExpired(cmd, k["timeout"])
+    monkeypatch.setattr(subprocess, "run", stuck)
+    with pytest.raises(TimeoutError, match="ps"):
+        sessions.programs_left("abc", 10)
+
+
+@pytest.mark.skipif(proclist.listing() is None, reason="the kernel gives no list of processes here")
+def test_a_program_left_running_is_found_by_the_kernel_with_its_own_session_only():
+    here = {**os.environ, "CLAUDE_CODE_SESSION_ID": "0d0e0f10-left"}
+    runs = subprocess.Popen([sys.executable, "-c", "print('up', flush=True); input()"], env=here, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        assert runs.stdout.readline() == b"up\n"
+        assert "CLAUDE_CODE_SESSION_ID=0d0e0f10-left" in proclist.variables(runs.pid)
+        assert proclist.arguments(runs.pid)[-1].startswith("print("), "the variables are no words of the program"
+        assert [p for p, _ in sessions.programs_left("0d0e0f10-left", 2 ** 22 + 7)] == [runs.pid]
+        assert sessions.programs_left("0d0e0f10-left", os.getpid()) == [], "it hangs under the process that is asked for"
+        assert sessions.programs_left("0d0e0f10-lef", 2 ** 22 + 7) == [], "near miss, the beginning of a session id"
+    finally:
+        runs.kill()
+        runs.communicate()
 
 
 def _answers(stuck: str):

@@ -254,6 +254,104 @@ def test_a_live_database_is_opened_for_reading_only(place):
         assert ask(place, line, cfg=OPENED) is None, line
 
 
+LIVE_BY_DEFAULT = {"acts": [
+    {"what": "runs live code", "trusted_may": True, "imports": ["shop"], "commands": [r"^python -m shop\."],
+     "but": [r"\bSTAGE=test\b", r"\bPGOPTIONS=[^=]*default_transaction_read_only=on"]},
+    {"what": "prints the environment", "trusted_may": True, "commands": [r"^env(?: -0)?$", r"^printenv\b"]}],
+    "trusted": CFG["trusted"], "from_session": ["STAGE"]}
+
+
+def test_code_that_is_live_by_default_needs_the_variable_that_says_otherwise(place, monkeypatch):
+    monkeypatch.delenv("STAGE", raising=False)
+    (place / "own.py").write_text("import shop.orders\nshop.orders.send()\n")
+    code = "python3 - <<'E'\n%s\nE"
+    live = ["python3 -m shop.orders", "python3 -c 'from shop import orders; orders.send()'", code % "import shop", "python3 own.py",
+            code % "import importlib\nimportlib.import_module('shop.orders').send()", code % "import runpy\nrunpy.run_module('shop.orders')",
+            "bash -c 'python3 -m shop.orders'", "ls | xargs python3 -m shop.orders"]
+    for line in live:
+        for way in ("%s", "STAGE=live %s", "STAGE=test; %s", "STAGE=test true; %s", "(export STAGE=test); %s", "export STAGE=test; unset STAGE; %s",
+                    "export STAGE=test; export -n STAGE; %s", "export STAGE=test; STAGE=live %s", "export STAGE=test; env -u STAGE %s",
+                    "export STAGE=test; env -i PATH=/bin %s", "export OTHER=1; STAGE=test; %s", "echo STAGE=test; %s"):
+            if "|" in line and way == "export STAGE=test; STAGE=live %s":
+                continue                                          # there the variable stands in front of `ls`
+            assert "runs live code" in (ask(place, way % line, cfg=LIVE_BY_DEFAULT) or ""), way % line
+        assert ask(place, line, cfg=LIVE_BY_DEFAULT, ident="big1") is None and ask(place, line, cfg=LIVE_BY_DEFAULT, ident="") is None, line
+        for way in ("export STAGE=test; %s", "STAGE=test\nexport STAGE\n%s", "set -a; STAGE=test; %s", "export STAGE=test && cd . && %s",
+                    "export STAGE=test; unset OTHER; %s", "export STAGE=test; env -u OTHER %s", f"export {RO}; %s"):
+            assert ask(place, way % line, cfg=LIVE_BY_DEFAULT) is None, way % line
+        if "|" not in line:                                       # there the variable would stand in front of `ls`
+            assert ask(place, "STAGE=test " + line, cfg=LIVE_BY_DEFAULT) is None, line
+    for line in ("grep -rn 'import shop' .", "python3 -c 'import shopping'", "python3 -m shopping.x", code % "print('import shop')", code % "from . import shop",
+                 "cat own.py", "python3 -m json.tool shop.json"):
+        assert ask(place, line, cfg=LIVE_BY_DEFAULT) is None, line
+
+
+def test_a_variable_of_the_session_counts_when_the_settings_name_it(place, monkeypatch):
+    line = "python3 -m shop.orders"
+    monkeypatch.setenv("STAGE", "test")
+    assert ask(place, line, cfg=LIVE_BY_DEFAULT) is None and ask(place, "STAGE=test; " + line, cfg=LIVE_BY_DEFAULT) is None
+    assert ask(place, 'STAGE="$STAGE" ' + line, cfg=LIVE_BY_DEFAULT) is None and ask(place, 'export STAGE="$STAGE"; ' + line, cfg=LIVE_BY_DEFAULT) is None
+    for way in ("STAGE=live; %s", "STAGE=live %s", 'STAGE="$OTHER" %s', "unset STAGE; %s", "env -u STAGE %s", "env -i %s"):
+        assert ask(place, way % line, cfg=LIVE_BY_DEFAULT), way
+    assert ask(place, line, cfg={**LIVE_BY_DEFAULT, "from_session": []}), "a variable that the settings do not name"
+
+
+def test_a_name_with_a_number_of_the_shell_is_deleted_below_a_link(place):
+    (place / "link").symlink_to(place / "scratch")
+    cfg = json.loads(json.dumps(CFG).replace("{tmp}/scratch", "{tmp}/link"))
+    for line in ("rm {}/link/x_$$.txt", "rm {}/scratch/x_$$.txt", "rm -f {}/link/$RANDOM", "T={}/link/x_$$; rm $T", "rm {}/link/a$$/b"):
+        assert ask(place, line.format(place), cfg=cfg) is None, line
+    for line in ("rm {}/x_$$", "rm {}/link/$X/../../keep.txt", "rm {}/scratch/a$$/../../keep.txt", "rm {}/link", "rm $X", "rm {}/other/$X"):
+        assert "deletes a file" in (ask(place, line.format(place), cfg=cfg) or ""), line
+
+
+def test_a_committed_file_counts_for_what_it_imports(place, monkeypatch):
+    monkeypatch.delenv("STAGE", raising=False)
+    repo = place / "repo"
+    repo.mkdir()
+    (repo / "send.py").write_text("import subprocess\nimport shop\nsubprocess.run('notify.sh send hi', shell=True)\n")
+    (repo / "calm.py").write_text("import subprocess\nsubprocess.run('notify.sh send hi', shell=True)\n")
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.org"]
+    for step in (["init", "-q"], ["add", "send.py", "calm.py"], ["commit", "-q", "-m", "a"]):
+        subprocess.run([*git, *step], check=True)
+    cfg = {**LIVE_BY_DEFAULT, "acts": [*CFG["acts"][:1], *LIVE_BY_DEFAULT["acts"]]}
+    assert "runs live code" in ask(place, "python3 repo/send.py", cfg=cfg) and ask(place, "python3 repo/send.py", cfg=cfg, ident="big1") is None
+    assert ask(place, "STAGE=test python3 repo/send.py", cfg=cfg) is None and ask(place, "python3 repo/calm.py", cfg=cfg) is None
+
+
+def test_a_line_inside_a_substitution_is_judged(place):
+    send = "notify.sh send hi"
+    for line in ("echo $(%s)", 'echo "$(%s)"', "for i in $(%s); do ls; done", 'echo "a $(ls; %s) b"', "diff <(%s) x", "ls | tee >(%s)", "x=$(echo $(%s))",
+                 'echo "$(echo ")" "$(%s)")"', "echo 'a' \"it's $(%s)\"", "echo $(ls) $(%s)", "if [ -n \"$(%s)\" ]; then ls; fi", "echo $(\n%s\n)", "ls # it's\necho $(%s)",
+                 "cat <<'E' > x\nit's\nE\necho $(%s)"):
+        assert "sends a message" in (ask(place, line % send) or ""), line
+        assert ask(place, line % "notify.sh list") is None, line
+    for line in ("echo '$(%s)'", "echo \\$(%s\\)", "cat <<'E'\n$(%s)\nE", "echo $((1 + 2)) '%s'", "git log --grep '$(%s)'"):
+        assert ask(place, line % send) is None, line
+    assert ask(place, "cd scratch && echo $(rm old.txt)") is None and ask(place, "T=scratch; echo $(rm $T/old.txt)") is None
+    assert "deletes a file" in ask(place, "cd scratch && echo $(rm ../keep.txt)")
+    assert ask(place, "STAGE=test; echo $(migrate.sh)") and ask(place, "export STAGE=test; echo $(migrate.sh)") is None
+    line = "echo $(a); echo $(b)"
+    assert hook.substituted(line) == [("", "a"), ("echo $(a)", "b")] and hook.substituted(line, 10) == [("echo $(a)", "b")], "each one is judged once"
+    assert ask(place, "echo " + " ".join(["$(ls)"] * 60 + [f"$({send})"])), "many of them"
+
+
+def test_env_alone_prints_every_variable(place):
+    for line in ("env", "env | sort", "/usr/bin/env > x", "A=1 env", "ls && env -0", "command env", "echo $(env)", "printenv HOME"):
+        assert "prints the environment" in (ask(place, line, cfg=LIVE_BY_DEFAULT) or ""), line
+    for line in ("env A=1 ls", "env python3 x.py", "echo env", "env --help", "cat <<'E'\nenv\nE", "ls env", "cd env"):
+        assert ask(place, line, cfg=LIVE_BY_DEFAULT) is None, line
+
+
+def test_a_connection_that_is_handed_on_counts_as_opened(place):
+    code = "python3 - <<'E'\nimport psycopg, orders\nfrom env import LIVE_DSN\n%s\nE"
+    for line in ("orders.add(psycopg.connect('dbname=production'))", "orders.add(psycopg.connect(LIVE_DSN))", "orders.add(psycopg.connect(conninfo=LIVE_DSN))",
+                 "dsn = 'dbname=production'\nwith psycopg.connect(dsn) as c:\n    orders.add(c)"):
+        assert "opens the live record" in (ask(place, code % line, cfg=OPENED) or ""), line
+    for line in ("orders.add(psycopg.connect('dbname=try_test'))", "orders.add(LIVE_DSN)", "c = psycopg.connect(LIVE_DSN, options='-c default_transaction_read_only=on')\norders.add(c)"):
+        assert ask(place, code % line, cfg=OPENED) is None, line
+
+
 def test_only_a_trusted_helper_may_do_what_is_open_to_it(place):
     commit = "git commit -m x"
     assert ask(place, commit, ident="big1") is None and ask(place, commit, ident="flow1") is None

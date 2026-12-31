@@ -174,7 +174,8 @@ runs passed, 1 nothing to run again, 2 not done at the timeout, 3 a new run did 
 not read, close or reopen it, 5 a new run could not complete either, 8 not the `--head` given.
 
 `--method auto` uses the first of merge, squash and rebase the repository allows, so one command
-serves repositories with different settings. `--dependency-bump patch` or `minor` merges only a
+serves repositories with different settings. When the branch refuses that way (a straight history, for
+example), it takes the next one. `--dependency-bump patch` or `minor` merges only a
 dependency update a program may take on its own: opened by Dependabot or Renovate (another updater
 by `--bot LOGIN`, never any bot: a GitHub App with pull-request write is a bot too), changing only
 lockfiles and dependency manifests, every bump named in its title or body ("bump X from A to B")
@@ -1351,6 +1352,7 @@ These are Python modules, for a script or a scheduler that looks after many chat
 - `chat.claude_command` and `chat.resume_command` build the start and resume lines for a named chat with Remote Control. The permission mode is an argument with no default. `mcp_config` gives the chat only the MCP servers in a file of its own (`--strict-mcp-config --mcp-config <file>`). A restart keeps both flags, and `update.resume_line(..., mcp_config=...)` gives a running chat a file, or with False every server again, at its next restart.
 - `claude_ops.kept_rules` keeps long CLAUDE.md files loaded when a conversation is compacted. Claude Code reads them anew each time and writes them to the prompt cache again. `kept_rules.keep(files, folder)` writes a copy that `claude_command(..., kept=...)` puts into the system prompt, which stays cached and is shared by every session of one model. A small hook, named in the settings file it writes, gives helpers the text too, those of a workflow's script included, and adds after a compaction the lines that changed since the start. Give a running conversation this line only with a compaction right after it, because it has the text from then on (`kept_rules.loaded`). After a change that is too long for the hook, the next start gets a new copy, and `kept_rules.fits` says which sessions need one. A missing copy stops the start with an error.
 - `claude_ops.hooks.rule_at_act` is a hook that puts a rule in front of a session right before the act that needs it, so a session can start with few rules and still gets each one in time. A JSON file names the moments, such as a push or a changed file, and the rules each one brings. The call is refused once with the whole text and passes when it is sent again. After a compaction the rules come again. `--whole` names a file with all rules, which a session is told to read when the settings are broken. `python3 -P -m claude_ops.hooks.rule_at_act --config FILE --whole ALL-RULES --check` names rules that no moment brings.
+- `claude_ops.touch` keeps a closed conversation in Anthropic's prompt cache, so that opening it later reads it instead of writing it again whole. `touch.touch(resume_command, folder)` starts Claude Code with the line that would open the conversation, as a copy that is not kept, and ends it as soon as the answer begins. It says how much was read and how much was written (`found_nothing` is true when the conversation was not cached any more). The conversation's file does not change, and no hook and no MCP server runs. A caller looks at the time of the last answer first, because a touch after the cache has run out, or on another account, pays for everything.
 
 Every function that starts a process takes `env`, for callers that build their child environment themselves.
 
@@ -1854,6 +1856,12 @@ python -m venv .venv && .venv/bin/pip install -e '.[test]'
 ```
 
 The tests use temporary chat folders, fake senders and fake lock links, so they need no running chats.
+
+## Related projects
+
+- [claude-human](https://github.com/drkostas/claude-human) shows a Mac window on a phone, sends phone notifications and asks a person to do a step an agent cannot do.
+- [margin](https://github.com/drkostas/margin) publishes a repository's markdown to an Outline wiki and brings the comments back to an agent.
+- [ditto-code](https://github.com/drkostas/ditto-code) runs Claude Code on a local model.
 
 ## License
 

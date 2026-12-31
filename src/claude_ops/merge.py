@@ -18,7 +18,8 @@ the command looked at. `--follow-head` merges whatever head is green at the end 
     claude-ops merge 12 34 56 --repo owner/name --confirm-prod       # then wait for the deploy
 
 `--method auto` uses the first of merge, squash and rebase the repository allows, so one command
-serves repositories with different settings. `--dependency-bump patch|minor` refuses anything but a
+serves repositories with different settings. When the branch refuses that way (a straight history, for
+example), it takes the next one. `--dependency-bump patch|minor` refuses anything but a
 bot's update of lockfiles and manifests within that level (dependency_bump.py), before any waiting.
 `pull_request_commits` and `security_alerts` read what two more of that module's readings need, for
 a caller that merges updates by itself: whose the commits are, and which open alerts an update closes.
@@ -63,6 +64,11 @@ WAITING = {"", "PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "REQUE
 #: a workflow run that has not finished
 RUNNING = {"queued", "in_progress", "requested", "waiting", "pending", "action_required"}
 METHODS = ("merge", "squash", "rebase", "auto")
+#: GitHub's words when a branch refuses one way of merging that the repository's settings allow, because it wants a straight
+#: history for example. Nothing was merged then, so `auto` goes on with the next way
+NOT_THIS_WAY = {"merge": re.compile(r"\bmerge commits are not allowed\b", re.I),
+                "squash": re.compile(r"\bsquash merges are not allowed\b", re.I),
+                "rebase": re.compile(r"\brebase merges are not allowed\b", re.I)}
 #: the fields of a pull request as gh prints them, which `read_pull_request` gives in the same shape;
 #: the dependency gate reads the rest through gh
 FIELDS = "headRefOid,state,statusCheckRollup,mergeCommit,baseRefName"
@@ -518,6 +524,7 @@ def merge_when_green(number: str, repo: str | None = None, *, method: str = "mer
                                       dependency_bots or dependency_bump_mod.UPDATERS, follow=dependency_follow)
         if not gate.ok:
             return 6, "not merged on its own: " + gate.reason
+    others: list[str] = []                 # the ways that are left when the branch refuses the first one
     if method == "auto":
         try:
             allowed = allowed_methods(repo, gh)
@@ -525,7 +532,7 @@ def merge_when_green(number: str, repo: str | None = None, *, method: str = "mer
             return 4, f"could not read the repository's merge methods: {e}"
         if not allowed:
             return 4, "the repository allows no merge method gh knows"
-        method = allowed[0]
+        method, *others = allowed
     end = clock() + timeout_s
     asked = ""                             # the head it was asked to merge, once an update put another one on top
     while True:
@@ -543,8 +550,12 @@ def merge_when_green(number: str, repo: str | None = None, *, method: str = "mer
     if code != 0:
         return code, said
     head = pr["headRefOid"]
-    r = gh(["pr", "merge", str(number), f"--{method}", "--match-head-commit", head]
-           + (["--repo", repo] if repo else []))
+    while True:
+        r = gh(["pr", "merge", str(number), f"--{method}", "--match-head-commit", head]
+               + (["--repo", repo] if repo else []))
+        if r.returncode == 0 or not others or not NOT_THIS_WAY[method].search(r.stderr or r.stdout or ""):
+            break
+        method = others.pop(0)
     if r.returncode != 0:
         return 4, f"gh refused the merge: {(r.stderr or r.stdout).strip()[:300]}"
     after = read_pull_request(number, repo, gh, checks=False)
