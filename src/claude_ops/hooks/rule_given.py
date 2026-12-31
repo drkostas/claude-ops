@@ -31,6 +31,12 @@ class Delivery(NamedTuple):
     of: int
 
 
+#: seconds after a refusal in which a call of the same message can still follow
+RECENT = 900
+#: seconds in which a second call counts as the same message when the transcript does not say
+AT_ONCE = 2
+
+
 class _Known:
     def __init__(self):
         self.asked = []
@@ -204,8 +210,9 @@ def due(note: Path | None, ids: list[str]) -> list[str]:
     return _due(_know(_read(note)), ids)
 
 
-def take(note: Path | None, ids: list[str], text: Callable[[str], str], limit: int) -> Delivery | None:
-    """The first part of what is due now, recorded so that the next call goes on where it stopped."""
+def take(note: Path | None, ids: list[str], text: Callable[[str], str], limit: int, call: str = "") -> Delivery | None:
+    """The first part of what is due now, recorded so that the next call goes on where it stopped. `call` is the id of
+    the refused tool call, which `unread` compares with the ids of later ones."""
     if note is None:
         # without a file there is nowhere to record the delivery, so it is given and not kept
         planned = _plan(_Known(), ids, text, limit)
@@ -218,9 +225,52 @@ def take(note: Path | None, ids: list[str], text: Callable[[str], str], limit: i
         if planned is None:
             return None
         delivery, rec = planned
+        if call:
+            rec |= {"call": call, "at": time.time()}
         _append(fd, data, rec)
     _tidy(note.parent)
     return delivery
+
+
+def unread(note: Path | None, ids: list[str], payload: dict) -> list[str]:
+    """The ids among these that were given to another call of the same message, so nobody has read them yet. One
+    message can hold several calls, and the refusal of the first is only seen after the last."""
+    call = str(payload.get("tool_use_id") or "")
+    if not call or not ids:
+        return []
+    fresh: dict[str, tuple[str, float]] = {}
+    for raw in _read(note).split(b"\n"):
+        try:
+            rec = json.loads(raw)
+            if time.time() - rec["at"] < RECENT and isinstance(rec["call"], str):
+                fresh |= {i: (rec["call"], rec["at"]) for i in rec["given"] if i in ids}
+        except (ValueError, KeyError, TypeError):
+            continue
+    if not fresh:
+        return []
+    message = _messages(payload, {call, *(c for c, _ in fresh.values())})
+    return [i for i, (first, at) in fresh.items()
+            if (message[first] == message[call] if first in message and call in message else time.time() - at < AT_ONCE)]
+
+
+def _messages(payload: dict, calls: set[str]) -> dict[str, str]:
+    """The message each of these calls came in, as far as the end of the transcript holds them."""
+    from claude_ops import log_cap
+
+    out: dict[str, str] = {}
+    try:
+        data = log_cap.tail(Path(str(payload.get("transcript_path") or "")), 1024 * 1024)
+    except OSError:
+        return out
+    for raw in data.split(b"\n"):
+        if not any(c.encode() in raw for c in calls):
+            continue
+        try:
+            message = json.loads(raw)["message"]
+            out |= {b["id"]: message["id"] for b in message["content"] if b.get("type") == "tool_use" and b.get("id") in calls}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return out
 
 
 def once(note: Path | None) -> bool:

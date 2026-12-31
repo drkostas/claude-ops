@@ -5,7 +5,8 @@ A rule comes once for each conversation, right before the act that needs it. A t
 whole text of its rules in the message, and the session sends the call again as it is. A prompt gets the rules as
 added context and is not refused. A long rule comes in parts, and each next part comes with the next act. After a
 compaction or a clear the rules come again. A helper has its own list of the rules it has been given, and a resumed
-conversation keeps the list it had.
+conversation keeps the list it had. When one message holds two calls that need the same rule, both are refused,
+because nobody has read the rule before the second one.
 
 The settings are a JSON file. They name the rules and the moments:
 
@@ -143,10 +144,17 @@ def _judge(a: argparse.Namespace, payload: dict, config: Path, rules, event: str
     if note is None:
         return _unrecorded(event, payload, ids, whole)
     try:
-        got = rule_given.take(note, ids, body, LIMIT if tool else PROMPT_LIMIT)
+        got = rule_given.take(note, ids, body, LIMIT if tool else PROMPT_LIMIT, str(payload.get("tool_use_id") or ""))
     except OSError:
         return _unrecorded(event, payload, ids, whole)
     if got is None:
+        waiting = rule_given.unread(note, ids, payload) if tool else []
+        if waiting:
+            rule_given.log(payload, moments=[m["name"] for m in moments], unread=waiting)
+            print(f"Blocked: the rules for this call ({', '.join(waiting)[:500]}) came with the refusal of another call in "
+                  "the same message, so they have not been read yet. Read them first. The call may be sent again as it "
+                  "is.", file=sys.stderr)
+            return 2
         return 0
 
     if not tool:

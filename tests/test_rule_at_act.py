@@ -403,37 +403,69 @@ def test_a_real_call_costs_little_beside_python_start(world):
     src = os.path.dirname(os.path.dirname(os.path.dirname(rule_at_act.__file__)))
     env = {**os.environ, "PYTHONPATH": src}
     code = (
-        "import sys, time\n"
+        "import importlib, sys, time\n"
         "start = time.process_time()\n"
-        "from claude_ops.hooks import rule_at_act\n"
-        "rule_at_act.main(['--config', sys.argv[1]])\n"
+        "importlib.import_module('claude_ops.hooks.' + sys.argv[1]).main(sys.argv[2:])\n"
         "print(time.process_time() - start)\n"
     )
-    timings = []
-    for i in range(5):
-        payload = json.dumps(push(f"s-{i}", transcript_path=str(transcript)))
-        run = subprocess.run([sys.executable, "-c", code, str(cfg)], input=payload, env=env,
-                             capture_output=True, text=True)
+
+    def took(name, *args):
+        run = subprocess.run([sys.executable, "-c", code, name, *args], env=env, capture_output=True, text=True,
+                             input=json.dumps(push(f"{name}-{len(ours)}", transcript_path=str(transcript))))
         assert run.returncode == 0, run.stderr
-        assert "Blocked:" in run.stderr
-        timings.append(float(run.stdout))
-    best = min(timings)
-    detail = ""
-    if best >= 0.05:
-        # Profile one more run only on failure, so passing runs stay quick.
-        profile = subprocess.run([sys.executable, "-X", "importtime", "-c", code, str(cfg)],
-                                 input=json.dumps(push("s-profile", transcript_path=str(transcript))),
-                                 env=env, capture_output=True, text=True)
-        rows = []
-        for line in profile.stderr.splitlines():
-            if not line.startswith("import time:"):
-                continue
-            cells = line.split("|")
-            if cells[1].strip().isdigit():
-                rows.append((int(cells[1]), line))
-        rows.sort(reverse=True)
-        detail = "\n".join(line for _, line in rows[:25])
-    assert best < 0.05, detail
+        assert ("Blocked:" in run.stderr) == (name == "rule_at_act")
+        return float(run.stdout)
+
+    # An older hook on the same call, in turn with this one, so a slow or busy machine changes both alike.
+    ours, older = [], []
+    for _ in range(5):
+        older.append(took("guide_files"))
+        ours.append(took("rule_at_act", "--config", str(cfg)))
+    assert min(ours) < 2 * min(older), (ours, older)
+
+
+def said_in(path, *messages):
+    """A transcript with one line for each tool call, the way Claude Code writes it: (message id, call id)."""
+    path.write_text("".join(json.dumps({"type": "assistant", "message": {"id": m, "content": [
+        {"type": "tool_use", "id": c, "name": "Bash", "input": {}}]}}) + "\n" for m, c in messages))
+    return str(path)
+
+
+def test_a_second_call_of_the_same_message_is_refused_too(world, say):
+    cfg = setup(world)
+    seen = {"transcript_path": said_in(world / "t.jsonl", ("m1", "c1"), ("m1", "c2"))}
+    assert say(cfg, push(tool_use_id="c1", **seen))[0] == 2
+    rc, _, err = say(cfg, push(tool_use_id="c2", **seen))
+    assert rc == 2 and err.startswith("Blocked:") and "same message" in err and "(a)" in err
+    # another call of that message that needs no rule goes on
+    assert say(cfg, call("ls", tool_use_id="c2", **seen))[0] == 0
+
+
+def test_the_next_message_passes_at_once(world, say):
+    cfg = setup(world)
+    seen = {"transcript_path": said_in(world / "t.jsonl", ("m1", "c1"), ("m2", "c2"))}
+    assert say(cfg, push(tool_use_id="c1", **seen))[0] == 2
+    assert say(cfg, push(tool_use_id="c2", **seen)) == (0, "", "")
+
+
+def test_the_same_message_counts_long_after_the_first_refusal(world, say, monkeypatch):
+    # the first calls of a message can run for minutes before the last one starts
+    cfg = setup(world)
+    seen = {"transcript_path": said_in(world / "t.jsonl", ("m1", "c1"), ("m1", "c2"))}
+    assert say(cfg, push(tool_use_id="c1", **seen))[0] == 2
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now + 600)
+    assert say(cfg, push(tool_use_id="c2", **seen))[0] == 2
+
+
+def test_without_a_transcript_only_a_call_right_after_counts_as_the_same_message(world, say, monkeypatch):
+    cfg = setup(world)
+    assert say(cfg, push(tool_use_id="c1"))[0] == 2
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now + 0.5)
+    assert say(cfg, push(tool_use_id="c2"))[0] == 2
+    monkeypatch.setattr(time, "time", lambda: now + 3)
+    assert say(cfg, push(tool_use_id="c2")) == (0, "", "")
 
 
 def test_the_chain_refuses_the_first_time_and_passes_the_second(world):
