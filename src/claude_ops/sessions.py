@@ -51,6 +51,7 @@ PGREP_S = 10.0
 #: how long the one lsof may take, in seconds: it reads one folder for each claude process, which
 #: takes milliseconds for dozens of them, so an answer still missing after this means it is stuck
 LSOF_S = 10.0
+PS_S = 10.0
 
 
 def _text_of(content) -> str:
@@ -244,6 +245,38 @@ def live_folders(*, env: Mapping[str, str] | None = None, max_age: float = 0.0) 
         raise TimeoutError(f"lsof did not answer within {LSOF_S:g} seconds") from e
     out.update(ln[1:] for ln in r.stdout.splitlines() if ln.startswith("n"))
     return out
+
+
+def programs_left(session: str, claude: int, *, env: Mapping[str, str] | None = None) -> list[tuple[int, str]]:
+    """The programs that the session's own commands started and that no longer hang under its Claude process `claude`, such as a
+    detached test run: (process id, name). Ending the session leaves them running, with nobody there to read what they say.
+
+    Claude Code gives each command CLAUDE_CODE_SESSION_ID, and every program it starts takes it along. Of a program whose
+    environment the system hides, as macOS does for its own, nothing is known. Raises TimeoutError when `ps` has not answered
+    within PS_S, never an empty list for it."""
+    try:
+        said = subprocess.run(["ps", "-axwwE", "-o", "pid=,ppid=,command="], capture_output=True, text=True, errors="replace", env=env,
+                              timeout=PS_S).stdout
+    except subprocess.TimeoutExpired as e:
+        raise TimeoutError(f"ps did not answer within {PS_S:g} seconds") from e
+    parent, its = {}, {}
+    for line in said.splitlines():
+        words = line.split(None, 2)
+        if len(words) == 3 and words[0].isdigit() and words[1].isdigit():
+            parent[int(words[0])] = int(words[1])
+            if f"CLAUDE_CODE_SESSION_ID={session}" in words[2].split():
+                its[int(words[0])] = Path(words[2].split()[0]).name
+
+    def under(pid: int) -> bool:
+        seen = set()
+        while pid not in seen and pid > 1:
+            if pid == claude:
+                return True
+            seen.add(pid)
+            pid = parent.get(pid, 0)
+        return False
+
+    return sorted((pid, name) for pid, name in its.items() if not under(pid))
 
 
 def annotate(idx: list[dict], live: set[str] | None = None, now: float | None = None, *, env: Mapping[str, str] | None = None) -> list[dict]:

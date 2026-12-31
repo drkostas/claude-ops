@@ -118,6 +118,22 @@ def test_live_folders_asks_lsof_once_for_every_process(monkeypatch):
     assert sessions.live_folders() == set() and [c[0] for c in calls] == ["pgrep"]
 
 
+def test_a_program_that_the_session_left_running_is_named_and_what_its_claude_still_holds_is_not(monkeypatch):
+    mine, other = "CLAUDE_CODE_SESSION_ID=abc", "CLAUDE_CODE_SESSION_ID=abcd"
+    said = "\n".join((f"  10     1 claude --resume abc {mine}", f"  11    10 /bin/server --x {mine}", f"  12    11 deep {mine}",
+                      f"  20     1 /opt/bin/python3 -m tests {mine} A=1", f"  21    20 bash run.sh {mine}",
+                      f"  30     1 python3 {other}", "  31     1 sleep 5", "ps: a line of its own"))
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, said, ""))
+    assert sessions.programs_left("abc", 10) == [(20, "python3"), (21, "bash")]
+    assert sessions.programs_left("abcd", 99) == [(30, "python3")] and sessions.programs_left("x", 1) == []
+
+    def stuck(cmd, **k):
+        raise subprocess.TimeoutExpired(cmd, k["timeout"])
+    monkeypatch.setattr(subprocess, "run", stuck)
+    with pytest.raises(TimeoutError, match="ps"):
+        sessions.programs_left("abc", 10)
+
+
 def _answers(stuck: str):
     """A stand-in for subprocess.run where `stuck` does not answer in time and the others answer at once."""
     def run(cmd, **k):
