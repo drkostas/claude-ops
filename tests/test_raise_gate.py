@@ -208,15 +208,17 @@ def test_a_fault_nobody_recorded_is_held_whatever_the_message_claims(tmp_path):
 def test_near_misses_of_a_report_are_held(tmp_path):
     for text in ("The build failed on two pages.",                     # a fault, of something else
                  "I will open the page after lunch.",                  # the word, and no fault
-                 "The reopen button failed.", "open-door failed."):    # the word only inside another
+                 "The reopen button failed.", "`open-door` failed.",   # the word only inside another
+                 "The page did not open, it failed.",                  # an everyday word, not written as a tool
+                 "I tried `open`. It took a while. The build failed."):    # the fault two sentences on
         assert rg.check(timed(*FAULT), asking(tmp_path, text), "s-1"), text
 
 
 def test_each_failed_tool_needs_its_report(tmp_path):
     both = [*FAULT, call("b", "Bash", command="toolA frob"), result("b", "usage: toolA frob")]
-    why = rg.check(timed(*both), asking(tmp_path, "open refused a good id"), "s-1")
+    why = rg.check(timed(*both), asking(tmp_path, "`open` refused a good id"), "s-1")
     assert "`toolA`" in why and "`open`" not in why
-    assert rg.check(timed(*both), asking(tmp_path, "open refused a good id, and toolA has a wrong usage text"), "s-1") is None
+    assert rg.check(timed(*both), asking(tmp_path, "`open` refused a good id, and the tool toolA has a wrong usage text"), "s-1") is None
 
 
 def test_with_no_answer_the_line_is_asked_for_as_before(tmp_path):
@@ -249,3 +251,19 @@ def test_the_event_gives_the_session(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"transcript_path": str(path), "session_id": "s-7"})))
     assert rg.main([]) == 0
     assert "nothing you recorded" in capsys.readouterr().out and (tmp_path / "args").read_text().startswith("s-7 ")
+
+
+def test_an_everyday_word_is_no_name_of_a_tool():
+    said = "The release of #4871 failed in its gate, so I look again later. When it is done I send a note."
+    for name in ("done", "note", "later", "release"):
+        assert not rg.reports(said, name, CFG), name
+        for real in (f"`{name}` refused a good id.", f"mcp__svc__{name} failed twice.", f"The tool {name} timed out.",
+                     f"I called `{name}(item)` once. It broke on a good id."):
+            assert rg.reports(real, name, CFG), real
+    assert not rg.reports("The margin of the page is wrong.", "margin", CFG)
+    assert rg.reports("ship_queue timed out.", "ship_queue", CFG) and rg.reports("claude-ops failed.", "claude-ops", CFG)
+    assert rg.reports("mcp__svc__ship_queue timed out.", "ship_queue", CFG)
+    assert not rg.reports("my_ship_queue2 failed.", "ship_queue", CFG)
+    # the number of a pull request says nothing about a call, and a command written with its arguments does
+    assert not rg.reports("It told me that claude-ops #563 merged, which is wrong.", "claude-ops", CFG)
+    assert rg.reports("`margin link README.md` failed twice.", "margin", CFG)

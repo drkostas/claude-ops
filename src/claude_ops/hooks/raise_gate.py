@@ -30,8 +30,9 @@ A line in a message is a claim, and nobody has to believe it. With `raised_comma
 items and notes are kept instead, and the message needs no line at all. The command gets two more arguments,
 the session's id and the time the turn began (ISO 8601), and prints what the session recorded since then, one JSON
 string a line. A failed tool counts as raised when one of these texts names it (`mcp__service__list_all` is
-`list_all`, a command is its program) and holds one of `fault_words`, so an item about something else is no
-report of the fault. The fault that was the session's own mistake is said the same way, in a note. When the
+`list_all`, a command is its program) and holds one of `fault_words` in the same sentence or the next one, so an
+item about something else is no report of the fault. A name that is an everyday word (`done`, `note`) counts
+only in backticks, with "mcp__" before it or directly after the word tool. The fault that was the session's own mistake is said the same way, in a note. When the
 command fails, prints anything else or takes longer than ten seconds, nothing is known, and the line is asked
 for as without it.
 
@@ -86,6 +87,7 @@ NONE = re.compile(r"^\W*(?:none|nothing|no items?)\b\W*(.*)$", re.I)
 #: the beginnings of the words by which a text says that something went wrong
 FAULT_WORDS = ("fault", "fail", "refus", "error", "broke", "crash", "mistake", "timed out", "wrong", "bug")
 COMMAND_TIMEOUT_S = 10
+_SENTENCE = re.compile(r"(?<=[.!?])\s+|\n+")
 NEXT_HEADING = re.compile(r"^\s{0,3}(?:#{1,6}\s|\d+\.\s+\*{2}|\*{2}[^*]+\*{2}\s*$|---\s*$)")
 
 
@@ -241,10 +243,22 @@ def recorded(cfg: Config, session: str, since: str) -> list[str] | None:
     return texts if r.returncode == 0 and all(isinstance(t, str) for t in texts) else None
 
 
+def _names(name: str) -> re.Pattern:
+    """How a text names this tool. A name with "_" or "-" is no everyday word and counts as it stands. Any other
+    (`done`, `note`, `release`) is one, so it counts only when it is written as a tool: in backticks, alone or with
+    its arguments, with "mcp__" before it, or directly after the word tool."""
+    n = re.escape(name)
+    if re.search(r"[_-]", name):
+        # "toolA #12" is a pull request of that program's repository and says nothing about a call of it
+        return re.compile(rf"(?<![A-Za-z0-9-]){n.replace('_', '[_-]')}(?![\w-]|\s*#\d)", re.I)
+    return re.compile(rf"`{n}(?=[`(\s])(?!\s*#\d)|\bmcp__\w+__{n}(?![\w-])|\btool\s+[`'\"]?{n}(?![\w-]|\s*#\d)", re.I)
+
+
 def reports(text: str, name: str, cfg: Config) -> bool:
-    """Does this text name the tool and say that something went wrong with it?"""
-    said = re.search(rf"(?<![\w-]){re.escape(name).replace('_', '[_-]')}(?![\w-])", text, re.I)
-    return bool(said) and any(re.search(rf"\b{re.escape(w)}", text, re.I) for w in cfg.fault_words)
+    """Does this text name the tool and say, in the same sentence or the one after it, that something went wrong?"""
+    said, sentences = _names(name), [s for s in _SENTENCE.split(text) if s.strip()]
+    wrong = [any(re.search(rf"\b{re.escape(w)}", s, re.I) for w in cfg.fault_words) for s in sentences]
+    return any(said.search(s) and any(wrong[i:i + 2]) for i, s in enumerate(sentences))
 
 
 def unrecorded(hit: list[tuple[str, str, str]], texts: list[str], cfg: Config) -> str | None:
