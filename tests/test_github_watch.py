@@ -167,3 +167,91 @@ def test_an_unlinked_commit_is_ours_when_its_git_author_or_committer_says_so():
     })
     events = item_events("o/p", 3, pull_request=True, me="me", also_me=("me@example.org", "my name"), get=get)
     assert [(e["id"], e["who"]) for e in events] == [("commit:4", "Someone Else")]
+
+
+# Posts since a time
+
+import pytest  # noqa: E402
+
+from claude_ops.github_watch import (ListCut, asked_threads, changed_repositories,  # noqa: E402
+                                     repository_posts, thread_posts)
+
+SINCE = "2026-01-31T00:00:00Z"
+BEFORE, AFTER, LATER = "2026-01-30T23:59:59Z", "2026-01-31T09:00:00Z", "2026-01-31T10:00:00Z"
+
+
+def test_repository_posts_are_every_new_post_by_someone_else_with_its_text():
+    get, asked = fake_lists({
+        "/repos/o/p/issues": [
+            {"number": 1, "title": "Old issue", "user": THEM, "created_at": BEFORE, "html_url": "u1", "body": "old"},
+            {"number": 2, "title": "New issue", "user": THEM, "created_at": AFTER, "html_url": "u2", "body": "whole text"},
+            {"number": 3, "title": "My issue", "user": ME, "created_at": AFTER, "html_url": "u3", "body": "mine"},
+            {"number": 4, "title": "A change", "user": THEM, "created_at": BEFORE, "html_url": "u4",
+             "pull_request": {}, "body": ""}],
+        "/repos/o/p/issues/comments": [
+            {"id": 10, "issue_url": "https://api.github.com/repos/o/p/issues/1", "user": THEM,
+             "created_at": LATER, "html_url": "c10", "body": "a reply"},
+            {"id": 11, "issue_url": "https://api.github.com/repos/o/p/issues/1", "user": THEM,
+             "created_at": BEFORE, "html_url": "c11", "body": "edited later, written before"},
+            {"id": 12, "issue_url": "https://api.github.com/repos/o/p/issues/2", "user": BOT,
+             "created_at": LATER, "html_url": "c12", "body": "a bot"}],
+        "/repos/o/p/pulls/comments": [
+            {"id": 20, "pull_request_url": "https://api.github.com/repos/o/p/pulls/4", "user": THEM,
+             "created_at": AFTER, "html_url": "r20", "body": "on a line"}],
+        "/repos/o/p/pulls/4/reviews": [
+            {"id": 30, "state": "CHANGES_REQUESTED", "user": THEM, "submitted_at": LATER, "html_url": "v30", "body": "no"},
+            {"id": 31, "state": "PENDING", "user": THEM, "submitted_at": None}]})
+    posts = repository_posts("o/p", SINCE, me="me", get=get)
+    assert [p["id"] for p in posts] == ["issue:o/p#2", "review_comment:20", "comment:10", "review:30"]
+    assert posts[0]["body"] == "whole text" and posts[0]["who"] == "maintainer" and posts[0]["title"] == "New issue"
+    assert posts[2]["number"] == 1 and posts[2]["title"] == "Old issue"
+    assert posts[3]["kind"] == "review:changes_requested" and posts[3]["number"] == 4
+    assert all(f"since={SINCE}" in a for a in asked if not a.startswith("/repos/o/p/pulls/4/"))
+
+
+def test_a_list_longer_than_is_read_raises_rather_than_return_a_part():
+    def get(path):
+        return [{"number": i, "user": THEM, "created_at": AFTER} for i in range(100)]
+    with pytest.raises(ListCut):
+        repository_posts("o/p", SINCE, me="me", get=get)
+
+
+def test_thread_posts_read_one_pull_request():
+    get, asked = fake_lists({
+        "/repos/o/p/issues/7": {"number": 7, "title": "T", "user": ME, "created_at": AFTER, "pull_request": {}},
+        "/repos/o/p/issues/7/comments": [{"id": 1, "user": THEM, "created_at": LATER, "body": "@me please look"}],
+        "/repos/o/p/pulls/7/comments": [],
+        "/repos/o/p/pulls/7/reviews": []})
+    posts = thread_posts("o/p", 7, SINCE, me="me", get=get)
+    assert [(p["id"], p["body"], p["title"]) for p in posts] == [("comment:1", "@me please look", "T")]
+    assert len(asked) == 4
+
+
+def test_changed_repositories_come_from_one_search_and_a_partial_answer_raises():
+    asked = []
+
+    def get(path):
+        asked.append(path)
+        return {"incomplete_results": False, "items": [
+            {"repository_url": "https://api.github.com/repos/o/b"}, {"repository_url": "https://api.github.com/repos/o/a"},
+            {"repository_url": "https://api.github.com/repos/o/b"}]}
+    assert changed_repositories("o", SINCE, get=get) == ["o/a", "o/b"]
+    assert "user:o+updated:%3E%3D2026-01-31T00:00:00Z" in asked[0].replace(">=", "%3E%3D")
+    with pytest.raises(ListCut):
+        changed_repositories("o", SINCE, get=lambda p: {"incomplete_results": True, "items": []})
+
+
+def test_asked_threads_keep_only_what_asks_the_user_personally():
+    get, asked = fake_lists({"/notifications": [
+        {"id": "1", "reason": "mention", "repository": {"full_name": "o/p"}, "updated_at": AFTER,
+         "subject": {"type": "Issue", "title": "Hi", "url": "https://api.github.com/repos/o/p/issues/5"}},
+        {"id": "2", "reason": "subscribed", "repository": {"full_name": "o/q"}, "updated_at": AFTER,
+         "subject": {"type": "Issue", "title": "Watched only", "url": "https://api.github.com/repos/o/q/issues/1"}},
+        {"id": "3", "reason": "review_requested", "repository": {"full_name": "o/p"}, "updated_at": AFTER,
+         "subject": {"type": "PullRequest", "title": "Look", "url": "https://api.github.com/repos/o/p/pulls/6"}},
+        {"id": "4", "reason": "mention", "repository": {"full_name": "o/p"}, "updated_at": AFTER,
+         "subject": {"type": "Discussion", "title": "Talk", "url": None}}]})
+    threads = asked_threads(SINCE, get=get)
+    assert [(t["id"], t["number"], t["url"]) for t in threads] == [
+        ("1", 5, "https://github.com/o/p/issues/5"), ("3", 6, "https://github.com/o/p/pull/6"), ("4", None, "")]
+    assert "participating=true" in asked[0] and "all=true" in asked[0]
