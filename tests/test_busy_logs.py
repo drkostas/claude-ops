@@ -78,14 +78,13 @@ def test_each_refusal_and_each_call_sent_again_is_counted(place, capsys):
     with open(bl.COUNT()) as f:
         text = f.read()
     rows = [json.loads(line) for line in text.splitlines()]
-    assert [(r["kind"], r["program"]) for r in rows] == [("refused", "run.py"), ("sent again", "run.py"),
-        ("sent again", "run.py")]
+    assert [(r["kind"], r["program"]) for r in rows] == [("refused", "run.py"), ("sent again", "run.py")]
     assert all(set(r) == {"at", "kind", "program"} for r in rows)
     assert "s3cret" not in text and "build.log" not in text and "tail" not in text
     assert os.stat(bl.COUNT()).st_mode & 0o777 == 0o600
-    assert bl.main(["--count"]) == 0 and capsys.readouterr().out == "refused 1\nsent again 2\n"
+    assert bl.main(["--count"]) == 0 and capsys.readouterr().out == "refused 1\nsent again 1\n"
     assert bl.count("2999-01-01T00:00:00Z") == {"refused": 0, "sent again": 0}
-    assert bl.count("2000-01-01T00:00:00") == {"refused": 1, "sent again": 2}
+    assert bl.count("2000-01-01T00:00:00") == {"refused": 1, "sent again": 1}
 
 
 @pytest.mark.parametrize("wake", [None, "false", "", "/no/such/program", "'unfinished"])

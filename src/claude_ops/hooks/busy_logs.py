@@ -119,12 +119,12 @@ def _memory(session: str) -> str:
 
 
 def _recall(path: str) -> dict:
-    """{"start|log": [last read, job pid, refused at or 0]}. A file that cannot be read counts as empty."""
+    """{"start|log": [last read, job pid, refused at or 0, sent again counted]}. A file that cannot be read counts as empty."""
     try:
         with open(path) as f:
             kept = json.load(f)
         return {k: v for k, v in kept.items()
-                if isinstance(v, list) and len(v) in (2, 3) and isinstance(v[0], (int, float))}
+                if isinstance(v, list) and len(v) in (2, 3, 4) and isinstance(v[0], (int, float))}
     except (OSError, ValueError, AttributeError):
         return {}
 
@@ -222,9 +222,10 @@ def check(payload: dict, wake_check: str | None = None, now: float | None = None
         _counted("refused", name, now)
         return 2, (f"Blocked: {said}. A wake waits for it, and a read is free again {_span(AGAIN_S)} after the last "
                    "one. The same call may be sent again when you need it now.")
-    memory.update({keys[p]: [now, rows[p].get("pid"), refused[keys[p]]] for p in paths})
+    counted = excused and all(len(memory[k]) > 3 and memory[k][3] for k in keys.values())
+    memory.update({keys[p]: [now, rows[p].get("pid"), refused[keys[p]], 1 if excused else 0] for p in paths})
     _remember(path, memory, now)
-    if excused:
+    if excused and not counted:         # the call sent again once, never every read in the free minutes after it
         _counted("sent again", name, now)
     if not said:
         return 0, ""
