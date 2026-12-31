@@ -174,7 +174,8 @@ runs passed, 1 nothing to run again, 2 not done at the timeout, 3 a new run did 
 not read, close or reopen it, 5 a new run could not complete either, 8 not the `--head` given.
 
 `--method auto` uses the first of merge, squash and rebase the repository allows, so one command
-serves repositories with different settings. `--dependency-bump patch` or `minor` merges only a
+serves repositories with different settings. When the branch refuses that way (a straight history, for
+example), it takes the next one. `--dependency-bump patch` or `minor` merges only a
 dependency update a program may take on its own: opened by Dependabot or Renovate (another updater
 by `--bot LOGIN`, never any bot: a GitHub App with pull-request write is a bot too), changing only
 lockfiles and dependency manifests, every bump named in its title or body ("bump X from A to B")
