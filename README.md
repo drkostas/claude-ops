@@ -1237,6 +1237,16 @@ footprint.packed_by_nobody_gb(both, kernel_memory.read_compressor().pages)   # 5
 
 Four things that go wrong on a Mac that runs for weeks, each without a message. The kernel numbers processes in a signed 32-bit number that only a restart sets back, and a Mac that runs tests all day can use it up within weeks. `starts()` reads how far it is, in about 2 milliseconds and with no program started. Spotlight can lose a folder and still say that indexing is enabled, so `known()` counts what it finds. It can also keep the old files and learn of no new one, so `behind_hours()`, called once an hour, leaves a small file each time and asks whether the search knows the earlier ones. And a background program of macOS can grow by gigabytes, which `footprint_gb` cannot read because it belongs to another user. `every_gb()` asks `top` once for all of them, and `largest_of_macos()` finds that program behind a browser that is larger still. `every_size()` also says how much of each program macOS has compressed, and `packed_by_nobody_gb()` what is left over, compressed memory that belongs to no program any more and that no list of programs shows. Each answers None when it could not look.
 
+## Find the browsers that tests left running
+
+```bash
+claude-ops left-browsers
+# 0.04 GB in 3 process(es) since 2026-01-01 11:52, first pid 4711, /var/folders/.../T/audit-x1
+# 1 browser(s) left behind, 0.04 GB
+```
+
+A test or a page audit that is ended before it closes its browser leaves it running, with no window that shows it. `left_browsers.left()` finds those whose starter is gone, that have no window (`--headless`) or a profile in a temporary folder, and that have run for three hours. A person's own browser never counts. It ends nothing, and the profile folder often names the tool that has to be repaired.
+
 ## Notice a Mac that stands still
 
 ```python
