@@ -476,3 +476,12 @@ def test_the_chain_refuses_the_first_time_and_passes_the_second(world):
     assert rc == 2 and err.startswith("Blocked:")
     rc, _, _ = chain.chain(raw, [step], str(world / "chain"))
     assert rc == 0
+
+def test_a_changed_rule_stops_the_call_again(world, say):
+    cfg = setup(world)
+    assert say(cfg, push())[0] == 2
+    assert say(cfg, push())[0] == 0
+    (world / "rules.json").write_text(json.dumps({"a": "Use the sandbox, and say so."}))
+    rc, _, err = say(cfg, push())
+    assert rc == 2 and "Use the sandbox, and say so." in err
+    assert say(cfg, push())[0] == 0

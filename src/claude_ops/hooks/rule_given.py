@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import functools
+import hashlib
 import json
 import os
 import time
@@ -40,8 +42,8 @@ AT_ONCE = 2
 class _Known:
     def __init__(self):
         self.asked = []
-        self.had = set()
-        self.progress = {}
+        self.had = {}         # a rule that came whole, and the mark of the text that came
+        self.progress = {}    # a rule that came in part, how far, and the mark of its text
         self.last = None
         self.told = False
 
@@ -80,20 +82,26 @@ def _know(data: bytes) -> _Known:
         given = rec.get("given")
         if isinstance(given, dict):
             for i, v in given.items():
-                if v is True:
-                    k.had.add(i)
+                if isinstance(v, str):
+                    k.had[i] = v
                     k.progress.pop(i, None)
-                elif type(v) is int and i not in k.had:
-                    k.progress[i] = v
+                elif isinstance(v, list) and len(v) == 2 and type(v[0]) is int and isinstance(v[1], str):
+                    k.had.pop(i, None)
+                    k.progress[i] = (v[0], v[1])
         part, of = rec.get("part"), rec.get("of")
         if type(part) is int and type(of) is int:
             k.last = (part, of)
     return k
 
 
-def _due(k: _Known, ids: list[str]) -> list[str]:
+def _mark(text: str) -> str:
+    """A short mark of a rule's text, so that a rule whose words changed comes again."""
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
+def _due(k: _Known, ids: list[str], text: Callable[[str], str]) -> list[str]:
     owed = [i for i in k.asked if i not in k.had]
-    more = [i for i in dict.fromkeys(ids) if i not in k.had and i not in owed]
+    more = [i for i in dict.fromkeys(ids) if i not in owed and (i not in k.had or k.had[i] != _mark(text(i)))]
     return owed + more
 
 
@@ -145,7 +153,7 @@ def _append(fd: int, data: bytes, rec: dict) -> None:
         raise OSError("the record was only partly written")
 
 
-def _pack(ids: list[str], progress: dict[str, int], text: Callable[[str], str], limit: int) -> list[list[Slice]]:
+def _pack(ids: list[str], progress: dict[str, tuple[int, str]], text: Callable[[str], str], limit: int) -> list[list[Slice]]:
     room = limit - FRAME
     parts: list[list[Slice]] = []
     cur: list[Slice] = []
@@ -156,10 +164,9 @@ def _pack(ids: list[str], progress: dict[str, int], text: Callable[[str], str], 
         if room <= over:
             # with no room past the heading an empty part is never filled, and the loop would not end
             raise ValueError(f"limit {limit} leaves no room for the rule {i}")
-        at = progress.get(i, 0)
-        if at > 0 and at >= len(whole):
-            # the rule got shorter since it was last given, so the old place is past its end and must start over
-            at = 0
+        at, mark = progress.get(i, (0, ""))
+        if at and (mark != _mark(whole) or at >= len(whole)):
+            at = 0         # its words changed since the first part came, so it starts over
         while True:
             rest = whole[at:]
             need = len(rest) + over
@@ -182,17 +189,19 @@ def _pack(ids: list[str], progress: dict[str, int], text: Callable[[str], str], 
 
 
 def _plan(k: _Known, ids: list[str], text: Callable[[str], str], limit: int) -> tuple[Delivery, dict] | None:
-    due_ids = _due(k, ids)
+    text = functools.cache(text)
+    due_ids = _due(k, ids, text)
     if not due_ids:
         return None
     parts = _pack(due_ids, k.progress, text, limit)
     first = parts[0]
     part = k.last[0] + 1 if k.last and k.last[0] < k.last[1] else 1
     of = part - 1 + len(parts)
-    given: dict[str, bool | int] = {}
+    given: dict[str, str | list] = {}
     for s in first:
         done = s.start + len(s.text)
-        given[s.id] = True if done == s.size else done
+        mark = _mark(text(s.id))
+        given[s.id] = mark if done == s.size else [done, mark]
     rec = {"asked": list(dict.fromkeys(ids)), "given": given, "part": part, "of": of}
     return Delivery(first, part, of), rec
 
@@ -205,9 +214,9 @@ def _tidy(folder: Path) -> None:
                     old.unlink(missing_ok=True)
 
 
-def due(note: Path | None, ids: list[str]) -> list[str]:
+def due(note: Path | None, ids: list[str], text: Callable[[str], str]) -> list[str]:
     """The ids that take would work on, in its order, read without writing anything."""
-    return _due(_know(_read(note)), ids)
+    return _due(_know(_read(note)), ids, text)
 
 
 def take(note: Path | None, ids: list[str], text: Callable[[str], str], limit: int, call: str = "") -> Delivery | None:

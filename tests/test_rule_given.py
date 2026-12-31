@@ -64,9 +64,9 @@ def test_an_odd_agent_id_gives_no_note():
 def test_forget_makes_the_rule_due_again():
     n = rule_given.note(payload())
     rule_given.take(n, ["r1"], lambda i: "be brief", 2000)
-    assert rule_given.due(n, ["r1"]) == []
+    assert rule_given.due(n, ["r1"], lambda i: "be brief") == []
     rule_given.forget(n)
-    assert rule_given.due(n, ["r1"]) == ["r1"]
+    assert rule_given.due(n, ["r1"], lambda i: "be brief") == ["r1"]
     assert n.is_file() and n.read_text() == ""
 
 
@@ -103,7 +103,7 @@ def test_a_changed_text_is_given_whole_after_the_parts(kind):
     assert len(d.slices) == 1
     assert d.slices[0].start == 0
     assert d.slices[0].text == new
-    assert rule_given.due(n, ["long"]) == []
+    assert rule_given.due(n, ["long"], lambda i: new) == []
     assert rule_given.take(n, [], lambda i: new, 30000) is None
 
 
@@ -119,7 +119,7 @@ def test_rules_that_fit_in_a_part_arrive_whole_and_once():
     assert [s.start for s in db.slices] == [0]
     assert db.slices[0].text == texts["b"]
     assert rule_given.take(n, [], texts.__getitem__, 30000) is None
-    assert rule_given.due(n, ["a", "b"]) == []
+    assert rule_given.due(n, ["a", "b"], texts.__getitem__) == []
 
 
 @pytest.mark.parametrize("ids", [[], ["other"]])
@@ -138,7 +138,7 @@ def test_what_is_owed_comes_with_the_next_take(ids):
 def test_take_without_ids_and_due_create_no_file():
     n = rule_given.note(payload())
     assert rule_given.take(n, [], lambda i: "", 2000) is None
-    assert rule_given.due(n, ["r1"]) == ["r1"]
+    assert rule_given.due(n, ["r1"], lambda i: "be brief") == ["r1"]
     assert not n.exists()
 
 
@@ -157,7 +157,7 @@ def test_processes_at_once_each_take_their_rule():
     errs = [p.communicate()[1] for p in ps]
     assert [p.returncode for p in ps] == [0] * 6, errs
     n = rule_given.note(payload())
-    assert rule_given.due(n, ids) == []
+    assert rule_given.due(n, ids, lambda i: "text") == []
 
 
 def test_a_failed_write_leaves_the_rule_due(monkeypatch):
@@ -173,7 +173,7 @@ def test_a_failed_write_leaves_the_rule_due(monkeypatch):
     with pytest.raises(OSError):
         rule_given.once(n)
     monkeypatch.setattr(rule_given.os, "write", real)
-    assert rule_given.due(n, ["r1"]) == ["r1"]
+    assert rule_given.due(n, ["r1"], lambda i: "be brief") == ["r1"]
 
 
 def test_a_half_write_raises_and_leaves_the_file_as_it_was(monkeypatch):
@@ -186,7 +186,7 @@ def test_a_half_write_raises_and_leaves_the_file_as_it_was(monkeypatch):
         rule_given.take(n, ["r1"], lambda i: "b", 2000)
     monkeypatch.setattr(rule_given.os, "write", real)
     assert n.read_bytes() == before
-    assert rule_given.due(n, ["r1"]) == ["r1"]
+    assert rule_given.due(n, ["r1"], lambda i: "be brief") == ["r1"]
 
 
 def test_a_broken_line_does_not_hide_the_lines_after_it():
@@ -195,7 +195,7 @@ def test_a_broken_line_does_not_hide_the_lines_after_it():
     with n.open("a", encoding="utf-8") as f:
         f.write("this is not a record\n")
     rule_given.take(n, ["r1"], lambda i: "b", 2000)
-    assert rule_given.due(n, ["r0", "r1"]) == []
+    assert rule_given.due(n, ["r0", "r1"], {"r0": "a", "r1": "b"}.__getitem__) == []
 
 
 def test_once_is_true_the_first_time_and_false_after():
@@ -246,3 +246,20 @@ def test_a_folder_that_cannot_be_made_raises_nothing(monkeypatch, tmp_path):
     blocker.write_text("x", encoding="utf-8")
     monkeypatch.setenv("CLAUDE_OPS_GUIDE_FILES", str(blocker / "sub"))
     assert rule_given.log({"session_id": "s-1"}, tool="Bash") is None
+
+def test_a_rule_whose_words_changed_comes_again():
+    n = rule_given.note(payload())
+    rule_given.take(n, ["r1", "r2"], {"r1": "be brief", "r2": "be kind"}.__getitem__, 2000)
+    new = {"r1": "be brief, always", "r2": "be kind"}.__getitem__
+    d = rule_given.take(n, ["r1", "r2"], new, 2000)
+    assert [(s.id, s.text) for s in d.slices] == [("r1", "be brief, always")]
+    assert rule_given.take(n, ["r1", "r2"], new, 2000) is None
+
+
+def test_a_rule_that_changes_between_its_parts_starts_over_even_at_the_same_length():
+    n = rule_given.note(payload())
+    rule_given.take(n, ["long"], lambda i: "x" * 70000, 30000)
+    got = ""
+    while d := rule_given.take(n, [], lambda i: "y" * 70000, 30000):
+        got += d.slices[0].text
+    assert got == "y" * 70000

@@ -5,7 +5,7 @@ A rule comes once for each conversation, right before the act that needs it. A t
 whole text of its rules in the message, and the session sends the call again as it is. A prompt gets the rules as
 added context and is not refused. A long rule comes in parts, and each next part comes with the next act. After a
 compaction or a clear the rules come again. A helper has its own list of the rules it has been given, and a resumed
-conversation keeps the list it had. When one message holds two calls that need the same rule, both are refused,
+conversation keeps the list it had. A rule whose words changed since then comes again. When one message holds two calls that need the same rule, both are refused,
 because nobody has read the rule before the second one.
 
 The settings are a JSON file. They name the rules and the moments:
@@ -236,7 +236,14 @@ def _by_hand(a: argparse.Namespace) -> int:
         print(f"{m['name']}: {', '.join(names)}" if names else f"{m['name']}: no rule")
     ids = _ids(rules, moments)
     note = rule_given.note(payload)
-    brought = rule_given.due(note, ids) if note is not None else ids
+    
+    def body(rule_id: str) -> str:
+        try:
+            return rule_moments.text(rules, rule_id)
+        except rule_moments.Unreadable:
+            return ""
+
+    brought = rule_given.due(note, ids, body) if note is not None else ids
     print(f"Would bring now: {', '.join(brought)}" if brought else "Would bring nothing now.")
     return 0
 
