@@ -362,6 +362,9 @@ PIPED_WRONG = [
     "newprogram <<'E'\nls | wc -l\nrc=$?\nE",                 # a program that is not known here
     "cat > notes.txt <<E\nDon't wait: $(make | tail; echo $?)\nE",      # the shell runs it while it makes the text
     "git commit -F - <<E\n`make | tail; echo $?`\nE",
+    "cat > notes.txt <<E\n$(echo ')'; make | tail; echo $?)\nE",       # a bracket in quotes ends nothing
+    "cat > notes.txt <<E\n$(echo \")\"; make | tail; echo $?)\nE",
+    "cat > notes.txt <<E\n$(echo \\); make | tail; echo $?)\nE",
     "cmd | grep -q ok\nrc=$?\necho $rc",                     # the next line, assigned
     "cmd | grep ok\nif [ $? -eq 0 ]; then echo yes; fi",     # the next line, tested
     'make check | tail -5; echo "rc $?"',                    # one line, after a semicolon, double quoted
@@ -399,6 +402,7 @@ PIPED_RIGHT = [
     "cat > notes.txt <<'E'\n$(make | tail; echo $?)\nE",      # a quoted delimiter: nothing in it runs
     "cat > notes.txt <<E\nmake | tail, then echo \\$? there\nE",
     "cat > notes.txt <<E\nWrite \\$(make | tail; echo $?) there\nE",
+    "cat > notes.txt <<E\n$(echo '(') is how make | tail; echo $? begins\nE",   # the text after a bracket in quotes
     "cat > steps.txt <<'E'\nls | wc -l\nrc=$?\nE\nwc -l steps.txt; bash other.txt",
     "make check\nrc=$?\necho $rc",                           # ⭐ the form the refusal recommends
     "cmd | grep ok\nsomething_else",                         # a pipe with no status read

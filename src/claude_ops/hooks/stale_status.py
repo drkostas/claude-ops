@@ -712,12 +712,9 @@ def _given_by(body: str) -> list[str]:
             i += 2
             continue
         if body.startswith("$(", i) and not body.startswith("$((", i):
-            depth, j = 1, i + 2
-            while j < len(body) and depth:
-                depth += (body[j] == "(") - (body[j] == ")")
-                j += 1
-            out.append(body[i + 2:j - 1] if depth == 0 else body[i + 2:])
-            i = j
+            end = commandline.end_of_substitution(body, i + 2)
+            out.append(body[i + 2:end])
+            i = len(body) if end is None else end + 1
             continue
         if body[i] == "`":
             end = body.find("`", i + 1)

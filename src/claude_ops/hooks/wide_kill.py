@@ -376,56 +376,6 @@ def producers(steps: list[list[str]], cfg: dict, resolve: Resolver, strict: bool
     return None
 
 
-def _bracket_after(text: str, i: int) -> int | None:
-    """The index of the `)` that ends what began just before `i`, as the shell finds it. A bracket in quotes, behind a
-    backslash or in a comment is a letter, and a `$(...)` between double quotes has quotes of its own. None when it never ends."""
-    depth, start = 0, i
-    while i < len(text):
-        c = text[i]
-        if c == "\\":
-            i += 2
-            continue
-        if c == "'":
-            ansi = i > start and text[i - 1] == "$"
-            i += 1
-            while i < len(text) and text[i] != "'":
-                i += 2 if ansi and text[i] == "\\" else 1
-        elif c == '"':
-            i += 1
-            while i < len(text) and text[i] != '"':
-                if text.startswith("$(", i):
-                    end = _bracket_after(text, i + 2)
-                    if end is None:
-                        return None
-                    i = end
-                i += 2 if text[i] == "\\" else 1
-        elif c == "#" and (i == start or text[i - 1] in " \t\n;&|("):
-            end = text.find("\n", i)
-            if end < 0:
-                return None
-            i = end
-        elif c == ")" and depth == 0:
-            return i
-        else:
-            depth += (c == "(") - (c == ")")
-        i += 1
-    return None
-
-
-def _end_of_substitution(text: str, i: int) -> int | None:
-    """Where the substitution ends whose text begins at `i`. When the quotes in it do not pair, the brackets alone are
-    counted, so that it is still read."""
-    end = _bracket_after(text, i)
-    if end is not None:
-        return end
-    depth = 0
-    for j in range(i, len(text)):
-        if text[j] == ")" and depth == 0:
-            return j
-        depth += (text[j] == "(") - (text[j] == ")")
-    return None
-
-
 def split_substitutions(command: str) -> tuple[str, list[str]]:
     """The command with each `$(...)`, `<(...)` and backtick substitution replaced by a marker word, and
     the text of each. Single-quoted text and here-document bodies are data and are never read."""
@@ -449,7 +399,7 @@ def split_substitutions(command: str) -> tuple[str, list[str]]:
             double = not double
         elif command.startswith("$(", i) and not command.startswith("$((", i) or \
                 command.startswith("<(", i) and not double and not command.startswith("<((", i):
-            end = _end_of_substitution(command, i + 2)
+            end = commandline.end_of_substitution(command, i + 2)
             if end is not None:
                 subs.append(command[i + 2:end])
                 out.append(f"__sub{len(subs) - 1}__")
