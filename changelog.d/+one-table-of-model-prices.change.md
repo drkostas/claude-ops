@@ -1,0 +1,1 @@
+`claude-ops model-prices` keeps one table of what every Claude model costs, read from Anthropic's public price page, and says when a number changed. `model_prices.cost` prices a request with it. A page that cannot be read or looks different leaves the old table in place, with its age.

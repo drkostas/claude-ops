@@ -1,0 +1,1 @@
+`claude_ops.hooks.helper_acts` is a new hook that keeps the acts of a session away from the helpers (subagents) it starts: sending a message, changing a live database, making a commit, deleting files, or whatever the settings name. Helpers of a kind and a model you trust can keep some of them. The session itself is never judged, and with no settings nothing is refused.

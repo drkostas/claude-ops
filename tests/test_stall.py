@@ -104,6 +104,24 @@ def test_a_transcript_that_keeps_changing_is_never_stalled_and_times_out(tmp_pat
     assert clock.t - START == 2 * 3600 and STALL_EXIT["timeout"] == 2
 
 
+def test_a_turn_a_hook_ended_is_over_and_one_that_goes_on_is_not(tmp_path):
+    """A hook can end the turn right after a call. The last answer is then a tool result, and the session rests."""
+    ended_by_hook = {"type": "attachment", "attachment": {"type": "hook_stopped_continuation", "hookEvent": "PostToolUse"}}
+    other_note = {"type": "attachment", "attachment": {"type": "hook_additional_context", "hookEvent": "PostToolUse"}}
+
+    def state(*records):
+        return turn_state(write(tmp_path / "s.jsonl", list(records)))
+
+    assert state(user("go"), TOOL_CALL, TOOL_RESULT, ended_by_hook) == "ended"
+    # with two calls at once the note can stand between their results
+    assert state(user("go"), TOOL_CALL, ended_by_hook, TOOL_RESULT) == "ended"
+    # near misses: no note, a note of another kind, the note of an earlier turn, and a message after it
+    assert state(user("go"), TOOL_CALL, TOOL_RESULT) == "tool result"
+    assert state(user("go"), TOOL_CALL, TOOL_RESULT, other_note) == "tool result"
+    assert state(user("go"), TOOL_CALL, TOOL_RESULT, ended_by_hook, user("more"), TOOL_CALL, TOOL_RESULT) == "tool result"
+    assert state(user("go"), TOOL_CALL, TOOL_RESULT, ended_by_hook, user("more")) == "message"
+
+
 def test_an_api_error_ends_the_wait_at_once(tmp_path):
     err = assistant([{"type": "text", "text": "API Error: the usage limit was reached"}], stop="stop_sequence",
                     n=4, isApiErrorMessage=True)

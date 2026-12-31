@@ -1,0 +1,1 @@
+`claude-ops meter limits` keeps how much of each Claude limit is used in tenths of a point, where a status line shows whole points. It asks Claude Code itself, which uses no model and takes about a second. `claude-ops meter serve --limits-every 90` keeps one reading every 90 seconds beside the tokens.

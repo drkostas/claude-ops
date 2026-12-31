@@ -1,5 +1,7 @@
 """A program that keeps the version it began with, run against a real checkout that moves while it runs."""
+import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -8,6 +10,7 @@ import pytest
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 ENV = {"PATH": os.environ["PATH"], "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1", "PYTHONPATH": str(SRC),
+       "PYTHONDONTWRITEBYTECODE": "1",   # a compiled copy is taken for two versions of one size, written in one second
        "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@example.org", "GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@example.org"}
 
 
@@ -104,3 +107,89 @@ def test_a_missing_module_stays_missing(checkout):
     live, new = checkout
     r = run(live, new, "import app.nowhere")
     assert "ModuleNotFoundError: No module named 'app.nowhere'" in r.stderr
+
+
+def test_a_git_that_gives_no_text_is_said_in_one_line_and_the_new_file_is_loaded(checkout):
+    live, new = checkout
+    r = run(live, new, "import app.added\n"                       # on the disk now, and in no commit the program began with
+                       "def gone(*a, **kw):\n    raise FileNotFoundError('git')\nsubprocess.run = gone\n"
+                       "from app.sub import leaf\nprint(app.added.found, leaf.found)")
+    lines = r.stderr.splitlines()
+    assert r.stdout == "added new leaf\n" and len(lines) == 3, r.stderr       # app.added, app.sub and app.sub.leaf
+    assert "app.added was written after this program began" in lines[0] and "app/added.py" in lines[0]
+    assert "app.sub.leaf was written after this program began" in lines[2] and "FileNotFoundError" in lines[2]
+
+
+def test_a_module_that_git_gave_is_loaded_without_a_word(checkout):
+    live, new = checkout
+    r = run(live, new, "import app.late, app.gone, app.same\nfrom app.sub import leaf")
+    assert (r.returncode, r.stderr) == (0, "")
+
+
+def write_new_files(live, new):
+    """The first half of a move: the files are new, and the commit is the old one still."""
+    for name in ("app/words.py", "app/late.py"):
+        (live / name).write_text(git(live, "show", f"{new}:{name}") + "\n")
+
+
+def start(live, ask):
+    return subprocess.run([sys.executable, "-c", f"import app, {ask}"], cwd=live, env=ENV, capture_output=True, text=True,
+                          timeout=60, check=False)
+
+
+def test_a_program_that_starts_in_the_middle_of_a_move_has_the_old_version_whole(checkout):
+    live, new = checkout
+    lock = Path(git(live, "rev-parse", "--path-format=absolute", "--git-path", "index.lock"))
+    lock.touch()                                                  # git takes it before it writes a file
+    write_new_files(live, new)
+    r = start(live, "app.words; print(app.words.old_name)")
+    assert (r.stdout, r.stderr) == ("old\n", "")
+    lock.unlink()                                                 # the same files with no move under way are what stands there
+    r = start(live, "app.words; print(app.words.new_name)")
+    assert (r.stdout, r.stderr) == ("new\n", "")
+
+
+def test_a_lock_that_a_dead_git_left_says_nothing(checkout):
+    live, new = checkout
+    lock = Path(git(live, "rev-parse", "--path-format=absolute", "--git-path", "index.lock"))
+    lock.touch()
+    os.utime(lock, (1_700_000_000, 1_700_000_000))
+    write_new_files(live, new)
+    r = start(live, "app.words; print(app.words.new_name)")
+    assert (r.stdout, r.stderr) == ("new\n", "")
+
+
+def test_the_hook_chain_keeps_every_step_at_the_version_it_began_with(tmp_path):
+    """A step moves the checkout, as a deployment does while the chain runs, and the next step needs a name of the old one."""
+    live = tmp_path / "live"
+    shutil.copytree(SRC, live / "src", ignore=shutil.ignore_patterns("__pycache__", "*.egg-info"))
+    git(live, "init", "-q", "-b", "main")
+    hooks = "src/claude_ops/hooks"
+    first = ("import json, subprocess\nfrom . import zz_words\n\n\ndef main():\n"
+             f"    subprocess.run(['git', '-C', {str(live)!r}, 'checkout', '-q', '--detach', 'main'], check=True)\n    return 0\n")
+    second = "import sys\nfrom .zz_words import {0}\n\n\ndef main():\n    print('Blocked: {0}', file=sys.stderr)\n    return 2\n"
+    old = commit(live, {f"{hooks}/zz_words.py": "old_name = 1\n", f"{hooks}/zz_first.py": first,
+                        f"{hooks}/zz_second.py": second.format("old_name")}, "old")
+    commit(live, {f"{hooks}/zz_words.py": "new_name = 1\n", f"{hooks}/zz_second.py": second.format("new_name")}, "new")
+    git(live, "checkout", "-q", "--detach", old)
+    (tmp_path / "chain.json").write_text(json.dumps({"steps": [{"module": "claude_ops.hooks.zz_first"},
+                                                               {"module": "claude_ops.hooks.zz_second"}]}))
+
+    def call():
+        return subprocess.run([sys.executable, "-m", "claude_ops.hooks.chain", "--config", str(tmp_path / "chain.json"),
+                               "--state", str(tmp_path / "state")], input='{"tool_name": "Bash", "tool_input": {}}', cwd=tmp_path,
+                              env={**ENV, "PYTHONPATH": str(live / "src")}, capture_output=True, text=True, timeout=60, check=False)
+    during, after = call(), call()
+    assert (during.returncode, during.stderr.strip()) == (2, "Blocked: old_name")
+    assert (after.returncode, after.stderr.strip()) == (2, "Blocked: new_name")
+
+
+def test_a_slow_git_gets_its_seconds_once_for_all_files_together(checkout):
+    live, new = checkout
+    r = run(live, new, "import time\nasked = []\n"
+                       "def slow(*a, timeout, **kw):\n    asked.append(timeout)\n    time.sleep(0.2)\n"
+                       "    raise subprocess.TimeoutExpired(a, timeout)\nsubprocess.run = slow\n"
+                       "sys.meta_path[0].git_s = 0.1\n"
+                       "import app.added\nfrom app.sub import leaf\nprint(asked, app.added.found, leaf.found)")
+    assert r.stdout == "[0.1] added new leaf\n", r.stderr              # the first file took all of it, and the others are the new ones
+    assert "git had no time left" in r.stderr

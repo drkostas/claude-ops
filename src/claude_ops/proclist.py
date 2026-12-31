@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ctypes
 import functools
+import itertools
 import os
 import struct
 import sys
@@ -168,9 +169,8 @@ def _ended(pid: int) -> bool:
         return False
 
 
-def arguments(pid: int, room=None) -> list[str] | None:
-    """The words `pid` was started with, the program first. None when it has ended, belongs to another user, or could
-    not be read. `room` is a buffer of ARG_MAX bytes to use again, for a caller that asks for many."""
+def _started_with(pid: int, room=None) -> tuple[int, list[bytes]] | None:
+    """(how many words `pid` was started with, those words and then its variables), or None when it could not be read."""
     libs = _libraries()
     if libs is None:
         return None
@@ -178,11 +178,25 @@ def arguments(pid: int, room=None) -> list[str] | None:
     size = ctypes.c_size_t(len(room))
     if libs[0].sysctl((ctypes.c_int * 3)(1, 49, pid), 3, room, ctypes.byref(size), None, 0):   # KERN_PROCARGS2
         return None
-    # the number of words, the program's path, padding, then the words; the environment after them is not read
+    # the number of words, the program's path, padding, the words, the variables, an empty one, then what the system adds
     held = ctypes.string_at(room, size.value)
-    count = int.from_bytes(held[:4], sys.byteorder)
-    words = held[4:].partition(b"\0")[2].lstrip(b"\0").split(b"\0")[:count]
-    return [w.decode(errors="replace") for w in words] or None
+    return int.from_bytes(held[:4], sys.byteorder), held[4:].partition(b"\0")[2].lstrip(b"\0").split(b"\0")
+
+
+def arguments(pid: int, room=None) -> list[str] | None:
+    """The words `pid` was started with, the program first. None when it has ended, belongs to another user, or could
+    not be read. `room` is a buffer of ARG_MAX bytes to use again, for a caller that asks for many."""
+    count, held = _started_with(pid, room) or (0, [])
+    return [w.decode(errors="replace") for w in held[:count]] or None
+
+
+def variables(pid: int, room=None) -> list[str] | None:
+    """The environment `pid` was started with, each as NAME=value. None as for `arguments`, and an empty list for a program
+    whose environment the system hides, as macOS does for its own."""
+    got = _started_with(pid, room)
+    if got is None:
+        return None
+    return [w.decode(errors="replace") for w in itertools.takewhile(bool, got[1][got[0]:])]
 
 
 def snapshot() -> dict[int, tuple[Process, list[str] | None]] | None:

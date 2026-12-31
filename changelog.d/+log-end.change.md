@@ -1,0 +1,1 @@
+`claude-ops log-end FILE` (and `claude_ops.log_end.read`) says how a command ended in at most 30 lines of its log. They are the last lines, and before them the first ones that report a failure. A line that shows a password or a key is left out, progress lines become one, and a log that several runs append to is read for one run only.

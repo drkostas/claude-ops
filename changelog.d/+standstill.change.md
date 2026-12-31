@@ -1,0 +1,1 @@
+`claude_ops.standstill` notices a Mac that has stopped answering while it still lasts (`watch`), keeps a picture of what every program waits for (`picture`), says when that picture really began (`taken_at`), and who holds things up (`held_up`).

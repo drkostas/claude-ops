@@ -295,6 +295,8 @@ def stale_lines(text: str) -> list[tuple[int, str]]:
 
 
 def first_line(path: str) -> str:
+    if not os.path.isfile(path):               # opening a named pipe waits for whoever writes to it
+        return ""
     try:
         with open(path, errors="replace") as f:
             return f.readline()
@@ -654,6 +656,88 @@ def _masked(text: str) -> str:
     return "".join(out)
 
 
+#: `<(` and `>(` open a command whose output or input stands as a file. Its pipes end inside it
+_AS_A_FILE = re.compile(r"[<>]\(")
+
+
+def _apart(masked: str) -> tuple[str, list[str]]:
+    """(`masked` with the inside of each `<(...)` and `>(...)` blanked, those insides). The status after
+    `diff <(sort a | uniq) <(sort b | uniq)` is diff's, since each of the two pipelines ends in a process of its
+    own. `$(...)` stays, because `x=$(a | b)` has the status of the last program in it."""
+    out, insides, i = list(masked), [], 0
+    while m := _AS_A_FILE.search(masked, i):
+        depth, j = 1, m.end()
+        while j < len(masked) and depth:
+            depth += (masked[j] == "(") - (masked[j] == ")")
+            j += 1
+        if depth:                                  # never closed: read it as it stands
+            break
+        insides.append(masked[m.end():j - 1])
+        out[m.end():j - 1] = " " * (j - 1 - m.end())
+        i = j
+    return "".join(out), insides
+
+
+#: programs that take a here-document as a text or as code of their own, never as shell commands
+_TAKES_TEXT = {"cat", "tee", "git", "gh", "psql", "sqlite3", "mysql", "node", "ruby", "perl", "curl", "patch", "pbcopy", "bc", "grep",
+               "egrep", "fgrep", "rg", "sed", "awk", "jq", "head", "tail", "wc", "sort", "uniq", "cut", "tr", "diff", "read"}
+
+
+def _runs_as_shell(steps: list[dict], i: int, body: str) -> bool:
+    """Whether the shell runs `body`, which step `i` is given: in that step, behind a pipe, or from a file it is written
+    to. What the line does not show counts as run: a program not known here, and a file whose name does not say what it
+    is for."""
+    words = commandline.unwrap(steps[i]["words"])
+    names = [os.path.basename(w) for w in words]
+    if any(n in commandline.SHELLS for n in names) or names[:1] and names[0] in ("source", "."):
+        return True                                  # a shell, ssh, or a program told to start one
+    if names and not (names[0] in _TAKES_TEXT or commandline.PYTHON.match(names[0])):
+        return True
+    files = set(steps[i]["writes"] + steps[i]["appends"]) | ({w for w in words[1:] if w[:1] != "-"} if names[:1] == ["tee"] else set())
+    for f in files - commandline.NOT_FILES:                     # what it is given goes on into a file, or behind a pipe
+        name = os.path.basename(f)
+        if is_shell(f, body) or "." not in name.lstrip(".") or "$" in name or any(
+                name == os.path.basename(w) and (at == 0 or os.path.basename(later[0]) in commandline.SHELLS | {"source", "."})
+                for step in steps[i + 1:] if (later := commandline.unwrap(step["words"])) for at, w in enumerate(later)):
+            return True
+    return i + 1 < len(steps) and steps[i + 1]["piped"] and _runs_as_shell(steps, i + 1, body)
+
+
+def _given_by(body: str) -> list[str]:
+    """The texts of the `$(...)` and backquotes in a here-document whose delimiter is not quoted. The shell runs them
+    while it makes the text, and a quote is a letter like any other there."""
+    out, i = [], 0
+    while i < len(body):
+        if body[i] == "\\":
+            i += 2
+            continue
+        if body.startswith("$(", i) and not body.startswith("$((", i):
+            end = commandline.end_of_substitution(body, i + 2)
+            out.append(body[i + 2:end])
+            i = len(body) if end is None else end + 1
+            continue
+        if body[i] == "`":
+            end = body.find("`", i + 1)
+            end = len(body) if end < 0 else end
+            out.append(body[i + 1:end])
+            i = end
+        i += 1
+    return out
+
+
+def _bodies_that_run(command: str) -> list[str]:
+    """What the shell runs of the here-documents of `command`: the whole body when it runs as commands, and what stands
+    in `$(...)` in a body that is only a text, unless its delimiter is quoted."""
+    if "<<" not in command:
+        return []
+    steps = commandline.parse(command)
+    out = [cmd["heredoc"] for i, cmd in enumerate(steps) if cmd["heredoc"] and _runs_as_shell(steps, i, cmd["heredoc"])]
+    for m in commandline.HEREDOC_PARTS.finditer(command):
+        if not m.group(2) and "\\" not in command[m.end(1):m.start(3)] and m.group(5) not in out:
+            out += _given_by(m.group(5) or "")
+    return out
+
+
 def piped_status(command: str) -> str | None:
     """The SHAPE of a status read after a pipe in `command`, or None. ⛔ NEVER any text from `command`.
 
@@ -671,21 +755,36 @@ def piped_status(command: str) -> str | None:
     Only a status that is USED is refused. One thrown away decides nothing, and refusing it would be noise:
     in a corpus of 20,885 transcripts the ratio is 2,059 used against 39 discarded, 53 to 1.
     """
-    masked = _masked(command)
+    for body in _bodies_that_run(command):
+        if shape := piped_status(body):
+            return shape
+    masked = _masked(commandline.without_heredoc_bodies(command))
     # ⛔ COMMENTS ARE NOT COMMANDS. A `#` outside quotes runs to the end of its line, so `# rc=$?` reads a
     # status nowhere. Masking quotes first is what makes this safe to do by position.
     masked = re.sub(r"#[^\n]*", "", masked)
+    whole = masked
+    masked, insides = _apart(masked)
+    for inside in insides:
+        if shape := piped_status(inside):
+            return shape
     # ⛔ A SEMICOLON IS A STATEMENT BREAK AND NOT A PIPELINE BREAK, which is the distinction that matters.
     # In `make test | tail -5; echo "rc $?"` the `$?` after the `;` is still the PIPELINE's status, so it is
     # tail's and not make's: the fault, on one line, with no newline anywhere. So the statements are ordered
     # and each one that holds a pipeline is read against its own tail AND against the one after it.
-    stmts = [x for x in re.split(r";|\n|&&|\|\|", masked)]
+    # `$?` in the first command of a `<(...)` is still the status of the statement before, so that part is shown there.
+    spans, at = [], 0
+    for m in [*re.finditer(r";|\n|&&|\|\|", masked), None]:
+        spans.append((at, m.start() if m else len(masked)))
+        at = m.end() if m else at
+    stmts = [masked[a:b] for a, b in spans]
+    firsts = [" ".join([masked[a:b], *(re.split(r"[;\n|&]", whole[o.end():])[0] for o in _AS_A_FILE.finditer(masked, a, b))])
+              for a, b in spans]
     for i, stmt in enumerate(stmts):
         if not (m := _PIPE.search(stmt)):
             continue
         if _STATUS_USED.search(stmt[m.end():]):
             return "a pipeline, and then $? used in the same statement"
-        if i + 1 < len(stmts) and _STATUS_USED.search(stmts[i + 1]):
+        if i + 1 < len(stmts) and _STATUS_USED.search(firsts[i + 1]):
             return "a pipeline, and then $? used in the statement after it"
     return None
 

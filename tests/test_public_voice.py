@@ -898,3 +898,11 @@ def test_the_one_reading_of_what_a_command_sends_lives_in_commandline():
     names = commandline.sent_file_words(f"{API} -F body=@/x/y.md -f note=/x/y.md", "/")
     assert [bool(n.search(f"{API} -F body=@/x/y.md -f note=/x/y.md")) for n in names] == [True]
     assert commandline.without_sent_files(f"{API} -F body=@/x/y.md -f note=/x/y.md", "/").endswith("note=/x/y.md")
+
+
+def test_the_placeholders_of_gh_api_are_the_folder(cfg, public, private):
+    for shape in ("{owner}/{repo}", ":owner/:repo"):
+        call = f"gh api 'repos/{shape}/issues' -f body='about zorblax'"
+        for folder, refused in ((public, True), (private, False)):
+            got = pv.check({"tool_name": "Bash", "tool_input": {"command": call}, "cwd": str(folder)}, cfg)
+            assert bool(got) is refused, (shape, folder)

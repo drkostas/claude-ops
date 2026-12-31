@@ -142,6 +142,23 @@ time.sleep(60)
 """
 
 
+NICE = "import os; print(os.nice(0))"
+
+
+@pytest.mark.parametrize("asked, got", [([], 5), (["--nice", "7"], 7)])
+def test_the_command_has_the_callers_priority_or_the_one_asked_for(mac, asked, got):
+    p = mac("start", *asked, "--", sys.executable, "-c", NICE, preexec_fn=lambda: os.nice(5))
+    out, err = p.communicate(timeout=60)
+    assert (p.returncode, out, err) == (0, f"{got}\n", "")
+
+
+@pytest.mark.parametrize("asked, got", [("0", 5), ("7", 7)])
+def test_in_the_ordinary_way_a_priority_can_only_become_worse(mac, asked, got):
+    p = mac("refuse", "--nice", asked, "--", sys.executable, "-c", NICE, preexec_fn=lambda: os.nice(5))
+    out, _err = p.communicate(timeout=60)
+    assert (p.returncode, out) == (0, f"{got}\n")
+
+
 def test_a_reader_of_parents_finds_the_caller(mac):
     up = "import os, subprocess; print(subprocess.run(['ps', '-ww', '-o', 'command=', '-p', str(os.getppid())], capture_output=True, text=True).stdout)"
     p = mac("start", "--", sys.executable, "-c", up)
@@ -249,3 +266,11 @@ def test_the_real_launchd_starts_it_outside_the_callers_tree():
     r = subprocess.run([sys.executable, "-m", "claude_ops.own_share", "--", sys.executable, "-c", parent], capture_output=True, text=True,
                        timeout=100, env={**os.environ, "PYTHONPATH": SRC})
     assert (r.returncode, r.stdout, r.stderr) == (0, "1\n", "")
+
+
+@pytest.mark.skipif(sys.platform != "darwin" or bool(os.environ.get("CI")), reason="needs the launchd of a Mac somebody is logged in to")
+@pytest.mark.parametrize("asked, got", [([], 5), (["--nice", "0"], 0)])
+def test_the_real_launchd_gives_a_better_priority_than_the_callers(asked, got):
+    r = subprocess.run([sys.executable, "-m", "claude_ops.own_share", *asked, "--", sys.executable, "-c", NICE], capture_output=True, text=True,
+                       timeout=100, env={**os.environ, "PYTHONPATH": SRC}, preexec_fn=lambda: os.nice(5))
+    assert (r.returncode, r.stdout, r.stderr) == (0, f"{got}\n", "")

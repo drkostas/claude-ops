@@ -1,0 +1,1 @@
+`claude-ops share-files` lets a new git worktree share the files it has in common with another checkout (APFS), so that it takes almost no space. git compares every shared file with the commit afterwards. With `--hook` it runs as git's `post-checkout` hook.

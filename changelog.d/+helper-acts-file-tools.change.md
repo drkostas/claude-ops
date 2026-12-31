@@ -1,0 +1,1 @@
+`replaces_inside` of `claude_ops.hooks.helper_acts` now also holds for the tools Write, Edit, MultiEdit and NotebookEdit when the hook is given their calls, for `curl -so FILE`, `plutil`, `tar`, `unzip` and `chmod`, and for a path that a Python program puts together with `pathlib` before it writes there.

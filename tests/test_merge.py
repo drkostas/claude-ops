@@ -172,6 +172,44 @@ def test_auto_picks_the_first_method_the_repository_allows():
     assert code == 4 and "no merge method" in said
 
 
+class StraightHistory(FakeGh):
+    """A repository whose settings allow every way, and whose branch refuses the ways in `refused` in GitHub's words."""
+
+    def __init__(self, *a, refused=("Merge commits",), **kw):
+        super().__init__(*a, **kw)
+        self.refused = {{"Merge commits": "--merge", "Squash merges": "--squash", "Rebase merges": "--rebase"}[w]: w for w in refused}
+
+    def __call__(self, args):
+        if args[:2] == ["pr", "merge"] and args[3] in self.refused:
+            self.calls.append(args)
+            return run(1, err=f"GraphQL: {self.refused[args[3]]} are not allowed on this repository. (mergePullRequest)")
+        return super().__call__(args)
+
+
+def asked(gh):
+    return [c[3] for c in gh.calls if c[:2] == ["pr", "merge"]]
+
+
+def test_auto_takes_the_next_way_when_the_branch_refuses_one():
+    gh = StraightHistory([[check_run("tests")]])
+    code, said = go(gh, method="auto")
+    assert code == 0 and "(squash)" in said and asked(gh) == ["--merge", "--squash"]
+    assert all(c[c.index("--match-head-commit") + 1] == HEAD for c in gh.calls if c[:2] == ["pr", "merge"])
+    # a way the repository's settings do not allow is not tried
+    gh = StraightHistory([[check_run("tests")]], allowed=("merge", "rebase"))
+    assert go(gh, method="auto")[0] == 0 and asked(gh) == ["--merge", "--rebase"]
+
+
+def test_a_refusal_for_another_reason_or_of_every_way_ends_it():
+    gh = StraightHistory([[check_run("tests")]], refused=("Merge commits", "Squash merges", "Rebase merges"))
+    code, said = go(gh, method="auto")
+    assert code == 4 and "Rebase merges are not allowed" in said and asked(gh) == ["--merge", "--squash", "--rebase"]
+    gh = FakeGh([[check_run("tests")]], merge_code=1)
+    assert go(gh, method="auto")[0] == 4 and asked(gh) == ["--merge"], "a head that moved is no reason to try another way"
+    gh = StraightHistory([[check_run("tests")]])
+    assert go(gh, method="merge")[0] == 4 and asked(gh) == ["--merge"], "a way the caller named is the only one"
+
+
 def test_dependency_bump_merges_only_a_bots_update_within_the_level():
     gh = FakeGh([[check_run("tests")]])
     code, said = go(gh, dependency_bump="minor")

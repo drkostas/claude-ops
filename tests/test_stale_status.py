@@ -3,8 +3,10 @@ is refused in a Write, an Edit, a MultiEdit and in text a Bash command writes in
 else goes through."""
 import io
 import json
+import os
 import shutil
 import subprocess
+import threading
 
 import pytest
 
@@ -351,6 +353,18 @@ def _bash(command, background=False):
 
 
 PIPED_WRONG = [
+    "make | tail\ndiff <(echo $?) b",                         # the first command of a <( ) reads the statement before
+    "make | tail; diff <(sort a) <(echo $?; sort b)",
+    "cat > steps.txt <<'E'\nls | wc -l\nrc=$?\nE\nbash steps.txt",      # a file the line itself hands to a shell
+    "cat > steps.txt <<'E'\nls | wc -l\nrc=$?\nE\nchmod +x steps.txt; ./steps.txt",
+    "cat > ~/bin/step <<'E'\nls | wc -l\nrc=$?\nE",           # a name that does not say what the file is for
+    'cat > "$F.txt" <<\'E\'\nls | wc -l\nrc=$?\nE',
+    "newprogram <<'E'\nls | wc -l\nrc=$?\nE",                 # a program that is not known here
+    "cat > notes.txt <<E\nDon't wait: $(make | tail; echo $?)\nE",      # the shell runs it while it makes the text
+    "git commit -F - <<E\n`make | tail; echo $?`\nE",
+    "cat > notes.txt <<E\n$(echo ')'; make | tail; echo $?)\nE",       # a bracket in quotes ends nothing
+    "cat > notes.txt <<E\n$(echo \")\"; make | tail; echo $?)\nE",
+    "cat > notes.txt <<E\n$(echo \\); make | tail; echo $?)\nE",
     "cmd | grep -q ok\nrc=$?\necho $rc",                     # the next line, assigned
     "cmd | grep ok\nif [ $? -eq 0 ]; then echo yes; fi",     # the next line, tested
     'make check | tail -5; echo "rc $?"',                    # one line, after a semicolon, double quoted
@@ -367,7 +381,29 @@ PIPED_WRONG = [
 # ⛔ EACH OF THESE MUST GO THROUGH. A status thrown away decides nothing, and refusing it would be noise:
 # over a large corpus of real sessions the shapes that USE a piped status outnumber the ones that discard it
 # by about fifty to one, so the discarding ones are the whole false-positive set and they stay silent.
+#: beside the forms that go through, the near ones that must not
+PIPED_WRONG += [
+    "bash <<'E'\nmake | tail -1\nrc=$?\nE",                   # a here-document a shell runs
+    "ssh host <<'E'\nmake | tail -1\nrc=$?\nE",
+    "cat <<E | bash\nmake | tail -1\nrc=$?\nE",               # through a pipe into a shell
+    "cat <<E | tr a b | sudo bash -s\nmake | tail -1\nrc=$?\nE",
+    "tee run.sh <<'E'\nmake | tail -1\nrc=$?\nE",             # tee writes it into a script
+    "cat <<'E' | sudo tee -a run.sh > /dev/null\nmake | tail -1\nrc=$?\nE",
+    "cat > run.sh <<'E'\nmake | tail -1\nrc=$?\nE",           # one that is written into a script
+    "cat > run <<'E'\n#!/bin/bash\nmake | tail -1\nrc=$?\nE",
+    "cat > n.txt <<'E'\nhello\nE\nmake | tail -1; rc=$?",     # a pipeline after the text
+    "diff <(sort a) <(sort b) | head -3; rc=$?",             # a pipe beside the <(...)
+    "diff <(make | tail -1; echo $?) b",                     # a status read inside one
+    "x=$(make | tail -1); rc=$?",                            # $(...) has the status of its last program
+]
+
 PIPED_RIGHT = [
+    "make | tail\ndiff <(sort a; echo $?) b",                 # sort's own status
+    "cat > notes.txt <<'E'\n$(make | tail; echo $?)\nE",      # a quoted delimiter: nothing in it runs
+    "cat > notes.txt <<E\nmake | tail, then echo \\$? there\nE",
+    "cat > notes.txt <<E\nWrite \\$(make | tail; echo $?) there\nE",
+    "cat > notes.txt <<E\n$(echo '(') is how make | tail; echo $? begins\nE",   # the text after a bracket in quotes
+    "cat > steps.txt <<'E'\nls | wc -l\nrc=$?\nE\nwc -l steps.txt; bash other.txt",
     "make check\nrc=$?\necho $rc",                           # ⭐ the form the refusal recommends
     "cmd | grep ok\nsomething_else",                         # a pipe with no status read
     "cmd | grep ok; echo done",                              # a pipe and no $? at all
@@ -379,6 +415,12 @@ PIPED_RIGHT = [
     "cmd | grep ok > /dev/null",                             # a redirection, no read
     "tool diff A B | wc -l",                                 # a plain piped count, which is correct
     "echo one | tr a b | tr b c",                            # a longer pipeline, no read
+    "cat > notes.txt <<'E'\nls | wc -l\necho $?\nE",          # a here-document that is text for a file
+    "tee notes.txt <<'E'\nls | wc -l\necho $?\nE",
+    "cat <<'E' | wc -l\nls | wc -l\necho $?\nE\nbash run.sh",   # the shell stands in the next command, not in the pipe
+    "python3 - <<'E'\nprint('a | b')\nrc = '$?'\nE\nls",       # and one that is text for a program
+    "diff <(sort a | uniq) <(sort b | uniq); rc=$?",         # pipes inside <(...), so the status is diff's
+    "comm -3 <(a | sort) <(b | sort)\nrc=$?",
 ]
 
 
@@ -459,3 +501,13 @@ def test_a_hidden_claude_ops_checks_wait_is_refused_like_gh_pr_checks():
                     'claude-ops checks 7; echo done',
                     'claude-ops merge 7; echo done'):
         assert ss.check(background(command)) is None, command
+
+
+def test_a_named_pipe_is_not_opened(tmp_path):
+    """Opening one waits for whoever writes to it, so the hook would use up its whole time."""
+    os.mkfifo(tmp_path / "pipe.txt")
+    found = []
+    reader = threading.Thread(target=lambda: found.append(ss.piped_status(f"tee {tmp_path}/pipe.txt <<'E'\nmake | tail -1\nrc=$?\nE")), daemon=True)
+    reader.start()
+    reader.join(5)
+    assert found == [None]

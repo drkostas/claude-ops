@@ -106,13 +106,15 @@ def test_a_list_nobody_could_read_is_not_an_empty_one(monkeypatch, tmp_path):
 
 def test_every_process_is_listed_by_ps_only_where_the_kernel_gives_no_list():
     """`ps` over every process waits on a loaded machine, so each such call stands behind a reading of `proclist`. A new
-    one belongs there too, or it is counted here with the reason."""
+    one belongs there too, or it is counted here with the reason. sessions.py asks `ps` in _programs_of_ps, only when
+    `proclist.listing` gives no list."""
     import re
     from pathlib import Path
     src = Path(proclist.__file__).parent
     lists = {f.name: n for f in sorted(src.rglob("*.py"))
              if (n := len(re.findall(r"""["'](?:/bin/)?ps["'],\s*["']-(?:A|ax|e)""", f.read_text(encoding="utf-8"))))}
-    assert lists == {"config.py": 1, "killguard.py": 1, "iterm.py": 2, "mcp_containers.py": 1, "update.py": 1}, lists
+    assert lists == {"config.py": 1, "killguard.py": 1, "iterm.py": 2, "mcp_containers.py": 1, "sessions.py": 1,
+                     "update.py": 1}, lists
 
 
 @mac

@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import stat
+import subprocess
 import sys
 import time
 
@@ -57,6 +58,41 @@ def test_a_job_ended_by_a_signal_is_not_lost(tmp_path):
     os.killpg(pid, signal.SIGTERM)
     assert _until(lambda: "detach end: signal SIGTERM" in log.read_text())
     assert _until(lambda: jobs.pending() == [])
+
+
+def test_a_stop_right_after_the_start_leaves_an_end_line(tmp_path, monkeypatch):
+    """The stop is sent as soon as the process exists, before the supervisor's Python has started."""
+    log, before, real = tmp_path / "log", signal.pthread_sigmask(signal.SIG_BLOCK, []), subprocess.Popen
+
+    def popen(argv, **k):
+        proc = real(argv, **k)
+        if detach.SUPERVISOR in argv:
+            proc.send_signal(signal.SIGTERM)
+        return proc
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    pid = detach.detach(["/bin/sleep", "60"], str(log))
+    assert signal.pthread_sigmask(signal.SIG_BLOCK, []) == before, "the caller's own signals are as they were"
+    assert _until(lambda: "detach end: " in log.read_text() or not proclist.alive(pid))
+    assert "detach end: signal SIGTERM" in log.read_text(), "the supervisor itself was ended"
+    assert _until(lambda: jobs.pending() == [])
+
+
+@pytest.mark.parametrize("moment", ["its pid is in the file", "its command starts"])
+def test_a_stop_before_the_command_runs_reaches_it(tmp_path, moment):
+    """The stop is sent by the supervisor itself at the named moment, so no busy machine is needed to hit it."""
+    log, job = tmp_path / "log", tmp_path / "job.json"
+    job.write_text("{}")
+    lines = ["import os, signal, subprocess, sys", f"sys.path.insert(0, {os.path.dirname(detach.SUPERVISOR)!r})",
+             "import detach_supervisor as d", "stop = lambda: os.kill(os.getpid(), signal.SIGTERM)"]
+    if moment == "its command starts":
+        lines += ["real = subprocess.Popen", "def popen(*a, **k):", "    stop()", "    return real(*a, **k)",
+                  "subprocess.Popen = popen"]
+    else:
+        lines += ["real = d.started", "def started(path):", "    real(path)", "    stop()", "d.started = started"]
+    lines += [f"d.run({str(log)!r}, ['/bin/sleep', '30'], {str(job)!r})"]
+    done = subprocess.run([sys.executable, "-c", "\n".join(lines)], capture_output=True, text=True, timeout=25)
+    assert done.returncode == 0, f"the supervisor itself ended ({done.returncode}): {done.stderr}"
+    assert "detach end: signal SIGTERM" in log.read_text() and not job.exists()
 
 
 def test_a_job_whose_supervisor_alone_was_killed_runs_until_its_command_ends(tmp_path):

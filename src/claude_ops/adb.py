@@ -170,6 +170,7 @@ def open_ports(host: str, ports, *, timeout: float | None = None, concurrency: i
         silent: list[int] = []
         again: list[int] = []
         heard = 0
+        over = False
 
         async def ask(port: int, wait: float, misses: list[int]) -> None:
             nonlocal heard
@@ -193,7 +194,18 @@ def open_ports(host: str, ports, *, timeout: float | None = None, concurrency: i
             async def worker() -> None:
                 for port in left:
                     await ask(port, wait, misses)
+                    if over:
+                        return
             return asyncio.ensure_future(asyncio.gather(*(worker() for _ in range(max(1, min(at_once(at), len(todo)))))))
+
+        async def end(asked: asyncio.Future) -> None:
+            """Stop the workers. Before Python 3.12 `wait_for` drops a cancel that comes in the same
+            moment as its answer, and the worker would go on to the last port, so it also looks at `over`."""
+            nonlocal over
+            over = True
+            asked.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await asked
 
         first = asking(ports, concurrency, timeout, silent)
         await asyncio.wait({first}, timeout=2 * timeout)
@@ -202,9 +214,7 @@ def open_ports(host: str, ports, *, timeout: float | None = None, concurrency: i
         if not first.done():
             # nothing answered, not even a refusal: the host drops every connect, so every port is
             # unread and asking them again would hear nothing either
-            first.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await first
+            await end(first)
             return Ports([], unanswered=len(ports), unasked=len(ports))
         if not silent or retry_budget <= 0:
             return Ports(sorted(found), unanswered=len(silent), unasked=len(silent))
@@ -215,9 +225,7 @@ def open_ports(host: str, ports, *, timeout: float | None = None, concurrency: i
         if not second.done() and heard:
             await asyncio.wait({second}, timeout=retry_budget - quiet)
         if not second.done():
-            second.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await second
+            await end(second)
         # a port the second pass answered counts in `heard`, one it asked in vain is in `again`, and
         # one it never finished asking is in neither
         return Ports(sorted(found), unanswered=len(silent) - heard, unasked=len(silent) - heard - len(again))

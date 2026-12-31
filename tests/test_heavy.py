@@ -2106,3 +2106,40 @@ def test_the_history_folder_is_durable_and_an_isolated_caller_keeps_one_folder()
     done, slot = out.stdout.split()
     assert done == "/not-a-temporary-place/kept/done", done
     assert slot == "/tmp/a-caller-of-its-own/slot", f"its volatile state stays where it put it: {slot}"
+
+
+@pytest.mark.parametrize("argv, wanted", [
+    (["--need-gb", "1", "t-chat", "order", "--", "true"], "I read --need-gb where one of them belongs"),
+    (["t-chat", "--need-gb", "1", "order", "--", "true"], "I read --need-gb where one of them belongs"),
+    (["t-chat", "job", "true"], "comes after a --"),
+    (["t-chat", "job", "--"], "no command after the --"),
+    (["t-chat", "job", "--max-hold", "soon", "--", "true"], "--max-hold takes a number of minutes over 0, not soon"),
+    (["t-chat", "job", "--max-hold", "0", "--", "true"], "--max-hold takes a number of minutes over 0, not 0"),
+    (["t-chat", "job", "--max-wait", "-1", "--", "true"], "--max-wait takes a number of seconds from 0, not -1"),
+    (["t-chat", "job", "--need-gb", "--", "true"], "--need-gb takes a value"),
+    (["t-chat", "job", "--fast", "--", "true"], "--fast is not an option"),
+    (["hold", "t-chat", "job"], "hold is not written like that"),
+    ([], "nothing was asked"),
+])
+def test_a_refused_line_says_what_it_wanted(argv, wanted, tmp_path):
+    r = subprocess.run([sys.executable, "-m", "claude_ops.heavy", *argv], capture_output=True, text=True, timeout=60,
+                       env=_heavy_env(tmp_path / "heavy"))
+    assert r.returncode == 2 and wanted in r.stderr and "usage: claude-ops heavy" in r.stderr, r.stderr
+
+
+def test_a_job_with_max_wait_leaves_the_queue_and_is_not_run(tmp_path):
+    """A job without a deadline stood first in the queue for 80 minutes while the machine held every job, and a
+    watcher reported it as stuck. It can say how long it waits, 0 for one look."""
+    state, ran = tmp_path / "heavy", tmp_path / "ran"
+
+    def job(wait, machine):
+        return subprocess.run([sys.executable, "-m", "claude_ops.heavy", "t-chat", "job", "--max-wait", wait, "--",
+                               "touch", str(ran)], capture_output=True, text=True, timeout=60,
+                              env={**_heavy_env(state, HEAVY_POLL="0.2"), "HEAVY_FAKE_MACHINE": machine})
+    r = job("0", "3 2 50")
+    out = r.stdout + r.stderr
+    assert r.returncode == 75 and "The job was not run" in out and "memory" in out, out
+    assert not ran.exists() and not (state / "slot").exists(), "nothing ran and no slot was taken"
+    assert not [p for p in state.rglob("*") if p.parent.name == "queue"], "and its ticket is gone"
+    r = job("0", "50 0 50")
+    assert r.returncode == 0 and ran.exists(), f"with room it runs at once: {r.stdout + r.stderr}"

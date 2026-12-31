@@ -360,7 +360,14 @@ def cmd_meter(a) -> int:
     if a.what == "statusline":
         return meter.statusline_main()
     if a.what == "serve":
-        meter.serve(port=a.port)
+        meter.serve(port=a.port, limits_every=a.limits_every)
+        return 0
+    if a.what == "limits":
+        from . import limit_readings
+        try:
+            print(json.dumps(limit_readings.take(), indent=1))
+        except limit_readings.NoReading as e:
+            raise SystemExit(f"meter limits: {e}")
         return 0
     if a.what == "read":
         since = time.time() - a.days * 86400 if a.days else None
@@ -635,7 +642,10 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("meter", help="what each chat spends: keep the status line, read the transcripts, "
                                      "collect telemetry, report")
     s.add_argument("what", choices=["statusline", "serve", "read", "env", "on", "prune", "report", "standing", "items", "fit",
-                                     "keep", "spent"])
+                                     "keep", "spent", "limits"])
+    s.add_argument("--limits-every", type=float, metavar="SECONDS",
+                   help="serve: also keep how much of the limits is used, in tenths of a point, asked of Claude Code this often "
+                        "(60 at least)")
     s.add_argument("--session", help="items: the conversation whose spend is split by the work items its turns name")
     s.add_argument("--folder", help="standing: read what a chat started in this folder loads (default: this folder)")
     s.add_argument("--days", type=float, default=1.0, help="report over this many days, or read only files written "
@@ -693,11 +703,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 #: commands whose module parses its own arguments: name -> (module, one line for --help)
 TOOLS = {"union": ("union", "settle a rebase conflict where both sides only added lines"),
+         "share-files": ("share_files", "let a new git worktree share equal files with another checkout (APFS)"),
          "secret-shapes": ("secret_shapes", "refuse commits that add a line of a known secret shape"),
          "secret-lines": ("secret_lines", "which lines of a text show a password or key, never the value"),
          "mutate": ("mutate", "change code on purpose and check the tests catch it"),
          "plan-apply": ("plan_apply", "apply a written plan's Write and Edit steps exactly"),
          "folder-history": ("folder_history", "keep a git history of a folder of text files, with a private copy"),
+         "research": ("research", "keep a research that many helpers do as a tree, in plain files"),
          "heavy": ("heavy", "run heavy jobs one at a time across chats, under a memory cap"),
          "answer-sizes": ("answer_sizes", "how long each tool's answers were, read from the transcripts"),
          "checks": ("checks", "wait for a pull request's checks over REST: 0 passed, 3 failed, 4 unreadable, 2 still running"),
@@ -714,6 +726,8 @@ TOOLS = {"union": ("union", "settle a rebase conflict where both sides only adde
          "adb-reach": ("adb", "reach an Android device over adb again after a restart undid tcpip"),
          "adb-log": ("adb_log", "cut the adb server's log when it is over a size, while the server runs"),
          "log-cap": ("log_cap", "cut logs that are over a size, keeping each one's end, while their writers run"),
+         "log-end": ("log_end", "how a command ended, from its log: the failures and the last lines, no secret"),
+         "model-prices": ("model_prices", "what every Claude model costs, read from the public price page and kept as one table"),
          "messages": ("messages", "what the person typed into chats, and the conversation around it"),
          "tracebacks": ("tracebacks", "Python tracebacks in log files, new since an offset, grouped"),
          "changelog": ("changelog", "the pull requests merged between two commits, oldest first"),
@@ -725,6 +739,7 @@ TOOLS = {"union": ("union", "settle a rebase conflict where both sides only adde
          "pr-changes": ("pr_changes", "what the open pull requests change, by file and function, against a text"),
          "pr-list": ("pr_list", "every pull request gh lists, never only the newest page, or a reason"),
          "removed-work": ("removed_work", "recent commits whose lines a change would mostly remove, for a reviewer"),
+         "moved-text": ("moved_text", "the sentences a text lost when it was split into several files"),
          "risky-lines": ("risky_lines", "lines of a change that delete for good, publish or decide who signs in"),
          "read-change": ("read_change", "a fresh Claude reads one change in a closed folder and says whether to hold it"),
          "fork-guard": ("fork_guard", "scheduled workflows that act on the repository without a fork guard"),

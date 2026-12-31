@@ -10,8 +10,8 @@ shapes and has no approval path, because a person who is away cannot give one:
   is one `claude-ops detach` recorded for this session while its leader is still the process it started,
   and a negative pid built from a variable (only `-$!` is let through; write the group's number);
 - `killall`, `killall5`, `skill`, `pkill -u`/`-U` (a whole user) and `pkill -v` (everything else);
-- a pattern kill (`pkill`, or `pgrep`, `ps` or `pidof` feeding `kill` through `$(...)`, backticks or
-  `xargs`) whose pattern matches a protected process, or matches more than a few processes. The
+- a pattern kill (`pkill`, or `pgrep`, `ps` or `pidof` feeding `kill` through `$(...)`, backticks,
+  `xargs` or a `read`, as in `pgrep x | while read p; do kill $p; done`) whose pattern matches a protected process, or matches more than a few processes. The
   matching processes are read with `pgrep`, and a pattern that is read as a regular expression is also
   tried against the protected names, labels and paths, so a pattern that would reach one is refused
   even when it is not running. Every pattern of the line counts, since a process that matches one of them
@@ -377,8 +377,8 @@ def producers(steps: list[list[str]], cfg: dict, resolve: Resolver, strict: bool
 
 
 def split_substitutions(command: str) -> tuple[str, list[str]]:
-    """The command with each `$(...)` and backtick substitution replaced by a marker word, and the
-    text of each. Single-quoted text and here-document bodies are data and are never read."""
+    """The command with each `$(...)`, `<(...)` and backtick substitution replaced by a marker word, and
+    the text of each. Single-quoted text and here-document bodies are data and are never read."""
     command = commandline.without_heredoc_bodies(command)
     out: list[str] = []
     subs: list[str] = []
@@ -397,15 +397,13 @@ def split_substitutions(command: str) -> tuple[str, list[str]]:
             single = True
         elif c == '"':
             double = not double
-        elif command.startswith("$(", i) and not command.startswith("$((", i):
-            depth, j = 1, i + 2
-            while j < n and depth:
-                depth += (command[j] == "(") - (command[j] == ")")
-                j += 1
-            if depth == 0:
-                subs.append(command[i + 2:j - 1])
+        elif command.startswith("$(", i) and not command.startswith("$((", i) or \
+                command.startswith("<(", i) and not double and not command.startswith("<((", i):
+            end = commandline.end_of_substitution(command, i + 2)
+            if end is not None:
+                subs.append(command[i + 2:end])
                 out.append(f"__sub{len(subs) - 1}__")
-                i = j
+                i = end + 1
                 continue
         elif c == "`":
             j = command.find("`", i + 1)
@@ -417,6 +415,228 @@ def split_substitutions(command: str) -> tuple[str, list[str]]:
         out.append(c)
         i += 1
     return "".join(out), subs
+
+
+#: a word that gives a variable its value, `NAME=value`, `NAME+=value` or one place of an array
+_GIVES = re.compile(r"([A-Za-z_]\w*)(?:\[[^\]]*\])?\+?=(.*)", re.S)
+_NAME = re.compile(r"\$\{?([A-Za-z_]\w*)")
+#: what can set a variable that no `NAME=value` on the line shows. `declare`, `typeset` and `local` do with an option, since
+#: `-i` reads the value as arithmetic, where a bare word is a variable, and `-n` makes the name stand for another one
+_SETS_UNSEEN = {"eval", "source", ".", "let", "integer"}
+_SETS_WITH_OPTION = {"declare", "typeset", "local"}
+_ARITHMETIC = re.compile(r"(?<!\$)\(\(")
+#: a function that the line itself defines, in both ways to write it
+_DEFINES = re.compile(r"(?:^|[\s;&|({])(?:function\s+([\w.-]+)|([\w.-]+)\s*\(\s*\))")
+#: programs that only show the words they are given or pass a text along. Any other one can keep a listing for later
+_SHOWS = {"echo", "printf", "test", "[", "[[", ":", "true", "false", "cat", "column", "cut", "fold", "grep", "egrep", "fgrep", "rg",
+          "head", "less", "nl", "paste", "rev", "sort", "tail", "tr", "uniq", "wc"}
+#: programs that read only what their words name, so they give no pid of a file that somebody else wrote
+_READS_NAMED = _SHOWS | {"awk", "basename", "date", "dirname", "docker", "find", "id", "jq", "launchctl", "ls", "lsof", "pgrep", "pidof",
+                         "ps", "sed", "stat", "systemctl", "tmux"}
+#: a file the line writes, by a redirection or by `tee`
+_INTO_FILE = re.compile(r"(?:(?<![<&\d])[12&]?>>?\|?|\btee\b(?:[ \t]+-\S+)*)[ \t]*[\"']?([^\s\"';|&()<>]+)")
+
+
+def _without_single_quoted(text: str) -> str:
+    """`text` without what a single quote closes. Between double quotes a single quote is a letter like any other, and the
+    shell still fills in a variable there (`python3 -c "print('$X')"`)."""
+    out, i, double = [], 0, False
+    while i < len(text):
+        c = text[i]
+        if c == "'" and not double:
+            end = text.find("'", i + 1)
+            if end >= 0:
+                i = end + 1
+                continue
+        elif c == "\\":
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        elif c == '"':
+            double = not double
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _named_inside(sub: str, written: set[str]) -> str | None:
+    """What of the substitution `sub` can carry the output of another one: its text without what stands in single quotes
+    and without the `$(` of one inside it, whose own text is here. None when it takes its text from somewhere this does
+    not follow, a here-document or a file that the line writes (one of `written`)."""
+    if re.search(r"<<(?!<)", sub.replace("<<<", " ")) or _ARITHMETIC.search(sub):
+        return None
+    steps = commandline.parse(sub)
+    for step in steps:
+        words = commandline.unwrap(step["words"])
+        if any(os.path.basename(w) in _SETS_UNSEEN for w in words[:1]) or written & {*step["reads"], *step["words"]}:
+            return None
+    return _without_single_quoted(sub).replace("$(", "(")
+
+
+def _handed_on(steps: list[dict], subs: list[str], given: dict[str, list[str]], unseen: bool) -> set[int]:
+    """The numbers of the substitutions whose output, or a variable that holds it, goes to a program that can keep it for
+    a later one. A program that only shows it does not, and a file counts when `unseen` says that what gives the target
+    may read a file the line does not name there.
+
+    One walk back from those programs answers for all substitutions, and it reads each text once. The first version
+    followed every substitution forward by itself, and a chain of 200 took seconds. A hook that runs out of time
+    checks nothing, so a long line would have passed."""
+    todo: list[str] = []                                       # every text that such a program is given
+    for line in [steps, *(commandline.parse(sub) for sub in subs)]:
+        keeps = False                                          # of this program and of each one a pipe hands its output to
+        for i in range(len(line) - 1, -1, -1):
+            step = line[i]
+            first = (commandline.unwrap(step["words"]) or [""])[0]
+            keeps = (os.path.basename(first) not in _SHOWS
+                     or unseen and bool(set(step["writes"] + step["appends"]) - commandline.NOT_FILES)
+                     or i + 1 < len(line) and line[i + 1]["piped"] and keeps)
+            if keeps and first:
+                todo += [*step["words"], *step["reads"], step["heredoc"] or ""]
+    found: set[int] = set()
+    seen: set[str] = set()
+    while todo:
+        text = todo.pop()
+        names = _NAME.findall(text)
+        for n in {int(n) for n in re.findall(r"__sub(\d+)__", text)} - found:
+            found.add(n)
+            if n < len(subs):
+                names += _NAME.findall(_without_single_quoted(subs[n]))
+        for name in set(names) - seen:
+            seen.add(name)
+            todo += given.get(name, [])
+    return found
+
+
+def flows(steps: list[dict], targets: list[str], subs: list[str] = (), command: str = "") -> set[int] | None:
+    """The numbers of the substitutions whose output can reach the kill targets `targets` through the variables of
+    the line, or None when the line does not show where a variable of theirs gets its value (a loop, a `read`, an
+    array, arithmetic, `eval`, or a name that nothing here sets), so any output may be the one. A variable that stands
+    inside a substitution (`subs`) reaches what that one gives, so `P=$(echo "$X" | head -9)` carries X on. One whose
+    output goes to a program that can keep it (`python3 keep.py "$X"`) counts too, since a later one may give it back."""
+    if not targets:
+        return set()
+    if _ARITHMETIC.search(commandline.without_heredoc_bodies(command)):
+        return None
+    defined = {a or b for a, b in _DEFINES.findall(_without_single_quoted(commandline.without_heredoc_bodies(command)))}
+    unseen = False                             # whether something that gives a target may read a file not named there
+    written = {m.group(1) for m in _INTO_FILE.finditer(command)} - {"/dev/null"}
+    given: dict[str, list[str]] = {}
+    plain: set[str] = set()
+    for step in steps:
+        words = step["words"]
+        first = os.path.basename((commandline.unwrap(words) or [""])[0])
+        if first in _SETS_UNSEEN or first in _SETS_WITH_OPTION and any(w[:1] in "-+" for w in words[1:]):
+            return None
+        for w in words:
+            if m := _GIVES.fullmatch(w):
+                given.setdefault(m.group(1), []).append(m.group(2))
+            else:
+                plain.add(w)
+    found: set[int] = set()
+    seen: set[str] = set()
+    todo = [t for t in targets if t != "-$!"]
+    while todo:
+        text = todo.pop()
+        for n in {int(n) for n in re.findall(r"__sub(\d+)__", text)} - found:
+            found.add(n)
+            if n < len(subs):
+                inside = _named_inside(subs[n], written)
+                if inside is None or defined & set(re.findall(r"[\w.-]+", inside)):   # what a function gives stands elsewhere
+                    return None
+                unseen = unseen or any(os.path.basename(w[0]) not in _READS_NAMED for step in commandline.parse(subs[n])
+                                       if (w := commandline.unwrap(step["words"])))
+                todo.append(inside)
+        if "$" in _NAME.sub("", text):             # $1, $@, ${!name}: what it holds is not on the line
+            return None
+        for name in set(_NAME.findall(text)) - seen:
+            seen.add(name)
+            # a bare word of that name is `read NAME`, `for NAME in` or `printf -v NAME`; an empty value is an array's
+            if name in plain or not all(given.get(name) or [""]):
+                return None
+            todo += given[name]
+    return found | _handed_on(steps, subs, given, unseen)
+
+
+#: words that open a loop, and the ones that can stand before a command of a body
+_OPENS = {"while", "until", "for", "select"}
+_LEADS = _OPENS | {"do", "then", "else", "elif", "if", "{", "(", "!", "time"}
+
+
+def _depth_after(words: list[str], depth: int) -> int:
+    """How many loops are open after a command, when `depth` were open before it."""
+    if words[:1] == ["done"]:
+        return depth - 1
+    for w in words:
+        if w not in _LEADS:
+            break
+        depth += w in _OPENS
+    return depth
+
+
+def _named_by(texts: list[str], subs: list[str], given: dict[str, list[str]]) -> set[str]:
+    """Every variable that `texts` names, by itself, inside a substitution or through what another one was given."""
+    found: set[str] = set()
+    read: set[int] = set()
+    todo = list(texts)
+    while todo:
+        text = todo.pop()
+        for n in {int(n) for n in re.findall(r"__sub(\d+)__", text)} - read:
+            read.add(n)
+            if n < len(subs):
+                todo.append(_without_single_quoted(subs[n]))
+        for name in set(_NAME.findall(text)) - found:
+            found.add(name)
+            todo += given.get(name, [])
+    return found
+
+
+def read_kills(steps: list[dict], subs: list[str], cfg: dict, resolve: Resolver) -> str | None:
+    """Why a listing that a pipe hands to `read` selects too much, when a `kill` gets what was read
+    (`pgrep x | while read p; do kill $p; done`). It ends with the loop, so the same name used for something else
+    further on does not count, unless a variable set inside the loop takes it out. A bare process listing is refused
+    only when the kill is the first command of the body, since one that stands before it may choose among the lines."""
+    if not any(st["piped"] and (commandline.unwrap(st["words"]) or [""])[0] == "read" for st in steps):
+        return None
+    kills: list[tuple[int, list[str]]] = []    # each kill, by its place, with the texts its targets come from
+    for i, step in enumerate(steps):
+        words = commandline.unwrap(step["words"])
+        prog = os.path.basename((words or [""])[0])
+        if prog == "kill":
+            kills.append((i, kill_targets(words[1:])))
+        elif prog == "xargs" and any(os.path.basename(w) == "kill" for w in words):
+            k = i
+            while k > 0 and steps[k]["piped"] and (commandline.unwrap(steps[k]["words"]) or [""])[0] != "read":
+                k -= 1
+            kills.append((i, [w for st in steps[k:i] for w in st["words"]]))
+    for i, step in enumerate(steps):
+        words = commandline.unwrap(step["words"])
+        if not step["piped"] or words[:1] != ["read"]:
+            continue
+        names = {w for w in words[1:] if re.fullmatch(r"[A-Za-z_]\w*", w)} or {"REPLY"}
+        end, depth = i + 1, _depth_after(step["words"], 0)
+        if depth:
+            while end < len(steps) and (depth := _depth_after(steps[end]["words"], depth)) > 0:
+                end += 1
+        else:
+            end = len(steps)
+        given: dict[str, list[str]] = {}
+        for st in steps[i + 1:end]:
+            for w in st["words"]:
+                if m := _GIVES.fullmatch(w):
+                    given.setdefault(m.group(1), []).append(m.group(2))
+        fed = [at for at, texts in kills if at > i and
+               names & (_named_by(texts, subs, given) if at < end else
+                        _named_by([g for n in _named_by(texts, subs, {}) for g in given.get(n, [])], subs, given))]
+        if not fed:
+            continue
+        k = i
+        while k > 0 and steps[k]["piped"]:
+            k -= 1
+        first = next((j for j in range(i + 1, len(steps)) if commandline.unwrap(steps[j]["words"])), None)
+        why = producers([st["words"] for st in steps[k:i]], cfg, resolve, direct=first in fed)
+        if why:
+            return why
+    return None
 
 
 def shell_script(words: list[str]) -> str | None:
@@ -443,7 +663,7 @@ def check_command(command: str, cfg: dict, resolve: Resolver, depth: int = 0,
     steps = commandline.parse(text)
     kills = False
     direct: set[int] = set()
-    var_target = False
+    by_name: list[str] = []                    # the kill targets that stand in a variable
     for i, step in enumerate(steps):
         words = commandline.unwrap(step["words"])
         if not words:
@@ -455,7 +675,7 @@ def check_command(command: str, cfg: dict, resolve: Resolver, depth: int = 0,
             kills = True
             why = check_kill(args, cfg, owns=owns)
             direct.update(int(m) for t in args for m in re.findall(r"__sub(\d+)__", t))
-            var_target = var_target or any("$" in t and t != "-$!" for t in kill_targets(args))
+            by_name += [t for t in kill_targets(args) if "$" in t and t != "-$!"]
         elif prog == "pkill":
             why = pattern_kill(args, "pkill", cfg, resolve, signal_too=True)
         elif prog == "xargs":
@@ -479,13 +699,16 @@ def check_command(command: str, cfg: dict, resolve: Resolver, depth: int = 0,
             why = check_command(script, cfg, resolve, depth + 1, owns) if script else None
         if why:
             return why
+    if kills and (why := read_kills(steps, subs, cfg, resolve)):
+        return why
+    reached = flows(steps, by_name, subs, command)
     for n, sub in enumerate(subs):
         why = check_command(sub, cfg, resolve, depth + 1, owns)
         if why:
             return why
         if kills:
             why = producers([st["words"] for st in commandline.parse(split_substitutions(sub)[0])],
-                             cfg, resolve, strict=n in direct or var_target, direct=n in direct)
+                             cfg, resolve, strict=n in direct or reached is None or n in reached, direct=n in direct)
             if why:
                 return why
     return None

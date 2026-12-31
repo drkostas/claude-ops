@@ -33,6 +33,7 @@ from pathlib import Path
 
 from . import proclist
 from .inject import inject
+from .transcript import last_turn, stopped_by_hook
 from .update import last_message
 
 
@@ -251,8 +252,8 @@ def _content(d: dict) -> list:
 def turn_state(transcript: Path) -> str | None:
     """Where the session in this transcript stands, from its newest message record.
 
-    "ended" (an assistant message with stop_reason end_turn), "error" (Claude Code's own record of
-    an API error, such as a usage limit, after which the session waits), "tool call" (an assistant
+    "ended" (an assistant message with stop_reason end_turn, or a tool's result after which a hook
+    ended the turn), "error" (Claude Code's own record of an API error, such as a usage limit, after which the session waits), "tool call" (an assistant
     message that asked for a tool, with no result yet), "tool result" (a tool answered and the
     model has not), "answer" (assistant text with no end of turn recorded), "message" (a user
     message with no answer yet), or None when the transcript holds no message."""
@@ -268,7 +269,7 @@ def turn_state(transcript: Path) -> str | None:
         stop = (d.get("message") or {}).get("stop_reason")
         return "ended" if stop == "end_turn" else "answer"
     if d.get("type") == "user" and "tool_result" in kinds:
-        return "tool result"
+        return "ended" if stopped_by_hook(last_turn(transcript)) else "tool result"
     return "message"
 
 

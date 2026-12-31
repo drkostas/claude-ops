@@ -1,0 +1,1 @@
+A call that the hook chain began before the package's checkout moved keeps the old version of every step, so a deployment no longer breaks the checks for the calls it meets. `one_version.keep` also knows a move that is under way when a program starts, by git's lock.

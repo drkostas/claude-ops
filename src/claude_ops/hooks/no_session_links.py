@@ -38,6 +38,10 @@ A refusal for a file the command names says the file was read as it is before th
 so a command that rewrites the file and sends it in the same call is refused again
 (`commandline.read_note`).
 
+One thing it cannot see is what a program will print. A line that pipes a listing of the folder of transcripts into
+a command that publishes (`ls ~/.claude/projects/x | gh issue comment 5 --body-file -`) names no id, and each file
+name in that listing is one. Never send such a listing.
+
 The config folder is `~/.claude`, or `CLAUDE_CONFIG_DIR` when set. On anything unexpected (a file
 that cannot be read, a folder git cannot read, a slow git) the call goes through: a broken hook must
 never stop work.
@@ -57,7 +61,7 @@ from .commandline import (  # noqa: F401 - the parser's names stay importable fr
     ADD_SWEEPING, ADD_WITH_VALUE, ASSIGNMENT, COMMIT_SHORT_ATTACHED, COMMIT_SHORT_REQUIRED,
     COMMIT_WITH_VALUE, CONTINUATION, DIFF_LIMIT, GIT_GLOBAL_DROPPED, GIT_GLOBAL_WITH_VALUE,
     GH_PUBLISHING, GIT_PUBLISHING, GIT_TIMEOUT_S, HEREDOC, MAX_FILES, PATH_WORD, READ_LIMIT, REDIRECT, SEPARATORS,
-    SHELLS, push_plans, published_from, pushed, unescape, without_sent_files,
+    SHELLS, gh_only_reads, push_plans, published_from, pushed, unescape, without_sent_files,
     WRAPPERS, Git, Row, add_plan, added_lines, change_dir, commit_lines, commit_plan, diff_rows,
     expand, folder, git_invocations, hidden_commit_dirs, may_send, names_sent, parse_git, read_note, recorded, simple_commands,
     untracked_rows, unwrap, walk,
@@ -227,7 +231,8 @@ def _why(payload: dict) -> str | tuple[str, str] | None:
     if tool == "Bash":
         cmd = str(ti.get("command", ""))
         invs = git_invocations(cmd, cwd)
-        publishing = bool(GH_PUBLISHING.search(cmd)) or bool(GIT_PUBLISHING.search(cmd)) or any(
+        # a gh call that only reads sends nothing, so an id beside it (the path of a job's own output) goes nowhere
+        publishing = bool(GH_PUBLISHING.search(cmd)) and not gh_only_reads(cmd, cwd) or bool(GIT_PUBLISHING.search(cmd)) or any(
             inv["sub"] in ("commit", "tag", "notes") for inv in invs)
         # every text and file the command sends is read on its own below. Here the line is read without the steps
         # that only read (a log named beside a gh call), and whole when it holds a step may_send does not know
