@@ -133,6 +133,21 @@ def test_a_failed_check_goes_to_the_next_worker_and_a_right_one_ends_the_job(con
     assert pw.choose(find("f2"), config, file, held=HELD).done
 
 
+def test_a_kind_may_let_the_same_worker_try_twice(config, file):
+    config["kinds"]["find"].update(cheap=["small"], again=2)
+    pw.record(file, find(), worker="small", right=False, price=1)
+    assert pw.choose(find(), config, file, held=HELD).worker == "small"
+    pw.record(file, find(), worker="small", right=False, price=1)
+    c = pw.choose(find(), config, file, held=HELD)
+    assert (c.worker, c.why) == ("strong", "small failed its check")
+    config["kinds"]["find"].update(tries=3, cheap=["small", "middle"])
+    c = pw.choose(find(), config, file, held=HELD)
+    assert c.worker != "small" and c.left_out["small"] == "it failed this job 2 times"
+    del config["kinds"]["find"]["again"]                            # without it one failure is enough
+    pw.record(file, find("f2"), worker="small", right=False, price=1)
+    assert pw.choose(find("f2"), config, file, held=HELD).left_out["small"] == "it failed this job already"
+
+
 def test_a_reader_who_finds_it_wrong_turns_the_result_and_the_job_goes_on(config, file):
     pw.record(file, find(), worker="small", right=True, price=1)
     before = pw.expected(config, pw.results(pw.load(file)), "find", "small")[0]

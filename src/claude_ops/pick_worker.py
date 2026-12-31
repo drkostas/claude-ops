@@ -24,7 +24,7 @@ THE CONFIG is one JSON object:
   the work, such as a tool that refused to run, "seconds": how long it may take (600)}. A card only names a check. It can not bring
   a command of its own.
 - `kinds`: name -> {"cheap": the workers that may try, "last": the worker for everything else, "tries": how many cheap tries one
-  job gets (1), "code", "needs", "prices", "trial", "proof", "test_first", "read"}
+  job gets (1), "again": how many of them the same worker may have (1), "code", "needs", "prices", "trial", "proof", "test_first", "read"}
   - `prices`: worker -> what one job of this kind costs, until its own results say it better
   - `code`: a job that writes program files. A card of another kind that writes one of `code_files` goes to the last worker
   - `trial`: worker -> {"right", "of", "price"}, what a trial found before the first real job. It counts for less with each result.
@@ -333,14 +333,16 @@ def choose(card: dict, config: dict, file: "Path | str", *, held: "dict[str, tup
         return to(last, "nobody has seen its check fail before the start, so the check proves nothing yet")
     tries = spec.get("tries", 1) - len(failed)
     if tries <= 0:
-        return to(last, f"{' and '.join(failed)} failed its check")
+        return to(last, f"{' and '.join(dict.fromkeys(failed))} failed its check")
 
     left, chances = {}, {}
     last_price = learn(config, rows, kind, last)[1]
     for w in spec.get("cheap", []):
         if w == last:
             continue
-        why = "it failed this job already" if w in failed else _may(card, config, rows, held or {}, kind, w)
+        times = failed.count(w)
+        why = (_may(card, config, rows, held or {}, kind, w) if times < spec.get("again", 1) else
+               "it failed this job already" if times == 1 else f"it failed this job {times} times")
         chance, price = learn(config, rows, kind, w)
         if why is None and price is None:
             why = "nobody knows what it costs"
