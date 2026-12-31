@@ -96,7 +96,7 @@ def test_a_line_that_only_reads_the_log_is_judged(place, command):
     "tail build.log > copy.txt", "tail build.log | tee copy.txt", "tail build.log other.log", 'tail -5 "$LOG"',
     "tail -5 $LOG", "tail build.*", "cat $(ls build.log)", "tail build.log && make", "cd . && tail build.log",
     "sed -i s/a/b/ build.log", "sed -n 'w copy.txt' build.log", "tail build.log; ls",
-    "grep -r working", "echo build.log"])
+    "grep -r working", "echo build.log", "tail build.log 2>err.txt", "tail build.log 2>> err.txt"])
 def test_a_line_that_does_more_or_cannot_be_read_passes(place, command):
     assert twice(place, command=command) == (0, "")
 

@@ -57,6 +57,10 @@ def only_read(payload: dict) -> list[str]:
     return list(dict.fromkeys(os.path.normpath(os.path.join(cwd, os.path.expanduser(n))) for n in names))
 
 
+#: an error-output redirection into a file, which the write checks above do not see (`2>/dev/null` and `2>&1` write none)
+ERR_FILE = re.compile(r"(?<![\w&])\d*&?>>?(?!\s*(?:/dev/null\b|&\d))")
+
+
 def _bash_files(command: str, cwd: str) -> list[str]:
     if "$(" in command or "<(" in command or UNREAD.search(commandline.without_quoted(command)):
         return []
@@ -70,7 +74,7 @@ def _bash_files(command: str, cwd: str) -> list[str]:
         if files is None or not (files or cmd["reads"] or cmd["piped"]):     # else it reads a folder, or something else
             return []
         found += files + cmd["reads"]
-    wrote = commandline.writes(command, cwd) or commandline.written_paths(command, cwd)
+    wrote = commandline.writes(command, cwd) or commandline.written_paths(command, cwd) or ERR_FILE.search(command)
     return [] if wrote or any(map(UNREAD.search, found)) else found
 
 
@@ -123,7 +127,7 @@ def _remember(path: str, memory: dict, now: float) -> None:
         if entry.path != path and now - entry.stat().st_mtime > KEEP_S:
             os.unlink(entry.path)
     tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "w") as f:
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:     # the user's alone, as jobs' files
         json.dump(memory, f)
     os.replace(tmp, path)
 
