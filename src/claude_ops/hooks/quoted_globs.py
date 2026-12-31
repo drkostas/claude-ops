@@ -79,16 +79,28 @@ def flags(argv: list[str]) -> dict[str, tuple[str, ...]]:
     return table
 
 
+#: options of `xargs` whose value is the next word
+XARGS_VALUE = {"-n", "-L", "-I", "-P", "-s", "-d", "-E", "-a", "-J", "-R", "-S"}
+
+
+def run(words: list[str]) -> list[str]:
+    """The words of the program a simple command runs in the end, without the assignments and the programs in front
+    that only start it (`timeout 60 grep ...`, `rtk bypass grep ...`, `xargs grep ...`, `claude-ops detach -- grep ...`)."""
+    words = commandline.unwrap(words)
+    first = os.path.basename(words[0]) if words else ""
+    if first == "xargs":
+        i = 1
+        while i < len(words) and words[i].startswith("-"):
+            i += 2 if words[i] in XARGS_VALUE else 1
+        return run(words[i:])
+    if first == "claude-ops" and words[1:2] == ["detach"] and "--" in words:
+        return run(words[words.index("--") + 1:])
+    return words
+
+
 def program(words: list[str]) -> str:
-    """The base name of the program a simple command runs, past leading assignments and wrappers."""
-    skip = {"env", "command", "builtin", "exec", "nohup", "time", "sudo", "doas"}
-    for word in words:
-        if "=" in word and not word.startswith("-") and word.split("=", 1)[0].isidentifier():
-            continue
-        if os.path.basename(word) in skip:
-            continue
-        return os.path.basename(word)
-    return ""
+    """The base name of that program, or ""."""
+    return os.path.basename((run(words) or [""])[0])
 
 
 def patterns(words: list[str], known: tuple[str, ...]) -> list[tuple[str, str]]:
@@ -116,8 +128,31 @@ def quoted(command: str, value: str) -> bool:
         return True
     if re.search(r"\\[*?\[]", command):
         return True
-    bare = re.search(rf"(?<![\'\"\w]){re.escape(value)}(?![\'\"])", command)
+    # the word ends where the value does: `*.ts` does not stand bare in `'--include=*.tsx'`
+    bare = re.search(rf"(?<![\'\"\w]){re.escape(value)}(?=$|[\s;|&()<>`])", command)
     return bare is None
+
+
+def found(command: str, table: dict[str, tuple[str, ...]], depth: int = 0) -> tuple[list[str], list[str], list[str]]:
+    """Each bare pattern of the line as it is written, the way to write it, and its flag. A line that a shell is given
+    (`bash -c "..."`) is read too, since that shell expands what stands bare in it."""
+    bare, fixes, wants = [], [], []
+    for simple in commandline.parse(command):
+        words = run(simple.get("words") or [])
+        if not words:
+            continue
+        inner = commandline.inner_line({"names": {}, "heredoc": None, **simple, "words": words}) if depth < 3 else None
+        if inner:
+            for into, more in zip((bare, fixes, wants), found(inner, table, depth + 1)):
+                into += more
+        known = table.get(os.path.basename(words[0]), ())
+        for flag, value in patterns(words, known):
+            if quoted(command, value):
+                continue
+            joined = f"{flag}={value}" if f"{flag}={value}" in command else f"{flag} {value}"
+            fixed = f"{flag}='{value}'" if "=" in joined else f"{flag} '{value}'"
+            bare, fixes, wants = bare + [f"`{joined}`"], fixes + [fixed], wants + [flag]
+    return bare, fixes, wants
 
 
 def check(payload: dict, argv: list[str] | None = None) -> str | None:
@@ -127,19 +162,7 @@ def check(payload: dict, argv: list[str] | None = None) -> str | None:
     command = str((payload.get("tool_input") or {}).get("command", ""))
     if not command:
         return None
-    table = flags(list(argv or []))
-    bare, fixes, wants = [], [], []
-    for simple in commandline.parse(command):
-        words = simple.get("words") or []
-        known = table.get(program(words), ())
-        if not known:
-            continue
-        for flag, value in patterns(words, known):
-            if quoted(command, value):
-                continue
-            joined = f"{flag}={value}" if f"{flag}={value}" in command else f"{flag} {value}"
-            fixed = f"{flag}='{value}'" if "=" in joined else f"{flag} '{value}'"
-            bare, fixes, wants = bare + [f"`{joined}`"], fixes + [fixed], wants + [flag]
+    bare, fixes, wants = found(command, flags(list(argv or [])))
     if not bare:
         return None
     one = len(set(bare)) == 1
