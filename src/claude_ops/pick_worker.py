@@ -32,7 +32,7 @@ THE CONFIG is one JSON object:
   - `test_first`: the check has to fail before the job begins, and the test files may not change
   - `read`: "every", or {"first": 20, "then_one_in": 10}: which right results somebody still reads
 - `last`: the strongest worker, for a job whose files are on the list `stays`: {"files", "written"
-  (files that a cheap worker may read and not change), "name_words", "words"}
+  (files that a cheap worker may read and not change), "name_words", "words", "first": who tries such a job once before `last`}
 - `unclear`: who gets a card without a known kind or check, or with something missing. Whoever wrote it knows why (else `last`)
 - `waited`: {"right": 8, "of": 10}, what a worker needs in real jobs before it may do one that somebody waits for
 - `newer` (0.9): what a result is worth once the next one is there. `again_every` (10): a worker that was left out gets one job again
@@ -174,6 +174,8 @@ def expected(config: dict, rows: list[dict], kind: str, worker: str) -> tuple[fl
 def _check_config(config: dict) -> None:
     workers = config.get("workers") or {}
     named = [("last", config.get("last")), ("unclear", config.get("unclear", config.get("last")))]
+    if "first" in (config.get("stays") or {}):
+        named.append(("stays.first", config["stays"]["first"]))
     for k, spec in (config.get("kinds") or {}).items():
         named += [(f"{k}.last", spec.get("last", config.get("last")))] + [(f"{k}.cheap", w) for w in spec.get("cheap", [])]
         named += [(f"{k}.{f}", w) for f in ("trial", "prices") for w in spec.get(f, {})]
@@ -323,12 +325,18 @@ def choose(card: dict, config: dict, file: "Path | str", *, held: "dict[str, tup
     if mine and mine[-1]["right"]:
         return Choice(None, f"{mine[-1]['worker']} has done it", done=True)
     failed = [r["worker"] for r in mine]
+    problem = unclear(card, config)
+    if not problem and (why := stays(card, config)):
+        # each of the two gets one try, whatever the kind says, and a failure of the last one ends it
+        order = list(dict.fromkeys([(config.get("stays") or {}).get("first", config["last"]), config["last"]]))
+        if config["last"] not in failed:
+            order = [w for w in order if w not in failed]
+            return to(order[0], why, then=order[1:])
+        last = config["last"]
     if last in failed:
         return Choice(None, f"{last} could not do it either, so it goes back to whoever gave it")
-    if why := unclear(card, config):
-        return to(config.get("unclear", config["last"]), why)
-    if why := stays(card, config):
-        return to(config["last"], why)
+    if problem:
+        return to(config.get("unclear", config["last"]), problem)
     if spec.get("test_first") and not _proved(lines, card, config):
         return to(last, "nobody has seen its check fail before the start, so the check proves nothing yet")
     tries = spec.get("tries", 1) - len(failed)

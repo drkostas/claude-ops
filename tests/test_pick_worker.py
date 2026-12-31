@@ -361,3 +361,23 @@ def test_the_command_chooses_keeps_why_and_shows(config, file, tmp_path, capsys)
     assert pw.load(file)[-1]["event"] == "choice" and "cheapest" in pw.load(file)[-1]["why"]
     assert cli.main(["pick-worker", "show", *base]) == 0
     assert "trial 7 of 10" in capsys.readouterr().out
+
+
+def test_a_job_that_stays_begins_with_the_first_and_goes_to_the_last_after_a_failure(config, file):
+    job = find(id="s1", where=["pay/a.txt"])
+    assert pw.choose(job, config, file).worker == "strong"
+    config["workers"]["careful"] = {"model": "model-l", "effort": "medium", "price": 0.5}
+    config["stays"]["first"] = "careful"
+    first = pw.choose(job, config, file)
+    assert (first.worker, first.then) == ("careful", ["strong"]) and "pay/a.txt" in first.why
+    pw.record(file, job, worker="careful", right=False, price=0.5)
+    second = pw.choose(job, config, file)
+    assert (second.worker, second.then) == ("strong", [])
+    pw.record(file, job, worker="strong", right=False, price=10)
+    assert pw.choose(job, config, file).worker is None
+
+
+def test_the_first_of_the_jobs_that_stay_is_one_of_the_workers(config, file):
+    config["stays"]["first"] = "nobody"
+    with pytest.raises(pw.BadConfig, match="stays.first"):
+        pw.choose(find(), config, file)
