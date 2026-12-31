@@ -1,0 +1,1 @@
+The `stale-status` hook now also refuses a command substitution followed by `$?` in the same simple command on a foreground Bash command line, naming only the shape and never quoting text from the command.

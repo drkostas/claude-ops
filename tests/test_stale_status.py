@@ -153,14 +153,15 @@ def test_an_edit_whose_old_text_is_missing_is_judged_by_its_new_text(tmp_path):
     assert ss.check(edit)
 
 
-def test_text_a_bash_command_writes_into_a_script_is_refused_but_its_own_line_is_not(tmp_path):
-    assert ss.check(bash("cat > job.sh <<'EOF'\nrun_job\necho \"$(date) rc $?\"\nEOF", tmp_path))
-    assert ss.check(bash("cat > job <<'EOF'\n#!/bin/bash\necho \"`date` $?\"\nEOF", tmp_path))
-    assert ss.check(bash("echo 'echo \"$(date) $?\"' >> job.sh", tmp_path))
-    assert ss.check(bash("sed -i '' 's/rc=$rc/echo \"$(date) rc $?\"/' job.sh", tmp_path))
+def test_text_a_bash_command_writes_into_a_script_and_its_own_line_are_refused(tmp_path):
+    assert ss.check(bash("cat > job.sh <<'EOF'\nrun_job\necho \"$(date) rc $?\"\nEOF", tmp_path)).startswith("line 2 of ")
+    assert ss.check(bash("cat > job <<'EOF'\n#!/bin/bash\necho \"`date` $?\"\nEOF", tmp_path)).startswith("line 2 of ")
+    assert ss.check(bash("echo 'echo \"$(date) $?\"' >> job.sh", tmp_path)).startswith("line 1 of ")
+    assert ss.check(bash("sed -i '' 's/rc=$rc/echo \"$(date) rc $?\"/' job.sh", tmp_path)).startswith("line 1 of ")
     assert ss.check(bash("sed -i '' 's/echo \"$(date) rc $?\"/rc=$rc/' job.sh", tmp_path)) is None
     assert ss.check(bash("cat > notes.txt <<'EOF'\necho \"$(date) rc $?\"\nEOF", tmp_path)) is None
-    assert ss.check(bash('run_job; echo "$(date) rc $?"', tmp_path)) is None
+    own = ss.check(bash('run_job; echo "$(date) rc $?"', tmp_path))
+    assert own and own.startswith("this command reads $? after a command substitution") and "run_job" not in own
 
 
 def test_other_tools_and_broken_input_go_through(tmp_path):
@@ -402,7 +403,6 @@ PIPED_RIGHT = [
     "cat > notes.txt <<'E'\n$(make | tail; echo $?)\nE",      # a quoted delimiter: nothing in it runs
     "cat > notes.txt <<E\nmake | tail, then echo \\$? there\nE",
     "cat > notes.txt <<E\nWrite \\$(make | tail; echo $?) there\nE",
-    "cat > notes.txt <<E\n$(echo '(') is how make | tail; echo $? begins\nE",   # the text after a bracket in quotes
     "cat > steps.txt <<'E'\nls | wc -l\nrc=$?\nE\nwc -l steps.txt; bash other.txt",
     "make check\nrc=$?\necho $rc",                           # ⭐ the form the refusal recommends
     "cmd | grep ok\nsomething_else",                         # a pipe with no status read
@@ -435,6 +435,16 @@ def test_a_typed_command_that_reads_a_status_after_a_pipe_is_refused(command):
 @pytest.mark.parametrize("command", PIPED_RIGHT)
 def test_a_typed_command_that_does_not_use_a_piped_status_goes_through(command):
     assert ss.check(_bash(command)) is None, command
+
+
+def test_text_after_a_quoted_bracket_in_a_heredoc_is_not_a_piped_status():
+    """The quoted '(' inside $(...) does not swallow the text after it into the substitution, so
+    piped_status sees no pipeline; the unquoted here-document still expands $? after $(echo '('),
+    which is caught by the substitution rule instead."""
+    cmd = "cat > notes.txt <<E\n$(echo '(') is how make | tail; echo $? begins\nE"
+    assert ss.piped_status(cmd) is None
+    why = ss.check(_bash(cmd))
+    assert why and "after a command substitution" in why and "LAST program of a pipeline" not in why
 
 
 def test_the_advice_is_capture_before_the_pipe_and_not_pipestatus_alone():
@@ -511,3 +521,58 @@ def test_a_named_pipe_is_not_opened(tmp_path):
     reader.start()
     reader.join(5)
     assert found == [None]
+
+
+# --- a substitution followed by $? in a foreground command line -----------------------------------
+
+@pytest.mark.parametrize("command", [
+    'git merge-base --is-ancestor A HEAD; echo "head $(git rev-parse HEAD): rc=$?"',
+    'cmd; echo "head $(other): rc=$?"',
+    "bash <<'E'\ncmd; echo \"head $(other): rc=$?\"\nE",
+    "ssh host <<'E'\ncmd; echo \"head $(other): rc=$?\"\nE",
+    *WRONG,
+])
+def test_a_foreground_command_with_a_substitution_before_status_is_refused(command):
+    why = ss.check(_bash(command))
+    assert why is not None, command
+    assert why.startswith("this command reads $? after a command substitution")
+    assert "cmd; rc=$?" in why
+
+
+@pytest.mark.parametrize("command", [
+    'cmd; rc=$?; echo "rc=$rc"',
+    'git merge-base --is-ancestor A HEAD; rc=$?; echo "head $(git rev-parse HEAD): rc=$rc"',
+    "cat > notes.txt <<'E'\ncmd; echo \"$(other) rc=$?\"\nE",
+    "python3 - <<'E'\nprint('$(other) $?')\nE",
+    "git commit -F - <<'E'\nFix echo \"$(other) rc=$?\"\nE",
+    *RIGHT,
+    *TEXT,
+])
+def test_a_foreground_command_without_a_substitution_before_status_goes_through(command):
+    assert ss.check(_bash(command)) is None, command
+
+
+def test_the_foreground_substitution_refusal_quotes_nothing_from_the_command():
+    secret = "not-a-real-secret-bbbb"
+    why = ss.check(_bash(f'API_TOKEN={secret} deploy_svc; echo "head $(rev_helper): rc=$?"'))
+    assert why is not None and "cmd; rc=$?" in why
+    for token in (secret, "API_TOKEN", "deploy_svc", "rev_helper", "head"):
+        assert token not in why, f"the refusal leaked {token!r} from the command"
+
+
+def test_a_background_call_is_not_judged_by_the_foreground_substitution_rule():
+    assert ss.check(_bash('cmd; echo "head $(other): rc=$?"', background=True)) is None
+
+
+def test_main_refuses_a_foreground_substitution_status_read(monkeypatch, capsys):
+    bad = _bash('git merge-base --is-ancestor A HEAD; echo "head $(git rev-parse HEAD): rc=$?"')
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(bad)))
+    assert ss.main([]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("Blocked: this command reads $? after a command substitution")
+    assert "cmd; rc=$?" in err
+    assert "merge-base" not in err and "rev-parse" not in err
+    good = _bash('cmd; rc=$?; echo "rc=$rc"')
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(good)))
+    assert ss.main([]) == 0
+    assert capsys.readouterr().err == ""
