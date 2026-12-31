@@ -174,6 +174,17 @@ def test_a_file_is_checked_with_file_and_an_unreadable_one_is_refused(tmp_path, 
     assert pv.check_text(WRAPPED, pv.Config(), "the body").startswith("the body has a paragraph broken")
 
 
+def test_one_refusal_names_every_line_that_holds_a_phrase(tmp_path):
+    cfg = pv.Config([{"regex": r"\w: ", "why": "a colon in prose"}, {"regex": "—", "why": "an em-dash"}])
+    text = "The fix: it works.\n\nA good line.\n\nThe cause: a typo.\n\nOne — two.\n"
+    want = ("has a colon in prose, in 'The fix: it works.' and 'The cause: a typo.', and an em-dash, in 'One — two.'. "
+            "Rewrite each of these sentences and send it again")
+    assert pv.check_text(text, cfg) == "the text " + want
+    # the title and the body of one call are both named
+    why = pv.check(bash("gh pr create --title 'Repair: it' --body 'The fix: it works.'", tmp_path), cfg)
+    assert "'Repair: it'" in why and "'The fix: it works.'" in why and why.count("send it again") == 1
+
+
 def test_a_phrase_in_a_file_the_command_names_says_the_file_is_read_before_the_command_runs(tmp_path):
     cfg = pv.Config([{"regex": r"\w: ", "why": "a colon in prose"}])
     (tmp_path / "body.md").write_text("The fix: it works.\n")
@@ -235,8 +246,8 @@ def quoting(**extra):
     'Both "error: one" and "warning: two" came from the compiler.',
 ])
 def test_a_colon_in_a_short_quotation_is_copied_text(text):
-    assert pv.phrase_hit(text, quoting()) is None
-    assert pv.phrase_hit(text, pv.Config([COLON])) is not None
+    assert pv.phrase_hits(text, quoting()) == []
+    assert pv.phrase_hits(text, pv.Config([COLON])) != []
 
 
 @pytest.mark.parametrize("text", [
@@ -249,12 +260,12 @@ def test_a_colon_in_a_short_quotation_is_copied_text(text):
     'One "error: x" line, and our own point: it matters.',
 ])
 def test_a_colon_in_our_own_prose_is_still_refused(text):
-    assert pv.phrase_hit(text, quoting()) is not None
+    assert pv.phrase_hits(text, quoting()) != []
 
 
 def test_a_pattern_without_quoted_ok_reads_inside_quotations():
     cfg = pv.Config([{**COLON, "quoted_ok": 80}, {"regex": "—", "why": "an em-dash"}])
-    assert pv.phrase_hit('It printed "a — b" once.', cfg) is not None
+    assert pv.phrase_hits('It printed "a — b" once.', cfg) != []
 
 
 def test_what_is_let_through_is_logged_only_when_the_call_goes_on(tmp_path, monkeypatch, capsys):

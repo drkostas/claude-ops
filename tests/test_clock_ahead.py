@@ -220,9 +220,14 @@ def test_check_refuses_with_the_time_and_the_clock():
     assert "\n" not in why
     assert ca.check(mcp("read at 13:22", key="when"), c, now=NOW) is None      # `when` is never read
     assert ca.check(mcp("read at 13:22", key="subject"), c, now=NOW) is not None
-    assert ca.check(bash("notes.sh add --text 'at 13:21 and 13:22'"), c, now=NOW).endswith(
-        "(and 1 more). Read the clock and write the time it gives, or put a word such as after or until "
-        "before a time still to come.")
+    assert ca.check(bash("notes.sh add --text 'at 13:21 and 13:22'"), c, now=NOW) == (
+        "13:21 (4 minutes) and 13:22 (4 minutes) are ahead of the clock, which reads 13:17. Read the clock and "
+        "write the time it gives, or put a word such as after or until before a time still to come.")
+    both = mcp("read at 13:22, and at 13:22 again")
+    both["tool_input"]["subject"] = "red at 13:21"
+    why = ca.check(both, c, now=NOW)                                            # every text of one call, each time once
+    assert "13:21 (" in why and why.count("13:22 (") == 1
+    assert ca.check(mcp("read at 13:22"), cfg(remedy="Or write {now}."), now=NOW).endswith("still to come. Or write {now}.")
     assert ca.check(mcp("read at 13:22"), ca.Config(), now=NOW) is None        # no configuration, no check
 
 

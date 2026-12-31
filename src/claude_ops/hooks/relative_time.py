@@ -143,20 +143,21 @@ def check(payload: dict, cfg: Config, today: dt.date | None = None) -> str | Non
     if cfg.empty:
         return None
     today = today or dt.date.today()
+    words, sources = [], []
     for text, source in clock_ahead.sourced_texts(payload, cfg):
-        words = found(text, cfg)
-        if words:
-            more = f" (and {len(words) - 1} more)" if len(words) > 1 else ""
-            why = (f'"{words[0]}" is true only on the day it is written, and this text is read later{more}. '
-                   f"Write the date it means (today is {today:%a} {today.day} {today:%b %Y}), or put the word in "
-                   f"quotes when it is quoted from somewhere.")
-            if cfg.remedy:
-                why += " " + cfg.remedy
-            if source:
-                command = str((payload.get("tool_input") or {}).get("command", ""))
-                why += " " + commandline.read_note(source, command, payload.get("cwd") or os.getcwd()) + "."
-            return why
-    return None
+        got = found(text, cfg)
+        words += got
+        sources += [source] if got else []
+    if not words:
+        return None
+    one = len(set(words)) == 1
+    why = (commandline.named([f'"{w}"' for w in words])
+           + (" is true only on the day it is written" if one else " are true only on the day they are written")
+           + f", and this text is read later. Write the date {'it means' if one else 'each of them means'} (today is "
+             f"{today:%a} {today.day} {today:%b %Y}), or put the word in quotes when it is quoted from somewhere.")
+    if cfg.remedy:
+        why += " " + cfg.remedy
+    return why + commandline.read_notes(sources, payload)
 
 
 @ending.ends

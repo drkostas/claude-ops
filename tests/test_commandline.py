@@ -246,3 +246,9 @@ def test_a_case_branch_is_checked_like_any_other_command():
                  "case $c in *mine*) kill -1;; esac", "case $c in a) echo;; *) killall node;; esac"):
         assert wide_kill.check_command(line, {}, lambda args: [], owns=set)
     assert wide_kill.check_command("case $c in kill) echo;; -1) echo;; esac", {}, lambda args: [], owns=set) is None
+
+
+def test_named_says_each_finding_once_and_counts_the_rest():
+    assert commandline.named(["a"]) == "a" and commandline.named(["a", "b", "a"]) == "a and b"
+    assert commandline.named(["a", "b", "c"]) == "a, b and c"
+    assert commandline.named(list("abcdefgh")) == "a, b, c, d, e, f and 2 more"

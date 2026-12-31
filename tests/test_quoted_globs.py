@@ -62,6 +62,12 @@ def test_both_outcomes_occur():
     assert all(why(c) is None for c in ALLOWED)
 
 
+def test_one_refusal_names_every_bare_pattern():
+    said = why("find . -name *.py; grep -rn x --include=*.md .; find . -name '*.txt'")
+    assert said.startswith("`-name *.py` and `--include=*.md` leave their patterns for the shell")
+    assert said.endswith("Write -name '*.py' and --include='*.md'") and "txt" not in said
+
+
 def test_only_bash_is_read():
     assert qg.check({"tool_name": "Edit", "tool_input": {"command": "find . -name *.py"}}) is None
     assert qg.check({"tool_name": "Bash", "tool_input": {}}) is None
