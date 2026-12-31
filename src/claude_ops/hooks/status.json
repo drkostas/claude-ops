@@ -23,6 +23,10 @@
       "status": "undecided",
       "reason": "No recorded intent. Its only commit is a bulk import of many files at once, so no message states what it is for or whether it was ever meant to be wired."
     },
+    "detach_wrap": {
+      "status": "conditional",
+      "reason": "it changes nothing until its settings name the programs and the wrapper"
+    },
     "end_turn": {
       "status": "conditional",
       "reason": "it is for a setup whose sessions record their work with a tool call, and it is told which call may end the turn"
