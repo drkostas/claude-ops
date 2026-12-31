@@ -31,6 +31,10 @@
       "status": "conditional",
       "reason": "it is for a setup whose sessions record their work with a tool call, and it is told which call may end the turn"
     },
+    "busy_logs": {
+      "status": "conditional",
+      "reason": "it refuses nothing until its wake check names a waiting wake"
+    },
     "gone_folders": {
       "status": "conditional",
       "reason": "it speaks only where a program that removes folders keeps the list it reads"
