@@ -3,13 +3,16 @@
 A PreToolUse hook on Bash: `claude-ops detach --log LOG -- CMD ARGS` with a listed CMD is rewritten to
 start through the wrapper. Other lines and unreadable settings stay as written. The hook never refuses.
 """
+
 import json
 import os
 import re
 import shlex
 import sys
+
+from . import ending
 STOPS = set(";&|<>`$()\\\n")  # the shell acts on these outside single quotes, and a backslash is never read
-GLOBS = set("*?[~")  # the shell acts on these outside all quotes
+GLOBS = set("*?[~#{")  # outside all quotes the shell expands these or starts a comment
 ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 NOTE = ("This job starts through the wrapper of your settings, which wakes the session when it ends, "
         "so set no second wake.")
@@ -53,6 +56,8 @@ def parts(command):
         if not isinstance(command, str) or not _plain(command):
             return None
         words = shlex.split(command)
+        if set(command.split("claude-ops")[0]) & set("'\""):
+            return None  # a quoted word in front is a command to the shell, never an assignment
     except ValueError:
         return None
     env, opts = {}, {}
@@ -66,10 +71,16 @@ def parts(command):
             return None
         if not eq:
             val, i = words[i + 1], i + 1
+        if val.startswith("--"):
+            return None
         opts[name], i = val, i + 1
     if i >= len(words) or not opts.get("--log"):
         return None
-    i = _assignments(words, i + 1 + (words[i + 1:i + 2] == ["env"]), env)
+    i += 1  # detach runs what follows -- without a shell, so a VAR=val there is a setting only behind env
+    if words[i:i + 1] == ["env"]:
+        i = _assignments(words, i + 1, env)
+    elif i < len(words) and ASSIGN.match(words[i]):
+        return None
     if i >= len(words):
         return None
     return {"env": env, "log": opts["--log"], "cwd": opts.get("--cwd"), "argv": words[i:]}
@@ -105,16 +116,16 @@ def answer(payload, conf):
     spec = {"hookEventName": "PreToolUse", "updatedInput": {**tool_input, "command": new}, "additionalContext": NOTE}
     return {"hookSpecificOutput": spec}
 
+@ending.ends
 def main(argv=None):
-    try:
-        args = list(sys.argv[1:] if argv is None else argv)
-        conf = settings(args[args.index("--config") + 1]) if "--config" in args[:-1] else None
-        out = answer(json.loads(sys.stdin.read()), conf)
-        if out is not None:
-            print(json.dumps(out))
-    except Exception:
-        pass
+    args = list(sys.argv[1:] if argv is None else argv)
+    conf = settings(args[args.index("--config") + 1]) if "--config" in args[:-1] else None
+    payload = json.loads(sys.stdin.read())
+    out = answer(payload, conf) if isinstance(payload, dict) else None
+    if out is not None:
+        print(json.dumps(out))
     return 0
+
 
 if __name__ == "__main__":
     sys.exit(main())

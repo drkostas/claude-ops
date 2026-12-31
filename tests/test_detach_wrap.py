@@ -31,7 +31,7 @@ def test_vars_in_front_are_passed_on():
 
 
 def test_vars_behind_are_passed_on():
-    got = rewritten(f"claude-ops detach --log {LOG} -- C=3 run_suite.sh")
+    got = rewritten(f"claude-ops detach --log {LOG} -- env C=3 run_suite.sh")
     assert got == HEAD + ["--cwd", "/home/u/proj", "--", "env", "C=3", "run_suite.sh"]
 
 
@@ -166,3 +166,39 @@ def test_main_never_fails_on_bad_input(monkeypatch, capsys):
     monkeypatch.setattr("sys.stdin", io.StringIO("not json at all"))
     assert hook.main(["--config", "/nonexistent.json"]) == 0
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("command", [
+    f"{BASE} #x y",
+    f"{BASE} {{a,b}}",
+    f"{BASE} pre{{a,b}}",
+])
+def test_comment_and_brace_words_left_alone(command):
+    assert hook.rewrite(command, "/home/u/proj", CONF) is None
+
+
+@pytest.mark.parametrize("command", [
+    f"\"A=1\" {BASE}",
+    f"'A=1' {BASE}",
+    f"A=\"1\" {BASE}",
+])
+def test_quote_in_front_of_claude_ops_left_alone(command):
+    assert hook.rewrite(command, "/home/u/proj", CONF) is None
+
+
+@pytest.mark.parametrize("command", [
+    "claude-ops detach --log --cwd -- run_suite.sh",
+    "claude-ops detach --log=--cwd -- run_suite.sh",
+    f"claude-ops detach --log {LOG} --cwd --x -- run_suite.sh",
+])
+def test_option_value_that_looks_like_an_option_left_alone(command):
+    assert hook.rewrite(command, "/home/u/proj", CONF) is None
+
+
+def test_a_setting_right_after_the_dashes_is_a_program_name_and_is_left_alone():
+    """detach runs what follows -- without a shell, so `C=3 prog` there names a program called C=3."""
+    from claude_ops.hooks import detach_wrap
+    conf = {"programs": ["run_suite.sh"], "wrapper": ["python3", "-m", "example.wrapper"], "wrapper_env": {}, "cwd_flag": "--cwd"}
+    assert detach_wrap.rewrite("claude-ops detach --log L -- C=3 run_suite.sh", "/w", conf) is None
+    assert detach_wrap.rewrite('claude-ops detach --log L -- "C=3" run_suite.sh', "/w", conf) is None
+    assert "env C=3 run_suite.sh" in detach_wrap.rewrite("claude-ops detach --log L -- env C=3 run_suite.sh", "/w", conf)

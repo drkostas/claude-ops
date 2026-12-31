@@ -54,6 +54,7 @@ CASES = {
     "guide_files": (None, ("Skill", {"skill": "charts", "text": "x"})),
     "rule_at_act": ({"rules": "{tmp}/rules.json", "moments": [{"name": "message", "bare": "^notify", "rules": ["a"]}]}, bash("notify all")),
     "rtk_rewrite": (None, None),
+    "detach_wrap": (None, None),
     "ignores_stdin": (None, bash("ls | rtk proxy grep x")),
 }
 
