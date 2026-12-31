@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import shutil
@@ -316,6 +317,7 @@ def cmd_merge(a) -> int:
                                             timeout_s=a.timeout, poll_s=a.poll,
                                             allow_no_checks=a.allow_no_checks,
                                             follow_head=a.follow_head, update_behind=True,
+                                            refresh_after_s=a.refresh_checks_after,
                                             dependency_bump=a.dependency_bump, dependency_follow=a.dependency_follow,
                                             dependency_bots=tuple(merge.dependency_bump.UPDATERS) + tuple(a.bot or ()))
         print(said, file=sys.stdout if code == 0 else sys.stderr)
@@ -326,7 +328,8 @@ def cmd_merge(a) -> int:
         return 2
     code, said = merge.cascade(a.numbers, a.repo, method=a.method, timeout_s=a.timeout,
                                poll_s=a.poll, confirm_prod=a.confirm_prod, follow_head=a.follow_head,
-                               prod_environment=a.prod_environment)
+                               prod_environment=a.prod_environment,
+                               merge_one=functools.partial(merge.merge_when_green, refresh_after_s=a.refresh_checks_after))
     print(said, file=sys.stdout if code == 0 else sys.stderr)
     return code
 
@@ -531,6 +534,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--follow-head", action="store_true",
                    help="merge whatever head is green at the end; without it a head that moves while this "
                         "waits ends it (exit 8) with nothing merged")
+    s.add_argument("--refresh-checks-after", type=span("m"), default="2h", metavar="TIME",
+                   help="when the checks began longer ago than this and the base has gained commits since, bring the "
+                        "pull request up to date once and wait for new checks, 90m or 2h (default 2h)")
     s.add_argument("--prod-environment",
                    help="with --confirm-prod, keep only deployments whose environment name contains this")
     s.set_defaults(func=cmd_merge)

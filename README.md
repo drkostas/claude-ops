@@ -156,8 +156,15 @@ it waited, 9 it conflicts with its base.
 It also reads whether GitHub can merge the pull request at all. A conflict with the base ends the wait after two
 looks and names the base, because no waiting changes that. Where a rule asks for up-to-date branches, a pull request
 that is only behind is brought up to date with `gh pr update-branch`, and the wait goes on for the checks of the commit
-that made. The last line then names both commits, the one it was asked for and the one it merged. In Python that is `merge_when_green(..., update_behind=True)`, off by default because it writes to the
-pull request's branch.
+that made. The last line then names both commits, the one it was asked for and the one it merged. In Python that is
+`merge_when_green(..., update_behind=True)`, off by default because it writes to the pull request's branch.
+
+Checks say what was true of the base they ran on, so two changes that are green alone can break the base together. When
+the checks began more than two hours ago and the base has gained commits since, the pull request is brought up to date
+once and merged on new checks. `--refresh-checks-after 90m` sets another age, and in Python it is `refresh_after_s`, off
+by default. When the base moves again meanwhile, it merges and the last line says so. A time that cannot be read counts
+as old. An update that alters the pull request's own change ends with exit 8, because whoever approved it approved
+something else.
 
 It reads the pull request and the checks on its head over GitHub's REST API, not through gh's GraphQL
 `statusCheckRollup`. The two APIs have separate hourly allowances, and GraphQL's can run out while
