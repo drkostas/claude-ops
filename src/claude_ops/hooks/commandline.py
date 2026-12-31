@@ -277,6 +277,56 @@ def without_heredoc_bodies(command: str) -> str:
     return "".join(out)
 
 
+def bracket_after(text: str, i: int) -> int | None:
+    """The index of the `)` that ends what began just before `i`, as the shell finds it. A bracket in quotes, behind a
+    backslash or in a comment is a letter, and a `$(...)` between double quotes has quotes of its own. None when it never ends."""
+    depth, start = 0, i
+    while i < len(text):
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'":
+            ansi = i > start and text[i - 1] == "$"
+            i += 1
+            while i < len(text) and text[i] != "'":
+                i += 2 if ansi and text[i] == "\\" else 1
+        elif c == '"':
+            i += 1
+            while i < len(text) and text[i] != '"':
+                if text.startswith("$(", i):
+                    end = bracket_after(text, i + 2)
+                    if end is None:
+                        return None
+                    i = end
+                i += 2 if text[i] == "\\" else 1
+        elif c == "#" and (i == start or text[i - 1] in " \t\n;&|("):
+            end = text.find("\n", i)
+            if end < 0:
+                return None
+            i = end
+        elif c == ")" and depth == 0:
+            return i
+        else:
+            depth += (c == "(") - (c == ")")
+        i += 1
+    return None
+
+
+def end_of_substitution(text: str, i: int) -> int | None:
+    """Where the substitution ends whose text begins at `i`. When the quotes in it do not pair, the brackets alone are
+    counted, so that it is still read."""
+    end = bracket_after(text, i)
+    if end is not None:
+        return end
+    depth = 0
+    for j in range(i, len(text)):
+        if text[j] == ")" and depth == 0:
+            return j
+        depth += (text[j] == "(") - (text[j] == ")")
+    return None
+
+
 def strip_comments(command: str) -> str:
     """The command line without its comments: a `#` that starts a word, outside quotes, to the end
     of its line (the newline stays, so the next line is still a command of its own)."""
