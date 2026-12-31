@@ -8,6 +8,7 @@ import functools
 import hashlib
 import json
 import os
+import stat
 import time
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -37,6 +38,12 @@ class Delivery(NamedTuple):
 RECENT = 900
 #: seconds in which a second call counts as the same message when the transcript does not say
 AT_ONCE = 2
+#: how much of the transcript's end is read to find the skills the session has in front of it
+FRONT_BYTES = 32 * 2**20
+#: a rule with fewer letters is never counted as read, because so few words can stand in a skill by chance
+SHORTEST = 40
+#: how Claude Code begins the text of an opened skill
+_SKILL = "Base directory for this skill"
 
 
 class _Known:
@@ -239,6 +246,151 @@ def take(note: Path | None, ids: list[str], text: Callable[[str], str], limit: i
         _append(fd, data, rec)
     _tidy(note.parent)
     return delivery
+
+
+def _words(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _skill_texts(rec: dict) -> list[str]:
+    """The texts of the skills that this line of a transcript puts in front of the session."""
+    if rec.get("isSidechain") is not False:
+        return []
+    if rec.get("type") == "user" and rec.get("isMeta") is True:
+        message = rec.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, str):
+            found = [content]
+        else:
+            found = [b.get("text") for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+        return [t for t in found if isinstance(t, str) and t.startswith(_SKILL)]
+    attachment = rec.get("attachment")
+    if rec.get("type") != "attachment" or not isinstance(attachment, dict) or attachment.get("type") != "invoked_skills":
+        return []
+    skills = attachment.get("skills")
+    if not isinstance(skills, list):
+        return []
+    return [s["content"] for s in skills if isinstance(s, dict) and isinstance(s.get("content"), str)]
+
+
+def _written_by(rec: dict) -> str | None:
+    """The id of the message of the session that this line is a part of, when it is one."""
+    if rec.get("type") != "assistant" or rec.get("isSidechain") is not False:
+        return None
+    message = rec.get("message")
+    got = message.get("id") if isinstance(message, dict) else None
+    return got if isinstance(got, str) and got else None
+
+
+def _skills_in_front(path: Path) -> list[str]:
+    """The skill texts after the last compaction, on the branch of the conversation that goes on. None at all when the
+    end of the file that is read does not show all of that, or when a line there cannot be read."""
+    from claude_ops import log_cap
+
+    # anything but a plain file is left alone, since opening a pipe would wait for a writer
+    if not stat.S_ISREG(os.stat(path).st_mode):
+        return []
+    data = log_cap.tail(path, FRONT_BYTES)
+    # asked after the read, so that a file which grew past the limit meanwhile is not taken for a whole one
+    whole = os.stat(path).st_size <= FRONT_BYTES
+    # without either word there is no skill, and no line needs to be parsed
+    if _SKILL.encode() not in data and b"invoked_skills" not in data:
+        return []
+    lines: dict[str, tuple[object, str | None, bool, list[str]]] = {}
+    last = None
+    for raw in reversed(data.split(b"\n")):
+        if not raw.strip():
+            continue
+        rec = json.loads(raw)
+        if not isinstance(rec, dict):
+            return []
+        if rec.get("subtype") == "compact_boundary" and rec.get("isSidechain") is not True:
+            break
+        uuid = rec.get("uuid")
+        if isinstance(uuid, str):
+            # an opened skill is a user line, a skill put back after a compaction is an attachment
+            lines.setdefault(uuid, (rec.get("parentUuid"), _written_by(rec), rec.get("type") == "user", _skill_texts(rec)))
+            last = last or uuid
+    else:
+        if not whole:
+            return []
+    texts: list[str] = []
+    after: set[str] = set()                     # the messages the session wrote later than the line at hand
+    waiting: list[tuple[str, set[str]]] = []    # opened skills whose message before them is not reached yet
+    while isinstance(last, str) and last in lines:
+        # taken out as it is read, so that parents which form a circle end the walk
+        last, message, opened, found = lines.pop(last)
+        if opened:
+            waiting += [(t, set(after)) for t in found]
+        else:
+            texts += found
+        if message:
+            # An opened skill counts when the session began a new message after it. A call of the same message as the
+            # one that opened it was written before the skill's text was read.
+            texts += [t for t, later in waiting if later - {message}]
+            waiting = []
+            after.add(message)
+    return texts + [t for t, later in waiting if later]
+
+
+def in_front(ids: list[str], text: Callable[[str], str], payload: dict) -> list[str]:
+    """The ids among these whose whole text stands in a skill the session has in front of it now. Runs of white space
+    count as one blank. Any doubt leaves a rule out, so that it is brought."""
+    if payload.get("agent_id"):
+        return []         # a helper has another transcript
+    rules = {i: _words(text(i)) for i in ids}
+    rules = {i: words for i, words in rules.items() if len(words) >= SHORTEST}
+    if not rules:
+        return []
+    try:
+        skills = [_words(s) for s in _skills_in_front(Path(str(payload.get("transcript_path") or "")))]
+    except (OSError, ValueError, RecursionError):
+        return []
+    # with a blank on both sides, so that "lock" is not found in "unlock", nor "10" in "100"
+    return [i for i, words in rules.items() if any(f" {words} " in f" {s} " for s in skills)]
+
+
+def _unstarted(k: _Known, ids: list[str], text: Callable[[str], str]) -> list[str]:
+    """What is due and was not begun: a rule given in part, or owed after a refusal, goes on as it is."""
+    return [i for i in _due(k, ids, text) if i not in k.progress and (i in k.had or i not in k.asked)]
+
+
+def due_in_front(note: Path, ids: list[str], text: Callable[[str], str], payload: dict) -> list[str]:
+    """The ids that `seen` would record, read without writing anything."""
+    if not ids:
+        return []
+    return in_front(_unstarted(_know(_read(note)), ids, text), text, payload)
+
+
+def _begun(note: Path) -> bytes:
+    """The record as it is now. An empty one gets a line first, so that emptying it later can be told from nothing."""
+    with _lock(note) as fd:
+        data = _content(fd)
+        if not data:
+            _append(fd, data, {"reading": time.time_ns()})
+        return _content(fd)
+
+
+def seen(note: Path | None, ids: list[str], text: Callable[[str], str], payload: dict) -> list[str]:
+    """Record as given each due rule whose words an opened skill has in front of the session, and return their ids."""
+    if note is None or not ids:
+        return []
+    text = functools.cache(text)
+    if not _unstarted(_know(_read(note)), ids, text):
+        return []
+    before = _begun(note)
+    found = due_in_front(note, ids, text, payload)
+    if not found:
+        return []
+    with _lock(note) as fd:
+        data = _content(fd)
+        if not data.startswith(before):
+            return []       # emptied while the transcript was read, by a compaction, so what was found may be gone
+        # another call may have taken one of them while the transcript was read
+        found = [i for i in _unstarted(_know(data), ids, text) if i in found]
+        if found:
+            _append(fd, data, {"given": {i: _mark(text(i)) for i in found}})
+    return found
 
 
 def unread(note: Path | None, ids: list[str], payload: dict) -> list[str]:

@@ -485,3 +485,84 @@ def test_a_changed_rule_stops_the_call_again(world, say):
     rc, _, err = say(cfg, push())
     assert rc == 2 and "Use the sandbox, and say so." in err
     assert say(cfg, push())[0] == 0
+
+
+READ = "Run the whole test suite in a clean checkout before every release."
+
+
+def with_skill(folder, text=READ):
+    path = folder / "skill.jsonl"
+    content = [{"type": "text", "text": "Base directory for this skill: /skills/release\n\n" + text}]
+    rows = [{"type": "user", "isMeta": True, "isSidechain": False, "uuid": "1", "parentUuid": None,
+             "message": {"role": "user", "content": content}},
+            {"type": "assistant", "isSidechain": False, "uuid": "2", "parentUuid": "1",
+             "message": {"id": "m-later", "content": []}}]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return str(path)
+
+
+def test_a_rule_an_opened_skill_holds_does_not_stop_the_call(world, say):
+    cfg = setup(world, rules={"a": READ})
+    assert say(cfg, push(transcript_path=with_skill(world))) == (0, "", "")
+    rows = [json.loads(row) for row in log_rows(world).splitlines()]
+    assert [(r["moments"], r["seen"]) for r in rows] == [(["push"], ["a"])]
+    # it is recorded, so it does not come when the transcript can no longer be read
+    assert say(cfg, push()) == (0, "", "")
+
+
+def test_only_the_rules_no_skill_holds_come(world, say):
+    cfg = setup(world, rules={"a": READ, "b": "Tell the person what was released."},
+                moments=[{"name": "push", "bare": r"\bgit push\b", "rules": ["a", "b"]}])
+    rc, _, err = say(cfg, push(transcript_path=with_skill(world)))
+    assert rc == 2 and "=== rule b ===" in err and "=== rule a ===" not in err
+
+
+def test_a_prompt_brings_its_rule_also_when_an_opened_skill_holds_it(world, say):
+    cfg = setup(world, rules={"a": READ}, moments=[{"name": "ask", "prompt": "release", "rules": ["a"]}])
+    asked = {"hook_event_name": "UserPromptSubmit", "prompt": "release it", "session_id": "s-1",
+             "transcript_path": with_skill(world)}
+    _, tried, _ = say(cfg, {}, "--try", json.dumps(asked))
+    assert "Would bring now: a" in tried
+    rc, out, _ = say(cfg, asked)
+    assert rc == 0 and READ in json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    assert '"seen"' not in log_rows(world)
+
+
+def test_when_the_seen_rule_cannot_be_recorded_it_comes(world, say, monkeypatch):
+    cfg = setup(world, rules={"a": READ})
+
+    def boom(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(rule_at_act.rule_given, "seen", boom)
+    rc, _, err = say(cfg, push(transcript_path=with_skill(world)))
+    assert rc == 2 and READ in err
+
+
+def test_try_leaves_out_what_an_opened_skill_holds_and_writes_nothing(world, say):
+    cfg = setup(world, rules={"a": READ})
+    path = with_skill(world)
+    before = set(world.rglob("*"))
+    rc, out, _ = say(cfg, {}, "--try", json.dumps(push(transcript_path=path)))
+    assert rc == 0 and "Would bring nothing now." in out
+    assert set(world.rglob("*")) == before
+
+
+def test_after_a_compaction_that_put_no_skill_back_the_rule_comes(world, say):
+    cfg = setup(world, rules={"a": READ})
+    path = with_skill(world)
+    assert say(cfg, push(transcript_path=path)) == (0, "", "")
+    assert say(cfg, {"hook_event_name": "SessionStart", "source": "compact", "session_id": "s-1"}) == (0, "", "")
+    with open(path, "a") as f:
+        f.write(json.dumps({"type": "system", "subtype": "compact_boundary", "isSidechain": False, "uuid": "b",
+                            "parentUuid": None}) + "\n")
+        f.write(json.dumps({"type": "assistant", "isSidechain": False, "uuid": "3", "parentUuid": "b",
+                            "message": {"id": "m-new", "content": []}}) + "\n")
+    rc, _, err = say(cfg, push(transcript_path=path))
+    assert rc == 2 and READ in err
+
+
+def test_a_rule_that_cannot_be_read_leaves_one_fault_for_a_call(world, say):
+    cfg = setup(world, rules={"a": {"file": str(world / "none.md")}})
+    assert say(cfg, push(transcript_path=with_skill(world)))[0] == 2
+    assert [json.loads(row).get("rule") for row in log_rows(world).splitlines() if '"fault"' in row] == ["a"]

@@ -8,6 +8,11 @@ compaction or a clear the rules come again. A helper has its own list of the rul
 conversation keeps the list it had. A rule whose words changed since then comes again. When one message holds two calls that need the same rule, both are refused,
 because nobody has read the rule before the second one.
 
+Before a tool call, a rule whose whole words already stand in an opened skill that the session has in front of it is
+not brought. It is recorded as given, and the log says so. The skill's name does not count, and in any doubt the rule
+comes. A prompt always gets its rules, because the transcript may not show yet where the conversation goes on. A rule
+stays recorded when a person rewinds the conversation to before it came.
+
 The settings are a JSON file. They name the rules and the moments:
 
     {"rules": "rules.json", "whole": "all-rules.md", "front": ["greeting"],
@@ -54,6 +59,7 @@ there is something. Neither writes a note or a log. The package holds no rule te
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import sys
@@ -132,6 +138,8 @@ def _judge(a: argparse.Namespace, payload: dict, config: Path, rules, event: str
     ids = _ids(rules, moments)
     whole = a.whole or rules.whole or rules.source
 
+    # kept, so that a rule that cannot be read leaves one fault in the log for each call
+    @functools.cache
     def body(rule_id: str) -> str:
         try:
             return rule_moments.text(rules, rule_id)
@@ -143,6 +151,13 @@ def _judge(a: argparse.Namespace, payload: dict, config: Path, rules, event: str
     note = rule_given.note(payload)
     if note is None:
         return _unrecorded(event, payload, ids, whole)
+    try:
+        # not for a prompt: after a rewind it may not be in the transcript yet, whose end is then the branch that was left
+        read = rule_given.seen(note, ids, body, payload) if tool else []
+    except OSError:
+        read = []         # the rules then come, and `take` says what is wrong with the record
+    if read:
+        rule_given.log(payload, moments=[m["name"] for m in moments], seen=read)
     try:
         got = rule_given.take(note, ids, body, LIMIT if tool else PROMPT_LIMIT, str(payload.get("tool_use_id") or ""))
     except OSError:
@@ -243,7 +258,11 @@ def _by_hand(a: argparse.Namespace) -> int:
         except rule_moments.Unreadable:
             return ""
 
-    brought = rule_given.due(note, ids, body) if note is not None else ids
+    brought = ids
+    if note is not None:
+        tool = (payload.get("hook_event_name") or "PreToolUse") == "PreToolUse"
+        read = rule_given.due_in_front(note, ids, body, payload) if tool else []
+        brought = [i for i in rule_given.due(note, ids, body) if i not in read]
     print(f"Would bring now: {', '.join(brought)}" if brought else "Would bring nothing now.")
     return 0
 
