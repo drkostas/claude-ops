@@ -377,3 +377,37 @@ def test_a_hook_that_cannot_work_is_loud(tmp_path, monkeypatch):
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"hook_event_name": "PreToolUse", "tool_input": {"prompt": "x"}})))
     with pytest.raises(OSError):
         hook.main(["--copy", str(tmp_path / "gone.md"), "--source", str(tmp_path / "gone too.md")])
+
+
+def test_extra_settings_reach_both_settings_files(tmp_path, rules):
+    k = kept(tmp_path, rules, more={"model": "some-model"})
+    assert json.loads(Path(k.settings).read_text())["model"] == "some-model"
+    assert json.loads(Path(k.ultracode).read_text())["model"] == "some-model"
+
+
+def test_hooks_of_more_are_appended_after_the_built_in_ones(tmp_path, rules):
+    extra = {"hooks": [{"type": "command", "command": "echo extra", "timeout": 5}]}
+    stop = [{"hooks": [{"type": "command", "command": "echo stop"}]}]
+    k = kept(tmp_path, rules, more={"hooks": {"SessionStart": [extra], "Stop": stop}})
+    hooks = json.loads(Path(k.settings).read_text())["hooks"]
+    assert len(hooks["SessionStart"]) == 2 and hooks["SessionStart"][1] == extra
+    assert hooks["Stop"] == stop and set(hooks) == {"SessionStart", "SubagentStart", "SubagentStop", "PreToolUse", "Stop"}
+
+
+def test_claude_md_excludes_of_more_are_joined_to_the_built_in_list(tmp_path, rules):
+    k = kept(tmp_path, rules, more={"claudeMdExcludes": ["/x/OTHER.md"]})
+    assert json.loads(Path(k.settings).read_text())["claudeMdExcludes"] == [str(rules), "/x/OTHER.md"]
+
+
+def test_two_different_more_give_two_settings_files_and_one_copy(tmp_path, rules):
+    a = kept(tmp_path, rules, more={"model": "a"})
+    b = kept(tmp_path, rules, more={"model": "b"})
+    assert a.settings != b.settings and a.ultracode != b.ultracode and a.file == b.file
+    assert Path(a.file).read_text() == Path(kept(tmp_path, rules).file).read_text()
+
+
+def test_no_more_gives_the_settings_as_before(tmp_path, rules):
+    k = kept(tmp_path, rules)
+    plain = kr.settings_of(Path(k.file), [rules])
+    assert kr.settings_of(Path(k.file), [rules], more=None) == plain
+    assert json.loads(Path(k.settings).read_text()) == plain

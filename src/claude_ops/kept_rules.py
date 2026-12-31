@@ -40,7 +40,7 @@ import os
 import re
 import shlex
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
 #: the flag that adds the copy to the system prompt, and the one without which no two folders share it
@@ -147,8 +147,10 @@ _RUN = "import sys; sys.path[:] = [p for p in sys.path if p]; from claude_ops.ho
 
 
 def settings_of(copy: Path, sources: Sequence[Path | str], *, skip: Sequence[str] = (), python: str = sys.executable,
-                pythonpath: str | None = None, leave_out: Sequence[Path | str] = ()) -> dict:
-    """The settings of a session that has `copy`: its files left out, and the four hooks."""
+                pythonpath: str | None = None, leave_out: Sequence[Path | str] = (), more: Mapping | None = None) -> dict:
+    """The settings of a session that has `copy`: its files left out, and the four hooks. `more` adds settings of the
+    session: a key extends a list that is already there, `hooks` are appended after the built-in ones, and any other key
+    is set as given."""
     words = [python, "-c", _RUN, "--copy", str(copy)]
     for s in sources:
         words += ["--source", str(s)]
@@ -156,12 +158,22 @@ def settings_of(copy: Path, sources: Sequence[Path | str], *, skip: Sequence[str
         words += ["--skip", s]
     line = (f"PYTHONPATH={shlex.quote(pythonpath)} " if pythonpath else "") + shlex.join(words)
     hook = {"hooks": [{"type": "command", "command": line, "timeout": 20}]}
-    return {"claudeMdExcludes": [str(s) for s in [*sources, *leave_out]],
-            "hooks": {"SessionStart": [hook], "SubagentStart": [hook], "SubagentStop": [hook], "PreToolUse": [{"matcher": "Agent|Task|Workflow", **hook}]}}
+    out = {"claudeMdExcludes": [str(s) for s in [*sources, *leave_out]],
+           "hooks": {"SessionStart": [hook], "SubagentStart": [hook], "SubagentStop": [hook], "PreToolUse": [{"matcher": "Agent|Task|Workflow", **hook}]}}
+    for key, value in (more or {}).items():
+        if key == "hooks":
+            for event, items in value.items():
+                out["hooks"][event] = [*out["hooks"].get(event, []), *items]
+        elif isinstance(out.get(key), list) and isinstance(value, list):
+            out[key] = [*out[key], *value]
+        else:
+            out[key] = value
+    return out
 
 
 def keep(sources: Sequence[Path | str], folder: Path | str, *, skip: Sequence[str] = (), today: dt.date | None = None,
-         python: str = sys.executable, pythonpath: str | None = None, leave_out: Sequence[Path | str] = ()) -> Kept:
+         python: str = sys.executable, pythonpath: str | None = None, leave_out: Sequence[Path | str] = (),
+         more: Mapping | None = None) -> Kept:
     """The copy that a start of today takes, written when today has none yet, or none whose changes since fit in the hook.
 
     `skip` names more kinds of helper that never read these files. `leave_out` names files that the session does not
@@ -178,10 +190,10 @@ def keep(sources: Sequence[Path | str], folder: Path | str, *, skip: Sequence[st
     if copy is None:
         copy = folder / f"{first}-{_sha(now, 12)}.md"
         _write(copy, now)
-    made = settings_of(copy, sources, skip=skip, python=python, pythonpath=pythonpath, leave_out=leave_out)
+    made = settings_of(copy, sources, skip=skip, python=python, pythonpath=pythonpath, leave_out=leave_out, more=more)
     out = []
-    for word, more in (("settings", {}), ("ultracode", {"ultracode": True})):
-        text = json.dumps({**made, **more}, indent=1) + "\n"
+    for word, flag in (("settings", {}), ("ultracode", {"ultracode": True})):
+        text = json.dumps({**made, **flag}, indent=1) + "\n"
         p = folder / f"{copy.stem}-{word}-{_sha(text, 8)}.json"
         _write(p, text)
         out.append(str(p))
