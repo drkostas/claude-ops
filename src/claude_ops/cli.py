@@ -735,6 +735,7 @@ TOOLS = {"union": ("union", "settle a rebase conflict where both sides only adde
          "mcp-share": ("mcp_share", "run one copy of a stdio MCP server for every session, started when it is used"),
          "mcp-park": ("mcp_park", "move MCP servers between the configuration and a parked file, or keep only some"),
          "instructions": ("instruction_history", "what changed in the instruction files a chat loaded, from kept copies"),
+         "chain-step": ("chain_step", "take one step out of the hook chain and put it back, with the reason written down"),
          "go-facts": ("go_facts", "the checkable facts of a branch tested at one commit and merged at another"),
          "pr-changes": ("pr_changes", "what the open pull requests change, by file and function, against a text"),
          "pr-list": ("pr_list", "every pull request gh lists, never only the newest page, or a reason"),
