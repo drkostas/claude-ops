@@ -109,7 +109,8 @@ def test_check_refuses_with_the_word_and_the_date():
     assert "\n" not in why
     assert rt.check(mcp("ran today", key="when"), c, today=TODAY) is None           # `when` is never read
     assert rt.check(mcp("ran today", key="subject"), c, today=TODAY) is not None
-    assert "(and 1 more)" in rt.check(bash("notes.sh add --text 'ran today, red yesterday'"), c, today=TODAY)
+    why = rt.check(bash("notes.sh add --text 'ran today, red yesterday, red today'"), c, today=TODAY)
+    assert why.startswith('"today" and "yesterday" are true only on the day they are written')
     assert rt.check(mcp("ran today"), rt.Config(), today=TODAY) is None             # no configuration, no check
     assert "Or write" not in rt.check(mcp("ran today"), cfg(remedy=""), today=TODAY)
 

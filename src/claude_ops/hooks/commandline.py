@@ -1052,6 +1052,24 @@ def read_note(path: str, command: str, cwd: str) -> str:
             f"in a call of its own, then send the command again")
 
 
+def read_notes(sources: list[str | None], payload: dict) -> str:
+    """What to know about each file the refused texts of one call were read from, each with a space before it,
+    or "" when every text stood in the call itself."""
+    command = str((payload.get("tool_input") or {}).get("command", ""))
+    cwd = payload.get("cwd") or os.getcwd()
+    return "".join(f" {read_note(s, command, cwd)}." for s in dict.fromkeys(sources) if s)
+
+
+def named(found: list[str], most: int = 6) -> str:
+    """The findings of one refusal as one phrase, each once and at most `most` of them, with the count of the
+    rest. A refusal that names one place of several costs one more try for each of the others."""
+    each = list(dict.fromkeys(found))
+    shown, left = each[:most], len(each) - most
+    if left > 0:
+        return ", ".join(shown) + f" and {left} more"
+    return shown[0] if len(shown) == 1 else ", ".join(shown[:-1]) + " and " + shown[-1]
+
+
 # --- edits in place -------------------------------------------------------------------------------
 
 #: the sed command letters that take no argument, so the next command may follow on the same line

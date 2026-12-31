@@ -474,7 +474,15 @@ def test_a_link_in_a_file_the_command_names_says_the_file_is_read_before_the_com
     _, note = nsl.review(bash("sed -i '' 's/see/look at/' body.md && gh pr create --title t --body-file body.md",
                               tmp_path))
     assert note.startswith("This command also writes body.md, but the check reads body.md as it is now")
-    assert nsl.review(bash(f"gh pr create --body 'see {FAKE_ID}'", tmp_path))[1] == ""
+    # words of the line itself name the step that holds them. A step that only sends gets no way round
+    assert nsl.review(bash(f"gh pr create --body 'see {FAKE_ID}'", tmp_path))[1] == "It stands in the words of `gh`"
+    why, note = nsl.review(bash(f"unknown-tool {FAKE_ID}; gh pr close 7 --comment done", tmp_path))
+    assert why and note == ("It stands in the words of `unknown-tool`. When that step publishes nothing, run it in "
+                            "a call of its own")
+    assert FAKE_ID not in why + note
+    monkeypatch.setattr(nsl.commandline, "parse", lambda command: 1 / 0)
+    assert nsl.holders(f"unknown-tool {FAKE_ID}") == ""                          # the refusal never rests on this sentence
+    monkeypatch.undo()
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(bash("gh pr create --title t --body-file body.md",
                                                                    tmp_path))))
     assert nsl.main() == 2

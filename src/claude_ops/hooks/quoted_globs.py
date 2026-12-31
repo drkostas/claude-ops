@@ -128,6 +128,7 @@ def check(payload: dict, argv: list[str] | None = None) -> str | None:
     if not command:
         return None
     table = flags(list(argv or []))
+    bare, fixes, wants = [], [], []
     for simple in commandline.parse(command):
         words = simple.get("words") or []
         known = table.get(program(words), ())
@@ -138,11 +139,15 @@ def check(payload: dict, argv: list[str] | None = None) -> str | None:
                 continue
             joined = f"{flag}={value}" if f"{flag}={value}" in command else f"{flag} {value}"
             fixed = f"{flag}='{value}'" if "=" in joined else f"{flag} '{value}'"
-            return (f"`{joined}` leaves the pattern for the shell to expand, and {flag} wants it "
-                    f"whole. Under zsh an unmatched pattern stops only this one command while the "
-                    f"shell carries on, so inside $(...) it yields empty and the line states a false "
-                    f"answer, and under bash it silently searches the wrong set. Write {fixed}")
-    return None
+            bare, fixes, wants = bare + [f"`{joined}`"], fixes + [fixed], wants + [flag]
+    if not bare:
+        return None
+    one = len(set(bare)) == 1
+    return (f"{commandline.named(bare)} {'leaves the pattern' if one else 'leave their patterns'} for the shell to expand, and "
+            f"{commandline.named(wants)} {'wants' if len(set(wants)) == 1 else 'want'} {'it' if one else 'them'} "
+            f"whole. Under zsh an unmatched pattern stops only this one command while the "
+            f"shell carries on, so inside $(...) it yields empty and the line states a false "
+            f"answer, and under bash it silently searches the wrong set. Write {commandline.named(fixes)}")
 
 
 @ending.ends

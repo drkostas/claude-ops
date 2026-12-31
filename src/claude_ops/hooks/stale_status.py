@@ -801,12 +801,9 @@ def piped_status(command: str) -> str | None:
 def piped_status_why(shape: str) -> str:
     return (
     "this command has " + shape + ". $? is the exit status of the LAST program of a pipeline, so after "
-    "`cmd | grep x` it is grep's status and not cmd's: a grep that matches nothing exits 1 when cmd "
-    "succeeded, and one that matches exits 0 when cmd failed, which reports success for a check that did "
-    "not pass. Capture the status before any pipe exists: run the command, then `rc=$?` on the next line, "
-    "and only then pipe or filter, using $rc. That form is correct in bash and in zsh alike, where "
-    "${PIPESTATUS[0]} reads empty with no error. (This refusal names only the shape it found, never any "
-    "text from the command.)"
+    "`cmd | grep x` it is grep's status and not cmd's, and a cmd that failed can read as a success. Capture "
+    "the status before any pipe exists: run the command, then `rc=$?` on the next line, and only then pipe or "
+    "filter, using $rc. That form is correct in bash and in zsh alike. (This refusal names only the shape it found, never any text from the command.)"
     )
 
 

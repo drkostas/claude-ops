@@ -57,6 +57,7 @@ import re
 import sys
 
 from . import ending
+from . import commandline
 from .commandline import (  # noqa: F401 - the parser's names stay importable from here
     ADD_SWEEPING, ADD_WITH_VALUE, ASSIGNMENT, COMMIT_SHORT_ATTACHED, COMMIT_SHORT_REQUIRED,
     COMMIT_WITH_VALUE, CONTINUATION, DIFF_LIMIT, GIT_GLOBAL_DROPPED, GIT_GLOBAL_WITH_VALUE,
@@ -224,6 +225,22 @@ def review(payload: dict) -> tuple[str | None, str]:
     return (why[0], why[1]) if isinstance(why, tuple) else (why, "")
 
 
+def holders(command: str) -> str:
+    """Which steps of a line hold what may not be published, by their program, never the words themselves. The
+    line is refused already, so words that cannot be found give "" and never an error."""
+    try:
+        words = [c.get("words") or [] for c in commandline.parse(command)]
+        bad = [os.path.basename(w[0]) for w in words if w and why_not(" ".join(w), True)]
+    except Exception:  # noqa: BLE001 - a refusal stands without this sentence
+        return ""
+    if not bad:
+        return ""
+    said = f"It stands in the words of {commandline.named([f'`{b}`' for b in bad])}"
+    if set(bad) <= {"gh", "git"}:
+        return said
+    return f"{said}. When that step publishes nothing, run it in a call of its own"
+
+
 def _why(payload: dict) -> str | tuple[str, str] | None:
     tool = payload.get("tool_name", "")
     ti = payload.get("tool_input") or {}
@@ -252,7 +269,7 @@ def _why(payload: dict) -> str | tuple[str, str] | None:
             # a path is left out above, since most only say where a file is. Where one becomes text, it is judged
             why = next(filter(None, map(real_session, names_sent(cmd, cwd))), None)
         if why:
-            return f"this would put {why} into git, GitHub or a file"
+            return f"this would put {why} into git, GitHub or a file", holders(cmd)
         # every text and every file the command sends, as the one reading of it gives them
         for where, _target, text, source in sent_texts:
             why = why_not(text, True)
