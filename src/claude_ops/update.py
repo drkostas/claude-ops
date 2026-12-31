@@ -2238,16 +2238,28 @@ def _local_command(d: dict) -> bool:
 ORPHAN_SUMMARY = "__orphan_summary__"
 
 
+#: the words of the note about one single task, which carries no ORPHAN_SUMMARY (seen in 2.1.358)
+ORPHAN_WORDS = "before the previous session ended"
+
+
 def _resume_note(d: dict) -> bool:
     """Whether a record is a resumed session's note of the background tasks the restart stopped (a
-    task notification naming ORPHAN_SUMMARY), or the dequeue of a queued message, whose own user
-    record follows it. A resume writes both and starts no turn."""
+    task notification naming ORPHAN_SUMMARY or saying ORPHAN_WORDS, or a user record that Claude Code
+    marks `queueTranscriptOnly`), or the dequeue of a queued message, whose own user record follows it.
+    A resume writes these and starts no turn. The queued notice of a task that was killed is the same:
+    an exit writes it while it ends the tasks, and in a session that goes on its user record follows."""
     if d.get("type") == "queue-operation" and d.get("operation") == "dequeue":
+        return True
+    if d.get("queueTranscriptOnly") is True:
         return True
     body = d.get("content") if d.get("type") == "queue-operation" else (d.get("message") or {}).get("content")
     if isinstance(body, list):
         body = " ".join(str(x.get("text") or x.get("content") or "") for x in body if isinstance(x, dict))
-    return isinstance(body, str) and "<task-notification>" in body and ORPHAN_SUMMARY in body
+    if not isinstance(body, str) or not body.lstrip().startswith("<task-notification>"):
+        return False
+    if d.get("type") == "queue-operation" and "<status>killed</status>" in body:
+        return True
+    return ORPHAN_SUMMARY in body or ORPHAN_WORDS in body
 
 
 def _moves(d) -> bool:

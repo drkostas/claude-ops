@@ -140,6 +140,38 @@ def test_a_resumes_note_of_stopped_tasks_is_not_activity(tmp_path):
     assert cu.last_activity(t).hour == 19         # while a background task's own notification counts
 
 
+def test_a_resumes_note_of_one_stopped_task_is_not_activity(tmp_path):
+    # Claude Code 2.1.358, restarted while one background command ran: the exit queues "was stopped", the resume
+    # queues its own note and writes it as a user record for the transcript only. No turn follows (invented ids)
+    head = "<task-notification>\n<task-id>b0000003</task-id>\n"
+    killed = head + "<status>killed</status>\n<summary>Background command \"wait\" was stopped</summary>\n</task-notification>"
+    note = (head + "<status>stopped</status>\n<summary>Background shell command didn't finish before the previous "
+            "session ended</summary>\n</task-notification>")
+    turn = {"type": "assistant", "timestamp": "2026-10-09T16:02:48Z"}
+    ended = dt.datetime(2026, 10, 9, 16, 2, 48, tzinfo=dt.timezone.utc)
+    lines = [turn,
+             {"type": "queue-operation", "operation": "enqueue", "timestamp": "2026-10-09T16:04:00Z", "content": killed},
+             {"type": "queue-operation", "operation": "enqueue", "timestamp": "2026-10-09T16:04:20Z", "content": note},
+             {"type": "queue-operation", "operation": "dequeue", "timestamp": "2026-10-09T16:04:20Z"},
+             {"type": "user", "timestamp": "2026-10-09T16:04:22Z", "queueTranscriptOnly": True, "message": {"content": note}}]
+    t = tmp_path / "one.jsonl"
+    for n in range(2, len(lines) + 1):       # at no moment of the restart does the session read as working
+        t.write_text("\n".join(json.dumps(r) for r in lines[:n]) + "\n")
+        assert cu.last_activity(t) == ended, n
+
+    def after(record):
+        t.write_text("\n".join(json.dumps(r) for r in [turn, record]) + "\n")
+        return cu.last_activity(t) != ended
+    at = "2026-10-09T16:05:00Z"
+    done = killed.replace("killed", "completed")
+    # the near misses, which do start a turn
+    assert after({"type": "user", "timestamp": at, "message": {"content": killed}})
+    assert after({"type": "queue-operation", "operation": "enqueue", "timestamp": at, "content": done})
+    assert after({"type": "user", "timestamp": at, "queueTranscriptOnly": False, "message": {"content": done}})
+    assert after({"type": "user", "timestamp": at, "message": {"content": "it ended before the previous session ended"}})
+    assert after({"type": "user", "timestamp": at, "message": {"content": "read this <task-notification> " + note}})
+
+
 def test_a_real_queued_message_is_activity(tmp_path):
     # a message typed while the session worked is written as enqueue, dequeue and its own user record;
     # the dequeue is skipped, so the user record that follows is what counts
