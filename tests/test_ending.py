@@ -52,6 +52,7 @@ CASES = {
     "unwritten_reads": (None, bash("git fetch --no-write-fetch-head origin main && git rev-parse FETCH_HEAD")),
     "mail_guard": ({"send_tools": ["mcp__mail__send"], "rules": []}, ("mcp__mail__send", {"account": "a", "to": "eve@example.org", "subject": "x", "body": "x"})),
     "guide_files": (None, ("Skill", {"skill": "charts", "text": "x"})),
+    "rule_at_act": ({"rules": "{tmp}/rules.json", "moments": [{"name": "message", "bare": "^notify", "rules": ["a"]}]}, bash("notify all")),
     "rtk_rewrite": (None, None),
     "ignores_stdin": (None, bash("ls | rtk proxy grep x")),
 }
@@ -98,6 +99,7 @@ def place(tmp_path, monkeypatch):
     git(tmp / "repo", "remote", "add", "origin", "https://github.com/example-org/service.git")
     (tmp / "repo" / "a.txt").write_text("<" * 7 + " HEAD\nx\n" + "=" * 7 + "\ny\n" + ">" * 7 + " z\n")
     (tmp / "notes.md").write_text("mine")
+    (tmp / "rules.json").write_text(json.dumps({"a": "Read it once more."}))
     (tmp / ".claude" / "skills" / "charts").mkdir(parents=True)
     (tmp / ".claude" / "skills" / "charts" / "SKILL.md").write_text("# Charts\n\nUse one axis.\n")
     (tmp / "holders" / str(os.getpid())).write_text(f"{tmp / 'repo'}\n")
@@ -126,7 +128,11 @@ def run(name, call, settings, tmp, monkeypatch, capsys):
             f.write(settings if isinstance(settings, str) else json.dumps(fill(settings, tmp)))
         argv = ["--config", path]
     tool, given = fill(call, tmp)
-    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"tool_name": tool, "tool_input": given, "cwd": str(tmp), "agent_id": "a1"})))
+    payload = {"tool_name": tool, "tool_input": given, "cwd": str(tmp), "agent_id": "a1"}
+    if name == "rule_at_act":
+        # This hook refuses only a conversation it can keep a record for, and it refuses each one once, so each call needs a new id.
+        payload["session_id"] = f"s-{time.time_ns()}"
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
     monkeypatch.setattr("sys.argv", [name, *argv])
     main = importlib.import_module(f"claude_ops.hooks.{name}").main
     rc = main(argv) if main.__wrapped__.__code__.co_argcount else main()

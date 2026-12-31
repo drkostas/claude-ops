@@ -20,8 +20,8 @@ import argparse
 import json
 import os
 import sys
-from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 #: a log over this many bytes is cut
 MAX_BYTES = 100 * 2**20
@@ -29,8 +29,7 @@ MAX_BYTES = 100 * 2**20
 KEEP_BYTES = 5 * 2**20
 
 
-@dataclass
-class Capped:
+class Capped(NamedTuple):
     path: str
     bytes: int              # the log's size when it was read, 0 when there is none
     cut: bool
@@ -92,7 +91,7 @@ def main(argv: list[str] | None = None) -> int:
     max_bytes, keep_bytes = int(a.max_mb * 2**20), int(a.keep_mb * 2**20)
     got = [cap(f, max_bytes=max_bytes, keep_bytes=keep_bytes) for f in a.paths]
     if a.json:
-        print(json.dumps([asdict(r) for r in got]))
+        print(json.dumps([r._asdict() for r in got]))
     else:
         for r in got:
             print(say(r, max_bytes))

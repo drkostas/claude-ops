@@ -22,7 +22,6 @@ import glob
 import os
 import re
 import shlex
-import shutil
 import subprocess
 
 from . import ending
@@ -333,19 +332,33 @@ def strip_comments(command: str) -> str:
     return _walked(command)
 
 
+def without_quoted(command: str) -> str:
+    """The command line without its comments, with its here-document bodies and all text in quotes
+    blanked, so a pattern that looks for a command does not find one that is only named in a message."""
+    return _walked(without_heredoc_bodies(command), bare=True)
+
+
 #: text that opens and ends nothing, so a walk over a line takes it in one step
 _PLAIN_TEXT = re.compile(r"[^\\$`\"'#()]+")
 
 
-def _walked(command: str, flat: bool = False) -> str:
+def _walked(command: str, flat: bool = False, bare: bool = False) -> str:
     """The command line without its comments, read as a shell reads it: a quote inside `"$(...)"` starts anew
     there. With `flat` each quote and backslash of such an inner command gets a backslash, so shlex, which knows one
-    level of quotes alone, reads the outer word whole and gives the inner command back as it was written."""
+    level of quotes alone, reads the outer word whole and gives the inner command back as it was written. With `bare`
+    each quoted text is blanked to spaces, keeping its newlines and the marks of a single quote, while a command
+    inside `"$(...)"` or backquotes stays readable."""
     out: list[str] = []
     opened: list[str] = []                         # what is open here, outermost first: `"`, `(` or a backquote
     i, n = 0, len(command)
 
     def put(text: str) -> None:
+        if bare and opened and opened[-1] == '"':  # the whole piece is quoted text
+            text = re.sub(r"[^\n]", " ", text)
+        elif bare and text.startswith("'"):        # keep the marks of a single quote, blank what is between
+            closed = len(text) > 1 and text.endswith("'")
+            body = text[1:-1] if closed else text[1:]
+            text = "'" + re.sub(r"[^\n]", " ", body) + ("'" if closed else "")
         inner = flat and '"' in opened[:-1]        # a quote is open around the one that is open now
         out.append(text.replace("\\", "\\\\").replace('"', '\\"') if inner else text)
 
@@ -824,12 +837,13 @@ WRITE_MODE = re.compile(r"[wax+]")
 #: writes (the destination of copyFile and rename too), Perl's open for writing, unlink and mkdir, and
 #: Ruby's File writes
 OTHER_WRITES = (
-    re.compile(r"""\b(?:writeFile|appendFile|mkdir|rmdir|rm|unlink|truncate|chmod)(?:Sync)?\(\s*(['"`])([^'"`]+)\1"""),
-    re.compile(r"""\b(?:copyFile|rename|cp|symlink)(?:Sync)?\(\s*(['"`])[^'"`]*\1\s*,\s*(['"`])([^'"`]+)\2"""),
-    re.compile(r"""\bopen\s*\(?\s*(?:my\s+)?\\?[$\w]+\s*,\s*(['"])(?:\+?>>?|\+<)\1\s*,\s*(['"])([^'"]+)\2"""),
-    re.compile(r"""\bopen\s*\(?\s*(?:my\s+)?\\?[$\w]+\s*,\s*(['"])\s*(?:\+?>>?|\+<)\s*([^'"]+)\1"""),
-    re.compile(r"""\b(?:unlink|mkdir|rmdir)\s*\(?\s*(['"])([^'"]+)\1"""),
-    re.compile(r"""\bFile(?:Utils)?\.(?:write|delete|unlink|mkdir_p|rm_rf|rm|touch)\(\s*(['"])([^'"]+)\1"""),
+    # kept as texts: compiling them at import would cost every hook time at its start, and re caches each one on first use
+    r"""\b(?:writeFile|appendFile|mkdir|rmdir|rm|unlink|truncate|chmod)(?:Sync)?\(\s*(['"`])([^'"`]+)\1""",
+    r"""\b(?:copyFile|rename|cp|symlink)(?:Sync)?\(\s*(['"`])[^'"`]*\1\s*,\s*(['"`])([^'"`]+)\2""",
+    r"""\bopen\s*\(?\s*(?:my\s+)?\\?[$\w]+\s*,\s*(['"])(?:\+?>>?|\+<)\1\s*,\s*(['"])([^'"]+)\2""",
+    r"""\bopen\s*\(?\s*(?:my\s+)?\\?[$\w]+\s*,\s*(['"])\s*(?:\+?>>?|\+<)\s*([^'"]+)\1""",
+    r"""\b(?:unlink|mkdir|rmdir)\s*\(?\s*(['"])([^'"]+)\1""",
+    r"""\bFile(?:Utils)?\.(?:write|delete|unlink|mkdir_p|rm_rf|rm|touch)\(\s*(['"])([^'"]+)\1""",
 )
 
 
@@ -925,7 +939,7 @@ def _python_write_targets(tree) -> list[str]:
 
 def _other_write_targets(code: str) -> list[str]:
     """The literal paths inside the parentheses of a write call in code that is not Python (OTHER_WRITES)."""
-    return [m.group(m.lastindex) for pattern in OTHER_WRITES for m in pattern.finditer(code)]
+    return [m.group(m.lastindex) for pattern in OTHER_WRITES for m in re.finditer(pattern, code)]
 
 
 def code_write_targets(program: str, code: str) -> list[str]:
@@ -1399,6 +1413,7 @@ class Git:
 
     def run(self, *args: str, ok: tuple = (0,)) -> bytes | None:
         """git's output, or None when it ended with an exit not in `ok`, took too long or could not start."""
+        import shutil  # slow to load, and most hooks never run git, so import it only here
         exe = shutil.which("git") or "/usr/bin/git"
         try:
             p = subprocess.run([exe, "--no-pager", *self.globals, "-c", "core.quotePath=false", *args],

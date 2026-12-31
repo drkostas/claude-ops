@@ -22,7 +22,6 @@ import json
 import os
 import sys
 import tempfile
-from dataclasses import asdict
 from pathlib import Path
 
 from claude_ops import log_cap
@@ -65,7 +64,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--json", action="store_true")
     a = p.parse_args(argv)
     r = cap(a.path, max_bytes=int(a.max_mb * 2**20), keep_bytes=int(a.keep_mb * 2**20))
-    print(json.dumps(asdict(r)) if a.json else log_cap.say(r, int(a.max_mb * 2**20)))
+    print(json.dumps(r._asdict()) if a.json else log_cap.say(r, int(a.max_mb * 2**20)))
     return 0
 
 

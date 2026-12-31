@@ -84,6 +84,13 @@ def _no_real_meter_store(monkeypatch, tmp_path):
     monkeypatch.setenv("CLAUDE_OPS_METER_DB", str(store))
     monkeypatch.setattr(meter, "DB", store)
 
+@pytest.fixture(autouse=True)
+def _no_real_guide_files(monkeypatch, tmp_path):
+    """No test writes the guide files of the person running the suite: `rule_at_act` and `guide_files` keep a list
+    for each conversation there, so a test's invented conversation would stand among theirs and change the result
+    of the next run. Every test has a folder of its own that does not exist yet."""
+    monkeypatch.setenv("CLAUDE_OPS_GUIDE_FILES", str(tmp_path / "guide-files"))
+
 
 @pytest.fixture
 def ps_only(monkeypatch):
