@@ -24,7 +24,9 @@ An act has a name (`what`, which ends the sentence "this ...") and one or more w
   file name also behind `bash` or `python3`, and a Python module as `python -m <module> ...`, also when the line names
   the module's file. `but` names patterns that make a command harmless again. They read it with the variables the line
   sets in front (`STAGE=test deploy.sh`), and a word that holds a space, such as a message, reads as `_` there, since
-  an option that a text talks about changes nothing;
+  an option that a text talks about changes nothing. A variable that the line sets and does not export reaches no
+  program, so it does not count there. `from_session`, beside `acts`, names variables that count as well when the
+  session was started with them;
 - `tools`: a pattern for the whole name of a tool, with `but_tools` for the ones that only read;
 - `databases`: the databases that may only be read. A statement for `psql` goes through when it begins with a word
   that reads (SELECT, SHOW, EXPLAIN and the like) and holds no word that writes. The same holds for a statement that a
@@ -44,8 +46,11 @@ An act has a name (`what`, which ends the sentence "this ...") and one or more w
   `mv`, `ln`, `install`, `rsync`, `touch`, `truncate`, `dd`, `curl -o`, `plutil`, `tar`, `unzip` or `chmod`, or by a
   write call of a Python program. The tools Write, Edit, MultiEdit and NotebookEdit are read too, when the hook is given their calls. A
   copy out of the folders goes through, and so does a path whose beginning cannot be read.
+- `imports`: Python packages whose code acts on a live system when nothing else is said. Refused is a program that
+  imports one, from the line or from a file, also a file that a commit holds, because the question is not what its code
+  says but what it is pointed at. `but` names the variable that points it somewhere harmless (`\\bSTAGE=test\\b`).
 
-Read as well are the line inside `bash -c` or backticks, the command behind `xargs`, `find -exec`, `npx` or `uv run`, a
+Read as well are the line inside `bash -c`, `$(...)` or backticks, the command behind `xargs`, `find -exec`, `npx` or `uv run`, a
 script the line starts and what a Python program starts through `subprocess` or `os.system`. A script that the checked out commit holds is left alone, because somebody has read it.
 
 An act with `trusted_may` is open to a trusted helper. `trusted` says who that is, by kind and by model, and when both
@@ -105,7 +110,12 @@ WRITABLE = re.compile(r"\bREAD\s+WRITE\b|\btransaction_read_only\b['\"]?\s*(?:=|
                       r"|\bdefault_transaction_read_only\b['\"]?\s*(?:=|\bTO\b|,)\s*['\"]?(?:off|false|no|0)\b|\bread_?only\s*=\s*False\b", re.I)
 #: psql's own lines (`\\timing on`), which are no statement
 META = re.compile(r"^\s*\\(?!c(?:onnect)?\b)[^\n]*$", re.M)
-EXPORTED = re.compile(r"\b(?:export|declare\s+-\w*x\w*|typeset\s+-\w*x\w*)\s[^\n;|&]*\bPGOPTIONS\b|\bset\s+-\w*a|\bset\s+-o\s+allexport\b")
+EXPORTED = re.compile(r"\b(?:export|declare\s+-\w*x\w*|typeset\s+-\w*x\w*)\s([^\n;|&]*)")
+ALL_EXPORTED = re.compile(r"\bset\s+-[b-z]*a|\bset\s+-o\s+allexport\b")
+#: what takes a variable away again before a program starts
+TAKEN = re.compile(r"\bunset\s+(?!-f)([^\n;|&]*)|\bexport\s+-n\s+([^\n;|&]*)")
+#: `env` with what stands in front of the program it starts
+ENV_FRONT = re.compile(r"""\benv((?:\s+(?:-u\s*\w+|--unset[= ]\w+|-i|-|--ignore-environment|-[0v]+|\w+=(?:'[^']*'|"[^"]*"|[^\s'"])*)(?=\s))+)""")
 #: what a program hands a statement to a database with
 EXECUTES = {"execute", "executemany", "executescript", "execute_batch", "execute_values", "copy_expert"}
 #: what a program starts another program with
@@ -351,9 +361,11 @@ def deletes(words: list[str], here: str, names: dict, given: dict, allowed: list
     for word in (w for t in targets for w in no_way_back.spelled(t, names, given)):
         unread = re.search(r"[$`]", word)
         if unread:                                                # only the folder in front of it is known
+            climbs = ".." in word[unread.start():].split("/")
             word = word[:unread.start()].rpartition("/")[0]
-            if not word:
+            if not word or climbs:
                 return True
+            word = os.path.realpath(os.path.join(here, word))     # the folder may be a link, as /tmp is on a Mac
         full = os.path.join(here, word)
         where = glob.glob(full) or [re.split(r"[*?\[]", full)[0]]
         for p in (no_way_back.real(w) for w in where):
@@ -413,6 +425,79 @@ def replaces(targets: list[str], here: str, names: dict, given: dict, kept: list
         if word and any(no_way_back.under(no_way_back.real(os.path.join(here, word)), top) is not None for top in tops):
             return True
     return False
+
+
+def reaching(cmd: dict, command: str, outer: dict | None) -> dict:
+    """The variables that this command is started with, as far as the line and what is around it say so."""
+    out = dict(outer or {})
+    exported = " ".join(EXPORTED.findall(command))
+    for name, value in cmd["names"].items():
+        if name in out or name == "PWD" or ALL_EXPORTED.search(command) or re.search(rf"\b{re.escape(name)}\b", exported):
+            out[name] = commandline.expand(value, out)
+    fronts = ENV_FRONT.findall(command)
+    if any(re.search(r"\s(?:-i|-|--ignore-environment)(?=\s|$)", f) for f in fronts):
+        out = {}
+    for taken in [*map(" ".join, TAKEN.findall(command)), *(n for f in fronts for n in re.findall(r"\s(?:-u\s*|--unset[= ])(\w+)", f))]:
+        for name in re.findall(r"\w+", taken):
+            out.pop(name, None)
+    return {**out, **{name: commandline.expand(value, out) for name, value in cmd["env"].items()}}
+
+
+def ends_at(text: str, i: int) -> int:
+    """Where the bracket closes whose inside begins at `i`, or the end of the text."""
+    deep, quote = 1, ""
+    while i < len(text):
+        c = text[i]
+        if c == "\\" and quote != "'":
+            i += 1
+        elif quote:
+            quote = "" if c == quote else quote
+            if quote == '"' and text.startswith("$(", i):
+                i = ends_at(text, i + 2)
+        elif c in "'\"":
+            quote = c
+        elif c in "()":
+            deep += 1 if c == "(" else -1
+            if not deep:
+                return i
+        i += 1
+    return len(text)
+
+
+def substituted(command: str, start: int = 0) -> list[tuple[str, str]]:
+    """The lines that the shell runs inside `$(...)`, `<(...)` and `>(...)` from `start` on, each with the part of the
+    command in front of the one it stands in. A text in single quotes, behind a backslash or in a heredoc is left out."""
+    out, quote, i, cut = [], "", 0, 0
+    while i < len(command):
+        c = command[i]
+        if c == "\\" and quote != "'":
+            i += 1
+        elif quote == "'":
+            quote = "" if c == "'" else quote
+        elif command.startswith("$(", i) and not command.startswith("$((", i) or not quote and command[i:i + 2] in ("<(", ">("):
+            end = ends_at(command, i + 2)
+            if i >= start:
+                out.append((command[:cut], command[i + 2:end]))
+            i = end
+        elif c == '"':
+            quote = "" if quote else c
+        elif not quote and c == "'":
+            quote = c
+        elif not quote and c in ";|&\n":
+            cut = i
+        i += 1
+    return out
+
+
+def shown(command: str) -> list[str]:
+    """The calls of `env` that start nothing, so they print every variable. The steps of a line leave them out."""
+    out = []
+    for words in commandline.simple_commands(command):
+        while words and (commandline.ASSIGNMENT.match(words[0]) or words[0] in commandline.WRAPPERS):
+            words = words[1:]
+        if words and os.path.basename(words[0]) == "env" and all(w.startswith("-") or commandline.ASSIGNMENT.match(w) for w in words[1:]):
+            out.append(" ".join(["env", *words[1:]]))
+    return out
 
 
 # --- a line, a script, a program ----------------------------------------------------------------------------------
@@ -495,11 +580,12 @@ def put(tree: ast.AST) -> list[str]:
     return [p for p in out if p]
 
 
-def called(tree: ast.AST, names: set[str]) -> list[ast.Call]:
-    """The calls of one of these functions that hand something over, however the function is reached (`run`, `subprocess.run`)."""
+def called(tree: ast.AST, names: set[str], bare: bool = False) -> list[ast.Call]:
+    """The calls of one of these functions that hand something over, however the function is reached (`run`,
+    `subprocess.run`). With `bare`, a call that hands nothing over by its place counts too."""
     out = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and node.args:
+        if isinstance(node, ast.Call) and (node.args or bare):
             f = node.func
             if (f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else "") in names:
                 out.append(node)
@@ -529,9 +615,23 @@ def changes(tree: ast.AST, bases: list[str], connections: list[str], opened: str
             for n in ast.walk(tree)):
         return False
     handed = called(tree, EXECUTES)
-    if opened is not None:
-        return bool(handed) and (not CODE_READ_ONLY.search(opened) or bool(WRITABLE.search(opened)))
+    if opened is not None:                                        # a connection that is handed on counts as one that is used
+        opens = any((a.id if isinstance(a, ast.Name) else a.attr if isinstance(a, ast.Attribute) else "") in connections
+                    or no_way_back.database(told(a, tree) or "") in bases
+                    for c in called(tree, {"connect"}, bare=True) for a in [*c.args, *(k.value for k in c.keywords)])
+        return (bool(handed) or opens) and (not CODE_READ_ONLY.search(opened) or bool(WRITABLE.search(opened)))
     return any(writing(told(c.args[0], tree) or "") for c in handed)
+
+
+def imported(tree: ast.AST) -> set[str]:
+    """The modules that this program brings in by their names, also through `import_module` and `run_module`."""
+    out = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            out |= {a.name for a in n.names}
+        elif isinstance(n, ast.ImportFrom) and n.module and not n.level:
+            out.add(n.module)
+    return out | {t for c in called(tree, {"import_module", "__import__", "run_module"}) if (t := told(c.args[0], tree))}
 
 
 def in_code(code: str, here: str, acts: list[dict], outer: dict, depth: int) -> dict | None:
@@ -540,7 +640,10 @@ def in_code(code: str, here: str, acts: list[dict], outer: dict, depth: int) -> 
     if tree is None:
         return None
     set_here = front(outer)
+    brought = imported(tree) if any(texts(a.get("imports")) for a in acts) else set()
     for act in acts:
+        if any(m == p or m.startswith(p + ".") for p in texts(act.get("imports")) for m in brought) and not found(act.get("but"), set_here):
+            return act
         if (texts(act.get("databases")) or texts(act.get("connections")) and not texts(act.get("opened_to_write"))) and not found(act.get("but"), set_here) and changes(
                 tree, texts(act.get("databases")), texts(act.get("connections"))):
             return act
@@ -565,12 +668,20 @@ def front(names: dict) -> str:
     return " ".join(f"{k}={v}" for k, v in names.items() if k != "PWD") + " "
 
 
-def judge(command: str, cwd: str, acts: list[dict], outer: dict | None = None, depth: int = 0) -> dict | None:
+def judge(command: str, cwd: str, acts: list[dict], outer: dict | None = None, depth: int = 0, start: int = 0) -> dict | None:
     """The first act on this line that belongs to the session, or None. `outer` are the variables that the line
-    around this one handed on."""
+    around this one handed on. What stands in front of `start` is there for its folder and its variables, and the
+    substitutions in it have been judged."""
     if depth > MAX_DEPTH or not command.strip():
         return None
     given, text, fresh = no_way_back.loops(command), "", None
+    if "(" in command:
+        for before, inside in substituted(commandline.strip_comments(commandline.without_heredoc_bodies(command)), start):
+            if hit := judge(f"{before}\n{inside}", cwd, acts, outer, depth + 1, len(before) + 1):
+                return hit
+    for line in shown(command) if "env" in command else []:
+        if hit := next((a for a in acts if found(a.get("commands"), line) and not found(a.get("but"), line)), None):
+            return hit
     for cmd, here in commandline.steps(command, cwd):
         names, piped = cmd["names"], text if cmd["piped"] else ""
         words = [commandline.expand(w, names) if "$" in w or w.startswith("~") else w for w in cmd["words"]]
@@ -578,9 +689,7 @@ def judge(command: str, cwd: str, acts: list[dict], outer: dict | None = None, d
             text = ""
             continue
         text = cmd["said"] or ""
-        line, set_here = spelled(words, here, names), {**(outer or {}), **names, **cmd["env"]}
-        if "PGOPTIONS" in names and "PGOPTIONS" not in cmd["env"] and not EXPORTED.search(command):
-            set_here["PGOPTIONS"] = (outer or {}).get("PGOPTIONS", "")   # set for the shell alone, so no program gets it
+        line, set_here = spelled(words, here, names), reaching(cmd, command, outer)
         harmless = front(set_here) + spelled(["_" if re.search(r"\s", w) else w for w in words], here, names)
         for act in acts:
             hit = found(act.get("commands"), line) or (texts(act.get("databases")) and writes_to(cmd, here, piped, texts(act["databases"]))) or (
@@ -617,7 +726,8 @@ def judge(command: str, cwd: str, acts: list[dict], outer: dict | None = None, d
                 shell = is_shell(path, body, program)
                 hit = judge(body, here, acts, set_here, depth + 1) if shell else in_code(body, here, acts, set_here, depth)
                 if hit and path not in fresh and committed(path):
-                    hit = None
+                    packages = [{k: v for k, v in a.items() if k in ("what", "way", "but", "imports", "trusted_may")} for a in acts if texts(a.get("imports"))]
+                    hit = None if shell or not packages else in_code(body, here, packages, set_here, depth)
         if hit:
             return hit
     return None
@@ -633,7 +743,8 @@ def check(payload: dict, cfg: dict) -> str | None:
     def first(among: list[dict]) -> dict | None:
         if tool == "Bash":
             command = str((payload.get("tool_input") or {}).get("command") or "")
-            return judge(command, str(payload.get("cwd") or os.getcwd()), among)
+            own = {k: os.environ[k] for k in texts(cfg.get("from_session")) if k in os.environ}
+            return judge(command, str(payload.get("cwd") or os.getcwd()), among, own)
         path = (payload.get("tool_input") or {}).get(FILE_TOOLS.get(tool, ""))
         if isinstance(path, str) and path:
             where = str(payload.get("cwd") or os.getcwd())
