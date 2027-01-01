@@ -1,0 +1,1 @@
+Two flows for the first edit of a tracked file (`claude_ops.hooks.first_edit_flows`). One shows the session the commits that last changed the edited lines. The other holds the edit once until the file is claimed, in the repositories you name.
