@@ -167,7 +167,9 @@ def parse(command: str) -> list[dict]:
     "piped": whether a pipe feeds it, "after": the operator that ends it (`&&`, `||`, `|`, `;`, `&`,
     a newline as "\\n", or "" for the last command), "frames": the subshells it runs in, each `(` or
     `$(` as its own number, outermost first}, and "inside", the bodies of the here-documents inside its words, where there are any.
-    "output_at", where it stands, is how many of its words are in front of a bracket, as in `bash <(echo x)`.
+    "output_at", where it stands, begins with how many of its words are in front of a bracket, as in `bash <(echo x)`, and
+    holds three values once that bracket is closed, the second being where its words end. "compared" stands in what is no
+    command: a part of a `[[ ... ]]`, of a `(( ... ))` or of an array.
     A command of a `case` branch is one of its own: the patterns in front of it are no words of it, and
     those of the first branch stay with the `case`. The commands of a function's body are commands of the line, and its
     name is no word of the first one.
@@ -181,9 +183,12 @@ def parse(command: str) -> list[dict]:
         return []
     tokens, bodies = read
 
+    values: list[int] = []                    # for each open array and `((`, how many subshells were open around it
+    test = False                              # whether a `[[` is open
+
     def fresh(piped: bool = False) -> dict:
         return {"words": [], "writes": [], "appends": [], "errors": [], "reads": [], "heredoc": None,
-                "piped": piped, "after": "", "frames": ()}
+                "piped": piped, "after": "", "frames": (), **({"compared": True} if test or values else {})}
 
     out = [fresh()]
     opened: list[int] = []                    # the subshells open at this token, outermost first
@@ -241,6 +246,8 @@ def parse(command: str) -> list[dict]:
             if out[-1]["words"]:
                 out[-1]["after"] = op
                 out.append(fresh(piped=op == "|"))
+            elif not test and not values:         # nothing of what stood in brackets is left, and a command begins
+                out[-1].pop("compared", None)
         elif REDIRECT.match(t):
             words = out[-1]["words"]
             fd = ""
@@ -249,13 +256,21 @@ def parse(command: str) -> list[dict]:
             pending = t if fd in ("", "1") or t == "<<" or (fd == "0" and t.startswith("<")) else (
                 "2" if fd == "2" and ">" in t else "fd")
         elif t == "(":
-            if out[-1]["words"] and out[-1]["words"][-1] != "$":
-                out[-1].setdefault("output_at", len(out[-1]["words"]))      # `bash <(...)`: the words of its command follow
+            words = out[-1]["words"]
+            if at and tokens[at - 1] == "(" or words and re.fullmatch(r"\w+\+?=", words[-1]):
+                values.append(len(opened))
+                out[-1]["compared"] = True
+            elif words and words[-1] != "$":
+                out[-1].setdefault("output_at", (len(words), len(opened)))  # `bash <(...)`: the words of its command follow
             count += 1
             opened.append(count)
         elif t == ")":
             if opened:
                 opened.pop()
+            if values and values[-1] >= len(opened):
+                values.pop()
+            if out[-1].get("output_at", ())[1:] == (len(opened),):
+                out[-1]["output_at"] = (out[-1]["output_at"][0], len(out[-1]["words"]), "")
         else:
             # a command belongs to the deepest subshell any of its words is in: `X=$(cd a` is the cd's
             if len(opened) >= len(out[-1]["frames"]):
@@ -273,6 +288,7 @@ def parse(command: str) -> list[dict]:
                     cases.append(asked)
                     asked, pattern = None, len(words) + 1
             words.append(t)
+            test = t == "[[" or test and t != "]]"
     return [c for c in out if c["words"]]
 
 
@@ -596,6 +612,10 @@ def folder(here: str, target: str, names: dict | None = None) -> str:
     return cand if os.path.isdir(cand) else here
 
 
+#: how many letters other variables may bring into the value of one
+LONGEST_GROWTH = 50_000
+
+
 def assignments(words: list[str], names: dict) -> dict | None:
     """The variables a command that only sets them assigns (`L=~/x`, `export A=1 B=$A`), each
     expanded with what the line set before; None for any other command. A line such as
@@ -606,7 +626,11 @@ def assignments(words: list[str], names: dict) -> dict | None:
     out = dict(names)
     for w in rest:
         key, value = w.split("=", 1)
-        out[key] = expand(value, out)
+        full = expand(value, out)
+        if len(full) - len(value) > LONGEST_GROWTH:                            # values that each hold all before them double every time
+            ending.fault("a variable of the command line grows too long to read")
+            full = value
+        out[key] = full
     return out
 
 
@@ -696,7 +720,7 @@ def steps(command: str, cwd: str):
             last[inside[-1]] = unwrap(cmd["words"])
         set_now = assignments(cmd["words"], names)
         if set_now is not None:
-            names = set_now
+            names, fed = set_now, None
             continue
         words = unwrap(cmd["words"])
         front = cmd["words"][:len(cmd["words"]) - len(words)]
@@ -728,7 +752,7 @@ def steps(command: str, cwd: str):
                 here = stack.pop() if stack else here
             else:
                 here = change_dir(here, words[1:], names)
-            names = dict(names, PWD=here)
+            names, fed = dict(names, PWD=here), None
         else:
             env = dict(w.split("=", 1) for w in front if ASSIGNMENT.match(w))
             stdin = reads or (handed if cmd["piped"] else standing)
@@ -742,7 +766,8 @@ def steps(command: str, cwd: str):
             there, known = closed[1:] if closed else (here, names)
             yield dict(cmd, words=words, env=env, names=dict(known), at=at, stdin=stdin, prints=handed,
                        said=said, negated=front.count("!") % 2 == 1, fed=given,
-                       **({"output_at": cmd["output_at"] - len(front)} if "output_at" in cmd else {})), there
+                       **({"output_at": tuple(n - len(front) for n in cmd["output_at"][:2]) if len(cmd["output_at"]) == 3
+                           else (cmd["output_at"][0] - len(front), None)} if "output_at" in cmd else {})), there
 
 
 #: the words that open a group of steps whose output goes on as one, and those that close it
@@ -764,23 +789,35 @@ def _said(words: list[str], heredoc: str | None) -> str | None:
     return " ".join(words[1:]) if prog in ("echo", "printf") else None
 
 
+_PLACE = re.compile(r"%(?:%|([-0-9.+ #]*)(?:l|ll|h|q|j|z|t)?([a-zA-Z]))")
+
+
 def _printed(words: list[str], heredoc: str | None = None) -> str | None:
     """What `_said` gives, as a shell that is given it would read it: without the options of `echo`, and with the words
     of `printf` in the places of its format."""
     said, prog, rest = _said(words, heredoc), os.path.basename(words[0]) if words else "", words[1:]
     if prog == "echo":
+        raw = False
         while rest and re.fullmatch(r"-[neE]+", rest[0]):
-            rest = rest[1:]
-        return unescape(" ".join(rest))
+            raw, rest = "E" in rest[0] and "e" not in rest[0], rest[1:]
+        return " ".join(rest) if raw else unescape(" ".join(rest))
     if prog != "printf" or not rest:
         return said
+    if rest[0] == "-v":                                           # it gives the text to a variable
+        return None
     rest = rest[1:] if rest[0] == "--" else rest
-    form, values = unescape(rest[0]) if rest else "", rest[1:]
-    places = len(re.findall(r"%[-0-9.]*[a-zA-Z]", form.replace("%%", "")))
-    out = ""
+    form, values, out = unescape(rest[0]) if rest else "", rest[1:], ""
+
+    def place(m: re.Match) -> str:
+        if m.group() == "%%":
+            return "%"
+        value = values.pop(0) if values else ""
+        return f"%{m.group(1)}s" % value if m.group(2) in "sb" and len(m.group(1)) < 6 else value
+
     while True:
-        out += re.sub(r"%%|%[-0-9.]*[a-zA-Z]", lambda m: "%" if m.group() == "%%" else values.pop(0) if values else "", form)
-        if not values or not places:
+        left = len(values)
+        out += _PLACE.sub(place, form)
+        if not values or len(values) == left:
             return out
 
 
@@ -1873,6 +1910,24 @@ def _with_bodies(line: str, bodies: list[str]) -> str:
     return "".join(done) + line[at:]
 
 
+def _reads_its_input(words: list[str]) -> bool:
+    """Whether this shell runs what it is given on its standard input. With `-n` it runs nothing."""
+    at = 1
+    while at < len(words):
+        w = words[at]
+        if w in STDIN_NAMES - {"-"}:
+            return True
+        if w[:1] not in "-+" or not w:
+            return False
+        flags = "" if w.startswith("--") else w[1:]
+        if "n" in flags and w[0] == "-" or "c" in flags:
+            return False
+        if "s" in flags:
+            return True
+        at += 2 if w in _SHELL_WITH_VALUE else 1
+    return True
+
+
 _VARIABLE_ALONE = re.compile(r"\$(?:(\w+)|\{(\w+)\})")
 
 
@@ -1882,7 +1937,8 @@ def inner_line(cmd: dict) -> str | None:
     line, or the output of an `echo`, is the line that stands in it. The values the outer line knows stand in front as assignments, so that a file the inner line
     names by one of them is found, and the words after the string stand where it says `$1`."""
     words = cmd["words"]
-    whole = _VARIABLE_ALONE.fullmatch(words[0]) if words else None
+    command = bool(words) and not cmd.get("compared")
+    whole = _VARIABLE_ALONE.fullmatch(words[0]) if command else None
     if whole:
         name = whole.group(1) or whole.group(2)
         value = cmd["names"].get(name)
@@ -1890,12 +1946,13 @@ def inner_line(cmd: dict) -> str | None:
         return _with_names(" ".join([value, *map(shlex.quote, words[1:])]), {n: v for n, v in cmd["names"].items()
                                                                              if n != name and not ("$" in v and re.search(r"\s", v))}
                            ) if value and re.search(r"\s", value.strip()) else None
-    if words[:1] == ["$"]:
+    if command and words[0] == "$":
         text = _printed(words[1:]) if words[1:] else None
         return _with_names(text, cmd["names"]) if text and text.strip() else None
-    at = cmd.get("output_at")
-    if at and os.path.basename(words[0]) in _SCRIPT_SHELLS | {"source", "."} and all(w.startswith("-") for w in words[1:at]) and words[at:]:
-        text = _printed(words[at:])
+    at, end = cmd.get("output_at") or (0, None)
+    if at > 0 and words[at:end] and (os.path.basename(words[0]) in {"source", "."} and at == 1 or (
+            os.path.basename(words[0]) in _SCRIPT_SHELLS and _reads_its_input(words[:at]))):
+        text = _printed(words[at:end])
         if text and text.strip():
             return _with_names(text, cmd["names"])
     inner = shell_string(words)
@@ -1904,9 +1961,11 @@ def inner_line(cmd: dict) -> str | None:
         inner = _with_bodies(inner, cmd.get("inside", []))
         inner = _POSITION.sub(lambda m: after[int(m.group(1) or m.group(2))]
                               if int(m.group(1) or m.group(2)) < len(after) else m.group(0), inner)
-    elif inner is None and os.path.basename(words[0]) in SHELLS - {"eval", "xargs", "ssh"} and (
-            all(w.startswith("-") for w in words[1:])):
-        inner = _with_bodies(cmd["heredoc"], cmd.get("inside", [])) if cmd["heredoc"] else cmd.get("fed")
+    elif inner is None and os.path.basename(words[0]) in _SCRIPT_SHELLS:
+        if cmd["heredoc"] and (_reads_its_input(words) or all(w.startswith("-") for w in words[1:])):
+            inner = _with_bodies(cmd["heredoc"], cmd.get("inside", []))
+        elif not cmd["heredoc"] and cmd.get("fed") and _reads_its_input(words):
+            inner = cmd["fed"]
     elif inner is not None:
         inner = _with_bodies(inner, cmd.get("inside", []))
     if not inner:

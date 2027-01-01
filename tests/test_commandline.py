@@ -339,6 +339,8 @@ def _all_lines(line, cwd="/tmp", depth=0):
     "X='one two'; sh <<< $X", "X='one two'; sh <<< \"$X\"", "sh <<< 'one two'", "sh <<< $(echo one two)",
     "sh <(echo 'one two')", "sh -x <(printf '%s' 'one two')", "source <(echo 'one two')", ". <(echo one two)", "env A=b sh <(echo one two)",
     "sh -c \"$(echo 'one two')\"", "sh -c \"$(printf '%s' 'one two')\"", "eval \"$(echo one two)\"", "$(echo one two)",
+    "echo 'one two' | sh -s a", "echo 'one two' | sh -o errexit", "echo 'one two' | sh /dev/stdin", "sh -s a <<'E'\none two\nE",
+    "sh <(printf '%s' 'one two') a", "printf '%s%4s' one two | sh", "printf '%b' 'one two' | sh", "echo -E 'one two' | sh",
     "echo 'one two' > f | sh",                            # zsh gives it to both
 ])
 def test_a_line_that_a_shell_gets_in_a_roundabout_way_is_read(line):
@@ -348,6 +350,8 @@ def test_a_line_that_a_shell_gets_in_a_roundabout_way_is_read(line):
 @pytest.mark.parametrize("line", [
     "echo 'one two' | grep x", "echo 'one two' | sh x.sh", "echo 'one two'; sh", "git commit -m \"$(echo one two)\"",
     "X='one two'; git commit -m \"$X\"", "cat <(echo one two)", "sh x.sh <(echo one two)", "echo one two | cat f | sh", "X=one; $X",
+    "M='one two'; [[ -n \"$M\" && \"$M\" == x* ]]", "M='one two'; [[ -z \"$A\" || $M =~ x ]]", "M='one two'; (( $M > 3 ))", "M='one two'; A=(\"$M\" b)",
+    "M='one two'; A=(\n\"$M\"\n\"$M\"\n)", "A=( $(echo one two) )", "echo 'one two' | sh -n", "echo 'one two'; cd /tmp | sh", "printf -v N 'one two' | sh",
 ])
 def test_a_text_that_no_shell_gets_is_no_line(line):
     assert "one two" not in _all_lines(line)
@@ -365,6 +369,7 @@ def test_an_odd_line_ends(line):
 def test_variables_that_name_each_other_end_soon():
     """Each of them stood for all the others, in every order."""
     line = "; ".join(f"X{i}='" + "; ".join(f"$X{j} a" for j in range(9) if j != i) + "'" for i in range(9)) + "; $X0"
+    assert not _faulted(line)
     began = time.process_time()
     assert len(_all_lines(line)) < 200
     commandline.published_from(line, "/tmp")
@@ -373,3 +378,23 @@ def test_variables_that_name_each_other_end_soon():
 
 def test_a_line_in_a_variable_of_a_line_in_a_variable_is_read():
     assert "one two b" in _all_lines("Y='one two'; X='$Y b'; $X")
+
+
+def _faulted(line):
+    from claude_ops.hooks import ending
+    seen = []
+    ending.ends(lambda argv=None: seen.append((list(commandline.steps(line, "/tmp")), ending.faulted())) or 0)()
+    return seen[0][1]
+
+
+def test_values_that_double_each_time_end_soon_and_say_so():
+    line = "; ".join(f"X{i}='" + "; ".join(f"$X{j} a" for j in range(30) if j != i) + "'" for i in range(30)) + "; echo done"
+    began = time.process_time()
+    assert _faulted(line)
+    assert [c["words"] for c, _ in commandline.steps(line, "/tmp")] == [["echo", "done"]]
+    assert time.process_time() - began < 2
+
+
+def test_a_command_behind_a_test_or_an_array_is_read():
+    for front in ("[[ -n $A && -n $B ]]", "A=(a b)", "(( 1 > 0 ))"):
+        assert "one two" in _all_lines(f"X='one two'; {front} && $X"), front
