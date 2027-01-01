@@ -1,0 +1,1 @@
+- `secret_printed` also knows `diff`, `xxd`, `od`, `hexdump`, `strings` and `base64` as programs that show a file with secrets.

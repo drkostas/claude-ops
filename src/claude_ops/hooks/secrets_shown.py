@@ -35,7 +35,9 @@ NAMED = "password or key value"
 FORMS = re.compile("|".join(f"(?:{p})" for k, p in secret_lines.SECRETS.items() if k != NAMED))
 KEYCHAIN = {"find-generic-password", "find-internet-password"}
 BITWARDEN = {"bw": {"password", "item", "notes", "totp"}, "rbw": None}
-SHOWS = {"cat", "bat", "head", "tail", "less", "more", "nl"}
+#: `xxd` and `base64` show it in other letters, which anybody turns back
+CODED = {"xxd", "od", "hexdump", "strings", "base64"}
+SHOWS = {"cat", "bat", "head", "tail", "less", "more", "nl", "diff"} | CODED
 #: a file of settings with values in it, and not the sample of one that a repository holds
 ENV_FILE = re.compile(r"^\.env(?!.*(?:example|sample|template|dist)$)(?:\.[\w.-]+)?$")
 ENDED = re.compile(r"(?i)\binvalid_grant\b|\bexpired[_ ]token\b|\btoken (?:has )?(?:been )?(?:expired|revoked)\b|\bre-?authenticate\b"
@@ -45,7 +47,7 @@ SHORT = 1500
 SOUNDS = re.compile(r"(?i)key|token|secret|pass|pw|auth|cred|dsn|_url|^[\W_]*$")
 NO_SECRET = re.compile(r"(?i)_(?:sock|file|path|dir|id)$")
 #: programs that hand on what they read, and what in a filter for `jq` or `sed` leaves the values out
-HANDS_ON = {"cat", "bat", "sort", "head", "tail", "less", "more", "nl", "uniq", "tee", "tac", "column", "tr"}
+HANDS_ON = {"cat", "bat", "sort", "head", "tail", "less", "more", "nl", "uniq", "tee", "tac", "column", "tr"} | CODED
 NO_VALUES = re.compile(r"\b(?:keys|length|has|type|paths)\b|\bto_entries\[\]\.key$")
 #: an `echo` in front, in the same command: what it says is shown
 SAID = re.compile(r"\b(?:echo|printf)\b[^;&|\n]*\Z")
@@ -125,6 +127,8 @@ def _hands_on(words: list[str]) -> bool:
         return bool(plain) and bool(re.fullmatch(r"[\d,$ ]*p|[\d,$ ]*q", plain[0]))
     if program == "jq":
         return bool(plain) and not NO_VALUES.search(plain[0])
+    if program == "diff":
+        return not {"-q", "--brief"} & set(args)
     return program in HANDS_ON
 
 
