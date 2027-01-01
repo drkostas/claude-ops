@@ -10,6 +10,9 @@ What is refused, for a named device only:
 
 - `adb ... shell` with `input`, `monkey`, `am start` and the other verbs that open, close, press, wake or
   change something on the screen, and `adb install`, `uninstall` and `reboot`;
+- `settings put` and `settings delete`, which change how the device behaves, and `rm` of the person's files on it (a
+  folder, a pattern, or anything in its folders of pictures and documents). Turning auto-rotate off goes
+  through, since that is how the change that `monkey` makes is taken back, and so does one file in `/data/local/tmp`;
 - `claude-human android tap`, `launch`, `pinch` and `type`, and its `install` without `--only-when-free`;
 - the same lines handed to `adb shell` on its standard input, by a here-document, a pipe or a file;
 - a script or a program with those in it, when the command starts it and it names the device: a file given
@@ -71,10 +74,15 @@ ON_DEVICE: dict[str, set[str] | None] = {
     "am": {"start", "start-activity", "force-stop", "kill", "kill-all", "instrument"},
     "pm": {"install", "uninstall", "clear", "disable", "disable-user", "suspend", "hide"},
     "svc": {"power"}, "wm": {"dismiss-keyguard", "size", "density"},
-    "cmd": {"statusbar"},
+    "cmd": {"statusbar"}, "settings": {"put", "delete", "reset"},
 }
+#: the storage of the device where a person's files are, and its folders that hold nothing else
+STORAGE = re.compile(r"^(?:/sdcard|/storage|/mnt/sdcard|/mnt/user|/data/media)(?:[/*?\[]|$)|^/\*?$")
+PERSONAL = re.compile(r"/(?:DCIM|Pictures|Movies|Music|Documents|Download|Recordings|WhatsApp|Android/media)(?:/|$)", re.I)
+#: what takes back the auto-rotate that `monkey` turned on
+TAKEN_BACK = ["settings", "put", "system", "accelerometer_rotation", "0"]
 #: what `cmd <service>` is the long way of saying (`cmd input tap 1 2` is `input tap 1 2`)
-SERVICES = {"input": "input", "activity": "am", "package": "pm", "window": "wm"}
+SERVICES = {"settings": "settings", "input": "input", "activity": "am", "package": "pm", "window": "wm"}
 #: the words of `cmd power` that only read. Every other one changes how the device runs or whether it sleeps
 POWER_READS = ("get-", "list-", "ambient-display-available", "help", "-h")
 #: `cmd` and `wm` words that only read
@@ -91,7 +99,7 @@ SOURCES = {"source", "."}
 #: programs that hand their standard input on as it is
 PASS_ON = {"cat", "tee"}
 #: a word that must stand in a text before it is worth reading as a script
-WORTH = re.compile(r"\b(?:input|monkey|am|pm|svc|wm|cmd|statusbar|install|uninstall|reboot|tap|launch|pinch|type)\b")
+WORTH = re.compile(r"\b(?:rm|settings|input|monkey|am|pm|svc|wm|cmd|statusbar|install|uninstall|reboot|tap|launch|pinch|type)\b")
 #: the app a command names: after `-p`, `-n`, `--package` or `force-stop`
 APP = re.compile(r"(?:(?<=\s)-[pn]|--package|\bforce-stop)[=\s]+['\"]?([A-Za-z]\w*(?:\.\w+)+)")
 #: this machine's own address, where a device behind a tunnel answers
@@ -147,15 +155,35 @@ def mentioned(text: str, held: list[dict], code: bool = False) -> dict | None:
     return None
 
 
-def on_device(line: str, depth: int = 0) -> str | None:
-    """The first act in a line given to the device's own shell, as the words that name it, or None."""
+def deletes_files(words: list[str], here: str) -> bool:
+    """Whether this `rm` or `find` takes a person's files: one of them in their folders, or a folder or a pattern in the
+    storage. `here` is the folder that a `cd` in front changed to."""
+    program, args = os.path.basename(words[0]), words[1:]
+    options = [w for w in args if w.startswith("-")]
+    if program == "find":
+        many = "-delete" in args or any(a in ("-exec", "-execdir") and b == "rm" for a, b in zip(args, args[1:]))
+        targets = list(itertools.takewhile(lambda a: not a.startswith("-"), args)) if many else []
+    else:
+        many = any(w == "--recursive" or re.match(r"-[A-Za-z]*[rR]", w) for w in options)
+        targets = [a for a in args if a not in options]
+    at = ["/" + os.path.normpath(os.path.join(here, t)).lstrip("/") for t in targets if here or t.startswith("/")]
+    return any(STORAGE.match(p) and (many or re.search(r"[*?\[]", p) or PERSONAL.search(p)) for p in at)
+
+
+def on_device(line: str, depth: int = 0, files: bool = False) -> str | None:
+    """The first act in a line given to the device's own shell, as the words that name it, or None. With `files` the
+    line is sure to run there, so that its `rm` and `settings` are acts as well: the same words in another program
+    may be about this machine, or only a sentence."""
+    here = ""
     for cmd in commandline.parse(line):
         words = commandline.unwrap(cmd["words"])
         if not words:
             continue
-        inner = commandline.shell_string(words)
+        if words[0] in ("toybox", "busybox"):
+            words = words[1:] or words
+        inner = commandline.shell_string(words) or next((b for a, b in zip(words, words[1:]) if words[0] == "su" and a == "-c"), None)
         if inner and depth < MAX_DEPTH:
-            found = on_device(inner, depth + 1)
+            found = on_device(inner, depth + 1, files)
             if found:
                 return found
         typed = ""
@@ -166,6 +194,15 @@ def on_device(line: str, depth: int = 0) -> str | None:
             if service[1:] and service[1] in SERVICES:
                 typed, words = f"cmd {service[1]}", [SERVICES[service[1]], *service[2:]]
         program, verb = os.path.basename(words[0]), words[1] if len(words) > 1 else ""
+        if program == "cd":
+            here = os.path.join(here, verb)
+        if files and program in ("rm", "find") and deletes_files(words, here):
+            return program
+        if program == "settings":
+            words = [w for i, w in enumerate(words) if w != "--user" and words[i - 1] != "--user"]
+            verb = words[1] if len(words) > 1 else ""
+            if not files or words == TAKEN_BACK:
+                continue
         verbs = ON_DEVICE.get(program, set())
         if verbs is None:
             return typed or program
@@ -226,7 +263,7 @@ def act_of(words: list[str], given: str = "") -> tuple[str, str | None, bool] | 
             return f"adb {rest[0]}", serial, other
         if rest[0] in ("shell", "exec-out"):
             line = " ".join(w for w in rest[1:] if w not in ("-n", "-t", "-tt", "-T", "-x"))
-            found = on_device(given if line.strip() in ("", "sh", "sh -", "su") else line)
+            found = on_device(given if line.strip() in ("", "sh", "sh -", "su") else line, files=True)
             return (found, serial, other) if found else None
         return None
     rest = human_call(words)

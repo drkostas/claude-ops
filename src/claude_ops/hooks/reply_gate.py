@@ -27,7 +27,8 @@ It answers through `ask_what_you_need.feedback`, and fails open on anything unex
     }
 
 `moments` gets the session id, the time the turn began (ISO 8601) and the transcript's path as three more arguments
-and prints one JSON object a line, {"key": "...", "text": "..."}: the key names the thing, so it is held at most
+and prints one JSON object a line, {"key": "...", "text": "...", "flow": "..."}: `flow`, when given, is written
+into the log line so that each can be counted by itself. The key names the thing, so it is held at most
 `holds` times however the turn's words change, and the text says what to do and why. A moment with "count": true is
 only written to `holds.jsonl`, never held, so that a new one can be counted beside others that hold. A moment with
 "ride": true holds nothing by itself and is said only in a list that holds anyway. All that holds a
@@ -59,6 +60,8 @@ CONFIG_ENV = "CLAUDE_OPS_REPLY_GATE_CONFIG"
 BUDGET_S = 5
 #: the exit of `text_exempt` that says the text is for a person
 NOT_EXEMPT = 3
+#: what `_run` gives as the exit of a command it had to end, with what it had printed by then
+TIMED_OUT = -1
 HEADLESS = ("sdk-cli", "sdk-py", "sdk-ts")
 #: how long the count of a held thing is kept
 KEEP_S = 7 * 24 * 3600
@@ -136,6 +139,9 @@ def _run(argv: tuple[str, ...], deadline: float, *more: str) -> subprocess.Compl
     try:
         return subprocess.run([*(os.path.expanduser(a) for a in argv), *more], capture_output=True, text=True,
                               timeout=left, check=False, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired as e:
+        said = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else e.stdout or ""
+        return subprocess.CompletedProcess(argv, TIMED_OUT, said, "")
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
 
@@ -190,23 +196,32 @@ def long_text(records: list[dict], cfg: Config) -> str | None:
 
 
 def missing(cfg: Config, deadline: float, session: str, since: str,
-            transcript: str = "") -> list[tuple[str, str, str]] | None:
-    """(key, text, "" or "count" or "ride") for each moment the setup's command says was not written down, or None when it
+            transcript: str = "") -> list[tuple[str, str, str, str]] | None:
+    """(key, text, "" or "count" or "ride", flow) for each moment the setup's command says was not written down, or None when it
     could not say."""
     if not cfg.moments:
         return []
     done = _run(cfg.moments, deadline, session, since, transcript)
-    if done is None or done.returncode != 0:
+    if done is None or done.returncode not in (0, TIMED_OUT):
         return None
     found = []
     for line in done.stdout.splitlines():
         try:
             one = json.loads(line)
             kind = "count" if one.get("count") is True else "ride" if one.get("ride") is True else ""
-            found.append((str(one["key"]), str(one["text"]), kind))
+            found.append((str(one["key"]), str(one["text"]), kind, str(one.get("flow") or "")))
         except (ValueError, KeyError, TypeError):
             continue
-    return found
+    return found if done.returncode == 0 else Partial(found)
+
+
+class Partial(list):
+    """The moments a command had printed when its time ran out."""
+
+
+def _name(key: str) -> str:
+    """The key as the log writes it: its kind alone, and whole for a fault, which names what failed."""
+    return key if key.startswith("broken:") else key.partition(":")[0]
 
 
 def _exempt(cfg: Config, deadline: float, session: str) -> bool:
@@ -243,22 +258,26 @@ def check(event: dict, cfg: Config, folder: Path | None = None, records: list[di
     deadline = time.monotonic() + BUDGET_S
     turn = f"turn:{start.get('uuid') or start.get('timestamp')}"
     found = missing(cfg, deadline, session, str(start.get("timestamp") or ""), str(event.get("transcript_path") or ""))
-    if found is None:
+    if found is None or isinstance(found, Partial):
+        # a busy hour must not read as a clean one: say that nothing was answered, and count what came before
+        _log(folder or state_folder(), session, "no_answer", 0, True)
+        for key, _why, _kind, flow in found or ():
+            _log(folder or state_folder(), session, _name(key), 0, True, partial=True, **({"flow": flow} if flow else {}))
         return None
-    wanted: list[tuple[str, str, str]] = []
+    wanted: list[tuple[str, str, str, str]] = []
     why = long_text(records, cfg)
     if why and _exempt(cfg, deadline, session):
         # written down all the same, so that a count says how much the exemption leaves out
         _log(folder or state_folder(), session, "exempt_text", 0, True)
     elif why:
-        wanted.append((f"text:{start.get('uuid') or start.get('timestamp')}", why, ""))
+        wanted.append((f"text:{start.get('uuid') or start.get('timestamp')}", why, "", ""))
     wanted += found
     if not wanted:
         return None
     held, let_go, now = [], [], time.time()
     turn_holds = counts.get(turn, [0, now])[0]
     riders = []
-    for key, why, kind in wanted:
+    for key, why, kind, flow in wanted:
         if kind == "ride" and not cfg.count_only:
             riders.append(why)
             continue
@@ -272,9 +291,8 @@ def check(event: dict, cfg: Config, folder: Path | None = None, records: list[di
             continue
         counts[slot] = [times + 1, now]
         if times < cfg.holds:
-            # a fault keeps its whole key, which names what failed
-            name = key if key.startswith("broken:") else key.partition(":")[0]
-            _log(folder or state_folder(), session, name, times + 1, silent, **({"ride": True} if kind == "ride" else {}))
+            _log(folder or state_folder(), session, _name(key), times + 1, silent,
+                 **({"ride": True} if kind == "ride" else {}), **({"flow": flow} if flow else {}))
             if not silent:
                 held.append(why)
         elif not silent:
