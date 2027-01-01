@@ -86,7 +86,7 @@ TRAILER = re.compile(r"(?m)^[^\S\n]*Claude-Session:\s*\S+")
 #: a trailer that names Claude as an author: a co-author trailer with that name, or any trailer whose value is
 #: Claude's no-reply address, bare or in angle brackets. `=` is read as git's `--trailer` reads it
 COAUTHOR = re.compile(r"(?im)^[^\S\n]*(?:co-authored-by[^\S\n]*[:=][^\S\n]*Claude\b"
-                      r"|[a-z]+(?:-[a-z]+)*[^\S\n]*[:=][^\S\n]*(?:[^\n<]*<)?noreply@anthropic\.com(?![\w-]|\.\w))")
+                      r"|[a-z]+(?:-[a-z]+)*[^\S\n]*[:=](?:[^\n<]*<|[^\S\n]*)noreply@anthropic\.com(?![\w-]|\.\w))")
 COAUTHOR_WHY = "a co-author trailer that names Claude"
 UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
 #: what a refusal shows in place of any uuid in a path

@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 
 import pytest
 
@@ -1332,3 +1333,9 @@ def test_the_hook_command_takes_the_switch():
                           input="{}", capture_output=True, text=True, timeout=60,
                           env={**os.environ, "PYTHONPATH": os.path.dirname(os.path.dirname(nsl.__file__)).rsplit(os.sep, 1)[0]})
     assert done.returncode == 0, done.stderr
+
+
+def test_a_long_run_of_spaces_does_not_slow_the_co_author_pattern():
+    began = time.monotonic()
+    assert nsl.COAUTHOR.search("x:" + " " * 100_000) is None
+    assert time.monotonic() - began < 1
