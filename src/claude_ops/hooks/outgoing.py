@@ -36,12 +36,12 @@ INSIDE = ("text", "title", "choices")
 MOST_WORDS = 40
 ROW = 3
 #: the letters of one text that are read, so that a strange text cannot keep a tool server busy
-MOST_READ = 20_000
+MOST_READ = 100_000
 #: faults of one kind that are named for one text
 MOST_NAMED = 5
 
 # every part that repeats has a limit, or stops where the next candidate begins, so that no text takes long
-_LINK = re.compile(r"!?\[([^\[\]\n]{0,300})\]\(([^()\[\s]{0,1000}(?:\([^()\[\s]{0,200}\)[^()\[\s]{0,300})?)[^)\[\n]{0,200}\)")
+_LINK = re.compile(r"!?\[([^\[\]\n]{0,300})\]\(((?:[^()\[\s]|\[\w{0,30}\]){0,2000}(?:\([^()\[\s]{0,200}\)[^()\[\s]{0,300})?)[^)\[\n]{0,200}\)")
 _URL = re.compile(r"\bhttps?://[^\s)\]>\"'`]{1,2000}|\bwww\.[^\s)\]>\"'`]{3,300}"
                   r"|(?<![\w@/.-])(?:[\w-]{1,60}\.){1,5}(?:com|org|net|dev|io|eu|app)/[^\s)\]>\"'`]{1,300}", re.I)
 #: words of a link that do not say what opens
@@ -75,32 +75,41 @@ _FORBIDS = re.compile(
     r"(?:^|[.:;!?]\s{1,5}|,\s(?:but |and )?|\n[ \t]*(?:[-*]|\d+[.)])?[ \t]*)(?:please )?"
     r"(?:(?:do not|don't|never)\b(?! (?:worry|mind|hesitate|know|see|have|need)\b)|you (?:may|must) not\b|must not\b|only [^.\n]{1,40}? may\b)", re.I)
 _LINE = re.compile(r"^[ \t>*-]*not allowed\b[^\n]*", re.I | re.M)
-_LIFTS = re.compile(r"\b(?:can|may) lift\b|\blifted by\b", re.I)
+_LIFTS = re.compile(r"\b(?:can|may) lift (?:it|that|this|these|them|any|one)\b|\blifts (?:it|that|this|them)\b|\blifted (?:only )?by\b", re.I)
 _ABOUT = re.compile(r"\A[^\n]{0,80}?\babout (?:your )?item ([0-9a-f]{8})\b", re.I)
 
 
-def _strings(value, inside, where: str) -> list[tuple[str, str]]:
-    """(where, text) of each text in `value`. In a list of several objects `where` says which one."""
+def _strings(value, inside) -> list[str]:
     if isinstance(value, str):
-        return [(where, value)]
+        return [value]
     if isinstance(value, list):
-        several = len(value) > 1 and isinstance(value[0], dict)
-        return [s for n, v in enumerate(value, 1) for s in _strings(v, inside, f"{where} {n}" if several else where)]
+        return [s for v in value for s in _strings(v, inside)]
     if isinstance(value, dict):
-        return [s for k in inside if k in value for s in _strings(value[k], inside, where)]
+        return [s for k in inside if k in value for s in _strings(value[k], inside)]
     return []
 
 
-def texts(call: flows.Call) -> list[tuple[str, str]]:
-    """(where, text) of everything in this call that goes out, in the order of the settings."""
+def _cut(text: str) -> str:
+    """The part of a very long text that is read. It ends at a line or a word, so no address is cut in two."""
+    if len(text) <= MOST_READ:
+        return text
+    return re.split(r"\s(?=\S*\Z)", text[:MOST_READ].rsplit("\n", 1)[0])[0]
+
+
+def texts(call: flows.Call) -> list[tuple[str, str, str]]:
+    """(field, where, text) of everything in this call that goes out, in the order of the settings. `where` is the field,
+    with a number when the field is a list of several objects."""
     found = []
     for field in call.settings.get("texts", {}).get(call.tool, []):
-        for where, text in _strings(call.input.get(field), call.settings.get("inside", INSIDE), field):
-            text = text[:MOST_READ].replace("\u2019", "'")
-            if field in call.settings.get("opens", []):
-                text = re.split(r"^## ", text, maxsplit=1, flags=re.M)[0]
-            if text.strip():
-                found.append((where, text))
+        value, inside = call.input.get(field), call.settings.get("inside", INSIDE)
+        several = isinstance(value, list) and len(value) > 1 and isinstance(value[0], dict)
+        for n, part in enumerate(value if several else [value], 1):
+            for text in _strings(part, inside):
+                text = _cut(text).replace("\u2019", "'")
+                if field in call.settings.get("opens", []):
+                    text = re.split(r"^## ", text, maxsplit=1, flags=re.M)[0]
+                if text.strip():
+                    found.append((field, f"{field} {n}" if several else field, text))
     return found
 
 
@@ -128,7 +137,7 @@ def form(call: flows.Call):
     if not parts:
         return None
     settings, faults = call.settings, []
-    for field, text in parts:
+    for name, field, text in parts:
         prose = _CODE.sub(" ", text)
         for m in list(_URL.finditer(_LINK.sub(" ", prose)))[:MOST_NAMED]:
             faults.append(f"{field} has a bare web address ({_shown(m.group(0))}). Write it as [words that say what it is](address).")
@@ -136,15 +145,15 @@ def form(call: flows.Call):
             if not m.group(0).startswith("!") and (_EMPTY.fullmatch(m.group(1)) or _URL.fullmatch(m.group(1).strip())):
                 faults.append(f'{field} has a link whose words do not say what opens ("{_shown(m.group(1))}").')
         said = sentences(own(text))
-        if said and (name := _NAME.search(said[0])):
-            faults.append(f"{field} begins with a name that the reader does not know ({_shown(name.group(0))}). Say first what happened "
+        if said and (first := _NAME.search(said[0])):
+            faults.append(f"{field} begins with a name that the reader does not know ({_shown(first.group(0))}). Say first what happened "
                           "in plain words, and put the id or the path at the end.")
         for s in [s for s in said if len(_NAME.findall(s)) >= ROW][:MOST_NAMED]:
             faults.append(f'{field} has a row of ids or paths in place of an explanation ("{_shown(s)}").')
         most = int(settings.get("most_words", MOST_WORDS))
         for s in [s for s in said if len(s.split()) > most][:MOST_NAMED]:
             faults.append(f'{field} has a sentence of {len(s.split())} words ("{_shown(s)}"). One sentence holds one step, so split it.')
-        limit = settings.get("most_sentences", {}).get(f"{call.tool}.{field}")
+        limit = settings.get("most_sentences", {}).get(f"{call.tool}.{name}")
         if limit and len(said) > limit:
             faults.append(f"{field} has {len(said)} sentences and {limit} is the most. Put the rest under words that open, or on a page.")
         for p in settings.get("phrases", []):
@@ -158,11 +167,13 @@ def doubt(call: flows.Call):
     if not parts:
         return None
     faults = []
-    for field, text in parts:
-        said = sentences(own(text))
+    for _name, field, text in parts:
+        said, named = sentences(own(text)), 0
         for i, s in enumerate(said):
             m = _HEDGE.search(s) or _MAY.search(s)
             if m and not _IF.search(s) and not _CHECKED.search(" ".join(said[max(0, i - 1):i + 2])):
+                if (named := named + 1) > MOST_NAMED:
+                    break
                 faults.append(f'{field} says "{_shown(s)}" ("{m.group(0)}") and does not say what was checked. Check it and write the '
                               "result, or name the check you ran and why it did not settle it.")
     return _answer(faults)
@@ -179,7 +190,7 @@ def order(call: flows.Call):
     sender = str(facts.get("chat") or "").removeprefix(prefix)
     if signed and (not receiver or receiver == sender or ("chat" in facts and not sender)):
         return None  # no receiver is a report, the sender as receiver a reminder, and an unknown sender could be either
-    whole = "\n".join(t for _f, t in parts)
+    whole = "\n".join(t for _n, _w, t in parts)
     faults = []
     lines = _LINE.findall(whole)
     gives_work = call.tool in call.settings.get("starts", []) or (given.get("kind") == "work" and not given.get("reply_to"))

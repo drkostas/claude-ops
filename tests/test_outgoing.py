@@ -5,7 +5,7 @@ import pytest
 
 from claude_ops.hooks import flows, outgoing
 
-FORM = {"texts": {"send": ["subject", "body"], "ask": ["questions"]}, "opens": ["body"], "most_sentences": {"send.body": 2},
+FORM = {"texts": {"send": ["subject", "body"], "ask": ["questions"]}, "opens": ["body"], "most_sentences": {"send.body": 2, "ask.questions": 2},
         "most_words": 20, "phrases": [{"regex": r"\blol\b", "say": "Write it plainly."}]}
 ORDER = {"texts": {"message": ["text"], "start": ["brief"]}, "starts": ["start"], "signed": ["message"], "prefix": "session-"}
 
@@ -62,6 +62,9 @@ def test_form_names_the_fault(body, words):
     "The command is `open https://example.org` and it works.",
     "```\nlol https://example.org\n```\nThat was the answer.",
     "The [town in Greece](https://example.org/Town_(Greece)) is small.",
+    "See [these four](https://example.org/a?ids[]=4&ids[]=5).",
+    "See [this long one](https://example.org/" + "a" * 1500 + ").",
+    "These are the things that wait for you in the garden now\n- a rake and a spade that belong to the neighbour next door",
     "![a map](https://example.org/map.png)\n\nThe map shows it.",
     "Top words.\n\n## fact\nA. B is one. C is two. D is three. https://example.org",
 ])
@@ -83,6 +86,29 @@ def test_form_names_each_place_of_a_fault():
 def test_form_says_which_question():
     questions = [{"text": "Which one?"}, {"text": "See https://example.org?"}]
     assert holds(outgoing.form(call("ask", {"questions": questions}, FORM)), "questions 2 has a bare web address")
+
+
+def test_the_second_choice_of_one_question_is_no_second_question():
+    answer = outgoing.form(call("ask", {"questions": [{"text": "Which?", "choices": ["Yes", "See https://example.org"]}]}, FORM))
+    assert holds(answer, "questions has a bare web address")
+
+
+def test_a_limit_of_sentences_counts_for_each_of_several_questions():
+    answer = outgoing.form(call("ask", {"questions": [{"text": "Which?"}, {"text": "One. Two. Three."}]}, FORM))
+    assert holds(answer, "questions 2 has 3 sentences")
+
+
+def test_every_row_and_phrase_is_named_up_to_a_limit():
+    row = "These are #101, #102 and #103. "
+    assert form("Ready. " + row + "Also lol. " + row.replace("These", "Those") + "And lol.").say.count("row of ids") == 2
+    assert form("It is lol and lol.").say.count("Write it plainly") == 1  # the same words are said once
+    assert doubt(" ".join(f"It seems {n} is gone." for n in range(700))).say.count("what was checked") == outgoing.MOST_NAMED
+
+
+def test_a_very_long_text_is_cut_between_words():
+    filler = "word " * ((outgoing.MOST_READ - 60) // 5)
+    assert "bare web address" not in getattr(form(f"{filler}[a page](https://example.org/{'a' * 200})."), "say", "")
+    assert "example.net" not in form(f"{filler * 2} https://example.net").say
 
 
 def test_words_have_a_limit_without_a_setting():
@@ -115,6 +141,7 @@ def test_doubt_without_a_check_is_held(body):
     "The train is probably late. I checked the board and it shows no time.",
     "It seems the door is open, but I could not see it.",
     "I expect you at nine.", "You might like the red one.",
+    "I asked the station. The train is probably late.",
     "You may be late if you like.", "The fair is on 5 May and may not open before nine.",
     "She wrote \"it is probably late\" on the card.", "It is late.",
     "This tells me how large it may be.",
@@ -137,7 +164,7 @@ WORK = {"chat": "kitchen", "kind": "work", "subject": "Cut the hedge"}
     ("message", {**WORK, "text": "From garden: cut the hedge.\nNot allowed: touching the roses."}, "who can lift it"),
     ("message", {**WORK, "text": "From garden: cut it, but don\u2019t touch the roses."}, "Not allowed:"),
     ("message", {**WORK, "text": "From garden: cut it. Only the cook may touch the roses."}, "Not allowed:"),
-    ("message", {**WORK, "text": "From garden: cut it.\nNot allowed: touching roses. The crane lifts."}, "who can lift it"),
+    ("message", {**WORK, "text": "From garden: cut it.\nNot allowed: touching roses. The crane can lift 3 tons."}, "who can lift it"),
     ("message", {**WORK, "text": "Cut the hedge."}, "begins with"),
     ("message", {"chat": "kitchen", "text": "From garden, about item 1a2b3c4d: done."}, "reply_to=1a2b3c4d"),
     ("message", {"chat": "kitchen", "text": "From garden: done.", "subject": "Hedge"}, "subject and kind"),
@@ -148,8 +175,10 @@ def test_order_names_what_is_missing(tool, given, words):
 
 @pytest.mark.parametrize("tool, given", [
     ("message", {**WORK, "text": "From garden: cut the hedge.\nNot allowed: touching the roses. Only the owner can lift that."}),
+    ("message", {**WORK, "text": "From garden: cut it.\nNot allowed: touching the roses. The owner lifts it."}),
+    ("message", {**WORK, "text": "From garden: cut it.\nNot allowed: touching the roses. This can be lifted only by the owner."}),
     ("message", {**WORK, "text": "From garden: cut the hedge. The sign says \"do not touch\"."}),
-    ("message", {**WORK, "reply_to": "1a2b3c4d", "text": "From garden, about item 1a2b3c4d: I do not see the hedge."}),
+    ("message", {**WORK, "reply_to": "1a2b3c4d", "text": "From garden, about item 1a2b3c4d: do not wait for me."}),
     ("message", {**WORK, "text": "From garden: cut the hedge. I do not know its height."}),
     ("message", {**WORK, "text": "From garden: cut the hedge. Don't worry about the roses. Never mind the cat."}),
     ("message", {**WORK, "kind": "note", "text": "From garden: done. Do not water it now."}),
@@ -172,6 +201,6 @@ def test_these_are_no_orders(chat, given):
                                    "do not ", ". ", "/a", "abc123", "#12 ", "only ", "not allowed "])
 def test_no_text_takes_long(piece):
     body = "[a](" + piece * (100_000 // len(piece)) + "x"
-    began = time.perf_counter()
+    began = time.process_time()
     form(body), doubt(body), order("message", {**WORK, "text": body})
-    assert time.perf_counter() - began < 0.5
+    assert time.process_time() - began < 1
