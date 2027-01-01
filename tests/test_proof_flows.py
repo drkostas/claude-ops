@@ -1,0 +1,115 @@
+"""The flows that ask for a proof younger than the change."""
+import json
+
+import pytest
+
+from claude_ops.hooks import flows, proof_flows
+
+IMAGE = [{"type": "image"}]
+
+
+def edit(path):
+    return ("Edit", {"file_path": path}, "ok", False)
+
+
+def sh(command, out="", error=False):
+    return ("Bash", {"command": command}, out, error)
+
+
+def read(path):
+    return ("Read", {"file_path": path}, IMAGE, False)
+
+
+def write(tmp_path, calls, said=None):
+    rows = [{"type": "user", "uuid": "p", "timestamp": "2026-01-01T10:00:00Z", "message": {"content": "go"}}]
+    for n, (name, tool_input, out, error) in enumerate(calls):
+        at = f"2026-01-01T10:{n + 1:02d}:00Z"
+        rows.append({"type": "assistant", "uuid": f"a{n}", "timestamp": at, "cwd": "/work/app",
+                     "message": {"content": [{"type": "tool_use", "id": f"t{n}", "name": name, "input": tool_input}]}})
+        rows.append({"type": "user", "uuid": f"r{n}", "timestamp": at, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": f"t{n}", "content": out, "is_error": error}]}})
+    if said:
+        rows.append({"type": "assistant", "uuid": "last", "timestamp": "2026-01-01T11:00:00Z",
+                     "message": {"content": [{"type": "text", "text": said}]}})
+    path = tmp_path / "conversation.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return str(path)
+
+
+def ask(flow, path, command="git commit -m x", event="PreToolUse"):
+    payload = {"hook_event_name": event, "transcript_path": path, "cwd": "/work/app",
+               "tool_name": "Bash" if event == "PreToolUse" else "",
+               "tool_input": {"command": command} if event == "PreToolUse" else {}}
+    got = flow(flows.Call(payload))
+    return "held" if isinstance(got, flows.Hold) else "passed" if isinstance(got, flows.Pass) else "none"
+
+
+CODE, PAGE = "/work/app/a.py", "/work/app/page.tsx"
+RED, GREEN = sh("pytest -q", "1 failed, 3 passed in 0.2s", True), sh("pytest -q", "4 passed in 0.2s")
+
+TESTS = [
+    ("held", [edit(CODE), RED]),
+    ("held", [edit(CODE), sh("python3 -m pytest | tail -3", "2 failed, 1 passed in 1.0s")]),
+    ("held", [edit(CODE), sh("npm test", "Tests:       1 failed, 2 total", True)]),
+    ("passed", [edit(CODE), RED, GREEN]),
+    ("passed", [RED, edit(CODE)]),
+    ("passed", [edit(CODE), sh("pytest -q; grep x y", "4 passed in 0.2s", True)]),
+    ("passed", [RED, sh("python3 - <<'E'\nopen('/work/app/a.py','w').write('x')\nE")]),
+    ("passed", [edit(CODE), sh("grep -c '1 failed' notes", "1 failed")]),
+    ("none", [sh("grep -c '1 failed' notes", "1 failed")]),
+    ("held", [edit(CODE), RED, edit("/work/app/notes.md")]),
+]
+SEEN = [
+    ("held", [edit(PAGE)]),
+    ("held", [edit(PAGE), sh("screencapture /tmp/a.png")]),
+    ("held", [read("/tmp/old.png"), edit("/work/app/a.css")]),
+    ("passed", [edit(PAGE), sh("screencapture /tmp/a.png"), read("/tmp/a.png")]),
+    ("passed", [edit(PAGE), ("mcp__browser__take_screenshot", {}, IMAGE, False)]),
+    ("none", [edit(CODE)]),
+]
+
+
+@pytest.mark.parametrize("want,calls", TESTS)
+def test_tests_before_commit(tmp_path, want, calls):
+    assert ask(proof_flows.tests_before_commit, write(tmp_path, calls)) == want
+
+
+@pytest.mark.parametrize("want,calls", SEEN)
+def test_picture_after_edit(tmp_path, want, calls):
+    path = write(tmp_path, calls)
+    assert ask(proof_flows.picture_after_edit, path) == want
+    assert ask(proof_flows.picture_after_edit, path, event="Stop") == want
+
+
+@pytest.mark.parametrize("command", ["git status", "git log --grep commit", "echo git commit"])
+def test_other_calls_are_no_moment(tmp_path, command):
+    path = write(tmp_path, [edit(CODE), RED])
+    assert ask(proof_flows.tests_before_commit, path, command) == "none"
+
+
+def test_a_missing_file_is_broken_and_the_frame_passes_it(tmp_path):
+    config = {"log": str(tmp_path / "log"), "flows": {
+        "t": {"function": "claude_ops.hooks.proof_flows:tests_before_commit", "mode": "holds"}}}
+    refusals, _changes, _new = flows.judge(config, {"tool_name": "Bash", "tool_input": {"command": "git commit -m x"},
+                                                    "transcript_path": str(tmp_path / "absent")})
+    assert refusals == []
+
+
+F3 = [
+    (True, [edit(PAGE)], "The page is fixed."),
+    (True, [edit("/work/app/api/items.py"), GREEN], "Done."),
+    (True, [edit("/work/app/migrations/1.sql")], "The table is now live."),
+    (True, [edit(CODE), ("mcp__tasks__done", {}, "ok", False)], None),
+    (False, [edit("/work/app/api/items.py"), sh("curl http://127.0.0.1/items", "[]")], "Done."),
+    (False, [edit(CODE), GREEN], "Done."),
+    (False, [edit(PAGE)], "The page is not fixed yet."),
+    (False, [edit(PAGE)], "Done, but not checked by eye."),
+    (False, [], "Done."),
+]
+
+
+@pytest.mark.parametrize("held,calls,said", F3)
+def test_done_without_proof(tmp_path, held, calls, said):
+    found = proof_flows.moments(None, "s", None, write(tmp_path, calls, said))
+    assert bool(found) is held
+    assert all(m["flow"] == "F3" and m["key"] and m["count"] is True for m in found)

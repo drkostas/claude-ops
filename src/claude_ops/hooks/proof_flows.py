@@ -1,0 +1,335 @@
+"""Flows that ask for a proof which is younger than the change (see `claude_ops.hooks.flows`).
+
+    {"flows": {
+      "failed-tests": {"function": "claude_ops.hooks.proof_flows:tests_before_commit", "tools": "Bash", "seconds": 1},
+      "seen-change": {"function": "claude_ops.hooks.proof_flows:picture_after_edit", "tools": "Bash|",
+                      "events": ["PreToolUse", "Stop"], "seconds": 2}}}
+
+- `tests_before_commit`: at a `git commit`, the last run of tests after the last edit in that repository failed.
+- `picture_after_edit`: a file that changes what can be seen was edited, and no picture was taken and opened after
+  that. At a `git commit`, and at the end of a turn for the edits of that turn. Setting `visual`: the file endings.
+- `moments`: a plain function for another program that runs at the end of a turn. It answers when the words say done
+  and the proof that fits the kind of the changed files is missing.
+
+Each reads the conversation file from its end, at most `READ_BYTES` of it.
+"""
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import re
+
+from claude_ops import transcript
+from claude_ops.hooks import commandline, flows
+
+READ_BYTES = 8_000_000
+VISUAL = (".tsx", ".jsx", ".css", ".html", ".svelte")
+PICTURE = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+PROSE = (".md", ".txt", ".rst", ".log", ".jsonl")
+SCRATCH = ("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/", "/dev/")
+EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+DONE_TOOL = re.compile(r"mcp__.+__done")
+REQUEST_TOOL = re.compile(r"WebFetch|mcp__.*(?:browser_navigate|__navigate|web.?fetch|read_site)")
+QUERY_TOOL = re.compile(r"mcp__.*(?:execute_sql|run_sql|__query)")
+TAKE_TOOL = re.compile(r"mcp__.*(?:screenshot|__computer|browser_batch)")
+TAKE_COMMAND = re.compile(r"screenshot|screencap")
+RUNNERS = {"pytest", "py.test", "jest", "vitest", "tox", "nox", "phpunit", "rspec"}
+SCRIPT = re.compile(r"(?:^|[\w-])(?:run_tests?|_test)\.(?:sh|py)$|^test_[\w-]+\.(?:sh|py)$")
+FAILED = re.compile(r"\b[1-9]\d* (?:failed|errors?)\b|^FAILED\b|^--- FAIL\b|^FAIL\b|test result: FAILED", re.M)
+COUNTED = re.compile(r"\b\d+ (?:passed|passing)\b|^Ran \d+ tests?\b|^Tests:\s+\d+|^ok\s+\S+|test result: ok", re.M)
+#: the closing line of a run, also when it is read later from a file
+SUMMARY = re.compile(r"^(?:=+ )?\d+ (?:passed|failed)\b[^\n]*\bin [\d.]+ ?s|^Ran \d+ tests? in ", re.M)
+NOT_RUN = re.compile(r"hook error|^Blocked:|doesn't want to proceed|Permission to use")
+
+
+def _is_test(words: list[str]) -> bool:
+    module = commandline.module_run(words)
+    if module:
+        return module[0] in ("pytest", "unittest")
+    if not words:
+        return False
+    name = os.path.basename(words[0])
+    if name in ("bash", "sh", "zsh", "npx", "bunx"):
+        return _is_test(words[1:])
+    if name in ("uv", "poetry", "pdm") and words[1:2] == ["run"]:
+        return _is_test(words[2:])
+    if "--" in words and name not in ("git", "npm", "yarn", "pnpm"):
+        return _is_test(commandline.unwrap(words[words.index("--") + 1:]))
+    if name in ("npm", "yarn", "pnpm", "bun", "go", "cargo", "make"):
+        return any(w == "test" or w.startswith("test:") for w in words[1:3])
+    return name in RUNNERS or bool(SCRIPT.search(name))
+
+
+def _bash(command: str, cwd: str, output: str, error: bool):
+    """The events of one shell call that ran."""
+    found = []
+    steps = list(commandline.steps(command, cwd))
+    folder = next((here for cmd, here in steps if _is_test(cmd["words"])), None)
+    failed = bool(FAILED.search(output))
+    if folder is not None and (error or failed or COUNTED.search(output)):
+        # with a count of passed tests and no failure, the error is that of another command on the line
+        ok = not failed and (not error or bool(COUNTED.search(output)))
+        found.append(("test", (ok, folder, bool(COUNTED.search(output) or failed))))
+    elif SUMMARY.search(output):
+        found.append(("test", (not failed, None, True)))
+    for cmd, _here in steps:
+        name = os.path.basename(cmd["words"][0])
+        if not error and name in ("curl", "wget", "http", "https", "xh"):
+            found.append(("request", None))
+        if not error and name in ("psql", "mysql", "sqlite3"):
+            found.append(("query", None))
+    if not error and TAKE_COMMAND.search(command):
+        found.append(("take", None))
+    if ">" in command or "-i" in command or "tee " in command:
+        found += [("edit", p) for p in commandline.written_paths(command, cwd)]
+    if "<<" in command:  # a script in a here-document that writes a file is an edit too
+        found += [("edit", p) for p in commandline.script_write_paths(command, cwd)]
+    return found
+
+
+def _events(name: str, tool_input: dict, cwd: str, result: dict):
+    content = result.get("content")
+    blocks = content if isinstance(content, list) else []
+    output = content if isinstance(content, str) else "\n".join(str(b.get("text", "")) for b in blocks if isinstance(b, dict))
+    error = bool(result.get("is_error"))
+    if error and NOT_RUN.search(output[:600]):
+        return []
+    if name == "Bash":
+        return _bash(str(tool_input.get("command", "")), cwd, output, error)
+    if error:
+        return []
+    path = str(tool_input.get("file_path") or tool_input.get("notebook_path") or "")
+    if name in EDIT_TOOLS:
+        return [("edit", path)]
+    if name == "Read":
+        if path.lower().endswith(PICTURE):
+            return [("open", path)]
+        return [("test", (not FAILED.search(output), None, True))] if SUMMARY.search(output) else []
+    found = [("request", None)] if REQUEST_TOOL.fullmatch(name) else []
+    if QUERY_TOOL.fullmatch(name):
+        found.append(("query", None))
+    if TAKE_TOOL.fullmatch(name):
+        image = any(isinstance(b, dict) and b.get("type") == "image" for b in blocks)
+        # a tool that answers with the picture has shown it to the session already
+        found += [("take", None)] + ([("shown", None)] if image else [])
+    if DONE_TOOL.fullmatch(name):
+        found.append(("done", None))
+    return found
+
+
+def _when(stamp) -> float:
+    if isinstance(stamp, datetime.datetime):
+        return stamp.timestamp()
+    if isinstance(stamp, (int, float)):
+        return float(stamp)
+    try:
+        return datetime.datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _lines(path: str, count: int | None):
+    """Newest first. With `count`, the file as it was when it had that many lines."""
+    if count is None:
+        yield from transcript.lines_from_end(path, limit=READ_BYTES)
+        return
+    kept, size = [], 0
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for number, line in enumerate(f, 1):
+            if number > count:
+                break
+            kept.append(line)
+            size += len(line)
+            while size > READ_BYTES:
+                size -= len(kept.pop(0))
+    yield from reversed(kept)
+
+
+def history(path: str, count: int | None = None):
+    """(kind, time, value, id) for what happened in a conversation, newest first. The kinds: `edit`, `test`, `request`,
+    `query`, `take`, `open`, `shown`, `done`, `text` (words of the session) and `person` (the person wrote)."""
+    results: dict[str, dict] = {}
+    for line in _lines(os.path.expanduser(path), count):
+        try:
+            record = json.loads(line)
+            content = record["message"]["content"]
+            role = record["type"]
+        except (ValueError, KeyError, TypeError):
+            continue
+        at = _when(record.get("timestamp"))
+        blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+        if role == "user":
+            answers = [b for b in blocks if b.get("type") == "tool_result"]
+            results.update((b.get("tool_use_id"), b) for b in answers)
+            said = content if isinstance(content, str) else "".join(str(b.get("text", "")) for b in blocks)
+            if not answers and not record.get("isMeta") and not said.startswith("<task-notification"):
+                yield "person", at, None, record.get("uuid")
+            continue
+        for block in reversed(blocks):
+            if block.get("type") == "text":
+                yield "text", at, block.get("text", ""), record.get("uuid")
+            if block.get("type") != "tool_use" or block.get("id") not in results:
+                continue  # a call without a result has not run yet
+            found = _events(str(block.get("name")), block.get("input") or {}, str(record.get("cwd") or "/"),
+                            results.pop(block["id"]))
+            for kind, value in reversed(found):
+                yield kind, at, value, block["id"]
+
+
+def _counts(path: str) -> bool:
+    return bool(path) and not path.startswith(SCRATCH) and not path.lower().endswith(PROSE) and "/memory/" not in path
+
+
+def _root(folder: str) -> str | None:
+    folder = os.path.normpath(folder)
+    while folder != os.path.dirname(folder):
+        if os.path.exists(os.path.join(folder, ".git")):
+            return folder
+        folder = os.path.dirname(folder)
+    return None
+
+
+def _commit_root(call: flows.Call) -> tuple[bool, str | None]:
+    """(whether the line commits, the top folder it commits in when that can be told without starting git)."""
+    if "commit" not in call.command:
+        return False, None
+    for inv in commandline.git_invocations(call.command, call.cwd):
+        if commandline.commit_plan(inv) is not None:
+            return True, _root(inv["dir"])
+    return False, None
+
+
+def _inside(path: str, root: str | None) -> bool:
+    return root is None or path == root or path.startswith(root + os.sep)
+
+
+def _readable(call: flows.Call) -> str | None:
+    # a helper's call names the conversation of the session that started it, which does not hold the helper's work
+    return None if call.payload.get("agent_id") else call.payload.get("transcript_path")
+
+
+def tests_before_commit(call: flows.Call):
+    commits, root = _commit_root(call)
+    path = _readable(call)
+    if not commits or not path:
+        return None
+    for cmd, _here in call.steps():
+        if _is_test(cmd["words"]) and cmd["after"] == "&&":
+            return flows.Pass()  # the line runs the tests itself and commits only when they pass
+    for kind, _at, value, _id in history(path, call.payload.get("transcript_lines")):
+        if kind == "edit" and _counts(value) and _inside(value, root):
+            return flows.Pass()
+        if kind == "test" and (value[1] is None or _inside(value[1], root)):
+            if value[0]:
+                return flows.Pass()
+            return flows.Hold("The last run of tests after the last edit failed. Repair it and run the tests again, "
+                              "then commit.")
+    return None
+
+
+def _seen(at: float, opened: list[str], taken: bool, shown: bool) -> bool:
+    def younger(p: str) -> bool:
+        try:
+            return os.path.getmtime(p) >= at
+        except OSError:
+            return False
+
+    return shown or bool(opened and (taken or any(younger(p) for p in opened)))
+
+
+def picture_after_edit(call: flows.Call):
+    stop = call.event == "Stop"
+    commits, root = (False, None) if stop else _commit_root(call)
+    path = _readable(call)
+    if not path or not (stop or commits):
+        return None
+    endings = tuple(call.settings.get("visual", VISUAL))
+    # a plain look through the text first: most conversations name no such file, and this is far cheaper than reading it
+    if not any(e in line for line in _lines(path, call.payload.get("transcript_lines")) for e in endings):
+        return None
+    opened, taken, shown = [], False, False
+    for kind, at, value, _id in history(path, call.payload.get("transcript_lines")):
+        if kind == "open":
+            opened.append(value)
+        taken, shown = taken or kind == "take", shown or kind == "shown"
+        if stop and kind == "person":
+            return None
+        if kind == "edit" and value.lower().endswith(endings) and _counts(value) and _inside(value, root):
+            if _seen(at, opened, taken, shown):
+                return flows.Pass()
+            return flows.Hold(f"{os.path.basename(value)} changes what can be seen, and no picture was taken and opened "
+                              "after that edit. Take one, open it and look at it. When no picture can be taken, say in "
+                              "your answer that the change was not checked by eye.")
+    return None
+
+
+# --- done without proof -------------------------------------------------------------------------------------------
+
+#: the kind of a changed file, the first that fits, with what proves it
+KINDS = (
+    ("screen", re.compile(r"\.(?:tsx|jsx|css|html|svelte|vue)$"), {"picture"}),
+    ("tests", re.compile(r"(?:^|/)tests?/|(?:^|/)test_[^/]+$|_test\.\w+$|\.(?:test|spec)\.\w+$"), {"test"}),
+    ("database", re.compile(r"\.sql$|(?:^|/)migrations?/"), {"query"}),
+    ("endpoint", re.compile(r"(?:^|/)(?:api|routes|server|endpoints)/[^/]+\.\w+$|(?:^|/)(?:server|serve|app)\.(?:py|ts|js|go)$"),
+     {"request"}),
+    ("code", re.compile(r"\.(?:py|ts|js|go|rs|rb|java|kt|swift|sh|c|cpp)$"), {"test", "request", "query"}),
+)
+WANTS = {"screen": "a picture that was opened", "tests": "a test run with a count", "database": "a query",
+         "endpoint": "a request", "code": "a test run with a count or a request"}
+CLAIM = re.compile(r"^\W*(?:all )?(?:done|fixed|finished|shipped|deployed)\b|\b(?:is|are|now|it's|that's|i've|i|have|has)\s+"
+                   r"(?:now\s+)?(?:done|fixed|finished|complete[d]?|live|deployed|working)\b|\b(?:works|work) now\b", re.I)
+NO_CLAIM = re.compile(r"\b(?:not|no|never|yet|once|when|until|after|before|if|will|would|should|to be)\b|n't\b|\?\s*$", re.I)
+#: the words that say themselves that no check was made, which is the way out
+UNCHECKED = re.compile(r"\b(?:not|un)[ -]?(?:checked|verified|tested)\b|\bcould not (?:check|verify|test)\b", re.I)
+
+
+def claims_done(text: str) -> bool:
+    text = re.sub(r"```.*?```|`[^`\n]*`|^>.*$", " ", text, flags=re.S | re.M)
+    if UNCHECKED.search(text):
+        return False
+    return any(CLAIM.search(s) and not NO_CLAIM.search(s) for s in re.split(r"(?<=[.!?])\s+|\n+", text))
+
+
+def moments(conn, session, since, transcript) -> list[dict]:
+    """The F3 moments of a conversation at or after `since` (a time, or None for the turn that just ended). `conn` and
+    `session` are the caller's and are not read. `transcript` is the path of the conversation file."""
+    start = None if since is None else _when(since)
+    events = []
+    for event in history(transcript):
+        if (event[0] == "person" and start is None) or (start is not None and event[1] < start):
+            break
+        events.append(event)
+    events.reverse()
+    changed: dict[str, str] = {}  # kind -> the file of the last edit that has no proof yet
+    opened, taken, found, last = [], {}, [], None
+    for kind, at, value, ident in events:
+        if kind == "edit" and _counts(value):
+            name = next((n for n, rx, _p in KINDS if rx.search(value)), None)
+            if name:
+                changed[name] = value
+                if name == "screen":
+                    opened, taken = [], {"at": at}
+            continue
+        if kind == "take":
+            taken["taken"] = True
+        if kind == "open":
+            opened.append(value)
+        if "screen" in changed and (kind == "shown" or kind == "open" and _seen(taken.get("at", at), opened,
+                                                                              taken.get("taken", False), False)):
+            del changed["screen"]
+        # a test run counts only when it says how many tests it ran
+        if kind in ("request", "query") or (kind == "test" and value[2]):
+            for name, _rx, proofs in KINDS:
+                if kind in proofs:
+                    changed.pop(name, None)
+        if kind == "text":
+            last = (value, ident) if claims_done(value) else None
+        if kind == "done" and changed:
+            found.append((str(ident), dict(changed)))
+    if last and changed:
+        found.append((str(last[1]), dict(changed)))
+    return [{"flow": "F3", "key": key, "count": True,
+             "text": "It says done, and this proof is missing after the last edit: "
+                     + ", ".join(f"{WANTS[n]} for {os.path.basename(p)}" for n, p in sorted(missing.items())) + "."}
+            for key, missing in found]
