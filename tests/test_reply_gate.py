@@ -204,3 +204,9 @@ def test_a_command_that_ran_out_of_time_is_written_down_with_what_it_had_said(tm
     assert run([user(), says("ok")], tmp_path, rg.Config({"moments": [sys.executable, str(script)]})) is None
     lines = [json.loads(line) for line in (tmp_path / "holds.jsonl").read_text().splitlines()]
     assert [(h["key"], h.get("partial", False)) for h in lines] == [("no_answer", False), ("a", True)]
+
+
+def test_the_log_says_which_flow_a_line_is_of(tmp_path):
+    cfg = rg.Config({"moments": _moments(tmp_path, json.dumps({"flow": "J1", "key": "/a/b:1", "text": "x", "count": True}))})
+    run([user(), says("ok")], tmp_path, cfg)
+    assert json.loads((tmp_path / "holds.jsonl").read_text())["flow"] == "J1"
