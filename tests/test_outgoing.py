@@ -75,7 +75,7 @@ def test_a_tool_that_is_not_named_or_has_no_text_is_no_moment(check):
 
 
 @pytest.mark.parametrize("body", [
-    "The train is probably late.", "It seems the door is open.", "The file may be gone.", "I think the test passed.",
+    "The train is probably late.", "It seems the door is open.", "The file may already be gone.", "I think the test passed.",
 ])
 def test_doubt_without_a_check_is_held(body):
     assert holds(doubt(body), "does not say what was checked")
@@ -86,6 +86,8 @@ def test_doubt_without_a_check_is_held(body):
     "It seems the door is open, but I could not see it.",
     "You may be late if you like.", "The fair is on 5 May and may not open before nine.",
     "She wrote \"it is probably late\" on the card.", "It is late.",
+    "This tells me how large it may be.",
+    "If the key breaks, the door might stay shut until Monday.",
 ])
 def test_a_doubt_that_names_its_check_passes(body):
     assert doubt(body) == flows.Pass()
@@ -119,3 +121,7 @@ def test_an_order_in_form_passes(tool, given):
 
 def test_a_reminder_to_itself_is_no_order():
     assert order("message", {**WORK, "chat": "garden", "text": "Do not forget the hedge."}) is None
+
+
+def test_a_report_without_a_receiver_is_no_order():
+    assert order("message", {**WORK, "chat": "", "text": "The gate squeaks."}) is None

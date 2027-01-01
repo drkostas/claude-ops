@@ -50,8 +50,10 @@ _HEDGE = re.compile(
     r"\b(?:might|probably|presumably|apparently|supposedly|seems?|seemingly|appears? to|most likely|(?:is|are|was|were) likely"
     r"|I (?:think|believe|assume|suspect|guess|expect)|I(?:'d| would) guess|it(?:'s| is) possible that|in theory"
     r"|if I (?:recall|remember)(?: correctly)?|afaik|afaict)\b", re.I)
-#: "you may" gives leave and "May 5" is a month. Only a doubt about a thing counts
-_MAY = re.compile(r"(?<!\byou )(?<!\bI )(?<!\bwe )(?<!\bnobody )(?<!\bone )\bmay (?:be|have|not be|not have|already|still)\b", re.I)
+#: "you may" gives leave, "how large it may be" is a limit and "May 5" is a month, so only these forms count
+_MAY = re.compile(r"(?<!\byou )(?<!\bI )(?<!\bwe )(?<!\bnobody )(?<!\bone )\bmay (?:have|not have|already|still)\b", re.I)
+#: what would happen in a case is a risk and no claim about what is true now
+_IF = re.compile(r"\b(?:if|unless|whether|in case)\b", re.I)
 _CHECKED = re.compile(
     r"\b(?:(?:have |has |had )?(?:not |never )?(?:checked|looked|read|measured|tried|tested|verified|searched|asked|seen|counted)"
     r"|(?:did|do|does|could|can|cannot|can't|couldn't|didn't)(?: not)? (?:\w+ )?(?:check|look|read|measure|try|test|verify|search|ask|see|find|know|tell)"
@@ -149,7 +151,7 @@ def doubt(call: flows.Call):
         said = sentences(own(text))
         for i, s in enumerate(said):
             m = _HEDGE.search(s) or _MAY.search(s)
-            if m and not _CHECKED.search(" ".join(said[max(0, i - 1):i + 2])):
+            if m and not _IF.search(s) and not _CHECKED.search(" ".join(said[max(0, i - 1):i + 2])):
                 faults.append(f'{field} says "{_shown(s)}" ("{m.group(0)}") and does not say what was checked. Check it and write the '
                               "result, or name the check you ran and why it did not settle it.")
     return _answer(faults)
@@ -162,8 +164,8 @@ def order(call: flows.Call):
         return None
     sender = (call.payload.get("facts") or {}).get("chat")
     receiver = str(given.get("chat") or "")
-    if sender and receiver == sender:
-        return None  # a reminder to itself is no order
+    if "chat" in given and not receiver or sender and receiver == sender:
+        return None  # a report that names no receiver, and a reminder to itself, are no orders
     whole = "\n".join(t for _f, t in parts)
     faults = []
     lines = _LINE.findall(whole)
