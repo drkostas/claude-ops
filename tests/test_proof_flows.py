@@ -156,3 +156,8 @@ def test_done_without_proof(tmp_path, held, calls, said):
     found = proof_flows.moments(None, "s", None, write(tmp_path, calls, said))
     assert bool(found) is held
     assert all(m["flow"] == "F3" and m["key"] and m["count"] is True for m in found)
+
+
+@pytest.mark.parametrize("command", ["pnpm turbo run test", "yarn nx affected --target test", "pnpm -w check", "make -w check"])
+def test_a_rerun_through_another_runner_is_seen_as_a_possible_test(command):
+    assert proof_flows._may_test(command.split())

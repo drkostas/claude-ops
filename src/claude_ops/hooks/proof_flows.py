@@ -53,14 +53,17 @@ NOT_RUN = re.compile(r"hook error|^Blocked:|doesn't want to proceed|Permission t
 def _targets(words: list[str]) -> list[str]:
     """The targets that a `make` builds, or the one script that an `npm run` starts."""
     args = words[1:words.index("--")] if "--" in words else words[1:]
-    plain = [w for before, w in zip(["", *args], args) if not w.startswith("-") and before not in TARGET_VALUES]
     name = os.path.basename(words[0])
+    values = TARGET_VALUES - {"-w"} if name in ("make", "pnpm") else TARGET_VALUES    # a plain switch there
+    plain = [w for before, w in zip(["", *args], args) if not w.startswith("-") and before not in values]
     if name in TARGETS:
         return plain
     if name not in PACKAGERS:
         return []
     if plain[:1] == ["workspace"]:
         plain = plain[2:]
+    if plain[:1] == ["exec"] or plain[:1] in (["turbo"], ["nx"]):
+        return plain                          # another runner, so any of its words can be the target
     if plain[:1] in (["run"], ["run-script"]):
         return plain[1:2]
     return [w for w in plain[:1] if w != "ci" or name == "yarn"]     # `npm ci` installs the packages
