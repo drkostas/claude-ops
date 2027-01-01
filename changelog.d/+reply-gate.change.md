@@ -1,0 +1,1 @@
+A Stop hook (`reply_gate`) can keep a session's final text to one short line, so that what a person should know goes to their app. It also holds a turn for things a command of yours says were not written down, each at most twice.

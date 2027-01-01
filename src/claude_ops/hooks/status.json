@@ -116,6 +116,10 @@
     "relative_time": {
       "status": "in_use"
     },
+    "reply_gate": {
+      "status": "conditional",
+      "reason": "ask_what_you_need runs it, and it holds nothing until its config file names the limits"
+    },
     "rtk_rewrite": {
       "status": "in_use"
     },
