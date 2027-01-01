@@ -12,6 +12,8 @@ conversation (`transcript_path` of the payload), 4 million bytes unless the sett
   With `turn` in its settings a state needs a reading since the newest message to the session.
 - `counted`: a number that stands nowhere in the conversation, and a percentage that does not say of what.
 - `passed_on`: an order that names an order the session received, and does not carry its line `Not allowed:` word for word.
+- `unlinked`: a message that answers an order of its receiver ("about item 1a2b3c4d") and does not point at it with
+  `reply_to`. The conversation has to show that the order came from this receiver.
 - `helper`: a helper without its kind, or with a type or model that its kind does not have, and a tool that only starts
   after the user asked for it.
 
@@ -621,6 +623,27 @@ def _asked(record: dict, words: str) -> bool:
     if isinstance(origin, dict) and origin.get("kind") not in (None, "human", "user") or re.match(r"\[(?!Image)", text):
         return False
     return any(not _NOT.search(text[max(0, m.start() - 60):m.start()]) for m in re.finditer(words, text, re.I))
+
+
+def unlinked(call: flows.Call):
+    text = str(call.input.get("text") or "").lstrip()
+    about = outgoing._ABOUT.search(text)
+    to = str(call.input.get("chat") or "").removeprefix(str(call.settings.get("prefix") or "")) if about else ""
+    if not about or not to or outgoing.to_itself(call):
+        return None
+    if call.input.get("reply_to"):
+        return flows.Pass()
+    item = about.group(1)[:8]
+    found = records(call, FAR, lambda line: item in line)
+    if found is None:
+        return None
+    # "1a2b3c4d  from garden" in a list, and "Item 1a2b3c4d-..., from the chat garden" under an order
+    came = re.compile(rf"\b{re.escape(item)}[0-9a-f-]{{0,28}},?\s{{1,4}}from (?:the chat )?{re.escape(to)}(?![\w-])")
+    handed = "\n".join(_text(b.get("content")) if b.get("type") == "tool_result" else str(b.get("text") or "")
+                       for record in found if record.get("type") == "user" for b in _blocks(record))
+    if not came.search(handed):
+        return flows.Pass()
+    return flows.Hold(f"This answers item {item}, which {to} sent you, so give reply_to={item} as well. Then it joins its thread there.")
 
 
 def helper(call: flows.Call):

@@ -387,3 +387,29 @@ def test_what_is_no_page_of_this_session_is_no_moment():
         assert outgoing_turn.page_seen(call(tool, given, PAGE, store)) is None
     assert holds(outgoing_turn.page_seen(call("publish", {"title": "new", "path": "/x/new.md"}, PAGE, store)), "new")
     assert outgoing_turn.page_seen(flows.Call({"tool_name": "ask", "tool_input": {"page": "plan"}}, PAGE)) is None
+
+
+@pytest.mark.parametrize("seen, given, want", [
+    (["  1a2b3c4d  from garden  5 min  The hedge"], {}, True),
+    (["Cut the hedge.\n\nItem 1a2b3c4d-0000-4000-8000-000000000000, from the chat garden on 3 May."], {}, True),
+    (["  1a2b3c4d  from garden  5 min  The hedge"], {"chat": "session-garden"}, True),
+    (["  1a2b3c4d  from garden  5 min  The hedge"], {"reply_to": "1a2b3c4d"}, False),
+    (["  1a2b3c4d  from garden  5 min  The hedge"], {"chat": "kitchen"}, False),       # a third session hears of it
+    (["  1a2b3c4d  from garden-two  5 min  The hedge"], {}, False),
+    (["  9a2b3c4d  from garden  5 min  The hedge"], {}, False),
+    (["  1a2b3c4d  from garden  5 min  The hedge"], {"text": "From painter. It is done."}, False),
+    ([], {}, False),
+])
+def test_an_answer_points_at_what_it_answers(seen, given, want):
+    records = [user("go")] + [x for n, text in enumerate(seen) for x in (use("inbox", {}, number=f"i{n}"), result(text, number=f"i{n}"))]
+    message = {"chat": "garden", "kind": "note", "text": "From painter, about item 1a2b3c4d. It is done.", **given}
+    settings = {"prefix": "session-"}
+    assert holds(outgoing_turn.unlinked(call("message", message, settings, records, facts={"chat": "painter"}))) == want
+    assert not holds(outgoing_turn.unlinked(call("message", {**message, "chat": "painter"}, settings, records, facts={"chat": "painter"})))
+
+
+def test_an_order_pasted_into_the_session_counts_as_received():
+    records = [user("Cut it.\n\nItem 1a2b3c4d-0000-4000-8000-000000000000, from the chat garden on 3 May.")]
+    message = {"chat": "garden", "text": "From painter, about item 1a2b3c4d. It is done."}
+    assert holds(outgoing_turn.unlinked(call("message", message, {}, records, facts={"chat": "painter"})), "reply_to=1a2b3c4d")
+    assert outgoing_turn.unlinked(call("message", {"chat": None, "text": None}, {}, records)) is None
