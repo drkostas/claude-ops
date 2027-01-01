@@ -201,7 +201,7 @@ def _waves(times: list[float]) -> int:
     return count
 
 
-def gate(payload: dict, folder: Path, sleep=time.sleep, now=time.time) -> tuple[str | None, str | None]:
+def gate(payload: dict, folder: Path, sleep=None) -> tuple[str | None, str | None]:
     """(why this call is refused, what the person is told), each None for nothing."""
     session = str(payload.get("session_id") or "")
     if payload.get("agent_id") or not re.fullmatch(r"[\w-]+", session):
@@ -217,8 +217,8 @@ def gate(payload: dict, folder: Path, sleep=time.sleep, now=time.time) -> tuple[
             kr.settle(folder, session)
             return None, None
         if look + 1 < LOOKS:
-            sleep(LAG_S)
-    at = now()
+            (sleep or time.sleep)(LAG_S)
+    at = time.time()
     if _waves([*times, at]) > WAVES:
         kr.settle(folder, session)
         return None, f"This session goes on without having shown {file}, the lines of your instructions that changed."
