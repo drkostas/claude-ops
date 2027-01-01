@@ -1,0 +1,1 @@
+- `helper_acts` judges a long line of many commands about ten times sooner. It reads the whole line once, and no longer once for each command.
