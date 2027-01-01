@@ -204,3 +204,26 @@ def test_settings_that_cannot_be_read_are_said_and_refuse_nothing(home, monkeypa
     rc = guide_count.main(["--config", str(home / "settings.json")])
     assert isinstance(rc, ending.Unjudged) and "settings" in rc.why
     assert capsys.readouterr().out == ""
+
+
+def test_a_misspelled_option_in_a_hook_prints_no_usage_text(home, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"tool_name": "Bash", "tool_input": {"command": "ls"}})))
+    rc = guide_count.main(["--confg", str(home / "settings.json")])
+    assert isinstance(rc, ending.Unjudged) and "options" in rc.why
+    said = capsys.readouterr()
+    assert (said.out, "usage:" in said.err) == ("", False)
+
+
+def test_a_misspelled_option_by_hand_still_says_how_to_call_it(home, monkeypatch, capsys):
+    typed = io.StringIO("{}")
+    typed.isatty = lambda: True
+    monkeypatch.setattr(sys, "stdin", typed)
+    guide_count.main(["--chek"])
+    assert "usage:" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("word", ["--sum", "--check", "--try"])
+def test_a_script_that_asks_for_something_learns_which_option_was_wrong(home, monkeypatch, capsys, word):
+    monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
+    guide_count.main([word, "--sinc", "x"])
+    assert "--sinc" in capsys.readouterr().err
