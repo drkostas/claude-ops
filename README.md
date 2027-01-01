@@ -1613,6 +1613,29 @@ shortened record gains `shortened_from`, the length of its full text, and a reco
 `shortened_from` keeps its own value, so a record shortened twice still gives its first full length.
 `indent` and `default` are `json.dumps`' own.
 
+## Check that a shorter answer lost nothing
+
+When a tool's answers are made shorter, `claude_ops.answer_diff` compares the old answer with the new one and lists what is gone.
+
+```python
+from claude_ops.answer_diff import missing, unused
+
+dropped = {"meta.took_ms": "nobody reads it"}
+reworded = {"There are {n} files in {dir}.": "{dir}: {n} files"}
+used = set()
+for old, new in situations:  # pairs of strings, as many situations as you have
+    assert missing(old, new, dropped, reworded, used) == []
+assert unused(used, dropped, reworded) == []  # entries that no situation needed
+```
+
+Two JSON objects or lists are compared field by field. Every old value has to be at the same path in the new answer, which may hold more. A path is written `a.b`, an item of the list `a` is `a[]`, and a key that holds a dot or a bracket is `["a.b"]`. A list may be reordered, as long as every old item has a new item of its own that holds all of it.
+
+Anything else is compared as text, as is each string inside JSON. Every old sentence has to be a whole sentence of the new text, in any order. A sentence ends at a line break, or at a `.` or `!` that a blank and a capital letter follow. It goes on after a `?`, a number or a common abbreviation, so `1. Stop the server` is one sentence. An abbreviation it does not know still ends a sentence before a capital letter. When it reports a sentence that is there, a line break in the new answer makes the end clear.
+
+Order is not checked. A line that moved under another heading, a pair `[5, 10]` that became `[10, 5]`, and a repeated line of text that is now there once are not reported.
+
+A dropped path also covers everything under it, and a value there that changed. A reworded template is one sentence. Both sides have the same `{name}` places, with the same values.
+
 ## Know when a session finished or stalled
 
 A background agent or a chat you handed work to can stop moving without saying so. A tool call that never returns and a usage limit both look like work in progress. `claude-ops stall` waits on the session's transcript and exits when something happened.

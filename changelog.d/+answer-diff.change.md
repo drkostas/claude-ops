@@ -1,0 +1,1 @@
+`claude_ops.answer_diff.missing(old, new)` lists what an old tool answer said that a new, shorter one no longer says (JSON by field, text by sentence), so a program that shortens its answers can check that nothing was lost. Fields that may go and sentences that may be reworded are declared, and `unused` names the declarations nothing needed.
