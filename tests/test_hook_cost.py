@@ -9,7 +9,7 @@ from claude_ops.hooks import chain
 HOOKS = ["no_session_links", "public_voice", "protected_checkouts", "merge_gate", "guarded_labels", "plain_voice",
          "held_worktrees", "conflict_markers", "stray_refs", "kept_out", "no_restore", "wide_kill", "clock_ahead",
          "relative_time", "unexplained_words", "stale_status", "quoted_globs", "unwritten_reads", "gone_folders", "busy_logs",
-         "held_devices", "helper_acts", "no_way_back", "guide_files", "rtk_rewrite", "rule_at_act"]
+         "held_devices", "helper_acts", "no_way_back", "guide_files", "rtk_rewrite", "rule_at_act", "guide_count"]
 SIZE = 20_000
 TEXTS = {"one long word": "a" * SIZE, "a word of digits": "0" * SIZE, "a long path": "ab/cd." * (SIZE // 6),
          "words": "plain words " * (SIZE // 12), "spaces": "12:30" + " " * SIZE + "x", "newlines": "12:30" + "\n" * SIZE + "x",
@@ -27,7 +27,8 @@ def test_a_long_message_costs_every_hook_less_than_a_second(shape, tmp_path, mon
     (tmp_path / "moments.json").write_text(json.dumps({"rules": "rules.json", "moments": [
         {"name": "bare", "bare": r"\bgit push\b", "rules": ["r1"]}, {"name": "command", "command": r"--force\b", "rules": ["r1"]},
         {"name": "files", "files": r"/kept/.*\.md$", "rules": ["r1"]}, {"name": "folder", "folder": r"/kept(?:/|$)", "rules": ["r1"]}]}))
-    given = {"rule_at_act": ["--config", str(tmp_path / "moments.json")]}
+    given = {name: ["--config", str(tmp_path / "moments.json")] for name in ("rule_at_act", "guide_count")}
+    monkeypatch.setenv("CLAUDE_OPS_GUIDE_FILES", str(tmp_path / "state"))
     slow = {}
     for name in HOOKS:
         began = time.process_time()             # the processor's time, so a busy machine changes nothing

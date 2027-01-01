@@ -252,3 +252,32 @@ def test_input_reads_values_that_are_not_text(tmp_path):
     assert not rm.belongs(rules, call)
     call["tool_input"]["run_in_background"] = True
     assert names(rm.belongs(rules, call)) == ["background"]
+
+
+@pytest.mark.parametrize("unless", [{"command": "--dry-run"}, [{"tool": "Read"}, {"command": "--dry-run"}]])
+def test_a_moment_does_not_match_when_its_unless_holds(tmp_path, unless):
+    rules = load(tmp_path, [moment("push", {"bare": r"\bgit push\b", "unless": unless})])
+    assert names(rm.belongs(rules, bash("git push", tmp_path))) == ["push"]
+    assert rm.belongs(rules, bash("git push --dry-run", tmp_path)) == []
+
+
+def test_check_reads_the_conditions_of_unless(tmp_path):
+    rules = load(tmp_path, [moment("push", {"bare": "x", "unless": [{"comand": "y"}, {}, {"command": "("}]})])
+    said = " | ".join(rm.faults(rules))
+    assert "'comand'" in said and "no condition" in said and "does not compile" in said
+
+
+@pytest.mark.parametrize("command, matches", [
+    ("git push --dry-run", False),
+    ("cd x && git push --dry-run", False),
+    ("git push --dry-run && git push", True),
+    ("git push # not --dry-run", True),
+])
+def test_unless_takes_out_only_the_command_it_holds_for(tmp_path, command, matches):
+    rules = load(tmp_path, [moment("push", {"bare": r"\bgit push\b", "unless": {"command": "--dry-run"}})])
+    assert bool(rm.belongs(rules, bash(command, tmp_path))) is matches
+
+
+def test_an_unless_with_an_unknown_key_takes_nothing_out(tmp_path):
+    rules = load(tmp_path, [moment("push", {"bare": r"\bgit push\b", "unless": {"command": "-n", "comand": "x"}})])
+    assert names(rm.belongs(rules, bash("git push -n", tmp_path))) == ["push"]
