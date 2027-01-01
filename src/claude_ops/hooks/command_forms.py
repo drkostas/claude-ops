@@ -12,7 +12,7 @@ tool, so name in the settings only the ones that fit:
 - `colon_modifier`: `$H:universal` in zsh reads `:u` as a modifier.
 - `path_variable`: in zsh the variable `path` is the search path.
 - `sed_word_boundary`: BSD sed has no `\\b`.
-- `sed_alternation`: BSD sed has no `\\|` in a basic pattern, so it matches nothing.
+- `sed_alternation`: in a basic pattern of BSD sed `\\|` is a plain `|`.
 - `log_follow`: `git log` of one file stops at its last rename without `--follow`. Wire it after the call.
 - `port_test`: `lsof -t` can print nothing while a port is in use.
 - `search_account`: a search tool that takes an account answers for nothing or for a part without one. Its `tools`
@@ -74,12 +74,17 @@ def _expanded(command: str, found: re.Pattern) -> tuple[list[int], bool]:
         c = command[i]
         if quote == "'":
             quote = "" if c == "'" else quote
+        elif quote == "$'":  # here a backslash does count
+            if c == "\\":
+                i += 1
+            elif c == "'":
+                quote = ""
         elif c == "\\":
             i += 1
         elif c == '"':
             quote = "" if quote else '"'
         elif c == "'" and not quote:
-            quote = "'"
+            quote = "$'" if command[i - 1:i] == "$" else "'"
         elif c == "#" and not quote and (i == 0 or command[i - 1] in " \t\n;&|("):
             end = command.find("\n", i)
             i = len(command) if end < 0 else end
@@ -151,7 +156,7 @@ def sed_alternation(call: Call):
         if any(re.match(r"-[A-Za-z]*[Er]", a) or a == "--regexp-extended" for a in args):
             continue
         if any(re.search(r"(?<!\\)(?:\\\\)*\\\|", s) for s in scripts):
-            return Hold("BSD sed has no \\| in a basic pattern, so the pattern matches nothing. Use -E and write |.")
+            return Hold("In a basic pattern of BSD sed \\| is a plain |, not a choice between patterns. Use -E and write |.")
     return Pass()
 
 

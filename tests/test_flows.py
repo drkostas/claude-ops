@@ -360,3 +360,8 @@ def test_a_total_that_is_no_number_stops_nothing(tmp_path):
     for value in (None, "soon"):
         specs["total_seconds"] = value
         assert flows.hook(specs, bash("deploy")) == 2
+
+
+def test_an_alarm_sees_the_command_after_an_ansi_quote(tmp_path):
+    specs = config(tmp_path, a={"moment": {"command": "deploy"}, "say": "not so", "mode": "holds"})
+    assert flows.hook(specs, bash("notes-cli t --urgent true $'it\\'s' $(deploy) 'x'")) == 2

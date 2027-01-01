@@ -249,6 +249,11 @@ def _runs_more(command: str) -> bool:
         c = command[i]
         if quote == "'":
             quote = "" if c == "'" else quote
+        elif quote == "$'":  # here a backslash does count
+            if c == "\\":
+                i += 1
+            elif c == "'":
+                quote = ""
         elif c == "\\":
             i += 1
         elif c == "`" or command.startswith("$(", i):
@@ -256,7 +261,7 @@ def _runs_more(command: str) -> bool:
         elif c == '"':
             quote = "" if quote else '"'
         elif c == "'" and not quote:
-            quote = "'"
+            quote = "$'" if command[i - 1:i] == "$" else "'"
         elif not quote and command[i:i + 2] in ("<(", ">(", "=("):
             return True
         i += 1

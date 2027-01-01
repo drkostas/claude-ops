@@ -66,3 +66,4 @@
 {"flow": "port_test", "input": {"command": "lsof -nPit:80"}, "want": "none"}
 {"flow": "log_follow", "input": {"command": "git log -- README.md; git log --follow -- LICENSE"}, "want": "held"}
 {"flow": "log_follow", "input": {"command": "git log --oneline -3; git --no-pager log -- README.md"}, "want": "held"}
+{"flow": "colon_modifier", "input": {"command": "echo $'it\\'s' '$H:tail'"}, "want": "passed"}
