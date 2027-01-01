@@ -12,6 +12,22 @@ The rules file maps each id to its text, or to a file that holds the text:
 A moment matches a call when all of its conditions hold: `tool`, `bare`, `command`, `files`, `folder`, `input`
 and `prompt`. Each one is a pattern or a list of patterns, and one of them is enough. A moment with no condition
 never matches.
+
+`unless` takes a call out again. It holds the same conditions, or a list of such objects, and when all conditions of
+one object hold, the moment does not match. A `command` or `bare` in it is asked of each command that the line starts,
+without its comments, and every command that makes the moment match has to be taken out. So `git push --dry-run && git
+push` still matches. An object with a key that is not known takes nothing out:
+
+    {"name": "release", "bare": "\\bmake release\\b", "unless": {"command": "--dry-run"}, "rules": ["before-a-release"]}
+
+It can still take out a command that really acts, in these places. `bare` is the safer condition, and it is sure to
+help only in the first one:
+
+- a quoted argument, as in `git push -m "no --dry-run"`, when the condition is `command`
+- a substitution without quotes, as in `git push $(echo --dry-run)`, which is read as a part of the command around it
+- the quoted line of a remote shell, as in `ssh host "git push --dry-run && git push"`, which is read as one command
+- a here-document that reaches a shell through a pipe or on another machine. Its commands are not read one by one, so
+  they go unseen when another command of the line is taken out
 """
 from __future__ import annotations
 
@@ -23,6 +39,8 @@ from typing import NamedTuple
 from claude_ops.hooks import commandline, ending
 
 CONDITIONS = ("tool", "bare", "command", "files", "folder", "input", "prompt")
+#: the conditions that read a command line
+LINE = ("bare", "command")
 PROMPT_EVENT = "UserPromptSubmit"
 # a line, a line a shell on it starts, and one that starts in that; the hook answers in under 50 ms
 DEPTH = 3
@@ -75,6 +93,8 @@ def read(path: str) -> Rules:
     for m in moments:
         if "rules" in m and not _strings(m["rules"]):
             raise Unreadable("wrong shape: a moment's rules are not a list of texts", source, whole)
+        if not all(isinstance(u, dict) for u in _unless(m)):
+            raise Unreadable("wrong shape: a moment's unless is neither conditions nor a list of them", source, whole)
     front = settings.get("front", [])
     if not _strings(front):
         raise Unreadable("wrong shape: front is not a list of texts", source, whole)
@@ -131,19 +151,9 @@ def faults(rules: Rules) -> list[str]:
         for id in ids:
             if id not in rules.texts:
                 out.append(f"the moment {name} names {id}, which the rules file does not have")
-        keys = [k for k in CONDITIONS if k in m]
-        if not keys:
-            out.append(f"the moment {name} has no condition, so it never matches")
-        for k in m:
-            # an unknown key is ignored when matching, so a misspelled condition makes the moment match more
-            if k not in CONDITIONS and k not in ("name", "rules"):
-                out.append(f"the moment {name} has a key {k!r} that is not known")
-        for k in keys:
-            for p in _patterns(m[k]):
-                try:
-                    re.compile(p)
-                except re.error:
-                    out.append(f"the moment {name} has a pattern for {k} that does not compile")
+        out += _condition_faults(f"the moment {name}", m, ("name", "rules", "unless"))
+        for u in _unless(m):
+            out += _condition_faults(f"the unless of the moment {name}", u)
     for id in rules.front:
         if id not in rules.texts:
             out.append(f"front names {id}, which the rules file does not have")
@@ -154,6 +164,24 @@ def faults(rules: Rules) -> list[str]:
             text(rules, id)
         except Unreadable as e:
             out.append(f"the file of rule {id} cannot be read: {e.why}")
+    return out
+
+
+def _condition_faults(where: str, conditions: dict, others: tuple = ()) -> list[str]:
+    out: list[str] = []
+    keys = [k for k in CONDITIONS if k in conditions]
+    if not keys:
+        out.append(f"{where} has no condition, so it never matches")
+    for k in conditions:
+        # an unknown key is ignored when matching, so a misspelled condition makes the moment match more
+        if k not in CONDITIONS and k not in others:
+            out.append(f"{where} has a key {k!r} that is not known")
+    for k in keys:
+        for p in _patterns(conditions[k]):
+            try:
+                re.compile(p)
+            except re.error:
+                out.append(f"{where} has a pattern for {k} that does not compile")
     return out
 
 
@@ -220,13 +248,50 @@ class _Call:
 
 
 def _matches(moment: dict, call: _Call) -> bool:
-    conditions = [k for k in CONDITIONS if k in moment]
-    if not conditions:
-        return False
     # a prompt condition only ever matches a prompt, and a prompt only ever matches a moment with one
     if ("prompt" in moment) != call.prompting:
         return False
-    return all(_holds(k, moment[k], call) for k in conditions)
+    return _all_hold(moment, call) and not _taken_out(moment, call)
+
+
+def _all_hold(conditions: dict, call: _Call) -> bool:
+    keys = [k for k in CONDITIONS if k in conditions]
+    return bool(keys) and all(_holds(k, conditions[k], call) for k in keys)
+
+
+def _taken_out(moment: dict, call: _Call) -> bool:
+    # a misspelled key would make the object hold more often, and then an act goes unseen without a word
+    objects = [u for u in _unless(moment) if u and all(k in CONDITIONS for k in u)]
+    of_lines = []
+    for u in objects:
+        if all(_holds(k, v, call) for k, v in u.items() if k not in LINE):
+            asked = {k: v for k, v in u.items() if k in LINE}
+            if not asked:
+                return True
+            of_lines.append(asked)
+    if not of_lines:
+        return False
+    commands = [_said(cmd) for _, _, steps in call.lines() for cmd, _ in steps]
+    asked = {k: moment[k] for k in LINE if k in moment}
+    # when no single command makes the moment match, for a pattern over two of them, every command has to be taken out
+    acts = [c for c in commands if asked and _command_holds(asked, c)] or commands
+    return bool(acts) and all(any(_command_holds(u, c) for u in of_lines) for c in acts)
+
+
+def _said(cmd: dict) -> dict[str, str]:
+    """One command as text for `command`, and for `bare` with every argument blanked that holds white space, since only
+    a quoted one does."""
+    words = [f"{k}={v}" for k, v in cmd["env"].items()] + cmd["words"]
+    return {"command": " ".join(words), "bare": " ".join("''" if any(c.isspace() for c in w) else w for w in words)}
+
+
+def _command_holds(asked: dict, said: dict[str, str]) -> bool:
+    return all(_found(_patterns(v), said[k]) for k, v in asked.items())
+
+
+def _unless(moment: dict) -> list:
+    value = moment.get("unless", [])
+    return value if isinstance(value, list) else [value]
 
 
 def _holds(key: str, value: object, call: _Call) -> bool:

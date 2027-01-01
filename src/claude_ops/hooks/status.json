@@ -42,6 +42,10 @@
     "guarded_labels": {
       "status": "in_use"
     },
+    "guide_count": {
+      "status": "conditional",
+      "reason": "it counts nothing until its settings name the moments and the guides that belong to them"
+    },
     "guide_files": {
       "status": "conditional",
       "reason": "it changes how a session opens a skill, so each setup decides whether it wants that"
