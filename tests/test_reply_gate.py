@@ -191,3 +191,7 @@ def test_many_open_brackets_do_not_slow_the_length():
     began = time.monotonic()
     rg.length("[" * 100_000 + "[a](" * 20_000)
     assert time.monotonic() - began < 1
+
+
+def test_an_address_with_brackets_still_counts_by_its_words():
+    assert rg.length("[Foo](https://example.org/wiki/Foo_(bar)) done") == (8, 1)
