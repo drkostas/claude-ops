@@ -203,12 +203,14 @@ def _limited(function, call: Call, seconds: float):
     return answer
 
 
-def _no_room(seconds: float) -> bool:
-    """Whether an outer timer would ring while a flow of this limit runs, which would lose every answer so far."""
-    if threading.current_thread() is not threading.main_thread():
-        return False
-    left = signal.getitimer(signal.ITIMER_REAL)[0]
-    return 0 < left <= seconds + 0.2
+def _room(seconds: float) -> float:
+    """The limit a flow can have: `seconds`, or less when an outer timer rings sooner, which would lose every answer
+    so far. 0 when almost nothing is left."""
+    if threading.current_thread() is threading.main_thread():
+        left = signal.getitimer(signal.ITIMER_REAL)[0]
+        if left > 0:
+            seconds = min(seconds, left - 0.2)
+    return seconds if seconds > 0.02 else 0
 
 
 def _run(spec: dict, payload: dict, seconds: float, read: dict | None = None, said: list[str] | None = None,
@@ -232,11 +234,12 @@ def _run(spec: dict, payload: dict, seconds: float, read: dict | None = None, sa
     out = contextlib.redirect_stdout(io.StringIO()) if main_thread else contextlib.nullcontext()
     err = contextlib.redirect_stderr(io.StringIO()) if main_thread else contextlib.nullcontext()
     with out, err:
-        if "word" in spec and not _limited(wanted, Call(payload), seconds):
+        if "word" in spec and not _limited(wanted, Call(payload), _room(seconds) or 0.001):
             return None  # a cheap look before anything is loaded or read
         # loading a module is not the flow's own work, and on a busy machine it alone can pass a flow's limit
-        function = _limited(load, None, loading)
-        answer = _limited(whole, Call(copy.deepcopy(payload), spec.get("settings"), read), seconds)
+        function = _limited(load, None, _room(loading) or 0.001)
+        # the import has used some of the outer timer, so what is left for the function is read anew
+        answer = _limited(whole, Call(copy.deepcopy(payload), spec.get("settings"), read), _room(seconds) or 0.001)
     if answer is None or isinstance(answer, Pass):
         return answer
     if not isinstance(answer, Hold) or not isinstance(answer.say, str) \
@@ -419,7 +422,8 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
             if mode not in MODES:
                 raise ValueError("unknown mode")
             seconds = min(float(spec.get("seconds", SECONDS)), total - (time.monotonic() - started))
-            if seconds <= 0 or _no_room(seconds):
+            seconds = _room(seconds)
+            if not seconds:
                 skipped = True
                 raise TimeoutError("no time left")
             if "word" in spec and said is None:

@@ -263,16 +263,29 @@ def test_the_chains_timer_is_back_when_a_flow_swallows_the_frames(tmp_path):
     assert results(tmp_path) == [("a", "broken")]
 
 
-def test_no_flow_starts_that_an_outer_limit_would_cut(tmp_path):
+@pytest.mark.parametrize("outer, want", [(0.9, "held"), (0.21, "skipped")])
+def test_a_flow_gets_what_an_outer_limit_leaves_and_is_skipped_when_nothing_is(tmp_path, outer, want):
     old = signal.signal(signal.SIGALRM, lambda *a: None)
-    signal.setitimer(signal.ITIMER_REAL, 0.5)
+    signal.setitimer(signal.ITIMER_REAL, outer)
     try:
-        refusals, _, _ = flows.judge(config(tmp_path, h=spec("wrong_word", seconds=0.1), s=spec("sleeps", seconds=1)),
-                                     bash("deploy"))
+        refusals, _, _ = flows.judge(config(tmp_path, h=spec("wrong_word", seconds=3)), bash("deploy"))
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, old)
-    assert refusals[0] == "h: add --dry"
+    assert bool(refusals) == (want == "held")
+    assert ("h", "broken" if want == "skipped" else "held") in results(tmp_path)
+
+
+def test_a_slow_flow_ends_before_an_outer_limit(tmp_path):
+    rang = []
+    old = signal.signal(signal.SIGALRM, lambda *a: rang.append(1))
+    signal.setitimer(signal.ITIMER_REAL, 1.0)
+    try:
+        flows.judge(config(tmp_path, s=spec("sleeps", seconds=3)), bash("deploy"))
+        assert not rang
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
     assert ("s", "broken") in results(tmp_path)
 
 
