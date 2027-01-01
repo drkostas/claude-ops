@@ -29,7 +29,8 @@ It answers through `ask_what_you_need.feedback`, and fails open on anything unex
 `moments` gets the session id, the time the turn began (ISO 8601) and the transcript's path as three more arguments
 and prints one JSON object a line, {"key": "...", "text": "..."}: the key names the thing, so it is held at most
 `holds` times however the turn's words change, and the text says what to do and why. A moment with "count": true is
-only written to `holds.jsonl`, never held, so that a new one can be counted beside others that hold. All that holds a
+only written to `holds.jsonl`, never held, so that a new one can be counted beside others that hold. A moment with
+"ride": true holds nothing by itself and is said only in a list that holds anyway. All that holds a
 turn is said in one list, and one turn is held at most `holds` times in all, whatever the keys. `gave_up` gets the session id, the key and the text as
 three more arguments. `text_exempt` gets the session id. Exit 3 says that the text is for a person, and only then is its
 length checked. Exit 0 says that another session reads it, and a fault or a timeout is read the same way, so that a
@@ -189,8 +190,8 @@ def long_text(records: list[dict], cfg: Config) -> str | None:
 
 
 def missing(cfg: Config, deadline: float, session: str, since: str,
-            transcript: str = "") -> list[tuple[str, str, bool]] | None:
-    """(key, text, only counted) for each moment the setup's command says was not written down, or None when it
+            transcript: str = "") -> list[tuple[str, str, str]] | None:
+    """(key, text, "" or "count" or "ride") for each moment the setup's command says was not written down, or None when it
     could not say."""
     if not cfg.moments:
         return []
@@ -201,7 +202,8 @@ def missing(cfg: Config, deadline: float, session: str, since: str,
     for line in done.stdout.splitlines():
         try:
             one = json.loads(line)
-            found.append((str(one["key"]), str(one["text"]), one.get("count") is True))
+            kind = "count" if one.get("count") is True else "ride" if one.get("ride") is True else ""
+            found.append((str(one["key"]), str(one["text"]), kind))
         except (ValueError, KeyError, TypeError):
             continue
     return found
@@ -243,16 +245,20 @@ def check(event: dict, cfg: Config, folder: Path | None = None, records: list[di
     found = missing(cfg, deadline, session, str(start.get("timestamp") or ""), str(event.get("transcript_path") or ""))
     if found is None:
         return None
-    wanted: list[tuple[str, str, bool]] = []
+    wanted: list[tuple[str, str, str]] = []
     if (why := long_text(records, cfg)) and not _exempt(cfg, deadline, session):
-        wanted.append((f"text:{start.get('uuid') or start.get('timestamp')}", why, False))
+        wanted.append((f"text:{start.get('uuid') or start.get('timestamp')}", why, ""))
     wanted += found
     if not wanted:
         return None
     held, let_go, now = [], [], time.time()
     turn_holds = counts.get(turn, [0, now])[0]
-    for key, why, only_count in wanted:
-        silent = cfg.count_only or only_count
+    riders = []
+    for key, why, kind in wanted:
+        if kind == "ride" and not cfg.count_only:
+            riders.append(why)
+            continue
+        silent = cfg.count_only or kind == "count"
         # what was only counted has a count of its own, so that switching a thing on starts it at zero
         slot = f"counted:{key}" if silent else key
         times = counts.get(slot, [0, now])[0]
@@ -275,7 +281,7 @@ def check(event: dict, cfg: Config, folder: Path | None = None, records: list[di
     for key, why in let_go:
         if cfg.gave_up:
             _run(cfg.gave_up, deadline, session, key, why)
-    return "\n\n".join(held) or None
+    return "\n\n".join(held + riders) if held else None
 
 
 def main(argv: list[str] | None = None) -> int:

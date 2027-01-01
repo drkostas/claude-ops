@@ -162,6 +162,13 @@ def test_a_counted_moment_holds_nothing_and_a_held_one_beside_it_does(tmp_path):
     assert [(h["key"], h.get("counted", False)) for h in lines] == [("a", True), ("b", False)]
 
 
+def test_a_rider_holds_nothing_alone_and_joins_a_list_that_holds(tmp_path):
+    ride = json.dumps({"key": "r:1", "text": "R.", "ride": True})
+    assert run([user(), says("ok")], tmp_path, rg.Config({"moments": _moments(tmp_path, ride)})) is None
+    cfg = rg.Config({"moments": _moments(tmp_path, ride, json.dumps({"key": "a:1", "text": "A."}))})
+    assert run([user(uuid="u2"), says("ok")], tmp_path, cfg) == "A.\n\nR."
+
+
 def test_without_a_config_nothing_changes(tmp_path):
     assert rg.load(str(tmp_path / "none.json")) is None
 
