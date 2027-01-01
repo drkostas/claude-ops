@@ -55,9 +55,12 @@ which a function reads from `call.payload`.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import copy
 import datetime
 import glob
 import importlib
+import io
 import json
 import os
 import random
@@ -75,8 +78,9 @@ DEFAULT = "~/.config/claude-ops/flows.json"
 LOG = "~/.local/state/claude-ops/flows.jsonl"
 MODES = ("off", "counts", "holds")
 SECONDS = 0.5
+LOG_BYTES = 5_000_000
 BEFORE = "PreToolUse"
-_MEANT = re.compile(r"(?:^|\s)#\s*meant so:[ \t]*\S")
+_MEANT = re.compile(r"(?:^|[\s;&|()])#[ \t]*meant so:[ \t]*\S")
 
 
 class Pass(NamedTuple):
@@ -144,67 +148,129 @@ def _wants(spec: dict, event: str, tool: str) -> bool:
 
 
 def _limited(function, call: Call, seconds: float):
-    """`function(call)`, ended with `Slow` after `seconds`. A timer that already runs (a hook chain's) is put back."""
-    def ring(signum, frame):
-        raise Slow()
-
+    """`function(call)`, ended with `Slow` after `seconds`. A timer that already runs (a hook chain's) is put back,
+    also at the moment this one rings, so a function that swallows `Slow` is still ended by the outer one."""
     if threading.current_thread() is not threading.main_thread():
         return function(call)  # a server's worker thread cannot be interrupted, so its flows have no limit here
     left = signal.getitimer(signal.ITIMER_REAL)[0]
-    if 0 < left <= seconds:
-        return function(call)  # the outer limit comes first
     began = time.monotonic()
-    old = signal.signal(signal.SIGALRM, ring)
+    old = signal.getsignal(signal.SIGALRM)
+    state = {"restored": False, "rang": False}
+
+    def restore() -> None:
+        if not state["restored"]:
+            state["restored"] = True
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old)
+            if left:
+                signal.setitimer(signal.ITIMER_REAL, max(left - (time.monotonic() - began), 0.001))
+
+    def ring(signum, frame):
+        state["rang"] = True
+        restore()
+        raise Slow()
+
     try:
+        signal.signal(signal.SIGALRM, ring)
         signal.setitimer(signal.ITIMER_REAL, seconds)
-        return function(call)
+        answer = function(call)
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, old)
-        if left:
-            signal.setitimer(signal.ITIMER_REAL, max(left - (time.monotonic() - began), 0.001))
+        restore()
+    if state["rang"]:
+        raise Slow()
+    return answer
+
+
+def _no_room(seconds: float) -> bool:
+    """Whether an outer timer would ring while a flow of this limit runs, which would lose every answer so far."""
+    if threading.current_thread() is not threading.main_thread():
+        return False
+    left = signal.getitimer(signal.ITIMER_REAL)[0]
+    return 0 < left <= seconds + 0.2
+
+
+def _run(spec: dict, payload: dict):
+    """One flow's answer. The function gets its own copy of the payload, and nothing it prints or warns reaches the
+    hook's answer. The limit covers loading its module too."""
+    def whole(call: Call):
+        return _function(spec)(call)
+
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        answer = _limited(whole, Call(copy.deepcopy(payload), spec.get("settings")), float(spec.get("seconds", SECONDS)))
+    if answer is None or isinstance(answer, Pass):
+        return answer
+    if not isinstance(answer, Hold) or not isinstance(answer.say, str) \
+            or not (answer.new_input is None or isinstance(answer.new_input, dict)):
+        raise TypeError("a flow answers None, Pass() or Hold(words, new input)")
+    return answer
+
+
+def _alarm_value(value: object) -> str:
+    return str(value).lower()
 
 
 def is_alarm(call: Call, alarm: list) -> bool:
-    return any(a.get("field") in call.input and call.input[a["field"]] in a.get("values", []) for a in alarm
-               if "tool" not in a or re.fullmatch(a["tool"], call.tool))
+    for a in alarm:
+        try:
+            if "tool" in a and not re.fullmatch(a["tool"], call.tool):
+                continue
+            if a["field"] in call.input and _alarm_value(call.input[a["field"]]) in map(_alarm_value, a["values"]):
+                return True
+        except (KeyError, TypeError, re.error):
+            continue  # a wrong entry marks nothing, and the others still count
+    return False
 
 
 def meant(call: Call) -> bool:
-    if not call.command or not _MEANT.search(call.command):
+    """Whether a real comment of the shell line, outside quotes and here-documents, says `meant so:` and why."""
+    if not call.command or "meant so" not in call.command:
         return False
-    # the words must stand in a real comment, not in a quoted text
-    return not _MEANT.search(commandline.strip_comments(call.command))
+    text = commandline.without_heredoc_bodies(call.command)
+    return len(_MEANT.findall(text)) > len(_MEANT.findall(commandline.strip_comments(text)))
 
 
 def judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | None]:
-    """(words that refuse or add, words about a change, the changed input or None). Writes the log."""
+    """(words that refuse or add, words about a change, the changed input or None). Writes the log.
+
+    The flows run in the order of the settings. A flow sees the changes of the flows before it, and no earlier one
+    looks at a later change, so put the flows that change a call first."""
+    # a helper of a flow may report a fault of its own to `ending`, which would drop the answer of the others
+    before = ending._fault
+    try:
+        return _judge(config, payload)
+    finally:
+        ending._fault = before
+
+
+def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | None]:
     call = Call(payload)
     refusals: list[str] = []
     exits: list[bool] = []  # for each refusal, whether the comment would pass it
     changes: list[str] = []
     changed: dict | None = None
     lines: list[dict] = []
-    alarm = is_alarm(call, config.get("alarm", []))
-    commented = meant(call)
+    alarm = is_alarm(call, config.get("alarm") or [])
+    try:
+        commented = meant(call)
+    except Exception:  # noqa: BLE001 - a line nobody can read is not overridden
+        commented = False
+    ended = call.event == "Stop" and bool(payload.get("stop_hook_active"))
     for name, spec in config["flows"].items():
-        mode = spec.get("mode", "counts")
-        if mode == "off" or not _wants(spec, call.event, call.tool):
-            continue
         began = time.monotonic()
-        holds = mode == "holds"
-        overridden = commented and spec.get("meant", True) is not False
+        answer = None
+        holds = exit_by_comment = False
         try:
-            flow_call = Call(payload, spec.get("settings"))
-            if not spec.get("settings"):
-                flow_call._steps = call._steps
-            answer = _limited(_function(spec), flow_call, float(spec.get("seconds", SECONDS)))
-        except (Exception, Slow) as e:  # noqa: BLE001 - one broken flow must not stop the others
-            result = "broken"
-            if spec.get("broken") == "holds" and holds and not alarm and not overridden:
-                refusals.append(f"{name}: the check cannot run ({type(e).__name__})")
-                exits.append(spec.get("meant", True) is not False)
-        else:
+            mode = spec.get("mode", "counts")
+            if mode == "off" or not _wants(spec, call.event, call.tool):
+                continue
+            holds = mode == "holds"
+            exit_by_comment = spec.get("meant", True) is not False
+            overridden = commented and exit_by_comment
+            if mode not in MODES:
+                raise ValueError("unknown mode")
+            if _no_room(float(spec.get("seconds", SECONDS))):
+                raise TimeoutError("no time left")
+            answer = _run(spec, payload)
             if answer is None:
                 continue
             if isinstance(answer, Pass):
@@ -213,28 +279,31 @@ def judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | Non
                 result = "meant"
             elif alarm:
                 result = "alarm"
-            elif call.event == "Stop" and payload.get("stop_hook_active"):
+            elif ended:
                 result = "gave_up"
-            else:
-                change = answer.new_input is not None and call.event == BEFORE
-                if not holds:
-                    result = "would_change" if change else "would_hold"
-                elif change:
-                    result = "changed"
+            elif answer.new_input is not None and call.event == BEFORE:
+                result = "changed" if holds else "would_change"
+                if holds:
                     changed = answer.new_input
                     changes.append(answer.say)
                     payload = {**payload, "tool_input": changed}
                     call = Call(payload)
-                else:
-                    result = "held"
+            else:
+                result = "held" if holds else "would_hold"
+                if holds:
                     refusals.append(f"{name}: {answer.say}")
-                    exits.append(spec.get("meant", True) is not False)
+                    exits.append(exit_by_comment)
+        except KeyboardInterrupt:
+            raise
+        except BaseException as e:  # noqa: BLE001 - one broken flow, also one that exits, must not stop the others
+            result = "broken"
+            if isinstance(spec, dict) and spec.get("broken") == "holds" and spec.get("mode") == "holds" \
+                    and not (alarm or ended or (commented and exit_by_comment)):
+                refusals.append(f"{name}: the check cannot run ({type(e).__name__})")
+                exits.append(exit_by_comment)
         lines.append({"at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "flow": name,
                       "tool": call.tool, "result": result, "ms": round((time.monotonic() - began) * 1000, 1)})
-    _write(config.get("log", LOG), lines)
-    broken = [x["flow"] for x in lines if x["result"] == "broken"]
-    if broken and changed is None and not refusals:  # a fault beside an answer would drop the answer
-        ending.fault("a flow cannot run: " + ", ".join(broken))
+    _write(config.get("log") or LOG, lines)
     # the sentence about the comment is for a call that the comment would let pass whole
     if refusals and all(exits) and call.event == BEFORE and call.tool == "Bash":
         refusals.append("When this call is right as it is, add the comment `# meant so: <why>` to it.")
@@ -244,12 +313,14 @@ def judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | Non
 def _write(log: str, lines: list[dict]) -> None:
     if not lines:
         return
-    path = os.path.expanduser(log)
     try:
+        path = os.path.expanduser(log)
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        if os.path.exists(path) and os.path.getsize(path) > LOG_BYTES:
+            os.replace(path, path + ".1")
         with open(path, "a", encoding="utf-8") as f:
             f.write("".join(json.dumps(x) + "\n" for x in lines))
-    except OSError:
+    except (OSError, TypeError, ValueError):
         pass  # a log that cannot be written stops no call
 
 
@@ -275,7 +346,7 @@ def outcome(spec: dict, payload: dict) -> tuple[str, Hold | None]:
     """What one flow says about one call, whatever its mode: `held`, `passed` or `none`."""
     answer = None
     if _wants(spec, str(payload.get("hook_event_name") or BEFORE), str(payload.get("tool_name") or "")):
-        answer = _function(spec)(Call(payload, spec.get("settings")))
+        answer = _run(spec, payload)
     if answer is None:
         return "none", None
     return ("passed", None) if isinstance(answer, Pass) else ("held", answer)
@@ -286,6 +357,7 @@ def set_mode(path: str, flow: str, mode: str) -> None:
     config = load(path)
     config["flows"][flow]["mode"] = mode
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+    os.chmod(tmp, os.stat(path).st_mode & 0o777)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(config, f, indent=1, ensure_ascii=False)
         f.write("\n")

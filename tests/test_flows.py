@@ -183,3 +183,88 @@ def test_a_flow_can_refuse_the_override(tmp_path, capsys):
     assert "b: add --dry" in err and "a: add" not in err and "meant so" not in err
     assert flows.hook(config(tmp_path, a=spec("wrong_word")), bash("deploy")) == 2
     assert "meant so" in capsys.readouterr().err
+
+
+def noisy(call):
+    print("debug")
+    print("debug", file=sys.stderr)
+
+
+def text_answer(call):
+    return "no"
+
+
+def leaves(call):
+    sys.exit(0)
+
+
+def edits(call):
+    call.input["command"] += " --changed"
+
+
+def swallows(call):
+    end = time.monotonic() + 3
+    while time.monotonic() < end:
+        try:
+            time.sleep(0.05)
+        except:  # noqa: E722
+            pass
+
+
+@pytest.mark.parametrize("other", [spec("noisy", "counts"), spec("text_answer", "counts"), spec("leaves", "counts"),
+                                   spec("wrong_word", "counts", tools="Bash("), spec("breaks", "counts"),
+                                   {"moment": {"command": "("}, "say": "x"}, "not an object",
+                                   spec("rewrite", settings="x")])
+def test_a_faulty_flow_takes_nothing_from_the_others(tmp_path, capsys, other):
+    assert flows.hook(config(tmp_path, a=other, h=spec("wrong_word")), bash("deploy")) == 2
+    out = capsys.readouterr()
+    assert out.out == "" and out.err.startswith("Blocked: ") and "h: add --dry" in out.err
+    assert not ending.faulted()
+
+
+def test_a_flow_changes_only_its_own_copy(tmp_path):
+    call = bash("ls")
+    flows.hook(config(tmp_path, a=spec("edits")), call)
+    assert call["tool_input"]["command"] == "ls"
+
+
+def test_a_broken_flow_lets_a_turn_end(tmp_path):
+    specs = config(tmp_path, a=spec("breaks", broken="holds", events=["Stop"]))
+    assert flows.hook(specs, {"hook_event_name": "Stop"}) == 2
+    assert flows.hook(specs, {"hook_event_name": "Stop", "stop_hook_active": True}) == 0
+
+
+@pytest.mark.parametrize("command, code", [
+    ("cat > n <<'EOF'\n# meant so: example\nEOF\ndeploy", 2),
+    ("git commit -m 'x # meant so: x' && deploy # meant so: y", 0),
+    ("cat <<EOF\ndon't\nEOF\ndeploy # meant so: y", 0),
+    ("deploy;# meant so: y", 0)])
+def test_the_override_is_read_as_the_shell_reads(tmp_path, command, code):
+    assert flows.hook(config(tmp_path, a=spec("wrong_word")), bash(command)) == code
+
+
+def test_the_chains_timer_is_back_when_a_flow_swallows_the_frames(tmp_path):
+    rang = []
+    old = signal.signal(signal.SIGALRM, lambda *a: rang.append(time.monotonic()))
+    began = time.monotonic()
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 1.0)
+        flows.judge(config(tmp_path, a=spec("swallows", seconds=0.2)), bash("ls"))
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+    assert rang and rang[0] - began < 2
+    assert results(tmp_path) == [("a", "broken")]
+
+
+def test_no_flow_starts_that_an_outer_limit_would_cut(tmp_path):
+    old = signal.signal(signal.SIGALRM, lambda *a: None)
+    signal.setitimer(signal.ITIMER_REAL, 0.5)
+    try:
+        refusals, _, _ = flows.judge(config(tmp_path, h=spec("wrong_word", seconds=0.1), s=spec("sleeps", seconds=1)),
+                                     bash("deploy"))
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+    assert refusals[0] == "h: add --dry"
+    assert ("s", "broken") in results(tmp_path)
