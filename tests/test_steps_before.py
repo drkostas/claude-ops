@@ -91,8 +91,8 @@ def repo(tmp_path):
     return tmp_path, git
 
 
-def layer(folder, body, repositories="garden/"):
-    command = f"gh pr create --title New --body '{body}'"
+def layer(folder, body, repositories="garden/", more=""):
+    command = f"gh pr create --title New --body '{body}'{more}"
     return steps_before.layer_named(flows.Call({"tool_name": "Bash", "cwd": str(folder), "tool_input": {"command": command}}, {
         "repositories": repositories, "base": "base", "files": ["*.py"], "but": ["tests/*"], "names": r"(?i)general code", "say": "Say where general code went."}))
 
@@ -112,9 +112,25 @@ def test_a_new_file_of_code_needs_its_layer(repo):
     assert isinstance(answer, flows.Hold) and "adds clock.py." in answer.say
     assert layer(folder, "General code: none, it only reads our list") == flows.Pass()
     assert layer(folder, "A change", repositories="other/") is None
+    assert layer(folder, "A change", more=" --repo garden/house") is None     # opened for another repository from this folder
+    assert isinstance(layer(folder, "A change", more=" -R garden/shed"), flows.Hold)
 
 
 def test_other_commands_are_not_looked_at(repo):
     folder, _ = repo
     for command in ("gh pr view 3", "echo gh pr create", "git status"):
         assert steps_before.layer_named(flows.Call({"tool_name": "Bash", "cwd": str(folder), "tool_input": {"command": command}}, {"files": ["*"]})) is None
+
+
+@pytest.mark.parametrize("command, held", [
+    ("gh repo create garden/shed --private", True),
+    ("cd /tmp && GH_TOKEN=x /usr/bin/gh repo create garden/shed", True),
+    ("gh repo view garden/shed", False),
+    ("echo 'gh repo create garden/shed'", False),
+    ("grep -rn 'gh repo create' docs", False),
+    ("cat > /tmp/a.sh <<'E'\ngh repo create garden/shed\nE", False),
+])
+def test_only_a_program_that_starts_is_held(command, held):
+    answer = steps_before.runs(flows.Call({"tool_name": "Bash", "cwd": "/", "tool_input": {"command": command}},
+                                          {"programs": [["gh", "repo", "create"]], "say": "Ask first."}))
+    assert answer == (flows.Hold("Ask first.") if held else None)

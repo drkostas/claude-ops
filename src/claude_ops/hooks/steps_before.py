@@ -1,8 +1,12 @@
 """Checks of what has to stand before an act, as flows of `claude_ops.hooks.flows`.
 
+- `runs`: a program with certain first words, `gh repo create` for example, that needs somebody's word first.
 - `read_first`: an act that answers somebody (a mail, a reply) in a conversation this session never read.
 - `asked_well`: a question whose recommended choice has no words under it, and one more question that decides nothing.
 - `layer_named`: a pull request that adds a file of code, and whose text does not say where general code went.
+
+`runs` holds the programs in `programs`, each a list of first words, and only when the shell really starts one. The same
+words in a text, a search or a script that is being written start nothing.
 
 `read_first` takes the acts from its settings. The value of each field in `keys` is looked for in the calls of the tools
 in `reads` and in their answers, in the session's own transcript:
@@ -112,18 +116,42 @@ def asked_well(call: flows.Call):
     return flows.Hold(" ".join(faults)) if faults else flows.Pass()
 
 
+def _first_words(step: dict) -> list[str]:
+    words = commandline.unwrap(step["words"])
+    return [os.path.basename(words[0]), *words[1:]] if words else []
+
+
+def runs(call: flows.Call):
+    for step, _folder in call.steps():
+        words = [w for w in _first_words(step) if not w.startswith("-")]
+        if any(words[:len(p)] == p for p in call.settings["programs"]):
+            return flows.Hold(call.settings["say"])
+    return None
+
+
+def _named_repository(words: list[str]) -> str:
+    """What `-R` or `--repo` names, which is where gh opens the pull request whatever folder it runs in."""
+    for n, w in enumerate(words):
+        if w in ("-R", "--repo"):
+            return words[n + 1] if n + 1 < len(words) else ""
+        if w.startswith("--repo="):
+            return w[7:]
+    return ""
+
+
 def _git(folder: str, *args: str) -> str:
     return subprocess.run(["git", "-C", folder, *args], capture_output=True, text=True, timeout=5, check=True).stdout
 
 
 def layer_named(call: flows.Call):
     for step, folder in call.steps():
-        words = step["words"]
-        if not words or os.path.basename(words[0]) != "gh" or words[1:3] != ["pr", "create"]:
+        words = _first_words(step)
+        if words[:3] != ["gh", "pr", "create"]:
             continue
         s = call.settings
         try:
-            if not re.search(s.get("repositories", ""), _git(folder, "remote", "get-url", "origin")):
+            origin, named = _git(folder, "remote", "get-url", "origin").strip(), _named_repository(words)
+            if not re.search(s.get("repositories", ""), origin) or (named and named.lower() not in origin.lower()):
                 return None
             added = _git(folder, "diff", "--name-only", "--diff-filter=A", f"{s.get('base', 'origin/HEAD')}...HEAD").split("\n")
         except (OSError, subprocess.SubprocessError):
