@@ -493,29 +493,6 @@ def test_a_file_that_shrinks_while_it_is_read_is_unknown(tmp_path, guide, monkey
     assert got.state == "unknown"
 
 
-@pytest.mark.parametrize("kept", [
-    {"preservedSegment": {"headUuid": "u2", "anchorUuid": "s", "tailUuid": "u2"}},
-    {"preservedMessages": {"anchorUuid": "s", "uuids": ["u2"]}},
-], ids=["segment", "messages"])
-def test_a_compaction_that_keeps_messages_does_not_count_what_stood_before(tmp_path, guide, kept):
-    t = Talk(tmp_path)
-    t.read("c1", "m1", GUIDE)
-    tail = t.last
-    t.add(parent=None, type="system", subtype="compact_boundary", compactMetadata=kept)
-    t.add(parent=tail, type="user", message={"role": "user", "content": "go on"})
-    t.act()
-    assert state(guide, t) == "unknown"
-
-
-def test_a_guide_read_after_a_compaction_that_keeps_messages_is_whole(tmp_path, guide):
-    t = Talk(tmp_path)
-    t.add(parent=None, type="system", subtype="compact_boundary",
-          compactMetadata={"preservedMessages": {"anchorUuid": "s", "uuids": []}})
-    t.read("c1", "m1", GUIDE)
-    t.act()
-    assert state(guide, t) == "whole"
-
-
 def test_a_slow_search_for_the_last_act_keeps_what_was_found(tmp_path, guide, monkeypatch):
     monkeypatch.setattr(guide_shown, "LIMIT", 0.1)
     t = Talk(tmp_path)
@@ -557,3 +534,235 @@ def test_a_guide_with_a_byte_order_mark_can_be_whole(tmp_path, guide):
     t.read("c1", "m1", GUIDE)
     t.act()
     assert state(guide, t) == "whole"
+
+
+# ---- the header of a skill ----
+
+HEADER = "---\nname: charts\ndescription: How to draw a chart\n---\n"
+
+
+@pytest.fixture
+def skill(tmp_path):
+    p = tmp_path / "charts" / "SKILL.md"
+    p.parent.mkdir()
+    p.write_text(GUIDE)
+    return p
+BASE = "Base directory for this skill: /path/to\n\n"
+
+
+def opened_skill(folder, text):
+    t = Talk(folder)
+    t.add(type="user", isMeta=True, message={"role": "user", "content": [{"type": "text", "text": BASE + text}]})
+    t.act()
+    return t
+
+
+def test_an_opened_skill_is_whole_without_the_header(tmp_path, skill):
+    skill.write_text(HEADER + GUIDE)
+    got = look(skill, opened_skill(tmp_path, GUIDE)).guides["charts"]
+    assert (got.state, got.shown, got.needed) == ("whole", len(LINES), len(LINES))
+
+
+def test_a_body_line_missing_is_still_part(tmp_path, skill):
+    skill.write_text(HEADER + GUIDE)
+    assert state(skill, opened_skill(tmp_path, GUIDE.replace("\nok\n", "\n"))) == "part"
+
+
+def test_a_file_read_with_its_header_is_whole(tmp_path, skill):
+    skill.write_text(HEADER + GUIDE)
+    t = Talk(tmp_path)
+    t.read("c1", "m1", numbered(HEADER + GUIDE))
+    t.act()
+    assert state(skill, t) == "whole"
+
+
+def test_a_header_that_never_ends_needs_all_its_lines(tmp_path, skill):
+    skill.write_text("---\nname: charts\n" + GUIDE)
+    got = look(skill, opened_skill(tmp_path, GUIDE)).guides["charts"]
+    assert (got.state, got.needed) == ("part", len(LINES) + 2)
+
+
+def test_a_rule_line_further_down_is_needed(tmp_path, skill):
+    skill.write_text(GUIDE + "---\nLabel both ends.\n---\n")
+    assert state(skill, opened_skill(tmp_path, GUIDE + "Label both ends.\n")) == "part"
+
+
+def test_another_file_that_begins_with_a_rule_line_needs_every_line(tmp_path, guide):
+    guide.write_text("---\nNever skip the check.\n---\n" + GUIDE)
+    t = Talk(tmp_path)
+    t.read("c1", "m1", GUIDE)
+    t.act()
+    assert state(guide, t) == "part"
+
+
+# ---- a compaction that keeps messages ----
+
+FIRST = "\n".join(GUIDE.split("\n")[:3])
+REST = "\n".join(GUIDE.split("\n")[3:])
+
+
+def keeps(t, uuids, **more):
+    """A compaction that keeps these lines, the summary after it, and the walk from the end never meets a kept line."""
+    meta = {"preservedMessages": {"anchorUuid": "s", "uuids": uuids, "allUuids": [*uuids, "not-in-the-file"]},
+            "preservedSegment": {"headUuid": "h", "anchorUuid": "s", "tailUuid": "t"}}
+    t.add(parent=None, type="system", subtype="compact_boundary", compactMetadata=meta, **more)
+    t.add(type="user", isCompactSummary=True, message={"role": "user", "content": "the summary"})
+
+
+def read_lines(t, call, message, text):
+    """A read, as the ids of the line of the call and of the line of its result."""
+    use = t.use(call, message, name="Read", file_path="/path/to/charts.md")
+    return use, t.result(call, text)
+
+
+def test_a_guide_in_a_kept_message_is_whole(tmp_path, guide):
+    t = Talk(tmp_path)
+    kept = read_lines(t, "c1", "m1", numbered(GUIDE))
+    keeps(t, list(kept))
+    t.act()
+    assert state(guide, t) == "whole"
+
+
+@pytest.mark.parametrize("sidechain", [False, True], ids=["a line", "a helper's line"])
+def test_a_line_that_is_not_in_the_list_never_counts(tmp_path, guide, sidechain):
+    t = Talk(tmp_path)
+    first = t.add(type="user", message={"role": "user", "content": "one"})
+    t.sidechain = sidechain
+    read_lines(t, "c1", "m1", numbered(GUIDE))       # between two kept lines, so the reading does pass it
+    t.sidechain = False
+    last = t.add(type="user", message={"role": "user", "content": "two"})
+    keeps(t, [first, last])
+    t.act()
+    assert state(guide, t) == "none"
+
+
+def test_half_in_a_kept_line_and_half_after_the_compaction_is_whole(tmp_path, guide):
+    t = Talk(tmp_path)
+    kept = read_lines(t, "c1", "m1", FIRST)
+    keeps(t, list(kept))
+    t.read("c2", "m2", REST)
+    t.act()
+    assert state(guide, t) == "whole"
+
+
+def test_a_kept_result_counts_without_its_call(tmp_path, guide):
+    t = Talk(tmp_path)
+    _, result = read_lines(t, "c1", "m1", GUIDE)
+    keeps(t, [result])
+    t.act()
+    assert state(guide, t) == "whole"
+
+
+@pytest.mark.parametrize("keep_call, error, expected", [(True, False, "whole"), (True, True, "none"), (False, False, "none")])
+def test_what_the_session_wrote_counts_with_the_line_of_its_call(tmp_path, guide, keep_call, error, expected):
+    t = Talk(tmp_path)
+    use = t.use("c1", "m1", name="Write", file_path=str(guide), content=GUIDE)
+    result = t.result("c1", "answer", error=error)
+    keeps(t, [use, result] if keep_call else [result])
+    t.act()
+    assert state(guide, t) == expected
+
+
+@pytest.mark.parametrize("line", [
+    dict(type="attachment", attachment={"type": "invoked_skills", "skills": [{"name": "charts", "content": GUIDE}]}),
+    dict(type="user", isMeta=True, message={"role": "user", "content": [{"type": "text", "text": BASE + GUIDE}]}),
+], ids=["attachment", "skill"])
+def test_attachments_and_opened_skills_in_kept_lines_count(tmp_path, guide, line):
+    t = Talk(tmp_path)
+    kept = t.add(**line)
+    keeps(t, [kept])
+    t.act()
+    assert state(guide, t) == "whole"
+
+
+def test_a_kept_id_that_is_not_in_the_file_is_unknown(tmp_path, guide):
+    t = Talk(tmp_path)
+    t.add(type="user", message={"role": "user", "content": "go"})
+    keeps(t, ["gone"])
+    t.act()
+    got = look(guide, t).guides["charts"]
+    assert got.state == "unknown" and got.reason
+
+
+@pytest.mark.parametrize("meta", [
+    {"preservedSegment": {"headUuid": "u2", "anchorUuid": "s", "tailUuid": "u2"}},
+    {"preservedMessages": {"anchorUuid": "s"}},
+    {"preservedMessages": {"anchorUuid": "s", "uuids": "u2"}},
+], ids=["segment only", "no uuids", "no list"])
+def test_a_compaction_that_keeps_messages_without_a_list_is_unknown(tmp_path, guide, meta):
+    t = Talk(tmp_path)
+    t.read("c1", "m1", GUIDE)
+    t.add(parent=None, type="system", subtype="compact_boundary", compactMetadata=meta)
+    t.act()
+    assert state(guide, t) == "unknown"
+
+
+@pytest.mark.parametrize("newer_keeps", [True, False], ids=["a list without it", "nothing kept"])
+def test_only_the_list_of_the_newest_compaction_counts(tmp_path, guide, newer_keeps):
+    t = Talk(tmp_path)
+    kept = read_lines(t, "c1", "m1", GUIDE)
+    keeps(t, list(kept))
+    other = t.add(type="user", message={"role": "user", "content": "later"})
+    if newer_keeps:
+        keeps(t, [other])
+    else:
+        t.compacted()
+    t.act()
+    assert state(guide, t) == "none"
+
+
+def test_the_message_of_the_act_still_does_not_count_after_kept_messages(tmp_path, guide):
+    t = Talk(tmp_path)
+    kept = t.add(type="user", message={"role": "user", "content": "go"})
+    keeps(t, [kept])
+    t.read("c1", "m-act", GUIDE)
+    t.act(message="m-act")
+    assert state(guide, t) == "none"
+
+
+@pytest.mark.parametrize("meta", [
+    {"preservedSegment": {"headUuid": "u2", "anchorUuid": "s", "tailUuid": "u2"}},
+    {"preservedMessages": {"anchorUuid": "s"}},
+    {"preservedMessages": {"anchorUuid": "s", "uuids": ["u1"]}},
+], ids=["segment only", "no uuids", "not in the list"])
+def test_a_branch_hanging_on_a_line_nobody_listed_is_unknown(tmp_path, guide, meta):
+    t = Talk(tmp_path)
+    t.read("c1", "m1", GUIDE)
+    tail = t.last
+    t.add(parent=None, type="system", subtype="compact_boundary", compactMetadata=meta)
+    t.add(parent=tail, type="user", message={"role": "user", "content": "go on"})
+    t.act()
+    assert state(guide, t) == "unknown"
+
+
+def test_a_rewind_to_a_kept_line_does_not_count_the_kept_lines_after_it(tmp_path, guide):
+    t = Talk(tmp_path)
+    first = t.add(type="user", message={"role": "user", "content": "one"})
+    use, result = read_lines(t, "c1", "m1", GUIDE)
+    keeps(t, [first, use, result])
+    t.add(parent=first, type="user", message={"role": "user", "content": "again from there"})
+    t.act()
+    assert state(guide, t) != "whole"
+
+
+def test_a_branch_hanging_on_a_kept_line_counts_what_was_kept_up_to_it(tmp_path, guide):
+    t = Talk(tmp_path)
+    use, result = read_lines(t, "c1", "m1", GUIDE)
+    keeps(t, [use, result])
+    t.add(parent=result, type="user", message={"role": "user", "content": "go on"})
+    t.act()
+    assert state(guide, t) == "whole"
+
+
+@pytest.mark.parametrize("line", [
+    dict(type="attachment", attachment={"type": "invoked_skills", "skills": [{"name": "charts", "content": GUIDE}]}),
+    dict(type="user", isMeta=True, message={"role": "user", "content": [{"type": "text", "text": BASE + GUIDE}]}),
+], ids=["attachment", "skill"])
+def test_an_unlisted_attachment_or_skill_between_kept_lines_never_counts(tmp_path, guide, line):
+    t = Talk(tmp_path)
+    first = t.add(type="user", message={"role": "user", "content": "one"})
+    t.add(**line)
+    last = t.add(type="user", message={"role": "user", "content": "two"})
+    keeps(t, [first, last])
+    t.act()
+    assert state(guide, t) == "none"

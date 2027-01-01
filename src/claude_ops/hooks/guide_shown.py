@@ -8,7 +8,9 @@ guide the session was shown since the last compaction, on the branch of the conv
 
 `payload` is what a PreToolUse hook gets. The guide is read from the disk now, so a guide that changed since it was
 read is not whole. Lines are compared with runs of white space as one blank and without the number that a file reader
-puts in front. Blank lines do not count, and every other line has to be there.
+puts in front. Blank lines do not count, and every other line has to be there. Only the header of a file
+named SKILL.md, from a first line `---` to the next one, is not needed, because Claude Code leaves it out when it opens
+the skill.
 
 These count as shown: the result of a tool call (an error and a refusal too), the text of an opened skill, and what an
 attachment puts in front of the session, which is a skill put back after a compaction, a file, or the added context of
@@ -25,8 +27,10 @@ With `same`, `last` is the time of the newest earlier act of the same kind that 
 is looked for behind a compaction and on every branch, because such an act was done whatever the session still knows.
 
 The reading ends at the compaction, or before it when every guide is whole and no earlier act can be found any more.
-A compaction can also keep some messages from before it. How they hang together is not known here, so nothing before
-such a compaction counts, and a guide that is not whole without it is `unknown`.
+A compaction can keep lines from before it, and it lists them in `preservedMessages.uuids`. The reading then goes on
+until each of them is found, and only these count from before the compaction. When the conversation went back to one of
+them, the kept lines after that one do not count. A guide that is not whole is `unknown` when the list is missing, when
+a line of it is not found, or when the conversation goes on from a line before the compaction that is not in the list.
 
 The session waits while the file is read, so reading also stops after `LIMIT` seconds, or at the time `until` that a
 caller with several looks gives. Every guide is then `unknown`, with the reason `slow`, because a guide that was not
@@ -94,6 +98,7 @@ class _Call(NamedTuple):
 
 
 class _Result(NamedTuple):
+    line: str | None
     error: bool
     refused: bool
     hits: set[str]
@@ -107,7 +112,10 @@ def look(payload: dict, guides: dict[str, Path], same: Callable[[str, dict, str]
     out: dict[str, Shown] = {}
     for name, path in guides.items():
         try:
-            wanted[name] = [words for words in map(_plain, Path(path).read_text(encoding="utf-8-sig").split("\n")) if words]
+            lines = Path(path).read_text(encoding="utf-8-sig").split("\n")
+            if Path(path).name == "SKILL.md":
+                lines = _without_header(lines)
+            wanted[name] = [words for words in map(_plain, lines) if words]
         except (OSError, ValueError) as e:
             out[name] = Shown("unknown", 0, 0, f"the guide cannot be read ({type(e).__name__})")
             continue
@@ -125,8 +133,8 @@ def look(payload: dict, guides: dict[str, Path], same: Callable[[str, dict, str]
         return talk.answer({name: out[name] for name in guides})
     for name, lines in wanted.items():
         got = _judged(lines, sure)
-        if got.state != "whole" and talk.kept:
-            got = got._replace(state="unknown", reason="a compaction kept messages, and which ones is not known")
+        if got.state != "whole" and talk.missing:
+            got = got._replace(state="unknown", reason=talk.missing)
         elif got.state != "whole" and not complete:
             got = got._replace(state="unknown", reason="a line that the conversation goes back to is not in the file")
         elif got.state != _judged(lines, perhaps).state:
@@ -159,8 +167,10 @@ class _Talk:
         self.earlier: list[tuple[float, str | None]] = []     # the acts of the same kind, the newest first
         self.newest: str | None = None
         self.start: str | None = None      # the compaction that the conversation goes on from
-        self.kept = False                  # whether that compaction kept messages from before it
-        self.comparing = True              # False once only an earlier act is looked for
+        self.kept: set[str] = set()        # the lines from before that compaction that it kept
+        self.front: set[str] = set()       # the lines of the guides that stand in attachments and skills among them
+        self.missing = ""                  # why it is not known what the kept lines show
+        self.comparing = True              # False for lines that show the session nothing any more
         self.cut = ""                      # why that search ended too soon
         self.prompt: int | None = None
         self.found: set[str] = set()       # the lines of the guides on any branch, a quick first question
@@ -211,7 +221,9 @@ class _Talk:
 
     def _before(self, raws: Iterator[bytes]) -> None:
         """Behind the compaction, or once every guide is whole, only an earlier act is of interest, and only while the
-        lines are young enough."""
+        lines are young enough. The lines that the compaction kept are read first."""
+        if self.kept and not self._whole() and not self._keep(raws):
+            return
         if self.same is None or self.last() is not None:
             return
         self.prompt = self.prompt or 0      # one from before a compaction says nothing about the size now
@@ -220,6 +232,45 @@ class _Talk:
             self._search(raws)
         except (_Unseen, OSError) as e:
             self.cut = str(e) if isinstance(e, _Unseen) else "the conversation file cannot be read"
+
+    def _keep(self, raws: Iterator[bytes]) -> bool:
+        """Read back to the last line that the compaction kept, or until every guide is whole. False when the time was
+        over or the file could not be read any further."""
+        self.prompt = self.prompt or 0      # as in `_before`
+        open_ = set(self.kept)
+        try:
+            for raw in raws:
+                try:
+                    rec = json.loads(raw)
+                except (ValueError, RecursionError):
+                    continue                # when it was a kept line, its id is not found
+                if not isinstance(rec, dict):
+                    continue
+                uuid = rec.get("uuid")
+                uuid = uuid if isinstance(uuid, str) else None
+                listed = uuid in open_
+                if self._aside(rec) and not listed:
+                    continue
+                # the other lines are read too, for the result of a kept call and for an earlier act
+                self.comparing = listed
+                self.front |= self._blocks(rec, uuid, None)
+                if listed:
+                    open_.discard(uuid)
+                    if not open_ or self._whole():
+                        return True
+        except (_Unseen, OSError) as e:
+            self.missing = str(e) if isinstance(e, _Unseen) else "the conversation file cannot be read"
+            self.cut = self.missing if self.same else ""
+            return False
+        self.missing = "a line that a compaction kept is not in the file"
+        return True
+
+    def _whole(self) -> bool:
+        """Whether every guide is whole, once the branch is known to its start."""
+        if len(self.found) < len(self.wanted):
+            return False
+        branch, first, _ = self._cut()
+        return self._on(branch[first:]) >= self.wanted
 
     def _search(self, raws: Iterator[bytes]) -> None:
         for raw in raws:
@@ -258,15 +309,24 @@ class _Talk:
         uuid = rec.get("uuid")
         uuid = uuid if isinstance(uuid, str) else None
         if rec.get("subtype") == "compact_boundary":
-            about = rec.get("compactMetadata")
-            if isinstance(about, dict) and ("preservedSegment" in about or "preservedMessages" in about):
-                self.start, self.kept = uuid, True
-                return True
-            # a compaction on a branch that was left took nothing away from the branch that goes on
+            kept = _kept(rec.get("compactMetadata"))
             _, end = self._branch()
-            if uuid is None or end is None or end == uuid:
-                self.start = uuid or end
-                return True
+            reached = uuid is None or end is None or end == uuid
+            if kept is None:
+                self.missing = "a compaction kept messages and does not say which"
+            elif reached:
+                self.kept = set(kept)
+            elif end in kept:
+                # the conversation went back to a kept line, and the list has the oldest line first
+                self.kept = set(kept[:kept.index(end) + 1])
+            elif _keeps(rec.get("compactMetadata")):
+                # whether this was a way back to before the compaction, or a link that is not known here, cannot be told
+                self.missing = "the conversation goes on from a line that a compaction does not list"
+            else:
+                # a compaction on a branch that was left took nothing away from the branch that goes on
+                return False
+            self.start = end
+            return True
         message = rec.get("message")
         said = message.get("id") if rec.get("type") == "assistant" and isinstance(message, dict) else None
         said = said if isinstance(said, str) and said else None
@@ -289,7 +349,7 @@ class _Talk:
         if kind == "user":
             for b in blocks:
                 if b.get("type") == "tool_result" and isinstance(b.get("tool_use_id"), str):
-                    self._result(b)
+                    self._result(b, uuid)
             if rec.get("isMeta") is True:
                 texts = [content] if isinstance(content, str) else [b.get("text") for b in blocks]
                 return self._hits([t for t in texts if isinstance(t, str) and t.startswith(rule_given._SKILL)])
@@ -301,13 +361,13 @@ class _Talk:
                 self._call(b, rec, uuid, said or message.get("id"))
         return set()
 
-    def _result(self, block: dict) -> None:
+    def _result(self, block: dict, uuid: str | None) -> None:
         call = block["tool_use_id"]
         if call in self.results:
             return
         text = rule_given._joined(block.get("content")) or ""
         error = block.get("is_error") is True
-        self.results[call] = _Result(error, error and bool(REFUSED.match(text)), self._hits([text]))
+        self.results[call] = _Result(uuid, error, error and bool(REFUSED.match(text)), self._hits([text]))
 
     def _call(self, block: dict, rec: dict, uuid: str | None, said: str | None) -> None:
         given = block.get("input")
@@ -404,20 +464,41 @@ class _Talk:
         """What these lines show. A result hangs beside the branch when one message held several calls, so it counts
         where its call stands."""
         on = set(branch)
-        found: set[str] = set()
+        found = set(self.front)
         for uuid in branch:
             found |= self.lines[uuid].hits
         for call, result in self.results.items():
             made = self.calls.get(call)
-            if made and made.line in on:
+            # a compaction can keep the line of a result without the line of its call
+            if made and made.line in on or result.line in self.kept:
                 found |= result.hits
-                if not result.error:
-                    found |= made.hits
+            if made and not result.error and (made.line in on or made.line in self.kept):
+                found |= made.hits
         return found
 
 
 def _plain(line: str) -> str:
     return " ".join(line.split())
+
+
+def _without_header(lines: list[str]) -> list[str]:
+    """The lines of a guide after the header of a skill, or all of them when there is no header that ends."""
+    marks = [n for n, line in enumerate(lines) if line.rstrip() == "---"]
+    return lines[marks[1] + 1:] if len(marks) > 1 and marks[0] == 0 else lines
+
+
+def _keeps(about: object) -> bool:
+    return isinstance(about, dict) and ("preservedSegment" in about or "preservedMessages" in about)
+
+
+def _kept(about: object) -> list[str] | None:
+    """The ids of the lines that a compaction kept, or None when it kept some and does not say which. `allUuids` beside
+    the list names lines that are not in the file, so it is not used."""
+    if not _keeps(about):
+        return []
+    messages = about.get("preservedMessages")
+    uuids = messages.get("uuids") if isinstance(messages, dict) else None
+    return uuids if isinstance(uuids, list) and all(isinstance(u, str) for u in uuids) else None
 
 
 def _in_time(until: float) -> None:
