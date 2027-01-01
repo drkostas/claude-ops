@@ -26,12 +26,14 @@ With `--repair` the hook puts the quotes in itself where it is certain, so the c
 to be sent a second time: it exits 0 and answers with an `updatedInput` whose command has each
 refused value in single quotes, and a sentence that names them. It gives no permission decision.
 Each place it quotes is proven by reading the line again with another word there, which has to turn
-up as the value of that program's pattern flag and nowhere else. It refuses as without the flag when
-a refused pattern has no such place, as in a string or a here-document given to a shell; when the
-value holds a character whose meaning single quotes would change; when the flag stands after `--`,
-after `find -exec`, behind an option that may take it as its value, or where a substitution may make
-it another command's; when quoting would change anything else that is read from the line; and when
-the repair itself fails.
+up as the value of that program's pattern flag and nowhere else. `flag=value` is repaired for every
+program. `flag value` is repaired for `find` and `rg` alone, and not after `--`, after `find -exec`,
+behind an option that may take the flag as its value, or where brackets or backticks before it may
+make it another command's. It also refuses as without the flag when a refused pattern has no proven
+place, as in a string or a here-document given to a shell; when the value holds a character whose
+meaning single quotes would change; when quoting would change anything else that is read from the
+line; when the same pattern stands in more than 50 places; and when the repair itself fails or part
+of its settings cannot be read.
 
 The flags are in a JSON file, so a program this package has never heard of can be covered without a
 release:
@@ -188,42 +190,33 @@ def check(payload: dict, argv: list[str] | None = None) -> str | None:
 #: a value with one of these means something else inside single quotes
 UNSAFE = re.compile(r"""[$`{~'"\\]""")
 
-#: per program, the options that take no value, as short letters and as whole words. A flag right behind any
-#: other option can be that option's value (`grep -e --include`), so it is not repaired
-_GREP = ("rRnilLcoqsvwxEFGPHhIaz", ("--recursive", "--line-number", "--ignore-case", "--files-with-matches", "--count",
-                                    "--only-matching", "--quiet", "--word-regexp", "--extended-regexp", "--fixed-strings",
-                                    "--perl-regexp", "--no-filename", "--with-filename", "--no-messages", "--color"))
+#: the programs whose `flag value` form is repaired, and their options that take no value, as short letters and as
+#: whole words. A flag right behind any other option can be that option's value (`rg -e -g`), so it is refused.
+#: Every other program is repaired only in the form `flag=value`, which no shell is ever meant to expand
 SWITCHES: dict[str, tuple[str, tuple[str, ...]]] = {
-    "grep": _GREP, "egrep": _GREP, "fgrep": _GREP,
     "rg": ("nNilcoqsvwxFPHIuSLpUz", ("--hidden", "--no-ignore", "--files", "--ignore-case", "--smart-case", "--line-number",
                                      "--no-heading", "--files-with-matches", "--fixed-strings", "--count", "--no-messages")),
-    "fd": ("HIsgFaLpiu0", ("--hidden", "--no-ignore", "--ignore-case", "--follow", "--absolute-path")),
     "find": ("", ("-o", "-a", "-and", "-or", "-not", "-L", "-H", "-P", "-depth", "-prune", "-print", "-xdev", "-mount",
                   "-empty", "-delete", "-follow")),
 }
+#: a line with more places than this is refused, because each one is proven by reading the whole line again
+PLACES_MAX = 50
 
 
 def _takes_none(program: str, word: str) -> bool:
     """Whether the word after this one is surely not its value."""
     if not word.startswith("-") or "=" in word or re.fullmatch(r"-[ABCm]?\d+", word):
         return True
-    letters, words = SWITCHES.get(program, ("", ()))
+    letters, words = SWITCHES[program]
     return word in words or (len(word) > 1 and set(word[1:]) <= set(letters))
 
 
 def _in_substitution(command: str, start: int) -> bool:
-    """Whether a substitution can make the text at `start` belong to another command than `parse` reads it in."""
-    text = commandline.without_heredoc_bodies(command)
-    if "`" in text[:start]:
-        return True
-    for m in re.finditer(r"[$<>=]\(", text[:start]):
-        end = commandline.end_of_substitution(text, m.end())
-        if end is None or end >= start:  # still open: only an assignment may stand in front of it
-            if not re.search(r"(?:^|[;&|\n(])[ \t]*(?:[A-Za-z_]\w*=)?$", text[:m.start()]):
-                return True
-        elif not re.search(r"[;&|\n]", text[end:start]):  # closed, and no new command since
-            return True
-    return False
+    """Whether brackets or backticks can make the text at `start` belong to another command than `parse` reads it in.
+    One that closed before it is enough, and an open one may only begin a command or an assignment."""
+    text = commandline.without_heredoc_bodies(command)[:start]
+    return bool(re.search(r"[`)]", text)) or any(
+        not re.search(r"(?:^|(?<!\\)[;&|\n(])[ \t]*(?:[A-Za-z_]\w*=)?[$<>=]?$", text[:m.start()]) for m in re.finditer(r"\(", text))
 
 
 def _flag_of(command: str, before: list[dict], start: int, end: int, table: dict[str, tuple[str, ...]]) -> str | None:
@@ -251,7 +244,9 @@ def _flag_of(command: str, before: list[dict], start: int, end: int, table: dict
             front = words[1:i]
             if "--" in front or {"-exec", "-execdir", "-ok", "-okdir"} & set(front):
                 return None
-            return None if front and not _takes_none(program, front[-1]) else flag
+            if i != j and (program not in SWITCHES or _in_substitution(command, start) or front and not _takes_none(program, front[-1])):
+                return None
+            return flag
     return None
 
 
@@ -270,9 +265,12 @@ def repaired(command: str, table: dict[str, tuple[str, ...]]) -> str | None:
         if UNSAFE.search(value):
             return None
         # a whole word as written; `(` or a quote right after it would belong to the same word
-        for m in re.finditer(rf"(?<=[= \t\n]){re.escape(value)}(?=$|[ \t\n;&|)])", command):
+        found_at = list(re.finditer(rf"(?<=[= \t\n]){re.escape(value)}(?=$|[ \t\n;&|)])", command))
+        if len(found_at) > PLACES_MAX:
+            return None
+        for m in found_at:
             flag = _flag_of(command, before, m.start(), m.end(), table)
-            if flag and not _in_substitution(command, m.start()):
+            if flag:
                 proven[flag, value] += 1
                 places.append(m.span())
     if not places or proven != wanted:
@@ -307,7 +305,7 @@ def main(argv: list[str] | None = None) -> int:
             answer = _answer(payload["tool_input"], flags(args))
         except Exception:  # noqa: BLE001 - a repair that breaks leaves the refusal as it was
             answer = None
-        if answer:
+        if answer and not ending.faulted():  # an answer beside a fault would be dropped, and the bare command would run
             print(answer)
             return 0
     if why:

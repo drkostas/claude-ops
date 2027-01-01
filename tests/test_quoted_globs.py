@@ -196,11 +196,12 @@ def test_a_bare_pattern_beside_a_quoted_flag_that_begins_like_it_is_seen():
 REPAIRS = [
     ("grep -rn x --include=*.py src", "grep -rn x --include='*.py' src"),
     ("find . -name *.md", "find . -name '*.md'"),
-    ("grep -r x --exclude *.log . ; tar --exclude=*.log -czf a.tgz .",
-     "grep -r x --exclude '*.log' . ; tar --exclude=*.log -czf a.tgz ."),
-    ("grep -rl x --include *.py . | rsync -a --include=*.py --files-from=- . dst",
-     "grep -rl x --include '*.py' . | rsync -a --include=*.py --files-from=- . dst"),
-    ("grep -r x --include  *.py . # was --include *.py", "grep -r x --include  '*.py' . # was --include *.py"),
+    ("find . -name  *.py # was -name *.py", "find . -name  '*.py' # was -name *.py"),
+    ("grep -rl x --include=*.py . | rsync -a --include=*.py --files-from=- . dst",
+     "grep -rl x --include='*.py' . | rsync -a --include=*.py --files-from=- . dst"),
+    ("grep -rn x -f --include=*.py .", "grep -rn x -f --include='*.py' ."),  # a file of that name either way
+    ("echo $(date); grep -rn x --include=*.py .", "echo $(date); grep -rn x --include='*.py' ."),
+    ("rg -n x -g *.md", "rg -n x -g '*.md'"),
     ("find . -name  *.py; echo -name *.py", "find . -name  '*.py'; echo -name *.py"),
     ("find . -name\t*.py; echo -name *.py", "find . -name\t'*.py'; echo -name *.py"),
     ("find . -name \\\n*.py; echo -name *.py", "find . -name \\\n'*.py'; echo -name *.py"),
@@ -227,7 +228,18 @@ NOT_REPAIRED = [
     "grep -n -- --include *.py",                             # after `--` it is no flag
     "grep -n -e --include *.py",                             # it is the value of -e
     "rg -F -- -g *.md",
-    "grep -rn x -f --include=*.py .",
+    "grep -r x --exclude *.log . ; tar --exclude=*.log -czf a.tgz .",   # `flag value` of grep may be a folder's file
+    "grep -rl x --include *.py . | rsync -a --include=*.py --files-from=- . dst",
+    "fd foo --glob src/*",                                   # fd's --glob takes no value
+    "n=$(grep TODO x) \\\nmytool --include src/*.py",
+    "n=$(grep TODO x) mytool 2>&1 --include src/*.py",
+    'n=$(grep TODO x) mytool "a;b" --include src/*.py',
+    "grep a\\|$(pick --include src/*.py )",
+    "rg a\\|$(pick -g src/*.py )",
+    'rg "a;"$(pick -g src/*.py )',
+    "if (grep -q x f) mytool --include src/*.py",
+    "if (rg -q x f) mytool -g src/*.py",
+    "; ".join(["find . -name *.py"] * 51),
     "find . -exec echo -name *.py +",                        # echo's words
     "grep TODO $(pick --include src/*.py)",                  # pick's flag
     "grep TODO <(pick --include src/*.py)",
@@ -286,6 +298,15 @@ def test_a_later_step_of_the_chain_sees_the_repaired_command(tmp_path, monkeypat
                       "tool_input": {"command": "find . -name *.py"}, "cwd": "/"})
     rc, _, err = chain.chain(raw, [{"module": "claude_ops.hooks.quoted_globs", "args": ["--repair"]}, {"module": "h_sees"}])
     assert rc == 2 and "saw find . -name '*.py'" in err
+
+
+@pytest.mark.parametrize("command,args", [('find . -name *.py; bash -c "echo it\'s"', []),
+                                          ("find . -name *.py", ["--config", "/nonexistent/x.json"])])
+def test_a_repair_beside_a_fault_stays_a_refusal_in_the_chain(command, args, tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_OPS_HOOK_CHAIN_STATE", str(tmp_path / "state"))
+    raw = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}, "cwd": "/"})
+    rc, out, err = chain.chain(raw, [{"module": "claude_ops.hooks.quoted_globs", "args": [*args, "--repair"]}])
+    assert rc == 2 and not out and err.startswith("Blocked:")
 
 
 @pytest.mark.parametrize("shell", ["bash", "zsh"])
