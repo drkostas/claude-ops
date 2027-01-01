@@ -51,3 +51,19 @@ def test_no_way_to_a_real_place_or_a_real_key_passes(address):
     f'psql "a://u:{WORD}@db.example.com"', f"x = ['a://u:{WORD}@db.test']", f"see `a://u:{WORD}@example.com`."])
 def test_an_example_address_in_quotes_passes(text):
     assert not held(text)
+
+
+@pytest.mark.parametrize("address", [
+    "localhost,db.real.io/x", "localhost/x?host=db.real.io", "localhost:1@db.real.io", "127.0.0.1,db.real.io",
+    "localhost.real.io", "[::1]:5432,db.real.io:5432"])
+def test_this_machines_exception_does_not_open_a_way_to_another(address):
+    assert held(f"echo 'postgres://u:{WORD}@{address}'")
+
+
+def test_a_host_joined_after_this_machines_name_is_refused():
+    assert held(f"echo 'postgres://u:{WORD}@localhost'.real.io")
+
+
+@pytest.mark.parametrize("address", ["localhost/x", "127.0.0.1:5432", "[::1]:5432/x", "LOCALHOST"])
+def test_an_address_of_this_machine_passes(address):
+    assert not held(f'psql "postgres://u:{WORD}@{address}"')
