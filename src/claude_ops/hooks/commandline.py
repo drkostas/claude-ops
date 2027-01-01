@@ -166,7 +166,7 @@ def parse(command: str) -> list[dict]:
     "heredoc": the body of a here-document, or the text of a here-string (`<<<`), or None,
     "piped": whether a pipe feeds it, "after": the operator that ends it (`&&`, `||`, `|`, `;`, `&`,
     a newline as "\\n", or "" for the last command), "frames": the subshells it runs in, each `(` or
-    `$(` as its own number, outermost first}.
+    `$(` as its own number, outermost first, "inside": the bodies of the here-documents inside its words}.
     A command of a `case` branch is one of its own: the patterns in front of it are no words of it, and
     those of the first branch stay with the `case`. The commands of a function's body are commands of the line, and its
     name is no word of the first one.
@@ -182,7 +182,7 @@ def parse(command: str) -> list[dict]:
 
     def fresh(piped: bool = False) -> dict:
         return {"words": [], "writes": [], "appends": [], "errors": [], "reads": [], "heredoc": None,
-                "piped": piped, "after": "", "frames": ()}
+                "piped": piped, "after": "", "frames": (), "inside": []}
 
     out = [fresh()]
     opened: list[int] = []                    # the subshells open at this token, outermost first
@@ -193,6 +193,7 @@ def parse(command: str) -> list[dict]:
     pattern: int | None = None                # how many words stood before the pattern being read, or None
     for at, t in enumerate(tokens):
         if MARKS in t and pending != "<<":       # a here-document inside a word: "$(cat <<EOF ...)"
+            out[-1]["inside"] += [bodies[int(n)] for n in HEREDOC_MARK.findall(t)]
             t = HEREDOC_MARK.sub(lambda m: bodies[int(m.group(1))], t)
         if pending is not None:
             mark = HEREDOC_MARK.fullmatch(t)
@@ -1821,6 +1822,8 @@ def inner_line(cmd: dict) -> str | None:
         inner = cmd["heredoc"]
     if not inner:
         return None
+    for body in cmd.get("inside", ()):        # the shell gets what the `cat` prints, which is the body
+        inner = re.sub(r"\$\(\s*(?:\S*/)?cat\s+<<-?\s*" + re.escape(body) + r"\s*\)", lambda _, b=body: b, inner)
     return _with_names(inner, cmd["names"])
 
 

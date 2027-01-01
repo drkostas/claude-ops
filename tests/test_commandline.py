@@ -276,3 +276,13 @@ def test_a_here_document_inside_a_here_string_or_a_file_name_is_read():
     assert commandline.parse('bash <<< "$(cat <<E\ngit push\nE\n)"')[0]["heredoc"].count("git push") == 1
     assert "f" in commandline.parse('cat > "$(cat <<E\nf\nE\n)"')[0]["writes"][0]
     assert not any(commandline.MARKS in str(c) for c in commandline.parse('cat > "$(cat <<E\nf\nE\n)"; bash <<< "$(cat <<E\nx\nE\n)"'))
+
+
+@pytest.mark.parametrize("line", [
+    'bash -c "$(cat <<E\ngit push\nE\n)"', 'bash <<< "$(cat <<E\ngit push\nE\n)"', 'eval "$(cat <<\'E\'\ngit push\nE\n)"',
+    'sh -c "set -e; $(cat <<E\ngit push\nE\n); ls"', 'zsh -c "$(/bin/cat <<-E\n\tgit push\n\tE\n)"', "bash <<E\ngit push\nE", "bash -c 'git push'",
+    'bash -c "$(cat <<A\nls\nA\n); $(cat <<B\ngit push\nB\n)"', 'sudo bash -c "$(cat <<E\nls\ngit push\nE\n)"'])
+def test_a_shell_runs_the_text_it_gets_in_every_form(line):
+    inner = [commandline.inner_line(c) for c, _ in commandline.steps(line, "/tmp")]
+    said = [c["words"][:2] for i in inner if i for c, _ in commandline.steps(i, "/tmp")]
+    assert ["git", "push"] in said
