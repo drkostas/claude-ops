@@ -68,10 +68,11 @@ _NO_COUNT = re.compile(
     r"|\b(?:19|20)\d\d\b(?![.,]\d)|\b\d{1,2}:\d\d\b|#\d+|\b\d+\.\d+\.\d[\d.]*|(?m:^\s{0,20}\d+[.)] )|\(\d\)|\b\d+(?:st|nd|rd|th)\b"
     r"|(?<![\w.,-])\d+[A-Za-z]+[\w-]*\d[\w-]*|(?<![\w.-])[A-Za-z_][\w.-]*", re.I)
 _NUMBER = re.compile(r"(?<!\d)(?:\d{1,3}(?:,\d{3}){1,4}(?:\.\d{1,9})?|\d{1,15}(?:\.\d{1,9})?)(?!\d)")
-#: 1.250,00 and, beside the sign of a currency, 1.250 are written so in much of Europe
-_EURO = (re.compile(r"(?<![\d.,])(\d{1,3}(?:\.\d{3}){1,4}|\d{1,9}),(\d{1,2})(?![\d,])"),
-         re.compile(r"(?<![\d.,])(\d{1,3}(?:\.\d{3}){1,4})()(?![\d.,]*\d)(?=\s?(?:€|euros?\b|EUR\b))", re.I),
-         re.compile(r"(?<=€)(\d{1,3}(?:\.\d{3}){1,4})()(?![\d.,]*\d)"), re.compile(r"(?<=€ )(\d{1,3}(?:\.\d{3}){1,4})()(?![\d.,]*\d)"))
+_THREES = r"\d{1,3}(?:\.\d{3}){1,4}"
+#: 1.250,00 and 45,20, and beside a currency also 1.250, are amounts as much of Europe writes them
+_AMOUNT = re.compile(rf"(?P<whole>(?<![\d.,])(?:{_THREES}|\d{{1,9}})),(?P<cents>\d{{1,2}})(?![\d,])(?!\.\d)"
+                     rf"|(?:€|£|\bEUR)\s{{0,2}}(?P<after>{_THREES})(?![\d,]|\.\d)"
+                     rf"|(?<![\d.,])(?P<before>{_THREES})(?:,-)?(?=\**\s{{0,2}}(?:€|£|euros?\b|EUR\b))", re.I)
 #: every number of a long text in one quick pass, read by _numbers
 _ANY = re.compile(r"\d+(?:[.,]\d+)*")
 _PERCENT = re.compile(r"(?<!\b100)(?<!\b100 )(?<=\d)\s?(?:%|percent\b|per cent\b)", re.I)
@@ -323,25 +324,42 @@ def _value(number: str) -> float:
     return float(number.replace(",", ""))
 
 
-def _numbers(read: str) -> set[float]:
-    """Every number in what was read, each part of a row of them too, and 388,18 also as much of Europe means it."""
-    known = set()
+def _numbers(read: str) -> tuple[set[float], set[str]]:
+    """Every number in what was read, each part of a row of them too, and 388,18 also as much of Europe means it. And the
+    forms in which they stood there."""
+    known, tokens = set(), set()
     for n in set(_ANY.findall(read)):
         pieces = n.split(",")
         whole, rest = n.rpartition(",")[::2]
+        tokens.update(pieces)
         for x in {n.replace(",", ""), *pieces, f"{whole.replace('.', '').replace(',', '')}.{rest}" if whole and len(rest) < 3 else pieces[0]}:
             if len(x) < 40 and x.count(".") < 2:
                 known.add(float(x))
-        if re.fullmatch(r"\d{1,3}(?:\.\d{3}){1,4}", n):
-            known.add(float(n.replace(".", "")))
-    return known
+    for m in _AMOUNT.finditer(read):
+        if digits := m["after"] or m["before"]:
+            known.add(float(digits.replace(".", "")))
+    return known, tokens
 
 
-def _plain_amounts(text: str) -> str:
-    """The text with 1.250,00 as 1250.00, and everything after it in its place."""
-    for pattern in _EURO:
-        text = pattern.sub(lambda m: (m.group(1).replace(".", "") + (f".{m.group(2)}" if m.group(2) else "")).ljust(len(m.group(0))), text)
-    return text
+def _amounts(text: str) -> tuple[str, list[tuple[str, int, list[float], list[str]]]]:
+    """The amounts that are written as in much of Europe, and the text without them. Each has the writer's own form, its
+    place, what it can mean, and its parts, because "rows 14,15" are two numbers."""
+    found = []
+
+    def take(m: re.Match) -> str:
+        group = "whole" if m["whole"] else "after" if m["after"] else "before"
+        digits, cents = m[group], m["cents"]
+        values = [float(digits.replace(".", "") + (f".{cents}" if cents else ""))]
+        if not cents and digits.count(".") == 1:
+            values = [float(digits)] if digits.startswith("0") else [*values, float(digits)]   # 1.085 € is a price too
+        found.append((f"{digits},{cents}" if cents else digits, m.start(group), values, [digits, cents] if cents else []))
+        return " " * len(m[0])
+
+    return _AMOUNT.sub(take, text), found
+
+
+def _money(text: str, at: int) -> bool:
+    return re.search(r"€|£|\b(?:EUR|euros?)\b", text[max(0, at - 6):at + 24], re.I) is not None
 
 
 def counted(call: flows.Call):
@@ -352,35 +370,41 @@ def counted(call: flows.Call):
     if found is None:
         return None
     known: set[float] | None = None
+    tokens: set[str] = set()
     faults, unknown, stated, moment = [], [], set(), False
     for _name, where, text in parts:
-        whole = _plain_amounts(outgoing.own(text))
-        own = _NO_COUNT.sub(lambda m: " " * len(m.group(0)), whole)   # every number keeps its place in the whole text
+        whole = outgoing.own(text)
+        rest, numbers = _amounts(whole)
+        own = _NO_COUNT.sub(lambda m: " " * len(m.group(0)), rest)   # every number keeps its place in the whole text
         for s in outgoing.sentences(whole):
             if _PERCENT.search(s) and not _BASE.search(s):
                 faults.append(f'{where} has a percentage that does not say of what ("{outgoing._shown(s)}").')
         for m in _NUMBER.finditer(own):
-            n = m.group(0)
-            value = _value(n)
-            stated.add(value)
-            if value == 100 and re.match(r"\s?(?:%|percent|per cent)", whole[m.end():m.end() + 10]):
-                continue
-            if value <= SMALL:
+            value, after = _value(m[0]), whole[m.end():m.end() + 10]
+            if not (value == 100 and re.match(r"\s?(?:%|percent|per cent)", after)):
+                numbers.append((m[0], m.start(), [value, value * 1000] if re.match(r"[kK]\b", after) else [value], []))
+        for form, start, values, pieces in numbers:
+            stated.update(values[:1])
+            if max([values[0], *(float(x) for x in pieces if x.count(".") < 2)] if pieces and "." not in pieces[0] and not _money(whole, start) else values[:1]) <= SMALL:
                 continue
             moment = True
             if known is None:
-                known = _numbers(read_before(found, call))
-            values = [value, value * 1000] if re.match(r"[kK]\b", whole[m.end():m.end() + 2]) else [value]
-            if not any(_known(v, known, v != value or n.endswith("00") or bool(_ABOUT.search(whole[max(0, m.start() - 40):m.start()]))) for v in values):
-                unknown.append(n)
+                known, tokens = _numbers(read_before(found, call))
+            loose = bool(_ABOUT.search(whole[max(0, start - 40):start]))
+            if any(_known(v, known, loose or n > 0 or form.endswith("00")) for n, v in enumerate(values)):
+                continue
+            # "rows 14,15": each part was read by itself, or is small enough to be counted by eye
+            if pieces and all(x in tokens or x.isdigit() and int(x) <= SMALL and x == str(int(x)) for x in pieces):
+                continue
+            unknown.append((form, values[0]))
     if unknown and any(isinstance(x, dict) and x.get("type") == "image" for record in newest_turn(found) for b in _blocks(record)
                        for x in (b.get("content") if isinstance(b.get("content"), list) else [b])):
         unknown = []  # a number that was read from a picture stands in no text
     if unknown:
         sums = _sums({v for v in stated if v <= SMALL or known and v in known})
-        unknown = [n for n in unknown if _value(n) not in sums]
+        unknown = [(form, v) for form, v in unknown if v not in sums]
     if unknown:
-        faults.append(f"These numbers stand in nothing you read lately: {', '.join(list(dict.fromkeys(unknown))[:MOST_NAMED])}. Say what was "
+        faults.append(f"These numbers stand in nothing you read lately: {', '.join(list(dict.fromkeys(form for form, _v in unknown))[:MOST_NAMED])}. Say what was "
                       "counted and over what, and read it again before you write it.")
     return _answer(faults) if faults or moment else None
 
@@ -397,7 +421,8 @@ def _sums(read: set[float]) -> set[float]:
 def _known(value: float, known: set[float], loose: bool) -> bool:
     """A number the session read, or one that is rounded from it. A `loose` one (it says "about", or ends with zeros) may
     also be the same in another unit, a few percent away."""
-    if value in known or any(round(k, 1 if value != int(value) else 0) == value for k in known):
+    places = len(f"{value:.6f}".rstrip("0").partition(".")[2])
+    if value in known or any(round(k, places) == value for k in known):
         return True
     return loose and any(k and abs(k * f - value) <= 0.03 * value for k in known for f in (1, 0.001, 1000, 100, 1 / 60))
 
