@@ -186,7 +186,8 @@ def to_itself(call: flows.Call) -> bool:
     sender is the receiver (a reminder), or nobody knows who sends."""
     if call.tool not in call.settings.get("signed", []):
         return False
-    prefix, facts = str(call.settings.get("prefix", "")), call.payload.get("facts") or {}
+    prefix, facts = str(call.settings.get("prefix", "")), call.payload.get("facts")
+    facts = facts if isinstance(facts, dict) else {}
     receiver, sender = (str(x or "").removeprefix(prefix) for x in (call.input.get("chat"), facts.get("chat")))
     return not receiver or receiver == sender or ("chat" in facts and not sender)
 
