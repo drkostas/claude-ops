@@ -248,9 +248,9 @@ def check(event: dict, cfg: Config, folder: Path | None = None, records: list[di
     for key, why, only_count in wanted:
         silent = cfg.count_only or only_count
         # a turn that was held `holds` times goes, and what it did not do stays for a later turn
-        if not silent and turn_holds >= cfg.holds:
-            continue
         times = counts.get(key, [0, now])[0]
+        if not silent and times < cfg.holds and turn_holds >= cfg.holds:
+            continue
         if times < cfg.holds:
             counts[key] = [times + 1, now]
             _log(folder or state_folder(), session, key.partition(":")[0], times + 1, silent)
