@@ -513,3 +513,12 @@ def test_the_flows_that_hold_run_first_and_a_skipped_one_is_logged(tmp_path):
     flows.judge({**config(tmp_path, h=spec("wrong_word")), "total_seconds": -1}, bash("deploy"))
     rows = [json.loads(x) for f in tmp_path.glob("*.jsonl") for x in f.read_text().splitlines()]
     assert [(x["flow"], x.get("skipped")) for x in rows if "skipped" in x] == [("h", "holds")]
+
+
+def test_the_flows_that_only_count_have_one_second_together(tmp_path):
+    counting = {f"c{i}": spec("slow_and_silent", "counts", seconds=3) for i in range(8)}
+    began = time.monotonic()
+    flows.judge(config(tmp_path, **counting), bash("ls"))
+    assert time.monotonic() - began < 2
+    rows = [json.loads(x) for f in tmp_path.glob("*.jsonl") for x in f.read_text().splitlines()]
+    assert rows and {x.get("skipped") for x in rows} <= {"counts", None} and any(x.get("skipped") for x in rows)
