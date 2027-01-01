@@ -13,6 +13,7 @@ import pytest
 from claude_ops.hooks import ending, flows
 
 
+SAFE_PATH = ["-P"] if sys.version_info >= (3, 11) else []  # the option is new in 3.11
 GUARDS = {"tools": "Bash", "input": "ls|deploy push"}
 
 
@@ -165,7 +166,7 @@ def test_run_as_a_program_the_answers_of_a_function_are_still_known(tmp_path):
     path.write_text(json.dumps({"log": str(tmp_path / "log.jsonl"), "path": [str(tmp_path)],
                                 "flows": {"a": {"function": "mine:fine", "mode": "holds"}}}))
     source = str(Path(flows.__file__).parents[2])
-    ran = subprocess.run([sys.executable, "-P", "-m", "claude_ops.hooks.flows", "--config", str(path)],
+    ran = subprocess.run([sys.executable, *SAFE_PATH, "-m", "claude_ops.hooks.flows", "--config", str(path)],
                          input=json.dumps(bash("ls")), text=True, capture_output=True,
                          env={**os.environ, "PYTHONPATH": source})
     assert (ran.returncode, ran.stderr) == (0, "")
@@ -331,7 +332,7 @@ def test_a_guard_later_in_the_chain_judges_the_new_form(tmp_path, capsys):
              {"module": "claude_ops.hooks.wide_kill", "tools": "Bash"}]
     (tmp_path / "chain.json").write_text(json.dumps({"steps": steps}))
     source = str(Path(flows.__file__).parents[2])
-    ran = subprocess.run([sys.executable, "-P", "-m", "claude_ops.hooks.chain", "--config", str(tmp_path / "chain.json"),
+    ran = subprocess.run([sys.executable, *SAFE_PATH, "-m", "claude_ops.hooks.chain", "--config", str(tmp_path / "chain.json"),
                           "--state", str(tmp_path / "state")], input=json.dumps(bash("stop-all")), text=True,
                          capture_output=True, env={**os.environ, "PYTHONPATH": source, "HOME": str(tmp_path)})
     assert ran.returncode == 2 and "killall" in ran.stderr
@@ -428,3 +429,11 @@ def test_a_list_of_patterns_guards_nothing_and_a_quoted_path_is_one_file(tmp_pat
     assert flows.hook(config(tmp_path, a=broken), bash("ls")) == 0
     flow = {"moment": {"command": "notes-cli"}, "say": "not so", "mode": "holds"}
     assert flows.hook(config(tmp_path, a=flow), bash('notes-cli t --urgent true --text "$(cat "/tmp/a.txt")"')) == 0
+
+
+def test_a_flow_with_a_word_runs_only_when_the_call_holds_it(tmp_path):
+    specs = config(tmp_path, a=spec("breaks", word="push"))
+    flows.hook(specs, bash("git status"))
+    assert results(tmp_path) == []
+    flows.hook(specs, bash("git push"))
+    assert results(tmp_path) == [("a", "broken")]

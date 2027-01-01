@@ -34,6 +34,7 @@ with `say`. A `moment` takes the conditions of `claude_ops.hooks.rule_moments` (
 
 - `mode`: `off`, `counts` (the default: it only writes what it would have done) or `holds`.
 - `tools`: a pattern that must match the whole tool name. `events`: hook events, `["PreToolUse"]` by default.
+- `word`: a pattern that must be found in the tool's name and input (as JSON) before the flow runs at all.
 - `seconds`: its time limit, 0.5 by default. All flows of one call share `total_seconds`, 3 by default,
   of which the flows that only count use at most half.
 - `broken`: what happens while it cannot run, `passes` (the default) or `holds`. With `holds` it refuses only the
@@ -363,6 +364,7 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
     counted = 0.0  # what the flows that only count have used, at most half, so they cannot starve one that holds
     session = str(payload.get("session_id") or "")
     read: dict = {}
+    said: str | None = None  # the tool and its input as one text, made when a flow first asks for it
     for name, spec in config["flows"].items():
         began = time.monotonic()
         answer = None
@@ -373,6 +375,11 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
                 continue
             holds = mode == "holds"
             exit_by_comment = _exit_by_comment(spec)
+            if "word" in spec:  # a cheap look before the flow reads anything
+                if said is None:
+                    said = call.tool + " " + json.dumps(call.input, ensure_ascii=False)
+                if not re.search(spec["word"], said):
+                    continue
             overridden = commented and exit_by_comment
             if mode not in MODES:
                 raise ValueError("unknown mode")
@@ -397,6 +404,7 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
                     changes.append(answer.say)
                     payload = {**payload, "tool_input": changed}
                     call = Call(payload)
+                    said = None
             else:
                 result = "held" if holds else "would_hold"
                 if holds:
