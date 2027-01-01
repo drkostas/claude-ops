@@ -1,0 +1,1 @@
+- The proof, git, pull request and content flows judge ten cases as they should, among them edits lost after a commit or stash of other files, and a rerun of tests through another task runner.
