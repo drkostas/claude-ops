@@ -34,7 +34,9 @@ def sleeps(call):
 
 
 def config(tmp_path, **specs):
-    return {"log": str(tmp_path / "log.jsonl"), "alarm": [{"field": "urgent", "values": [True]}], "flows": specs}
+    return {"log": str(tmp_path / "log.jsonl"), "flows": specs,
+            "alarm": [{"tool": "Bash", "field": "urgent", "values": [True]},
+                      {"tool": "Bash", "program": "notes-cli", "options": {"--urgent": ["true"]}}]}
 
 
 def spec(name, mode="holds", **more):
@@ -45,16 +47,19 @@ def bash(command, **more):
     return {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}, **more}
 
 
+def written(tmp_path):
+    return [json.loads(line) for p in sorted(tmp_path.glob("log-????-??-??.jsonl")) for line in p.read_text().splitlines()]
+
+
 def results(tmp_path):
-    path = tmp_path / "log.jsonl"
-    return [(x["flow"], x["result"]) for x in map(json.loads, path.read_text().splitlines())] if path.exists() else []
+    return [(x["flow"], x["result"]) for x in written(tmp_path)]
 
 
 def test_counting_lets_the_call_pass_and_writes_no_word_of_it(tmp_path, capsys):
     assert flows.hook(config(tmp_path, a=spec("wrong_word", "counts")), bash("deploy secretword")) == 0
     assert capsys.readouterr().out == ""
     assert results(tmp_path) == [("a", "would_hold")]
-    assert "secretword" not in (tmp_path / "log.jsonl").read_text()
+    assert "secretword" not in json.dumps(written(tmp_path))
 
 
 def test_all_faults_of_a_call_come_in_one_refusal(tmp_path, capsys):
@@ -106,11 +111,10 @@ def test_a_slow_flow_is_ended_and_an_outer_timer_stays(tmp_path):
     assert results(tmp_path) == [("a", "broken")]
 
 
-def test_a_stop_is_held_once(tmp_path, capsys):
+def test_nothing_is_held_at_a_stop(tmp_path):
     specs = config(tmp_path, a={"function": f"{__name__}:always", "mode": "holds", "events": ["Stop"]})
-    assert flows.hook(specs, {"hook_event_name": "Stop"}) == 2
-    assert flows.hook(specs, {"hook_event_name": "Stop", "stop_hook_active": True}) == 0
-    assert [r for _, r in results(tmp_path)] == ["held", "gave_up"]
+    assert flows.hook(specs, {"hook_event_name": "Stop"}) == 0
+    assert results(tmp_path) == []
 
 
 def always(call):
@@ -126,7 +130,10 @@ def test_a_moment_needs_no_function(tmp_path):
 def test_set_cases_and_past(tmp_path, capsys):
     path = tmp_path / "flows.json"
     path.write_text(json.dumps(config(tmp_path, a=spec("wrong_word"))))
-    assert flows.main(["set", "a", "off", "--config", str(path)]) == 0
+    assert flows.main(["set", "a", "off", "--config", str(path)]) == 1  # no reason given
+    assert flows.main(["set", "a", "off", "--why", "noisy", "--config", str(path)]) == 0
+    change = json.loads((tmp_path / "log-changes.jsonl").read_text())
+    assert (change["from"], change["to"], change["why"]) == ("holds", "off", "noisy")
     assert flows.load(str(path))["flows"]["a"]["mode"] == "off"
     cases = tmp_path / "cases.jsonl"
     cases.write_text("".join(json.dumps({"flow": "a", "input": {"command": c}, "want": w}) + "\n"
@@ -228,12 +235,6 @@ def test_a_flow_changes_only_its_own_copy(tmp_path):
     assert call["tool_input"]["command"] == "ls"
 
 
-def test_a_broken_flow_lets_a_turn_end(tmp_path):
-    specs = config(tmp_path, a=spec("breaks", broken="holds", events=["Stop"]))
-    assert flows.hook(specs, {"hook_event_name": "Stop"}) == 2
-    assert flows.hook(specs, {"hook_event_name": "Stop", "stop_hook_active": True}) == 0
-
-
 @pytest.mark.parametrize("command, code", [
     ("cat > n <<'EOF'\n# meant so: example\nEOF\ndeploy", 2),
     ("git commit -m 'x # meant so: x' && deploy # meant so: y", 0),
@@ -268,3 +269,69 @@ def test_no_flow_starts_that_an_outer_limit_would_cut(tmp_path):
         signal.signal(signal.SIGALRM, old)
     assert refusals[0] == "h: add --dry"
     assert ("s", "broken") in results(tmp_path)
+
+
+@pytest.mark.parametrize("command, code", [
+    ("notes-cli tell --urgent true", 0), ("/usr/bin/notes-cli tell --urgent=true", 0),
+    ("notes-cli tell --urgent false && deploy", 2), ("notes-cli tell --urgent true && deploy", 2),
+    ("deploy --urgent true", 2), ("notes-cli tell \"$(deploy)\" --urgent true", 2)])
+def test_an_alarm_from_a_command_counts_only_alone(tmp_path, command, code):
+    specs = config(tmp_path, a={"moment": {"command": "deploy|notes-cli"}, "say": "not so", "mode": "holds"})
+    assert flows.hook(specs, bash(command)) == code
+
+
+def test_an_alarm_entry_without_a_tool_marks_nothing(tmp_path):
+    specs = config(tmp_path, a=spec("wrong_word"))
+    specs["alarm"] = [{"field": "urgent", "values": [True]}]
+    call = bash("deploy")
+    call["tool_input"]["urgent"] = True
+    assert flows.hook(specs, call) == 2
+
+
+def test_a_flow_that_holds_while_broken_has_no_override(tmp_path, capsys):
+    specs = config(tmp_path, a=spec("breaks", broken="holds"))
+    assert flows.hook(specs, bash("ls # meant so: x")) == 2
+    assert "meant so" not in capsys.readouterr().err
+
+
+def test_all_flows_of_a_call_share_one_limit(tmp_path):
+    specs = config(tmp_path, a=spec("sleeps", seconds=1), b=spec("sleeps", seconds=1), h=spec("wrong_word"))
+    specs["total_seconds"] = 0.3
+    began = time.monotonic()
+    flows.judge(specs, bash("deploy"))
+    assert time.monotonic() - began < 0.8
+    assert results(tmp_path) == [("a", "broken"), ("b", "broken"), ("h", "broken")]
+
+
+def test_old_days_of_the_log_go_and_broken_lists_the_failed(tmp_path):
+    old = tmp_path / "log-2000-01-01.jsonl"
+    old.write_text("{}\n")
+    flows.judge(config(tmp_path, a=spec("breaks")), {**bash("ls"), "session_id": "s1"})
+    assert not old.exists() and written(tmp_path)[0]["session"] == "s1"
+    assert flows.failed(str(tmp_path / "log.jsonl"))["a"] == {"times": 1, "last": written(tmp_path)[0]["at"], "broken": True}
+
+
+def test_cases_knows_alarm_meant_and_broken(tmp_path, capsys):
+    specs = config(tmp_path, a=spec("wrong_word"), x=spec("breaks"))
+    table = tmp_path / "cases.jsonl"
+    rows = [("a", {"command": "deploy # meant so: y"}, "meant"), ("a", {"command": "deploy", "urgent": True}, "alarm"),
+            ("x", {"command": "ls"}, "broken")]
+    table.write_text("".join(json.dumps({"flow": f, "input": i, "want": w}) + "\n" for f, i, w in rows))
+    assert flows.run_cases(specs, str(table)) == 0, capsys.readouterr().out
+
+
+def test_a_guard_later_in_the_chain_judges_the_new_form(tmp_path, capsys):
+    specs = {**config(tmp_path, a=spec("to_killall")), "path": [str(Path(__file__).parent)]}
+    (tmp_path / "flows.json").write_text(json.dumps(specs))
+    steps = [{"module": "claude_ops.hooks.flows", "args": ["--config", str(tmp_path / "flows.json")], "tools": "Bash"},
+             {"module": "claude_ops.hooks.wide_kill", "tools": "Bash"}]
+    (tmp_path / "chain.json").write_text(json.dumps({"steps": steps}))
+    source = str(Path(flows.__file__).parents[2])
+    ran = subprocess.run([sys.executable, "-P", "-m", "claude_ops.hooks.chain", "--config", str(tmp_path / "chain.json"),
+                          "--state", str(tmp_path / "state")], input=json.dumps(bash("stop-all")), text=True,
+                         capture_output=True, env={**os.environ, "PYTHONPATH": source, "HOME": str(tmp_path)})
+    assert ran.returncode == 2 and "killall" in ran.stderr
+
+
+def to_killall(call):
+    return flows.Hold("written anew", {**call.input, "command": "killall python3"}) if "stop-all" in call.command else None
