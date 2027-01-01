@@ -1,3 +1,4 @@
+import builtins
 import json
 import os
 import subprocess
@@ -561,3 +562,185 @@ def test_a_rule_another_call_took_while_the_transcript_was_read_is_not_recorded_
 
     monkeypatch.setattr(rule_given, "in_front", meanwhile)
     assert rule_given.seen(n, ["r1"], lambda i: RULE, p) == []
+
+
+OTHER = "PreToolUse:Bash hook error: Blocked: another check does not let this command run."
+
+
+def shown(*ids, text="be brief"):
+    return "Blocked: these rules belong to what you are about to do.\n" + "".join(f"=== rule {i} ===\n{text}\n" for i in ids)
+
+
+def answer(path, call, content):
+    block = {"type": "tool_result", "tool_use_id": call, "is_error": True, "content": content}
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"type": "user", "message": {"role": "user", "content": [block]}}) + "\n")
+
+
+def delivered(folder, ids, call="c1", text=lambda i: "be brief", **extra):
+    """A record with one delivery to `call`, the payload of the next call and the conversation file."""
+    conversation = folder / "conversation.jsonl"
+    conversation.touch()
+    p = payload(transcript_path=str(conversation), **extra)
+    n = rule_given.note(p)
+    rule_given.take(n, ids, text, 30000, call)
+    return n, p, conversation
+
+
+def records(n):
+    return [json.loads(row) for row in n.read_text().splitlines()]
+
+
+def test_a_shown_delivery_is_settled_and_stays_given(tmp_path):
+    n, p, conversation = delivered(tmp_path, ["r1", "r2"])
+    answer(conversation, "c1", shown("r1", "r2"))
+    assert rule_given.check_shown(n, p) == []
+    assert records(n)[-1] == {"shown": "c1"}
+    assert rule_given.due(n, ["r1", "r2"], lambda i: "be brief") == []
+
+
+def test_a_hidden_delivery_is_lost_and_owed(tmp_path):
+    n, p, conversation = delivered(tmp_path, ["r1", "r2"])
+    answer(conversation, "c1", OTHER)
+    assert rule_given.check_shown(n, p) == ["r1", "r2"]
+    assert records(n)[-1] == {"lost": {"call": "c1", "rules": ["r1", "r2"]}, "hidden": True}
+    assert rule_given.due(n, [], lambda i: "be brief") == ["r1", "r2"]
+    assert rule_given.check_shown(n, p) == []
+
+
+@pytest.mark.parametrize("given, held, lost", [
+    (["A1.1", "A1.10"], "A1.10", ["A1.1"]),
+    (["A1.1", "A1.10"], "A1.1", ["A1.10"]),
+], ids=["the_longer_is_shown", "the_shorter_is_shown"])
+def test_a_heading_settles_only_its_own_id(tmp_path, given, held, lost):
+    n, p, conversation = delivered(tmp_path, given)
+    answer(conversation, "c1", shown(held))
+    assert rule_given.check_shown(n, p) == lost
+
+
+@pytest.mark.parametrize("words", [
+    "=== rule r1 ===\nbe brief\nAs === rule r2 ===\nbe brief\n".replace("r2 ===\n", "r2 === says, "),
+    "=== rule r1 ===\nbe brief\n  === rule r2 ===\nbe brief\n> === rule r2 ===\nbe brief\n",
+    "=== rule r1 ===\nbe brief\n=== rule r2 === is named by another check\nbe brief\n",
+], ids=["in_a_rule_text", "not_at_the_start", "not_the_whole_line"])
+def test_only_a_heading_line_counts(tmp_path, words):
+    n, p, conversation = delivered(tmp_path, ["r1", "r2"])
+    answer(conversation, "c1", words)
+    assert rule_given.check_shown(n, p) == ["r2"]
+
+
+def test_a_rule_given_again_before_the_settling_stays_given(tmp_path):
+    n, p, conversation = delivered(tmp_path, ["r1"])
+    rule_given.take(n, ["r1"], lambda i: "be brief, always", 30000, "c2")
+    answer(conversation, "c1", OTHER)
+    assert rule_given.check_shown(n, p) == ["r1"]
+    assert rule_given.due(n, ["r1"], lambda i: "be brief, always") == []
+
+
+def test_a_lost_first_part_starts_over_although_the_second_was_taken(tmp_path):
+    long = "x" * 70000
+    n, p, conversation = delivered(tmp_path, ["long"], text=lambda i: long)
+    rule_given.take(n, [], lambda i: long, 30000, "c2")
+    answer(conversation, "c1", OTHER)
+    second = json.loads(n.read_text().splitlines()[-1])["pieces"]["long"]
+    start, end = second[:2]
+    answer(conversation, "c2", f"=== rule long, letters {start + 1} to {end} of 70000 ===\n{long[start:end]}\n")
+    assert rule_given.check_shown(n, p) == ["long"]
+    d = rule_given.take(n, [], lambda i: long, 30000, "c3")
+    assert (d.part, d.of, d.slices[0].start) == (1, 3, 0)
+
+
+@pytest.mark.parametrize("kind", ["missing", "folder"])
+def test_a_conversation_file_that_cannot_be_read_is_not_known(tmp_path, kind):
+    n, p, _ = delivered(tmp_path, ["r1"])
+    p["transcript_path"] = {"missing": str(tmp_path / "none.jsonl"), "folder": str(tmp_path)}[kind]
+    before = n.read_bytes()
+    assert rule_given.check_shown(n, p) == []          # a call that needs no rule
+    assert n.read_bytes() == before
+    assert rule_given.check_shown(n, p, ["r1"]) == []
+    assert records(n)[-1] == {"unknown": {"call": "c1", "rules": ["r1"]}}
+    assert rule_given.due(n, ["r1"], lambda i: "be brief") == ["r1"]
+
+
+def test_a_payload_that_names_no_file_has_nothing_to_look_in(tmp_path):
+    n, _, _ = delivered(tmp_path, ["r1"])
+    before = n.read_bytes()
+    assert rule_given.check_shown(n, payload(), ["r1"]) == []
+    assert n.read_bytes() == before
+
+
+def test_a_pipe_in_place_of_the_conversation_file_is_not_waited_for(tmp_path):
+    _, p, _ = delivered(tmp_path, ["r1"])
+    pipe = tmp_path / "pipe"
+    os.mkfifo(pipe)
+    p["transcript_path"] = str(pipe)
+    src = os.path.dirname(os.path.dirname(os.path.dirname(rule_given.__file__)))
+    code = ("import json, sys\n"
+            "from claude_ops.hooks import rule_given as g\n"
+            "p = json.loads(sys.argv[1])\n"
+            "print(g.check_shown(g.note(p), p))\n")
+    run = subprocess.run([sys.executable, "-c", code, json.dumps(p)], env={**os.environ, "PYTHONPATH": src},
+                         capture_output=True, text=True, timeout=30, check=True)
+    assert run.stdout == "[]\n"
+
+
+def test_a_broken_line_does_not_hide_the_answer(tmp_path):
+    n, p, conversation = delivered(tmp_path, ["r1"])
+    conversation.write_text('{broken "c1"\n[1, "c1"]\n{"type": "user", "message": {"content": "c1"}}\n', encoding="utf-8")
+    answer(conversation, "c1", shown("r1"))
+    assert rule_given.check_shown(n, p) == []
+    assert records(n)[-1] == {"shown": "c1"}
+
+
+def test_with_all_settled_the_conversation_file_is_not_opened(tmp_path, monkeypatch):
+    n, p, conversation = delivered(tmp_path, ["r1"])
+    rule_given.take(n, ["r2"], lambda i: "be kind", 30000, "c2")
+    answer(conversation, "c1", shown("r1"))
+    answer(conversation, "c2", OTHER)
+    rule_given.check_shown(n, p)
+    real = builtins.open
+
+    def guarded(file, *args, **kwargs):
+        assert str(file) != str(conversation), "the conversation file was opened"
+        return real(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", guarded)
+    assert rule_given.check_shown(n, p) == []
+
+
+def test_a_record_emptied_while_the_conversation_is_read_gets_nothing(tmp_path, monkeypatch):
+    n, p, conversation = delivered(tmp_path, ["r1"])
+    answer(conversation, "c1", OTHER)
+    real = rule_given._answers
+
+    def compacting(*args):
+        got = real(*args)
+        rule_given.forget(n)
+        return got
+
+    monkeypatch.setattr(rule_given, "_answers", compacting)
+    assert rule_given.check_shown(n, p) == []
+    assert n.read_text() == ""
+
+
+def test_a_delivery_another_call_settled_meanwhile_is_not_settled_again(tmp_path, monkeypatch):
+    n, p, conversation = delivered(tmp_path, ["r1"])
+    answer(conversation, "c1", OTHER)
+    real = rule_given._answers
+
+    def meanwhile(*args):
+        got = real(*args)
+        monkeypatch.setattr(rule_given, "_answers", real)
+        assert rule_given.check_shown(n, p) == ["r1"]
+        return got
+
+    monkeypatch.setattr(rule_given, "_answers", meanwhile)
+    assert rule_given.check_shown(n, p) == []
+    assert [r["lost"] for r in records(n) if "lost" in r] == [{"call": "c1", "rules": ["r1"]}]
+
+
+def test_the_second_of_two_equal_headings_counts_when_its_words_fit(tmp_path):
+    n, p, conversation = delivered(tmp_path, ["r1"])
+    answer(conversation, "c1", "An earlier answer said:\n=== rule r1 ===\nbe long\n\n" + shown("r1"))
+    assert rule_given.check_shown(n, p) == []
+    assert records(n)[-1] == {"shown": "c1"}

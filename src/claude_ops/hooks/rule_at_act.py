@@ -8,6 +8,12 @@ compaction or a clear the rules come again. A helper has its own list of the rul
 conversation keeps the list it had. A rule whose words changed since then comes again. When one message holds two calls that need the same rule, both are refused,
 because nobody has read the rule before the second one.
 
+A rule counts as given only when the conversation file shows its heading and its words, because a second hook that
+refuses the same call can hide them. A rule that is not shown comes again from its first letter. When the file does not
+say either way, the rule comes again when a call needs it, at most twice. After 5 losses, or 20 when the answer held only
+another hook's words, it refuses nothing and goes with two messages as added context.
+After this nothing proves that the words were seen, and the log names the rules.
+
 Before a tool call, a rule whose whole words already stand in an opened skill that the session has in front of it is
 not brought. It is recorded as given, and the log says so. The skill's name does not count, and in any doubt the rule
 comes. A prompt always gets its rules, because the transcript may not show yet where the conversation goes on. A rule
@@ -59,6 +65,7 @@ there is something. Neither writes a note or a log. The package holds no rule te
 from __future__ import annotations
 
 import argparse
+import contextlib
 import functools
 import json
 import os
@@ -132,6 +139,28 @@ def _unrecorded(event: str, payload: dict, ids: list[str], whole: str) -> int:
     return 0
 
 
+def _given_up(note: Path, ids: list[str], body, payload: dict, event: str, whole: str) -> int:
+    """Rules that were lost too often go out as added context, so that they refuse nothing any more."""
+    try:
+        slices, first = rule_given.give_up(note, ids, body, payload)
+    except OSError:
+        return 0
+    if not slices:
+        return 0
+    for times in sorted(set(first.values())):
+        rule_given.log(payload, fault=f"a rule was lost {times} times", rules=[i for i in first if first[i] == times])
+    why = "their text did not show up in this conversation again and again"
+    text = (f"These rules belong to what you are about to do. Because {why}, no call is refused for them again.\n"
+            f"{_slices(slices)}")
+    if len(text) > PROMPT_LIMIT:
+        # a longer added context does not reach the session whole
+        shown = ", ".join(s.id for s in slices)[:500]
+        text = (f"The rules {shown} belong to what you are about to do, but {why}, so they are not held back any more. "
+                f"Read them in {whole}.")
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}))
+    return 0
+
+
 def _judge(a: argparse.Namespace, payload: dict, config: Path, rules, event: str) -> int:
     tool = event == "PreToolUse"
     moments = rule_moments.belongs(rules, payload)
@@ -152,6 +181,14 @@ def _judge(a: argparse.Namespace, payload: dict, config: Path, rules, event: str
     if note is None:
         return _unrecorded(event, payload, ids, whole)
     try:
+        # before anything else, so that a rule which turns out not to have been shown comes with this very call
+        lost = rule_given.check_shown(note, payload, ids) if tool else []
+    except OSError:
+        lost = []
+    if lost:
+        with contextlib.suppress(OSError):
+            rule_given.log(payload, lost=lost)
+    try:
         # not for a prompt: after a rewind it may not be in the transcript yet, whose end is then the branch that was left
         read = rule_given.seen(note, ids, body, payload) if tool else []
     except OSError:
@@ -159,7 +196,8 @@ def _judge(a: argparse.Namespace, payload: dict, config: Path, rules, event: str
     if read:
         rule_given.log(payload, moments=[m["name"] for m in moments], seen=read)
     try:
-        got = rule_given.take(note, ids, body, LIMIT if tool else PROMPT_LIMIT, str(payload.get("tool_use_id") or ""))
+        call = str(payload.get("tool_use_id") or "") if tool else ""
+        got = rule_given.take(note, ids, body, LIMIT if tool else PROMPT_LIMIT, call, prompt=not tool)
     except OSError:
         return _unrecorded(event, payload, ids, whole)
     if got is None:
@@ -170,17 +208,17 @@ def _judge(a: argparse.Namespace, payload: dict, config: Path, rules, event: str
                   "the same message, so they have not been read yet. Read them first. The call may be sent again as it "
                   "is.", file=sys.stderr)
             return 2
-        return 0
+        return _given_up(note, ids, body, payload, event, whole)
 
     if not tool:
         rest = "The rest comes with the next act.\n" if got.part < got.of else ""
-        text = (f"These rules belong to what you are about to do, and this conversation has not had them yet."
+        text = (f"{rule_given.OPENING.capitalize()}, and this conversation has not had them yet."
                 f"{_part(got)}\n{_body(got, moments)}{rest}")
         print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}))
         return 0
 
     rule_given.log(payload, moments=[m["name"] for m in moments], rules=[s.id for s in got.slices])
-    print(f"Blocked: these rules belong to what you are about to do, and this conversation has not had them yet."
+    print(f"Blocked: {rule_given.OPENING}, and this conversation has not had them yet."
           f"{_part(got)}\n{_body(got, moments)}{_later(got)}", file=sys.stderr)
     return 2
 
@@ -262,7 +300,7 @@ def _by_hand(a: argparse.Namespace) -> int:
     if note is not None:
         tool = (payload.get("hook_event_name") or "PreToolUse") == "PreToolUse"
         read = rule_given.due_in_front(note, ids, body, payload) if tool else []
-        brought = [i for i in rule_given.due(note, ids, body) if i not in read]
+        brought = [i for i in rule_given.due(note, ids, body, payload if tool else None) if i not in read]
     print(f"Would bring now: {', '.join(brought)}" if brought else "Would bring nothing now.")
     return 0
 

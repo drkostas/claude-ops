@@ -8,6 +8,7 @@ import functools
 import hashlib
 import json
 import os
+import re
 import stat
 import time
 from collections.abc import Callable
@@ -44,6 +45,22 @@ FRONT_BYTES = 32 * 2**20
 SHORTEST = 40
 #: how Claude Code begins the text of an opened skill
 _SKILL = "Base directory for this skill"
+#: after this many losses of one rule it no longer refuses a call. The form of the conversation file may have changed,
+#: and then every delivery looks lost, so every call would be refused for ever
+LOSSES = 5
+#: the sentence every refusal with rules begins with. An answer without it holds the words of another hook
+OPENING = "these rules belong to what you are about to do"
+#: the same as LOSSES when the answer held another hook's words. Such a call did not run, so refusing the next one costs
+#: next to nothing. An end is still needed in case every refusal is one day replaced by a fixed sentence
+HIDDEN = 20
+#: how often a rule comes again when nothing says whether it was shown. A file that is only late has its answer by
+#: then, and a file that never answers must not hold the session for ever
+UNSEEN = 2
+#: how often the conversation is looked at again when the record grew meanwhile. Calls at the same time write a few
+#: lines at most, and one more look than that must not be needed to end
+AGAIN = 3
+#: seconds by which the line of a prompt's rules may be older than the record of them, since two clocks' marks differ
+EARLIER = 5
 
 
 class _Known:
@@ -53,6 +70,36 @@ class _Known:
         self.progress = {}    # a rule that came in part, how far, and the mark of its text
         self.last = None
         self.told = False
+        self.by = {}          # the deliveries that carried a rule since its first letter
+        self.prior = {}       # how far a rule had come before one delivery
+        self.lost = {}        # how often the answer showed a rule only in part or wrong
+        self.hidden = {}      # how often the answer held none of the hook's words
+        self.unknown = {}     # how often a rule came again because nothing said whether it was shown
+        self.context = {}     # a worn out rule that went out once as added context, with that call and time
+
+    def worn(self, rule_id: str) -> int:
+        """The limit of losses this rule has reached, or 0."""
+        if self.lost.get(rule_id, 0) >= LOSSES:
+            return LOSSES
+        return HIDDEN if self.hidden.get(rule_id, 0) >= HIDDEN else 0
+
+
+def _key(rec: dict) -> str | None:
+    """The name of a delivery whose words are looked for later: the id of its call, or the time of a prompt."""
+    call = rec.get("call")
+    if isinstance(call, str) and call:
+        return call
+    return f"prompt {rec.get('at')}" if rec.get("prompt") is True else None
+
+
+def _named(part: object) -> tuple[str, list[str]]:
+    """The delivery and the rules that a lost, unknown or unseen line names."""
+    if not isinstance(part, dict):
+        return "", []
+    call, rules = part.get("call"), part.get("rules")
+    if not isinstance(call, str) or not isinstance(rules, list):
+        return "", []
+    return call, [i for i in rules if isinstance(i, str)]
 
 
 def note(payload: dict) -> Path | None:
@@ -88,13 +135,47 @@ def _know(data: bytes) -> _Known:
                     k.asked.append(i)
         given = rec.get("given")
         if isinstance(given, dict):
+            key = _key(rec)
             for i, v in given.items():
+                mark = v if isinstance(v, str) else v[1] if isinstance(v, list) and len(v) == 2 else None
+                before = k.progress.get(i)
+                k.prior[key, i] = before
+                # a next part keeps the deliveries of the parts before it, and anything else starts a new row
+                carried = k.by.get(i, set()) if before and before[1] == mark else set()
+                k.by[i] = carried | ({key} if key else set())
+                k.context.pop(i, None)
                 if isinstance(v, str):
                     k.had[i] = v
                     k.progress.pop(i, None)
                 elif isinstance(v, list) and len(v) == 2 and type(v[0]) is int and isinstance(v[1], str):
                     k.had.pop(i, None)
                     k.progress[i] = (v[0], v[1])
+        sent = rec.get("context")
+        if isinstance(sent, dict) and isinstance(sent.get("rules"), list):
+            call, at = sent.get("call"), sent.get("at")
+            by = (call if isinstance(call, str) else "", at if isinstance(at, (int, float)) else 0)
+            k.context.update({i: by for i in sent["rules"] if isinstance(i, str)})
+        call, rules = _named(rec.get("lost"))
+        for i in rules:
+            count = k.hidden if rec.get("hidden") is True else k.lost
+            count[i] = count.get(i, 0) + 1
+            # a rule that was given again from its first letter meanwhile stays given
+            if call in k.by.get(i, ()):
+                k.had.pop(i, None)
+                k.progress.pop(i, None)
+                k.by.pop(i)
+                k.last = None
+        call, rules = _named(rec.get("unknown"))
+        for i in rules:
+            k.unknown[i] = k.unknown.get(i, 0) + 1
+            if call in k.by.get(i, ()):
+                # only the letters of that delivery come again
+                k.had.pop(i, None)
+                k.progress.pop(i, None)
+                if k.prior.get((call, i)):
+                    k.progress[i] = k.prior[call, i]
+                k.by[i].discard(call)
+                k.last = None
         part, of = rec.get("part"), rec.get("of")
         if type(part) is int and type(of) is int:
             k.last = (part, of)
@@ -197,7 +278,7 @@ def _pack(ids: list[str], progress: dict[str, tuple[int, str]], text: Callable[[
 
 def _plan(k: _Known, ids: list[str], text: Callable[[str], str], limit: int) -> tuple[Delivery, dict] | None:
     text = functools.cache(text)
-    due_ids = _due(k, ids, text)
+    due_ids = [i for i in _due(k, ids, text) if not k.worn(i)]
     if not due_ids:
         return None
     parts = _pack(due_ids, k.progress, text, limit)
@@ -205,11 +286,14 @@ def _plan(k: _Known, ids: list[str], text: Callable[[str], str], limit: int) -> 
     part = k.last[0] + 1 if k.last and k.last[0] < k.last[1] else 1
     of = part - 1 + len(parts)
     given: dict[str, str | list] = {}
+    pieces: dict[str, list] = {}
     for s in first:
         done = s.start + len(s.text)
         mark = _mark(text(s.id))
         given[s.id] = mark if done == s.size else [done, mark]
-    rec = {"asked": list(dict.fromkeys(ids)), "given": given, "part": part, "of": of}
+        words = _words(s.text)
+        pieces[s.id] = [s.start, done, s.size, len(words), _mark(words)]
+    rec = {"asked": list(dict.fromkeys(ids)), "given": given, "pieces": pieces, "part": part, "of": of}
     return Delivery(first, part, of), rec
 
 
@@ -221,14 +305,20 @@ def _tidy(folder: Path) -> None:
                     old.unlink(missing_ok=True)
 
 
-def due(note: Path | None, ids: list[str], text: Callable[[str], str]) -> list[str]:
-    """The ids that take would work on, in its order, read without writing anything."""
-    return _due(_know(_read(note)), ids, text)
+def due(note: Path | None, ids: list[str], text: Callable[[str], str], payload: dict | None = None) -> list[str]:
+    """The ids that take would work on, in its order, read without writing anything. With the payload of a tool call,
+    what `check_shown` would record counts too."""
+    data = _read(note)
+    if payload is not None:
+        data += b"".join(b"\n" + json.dumps(rec).encode() for rec in _settle(data, payload, ids))
+    return _due(_know(data), ids, text)
 
 
-def take(note: Path | None, ids: list[str], text: Callable[[str], str], limit: int, call: str = "") -> Delivery | None:
+def take(note: Path | None, ids: list[str], text: Callable[[str], str], limit: int, call: str = "",
+         prompt: bool = False) -> Delivery | None:
     """The first part of what is due now, recorded so that the next call goes on where it stopped. `call` is the id of
-    the refused tool call, which `unread` compares with the ids of later ones."""
+    the refused tool call, and `prompt` says that the rules go with a prompt. With either, `check_shown` looks later
+    whether the session got the words."""
     if note is None:
         # without a file there is nowhere to record the delivery, so it is given and not kept
         planned = _plan(_Known(), ids, text, limit)
@@ -243,9 +333,252 @@ def take(note: Path | None, ids: list[str], text: Callable[[str], str], limit: i
         delivery, rec = planned
         if call:
             rec |= {"call": call, "at": time.time()}
+        elif prompt:
+            rec |= {"prompt": True, "at": time.time()}
         _append(fd, data, rec)
     _tidy(note.parent)
     return delivery
+
+
+def give_up(note: Path | None, ids: list[str], text: Callable[[str], str], payload: dict) -> tuple[list[Slice], dict[str, int]]:
+    """The due rules that were lost too often, whole, to go with one call as added context, and for those that go out
+    for the first time the limit they reached. Another hook can refuse that call and throw the words away, so a rule
+    counts as given only after it went out with two messages. It is never looked for again."""
+    if note is None:
+        return [], {}
+    k = _know(_read(note))
+    if not k.lost and not k.hidden:
+        return [], {}
+    # a second send within the message of the first is thrown away or read together with it, so it does not count
+    held = _held(payload, {call: at for call, at in k.context.values() if call})
+    with _lock(note) as fd:
+        data = _content(fd)
+        k = _know(data)
+        out = [Slice(i, text(i), 0, len(text(i))) for i in _due(k, ids, text) if k.worn(i)]
+        first = [s.id for s in out if s.id not in k.context]
+        given = {s.id: _mark(s.text) for s in out if s.id in k.context and k.context[s.id][0] not in held}
+        if first or given:
+            sent = {"rules": first, "call": str(payload.get("tool_use_id") or ""), "at": time.time()}
+            _append(fd, data, {"context": sent, "given": given})
+    return out, {i: k.worn(i) for i in first}
+
+
+def _piece(rule_id: str, piece: tuple) -> tuple:
+    """What makes two deliveries carry the same piece of a rule: where it begins and ends, and its words."""
+    start, end, _, _, mark = piece
+    return rule_id, start, end, mark
+
+
+def _pending(data: bytes) -> dict[str, dict]:
+    """The deliveries whose words were not yet found or given up, oldest first. Each holds for each of its rules where
+    the piece begins and ends, the size of the rule, and how many letters of words it has and their mark. A delivery
+    that does not say this is not looked at, so its rules stay given."""
+    out: dict[str, dict] = {}
+
+    def drop(gone: set[tuple]) -> None:
+        for key in list(out):
+            rules = out[key]["rules"]
+            for i, piece in list(rules.items()):
+                if _piece(i, piece) in gone:
+                    del rules[i]
+            if not rules:
+                del out[key]
+
+    for raw in data.split(b"\n"):
+        try:
+            rec = json.loads(raw)
+            if isinstance(rec.get("given"), dict):
+                key, at = _key(rec), rec.get("at")
+                rules = {i: tuple(v) for i, v in rec.get("pieces", {}).items()
+                         if [type(x) for x in v] == [int, int, int, int, str]}
+                if key and rules:
+                    out[key] = {"at": at if isinstance(at, (int, float)) else 0, "prompt": rec.get("prompt") is True,
+                                "rules": rules}
+                continue
+            if "shown" in rec:
+                drop({_piece(i, v) for i, v in out.pop(rec["shown"], {"rules": {}})["rules"].items()})
+            for word in ("lost", "unseen"):
+                if word in rec:
+                    call, ids = _named(rec[word])
+                    found = out[call]["rules"] if call in out else {}
+                    # the same piece in another delivery needs no look any more
+                    drop({_piece(i, v) for i, v in found.items() if i in ids or i in rec.get("confirmed", ())})
+                    if word == "lost":
+                        out.pop(call, None)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return out
+
+
+def _conversation(payload: dict) -> Path | None:
+    """The conversation file of the session, or the helper's own file for a helper."""
+    path = str(payload.get("transcript_path") or "")
+    if not path:
+        return None
+    agent = str(payload.get("agent_id") or "")
+    if not agent:
+        return Path(path)
+    return Path(path).parent / str(payload.get("session_id")) / "subagents" / f"agent-{agent}.jsonl"
+
+
+def _when(rec: dict) -> float:
+    try:
+        return datetime.fromisoformat(rec["timestamp"].replace("Z", "+00:00")).timestamp()
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return 0
+
+
+def _joined(content: object) -> str | None:
+    """The words of a content that is a string, a list of strings or a list of text blocks."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return None
+    found = [b if isinstance(b, str) else b.get("text") for b in content if isinstance(b, (str, dict))]
+    return "\n".join(t for t in found if isinstance(t, str))
+
+
+def _answers(path: Path, pending: dict[str, dict]) -> tuple[dict[str, str], float] | None:
+    """The words the session got for each delivery, as far as the end of the conversation file holds them, and for a
+    prompt also the time of the session's last own line. None when the file cannot be read."""
+    from claude_ops import log_cap
+
+    try:
+        # anything but a plain file is left alone, since opening a pipe would wait for a writer
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return None
+        data = log_cap.tail(path, FRONT_BYTES)
+    except (OSError, ValueError):
+        return None
+    calls = {key for key, d in pending.items() if not d["prompt"]}
+    prompts = {key: d for key, d in pending.items() if d["prompt"]}
+    wanted = [c.encode("utf-8", "surrogatepass") for c in calls]
+    if prompts:
+        wanted.append(b"hook_additional_context")
+    texts: dict[str, str] = {}
+    lines = data.split(b"\n")
+    for raw in lines:
+        if not any(w in raw for w in wanted):
+            continue
+        try:
+            rec = json.loads(raw)
+            if rec["type"] == "user":
+                for block in rec["message"]["content"]:
+                    if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("tool_use_id") in calls:
+                        words = _joined(block.get("content"))
+                        if words is not None:
+                            texts[block["tool_use_id"]] = words
+            elif rec["type"] == "attachment" and rec["attachment"]["type"] == "hook_additional_context":
+                words = _joined(rec["attachment"]["content"])
+                for key, d in prompts.items():
+                    if words is not None and _when(rec) >= d["at"] - EARLIER:
+                        texts[key] = f"{texts.get(key, '')}\n{words}"
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            continue
+    said = 0.0
+    if prompts:
+        for raw in reversed(lines):
+            if b'"assistant"' not in raw:
+                continue
+            try:
+                rec = json.loads(raw)
+                if rec["type"] == "assistant" and _when(rec):
+                    said = _when(rec)        # a line without a time says nothing about before or after
+                    break
+            except (ValueError, KeyError, TypeError, RecursionError):
+                continue
+    return texts, said
+
+
+def _shows(rule_id: str, piece: tuple, answer: str) -> bool:
+    """Whether these words hold this piece of a rule: its exact heading on a line of its own, as the hook writes it, and
+    then all of its words. A heading alone says nothing, because the text after it can be cut off or another one."""
+    start, end, size, letters, mark = piece
+    part = "" if start == 0 and end == size else f", letters {start + 1} to {end} of {size}"
+    heading = f"^{re.escape(f'=== rule {rule_id}{part} ===')}$"
+    return any(_mark(_words(answer[m.end():])[:letters]) == mark for m in re.finditer(heading, answer, re.MULTILINE))
+
+
+def _settle(data: bytes, payload: dict, ids: list[str]) -> list[dict]:
+    """The lines that say what the conversation file shows about the open deliveries. Nothing is written here."""
+    pending = _pending(data)
+    path = _conversation(payload)
+    if not pending or path is None:
+        return []         # with no file named by the call there is nothing to look in
+    read = _answers(path, pending)
+    texts, said = read or ({}, 0.0)
+    k = _know(data)
+    needed = set(ids) | {i for i in k.asked if i not in k.had}
+    newest = {_piece(i, v): key for key, d in pending.items() for i, v in d["rules"].items()}
+    shown = {key: [i for i, v in d["rules"].items() if _shows(i, v, texts[key])]
+             for key, d in pending.items() if key in texts}
+    confirmed = {_piece(i, d["rules"][i]) for key, d in pending.items() for i in shown.get(key, ())}
+    held = _held(payload, {key: d["at"] for key, d in pending.items() if not d["prompt"] and key not in texts})
+    out: list[dict] = []
+    again: dict[str, str] = {}
+    given_up: dict[str, list[str]] = {}
+    for key, d in pending.items():
+        slices = [_piece(i, v) for i, v in d["rules"].items()]
+        open_ = [piece[0] for piece in slices if piece not in confirmed and newest[piece] == key]
+        if d["prompt"]:
+            answered = key in texts and len(shown[key]) == len(slices) or said > d["at"]
+        else:
+            answered = key in texts
+        if answered:
+            if len(shown.get(key, ())) == len(slices):
+                out.append({"shown": key})
+            else:
+                some = {"confirmed": shown[key]} if shown.get(key) else {}
+                if OPENING not in texts.get(key, "").lower():
+                    some["hidden"] = True
+                out.append({"lost": {"call": key, "rules": open_}} | some)
+            continue
+        if key in held:
+            continue
+        for i in open_:
+            if i not in needed or key not in k.by.get(i, ()):
+                continue          # not needed, or already taken back and waiting to be sent
+            if k.unknown.get(i, 0) >= UNSEEN:
+                given_up.setdefault(key, []).append(i)
+            else:
+                again.setdefault(i, key)      # from the oldest delivery, whose letters come first
+    for key in dict.fromkeys(again.values()):
+        out.append({"unknown": {"call": key, "rules": [i for i in again if again[i] == key]}})
+    out += [{"unseen": {"call": key, "rules": rules}} for key, rules in given_up.items()]
+    return out
+
+
+def check_shown(note: Path | None, payload: dict, ids: list[str] = ()) -> list[str]:
+    """Look in the conversation whether the session got the words of the deliveries, and record what it shows. A
+    refusal stays unseen when another hook refuses the same call later. `ids` are the rules this call needs, which
+    come again when nothing says whether they were shown. Returns the ids recorded as lost."""
+    before = _read(note)
+    lost: list[str] = []
+    unseen: list[str] = []
+    for look in range(AGAIN + 1):
+        found = _settle(before, payload, ids)
+        if not found:
+            return []
+        with _lock(note) as fd:
+            data = _content(fd)
+            if data == before or look == AGAIN:
+                for rec in found:
+                    word = next(w for w in ("shown", "lost", "unknown", "unseen") if w in rec)
+                    key = rec[word] if word == "shown" else rec[word]["call"]
+                    # another call may have settled it, or a compaction may have emptied the record
+                    if key not in _pending(data):
+                        continue
+                    _append(fd, data, rec)
+                    data = _content(fd)
+                    if word == "lost":
+                        lost += rec[word]["rules"]
+                    elif word == "unseen":
+                        unseen += rec[word]["rules"]
+                break
+        before = data      # another call wrote meanwhile, and what it wrote changes what is to be found
+    if unseen:
+        log(payload, fault="it cannot be seen whether the rules were shown", rules=list(dict.fromkeys(unseen)))
+    return list(dict.fromkeys(lost))
 
 
 def _words(text: str) -> str:
@@ -403,15 +736,29 @@ def unread(note: Path | None, ids: list[str], payload: dict) -> list[str]:
     for raw in _read(note).split(b"\n"):
         try:
             rec = json.loads(raw)
+            if "lost" in rec:
+                first, gone = _named(rec["lost"])
+                fresh = {i: got for i, got in fresh.items() if i not in gone or got[0] != first}
+                continue
             if time.time() - rec["at"] < RECENT and isinstance(rec["call"], str):
                 fresh |= {i: (rec["call"], rec["at"]) for i in rec["given"] if i in ids}
         except (ValueError, KeyError, TypeError):
             continue
-    if not fresh:
-        return []
-    message = _messages(payload, {call, *(c for c, _ in fresh.values())})
-    return [i for i, (first, at) in fresh.items()
-            if (message[first] == message[call] if first in message and call in message else time.time() - at < AT_ONCE)]
+    held = _held(payload, {first: at for first, at in fresh.values()})
+    return [i for i, (first, _) in fresh.items() if first in held]
+
+
+def _held(payload: dict, calls: dict[str, float]) -> set[str]:
+    """Those of these refused calls, each with its time, whose words the call of this payload cannot have read: it is
+    of the same message, or the two cannot be told apart yet."""
+    call = str(payload.get("tool_use_id") or "")
+    now = time.time()
+    calls = {first: at for first, at in calls.items() if now - at < RECENT}
+    if not call or not calls:
+        return set()
+    message = _messages(payload, {call, *calls})
+    return {first for first, at in calls.items()
+            if (message[first] == message[call] if first in message and call in message else now - at < AT_ONCE)}
 
 
 def _messages(payload: dict, calls: set[str]) -> dict[str, str]:
@@ -419,9 +766,14 @@ def _messages(payload: dict, calls: set[str]) -> dict[str, str]:
     from claude_ops import log_cap
 
     out: dict[str, str] = {}
+    path = _conversation(payload)
+    if path is None:
+        return out
     try:
-        data = log_cap.tail(Path(str(payload.get("transcript_path") or "")), 1024 * 1024)
-    except OSError:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return out
+        data = log_cap.tail(path, 1024 * 1024)
+    except (OSError, ValueError):
         return out
     for raw in data.split(b"\n"):
         if not any(c.encode() in raw for c in calls):
