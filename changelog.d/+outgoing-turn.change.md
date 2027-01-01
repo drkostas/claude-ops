@@ -1,0 +1,1 @@
+- Checks that compare what goes out with the conversation before it (`claude_ops.hooks.outgoing_turn`): a picture nobody looked at, a state or a number with no reading behind it, an order passed on without its "Not allowed" line, and a helper of the wrong kind or model.

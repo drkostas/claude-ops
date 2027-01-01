@@ -48,6 +48,8 @@ _URL = re.compile(r"\bhttps?://[^\s)\]>\"'`]{1,2000}|\bwww\.[^\s)\]>\"'`]{3,300}
 _EMPTY = re.compile(r"\W*(?:(?:click |see |open )?(?:here|this|link|this link|the link|this page))?\W*", re.I)
 _CODE = re.compile(r"^ {0,3}(```|~~~).*?^ {0,3}\1[^\n]*$|`[^`\n]*`", re.S | re.M)
 _SAID = re.compile(r"^[ \t]*>[^\n]*$|\"[^\"\n]+\"|\u201c[^\u201c\u201d\n]{1,2000}\u201d", re.M)
+#: the marks around a hidden note, and the name in front of it. The words in it are read
+_NOTE = re.compile(r"<!--\s{0,5}(?:\w{1,30}:)?|-->")
 #: what names a thing only for the one who made it
 _NAME = re.compile(r"(?<![\w/#.-])(?:#\d{2,}"
                    r"|(?i:commit )[0-9a-f]{7,40}(?![\w-])"
@@ -115,7 +117,7 @@ def texts(call: flows.Call) -> list[tuple[str, str, str]]:
 
 def own(text: str) -> str:
     """The sender's own words: without code, exact words of others and the targets of links."""
-    return _SAID.sub(" ", _LINK.sub(r"\1", _CODE.sub(" ", text)))
+    return _SAID.sub(" ", _LINK.sub(r"\1", _NOTE.sub(" ", _CODE.sub(" ", text))))
 
 
 def sentences(text: str) -> list[str]:
@@ -179,17 +181,24 @@ def doubt(call: flows.Call):
     return _answer(faults)
 
 
+def to_itself(call: flows.Call) -> bool:
+    """Whether a message of a tool in `signed` is no message to another session: it names no receiver (a report), the
+    sender is the receiver (a reminder), or nobody knows who sends."""
+    if call.tool not in call.settings.get("signed", []):
+        return False
+    prefix, facts = str(call.settings.get("prefix", "")), call.payload.get("facts") or {}
+    receiver, sender = (str(x or "").removeprefix(prefix) for x in (call.input.get("chat"), facts.get("chat")))
+    return not receiver or receiver == sender or ("chat" in facts and not sender)
+
+
 def order(call: flows.Call):
     parts = texts(call)
     given = call.input
     if not parts or not call.settings:
         return None
     signed = call.tool in call.settings.get("signed", [])
-    prefix = str(call.settings.get("prefix", ""))
-    facts, receiver = call.payload.get("facts") or {}, str(given.get("chat") or "").removeprefix(prefix)
-    sender = str(facts.get("chat") or "").removeprefix(prefix)
-    if signed and (not receiver or receiver == sender or ("chat" in facts and not sender)):
-        return None  # no receiver is a report, the sender as receiver a reminder, and an unknown sender could be either
+    if signed and to_itself(call):
+        return None
     whole = "\n".join(t for _n, _w, t in parts)
     faults = []
     lines = _LINE.findall(whole)
