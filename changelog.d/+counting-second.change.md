@@ -1,0 +1,1 @@
+- The flows that only count now have at most one second of a call together, so a hanging one cannot slow every call by three.

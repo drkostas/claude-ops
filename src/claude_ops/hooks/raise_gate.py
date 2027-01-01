@@ -60,6 +60,14 @@ failed (a count of tool faults, a check built on the failure flag, a review of a
 sees a success for a failed command whose output was piped into `tail` or `grep`, and nothing in
 the transcript says so.
 
+Both texts that hold a turn say for each failed tool how often it was called ("open: 20 calls, 1 failed since the last
+user record"), counted from the transcript (`call_counts`). The count begins at the newest user record that is not a
+tool result. Claude Code writes such records itself too (`isMeta`), also in the middle of a turn, so calls the turn
+made earlier can be missing from it. Every watched call with a result counts. One that is no fault (an `ignore` text,
+a command without one of `bash_shapes`, a piped failure) counts as a call and not as failed, and one without a result
+counts as neither. A program or module named in a command that cannot be parsed gets no number. The numbers are read
+only for a turn that is held, and never decide whether it is.
+
 It answers with `hookSpecificOutput.additionalContext`, the channel for feedback that is not an
 error, and it fails open on anything unexpected. It cannot loop: when the stop was already held once
 (`stop_hook_active`), the second stop goes through.
@@ -160,10 +168,18 @@ def faults(records: list[dict], cfg: Config) -> list[tuple[str, str]]:
     return [(tool, text) for tool, text, _name in named_faults(records, cfg)]
 
 
-def named_faults(records: list[dict], cfg: Config) -> list[tuple[str, str, str]]:
-    """`faults`, each with the name a person gives the tool: an MCP tool without its server, a command's program."""
+def _call_name(name: str, inp: dict, cfg: Config) -> str | None:
+    """The name a person gives the watched tool that this call runs, or None when the call is not watched."""
+    if cfg.tool_prefixes and name.startswith(cfg.tool_prefixes):
+        return name.split("__")[-1]
+    if name == "Bash" and isinstance(inp.get("command"), str):
+        return watched(inp["command"], cfg) or None
+    return None
+
+
+def _results(records: list[dict]):
+    """(call id, tool, input, result block) for each result of the turn."""
     calls: dict[str, tuple[str, dict]] = {}
-    found: list[tuple[str, str, str]] = []
     for rec in records[_turn_start(records):]:
         content = (rec.get("message") or {}).get("content")
         if not isinstance(content, list):
@@ -173,17 +189,62 @@ def named_faults(records: list[dict], cfg: Config) -> list[tuple[str, str, str]]
                 continue
             if b.get("type") == "tool_use":
                 calls[b.get("id", "")] = (b.get("name", ""), b.get("input") or {})
-            elif b.get("type") == "tool_result" and b.get("is_error") is True:
-                name, inp = calls.get(b.get("tool_use_id", ""), ("", {}))
-                text = _text(b.get("content"))
-                if any(s in text for s in cfg.ignore):
-                    continue
-                if cfg.tool_prefixes and name.startswith(cfg.tool_prefixes):
-                    found.append((name, text, name.split("__")[-1]))
-                elif name == "Bash" and isinstance(inp.get("command"), str) \
-                        and any(s in text for s in cfg.bash_shapes) and (program := watched(inp["command"], cfg)):
-                    found.append((name, text, program))
+            elif b.get("type") == "tool_result":
+                key = b.get("tool_use_id", "")
+                yield (key, *calls.get(key, ("", {})), b)
+
+
+def _is_fault(name: str, block: dict, cfg: Config) -> bool:
+    """True when this result of a watched call is a failure of the tool."""
+    if block.get("is_error") is not True:
+        return False
+    text = _text(block.get("content"))
+    if any(s in text for s in cfg.ignore):
+        return False
+    prefixed = bool(cfg.tool_prefixes) and name.startswith(cfg.tool_prefixes)
+    return prefixed or any(s in text for s in cfg.bash_shapes)
+
+
+def named_faults(records: list[dict], cfg: Config) -> list[tuple[str, str, str]]:
+    """`faults`, each with the name a person gives the tool: an MCP tool without its server, a command's program."""
+    found: list[tuple[str, str, str]] = []
+    for _id, name, inp, block in _results(records):
+        if _is_fault(name, block, cfg) and (short := _call_name(name, inp, cfg)) is not None:
+            found.append((name, _text(block.get("content")), short))
     return found
+
+
+def call_counts(records: list[dict], cfg: Config) -> dict[tuple[str, str], tuple[int, int]]:
+    """{(tool, name): (calls, failed)} for each watched tool with a failed call since the last user record. The two
+    parts of the key are the first and last of `named_faults`, so two servers' `list` and two programs stay apart. A
+    program that a command names which cannot be parsed is left out, because its number is not known."""
+    counts: dict[tuple[str, str], tuple[int, int]] = {}
+    seen: set[str] = set()
+    unread: list[str] = []
+    for key, name, inp, block in _results(records):
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            short = _call_name(name, inp, cfg)
+            parsed = short or name != "Bash" or commandline.simple_commands(inp["command"])
+        except Exception:  # noqa: BLE001 - one command that cannot be parsed must not remove the other numbers
+            parsed = False
+        if not parsed:
+            unread.append(str(inp))
+        elif short is not None:
+            calls, failed = counts.get((name, short), (0, 0))
+            counts[(name, short)] = (calls + 1, failed + _is_fault(name, block, cfg))
+    return {(tool, short): n for (tool, short), n in counts.items()
+            if n[1] and not (tool == "Bash" and any(short in text for text in unread))}
+
+
+def _count_lines(hit: list[tuple[str, str, str]], counts: dict) -> str:
+    """A paragraph with one line for each tool of `hit` that has a count, or ""."""
+    lines = [f"{name}: {counts[tool, name][0]} call{'' if counts[tool, name][0] == 1 else 's'}, "
+             f"{counts[tool, name][1]} failed since the last user record\n"
+             for tool, name in dict.fromkeys((t, n) for t, _text, n in hit) if (tool, name) in counts]
+    return "".join(lines) + "\n" if lines else ""
 
 
 def final_text(records: list[dict]) -> str:
@@ -261,7 +322,7 @@ def reports(text: str, name: str, cfg: Config) -> bool:
     return any(said.search(s) and any(wrong[i:i + 2]) for i, s in enumerate(sentences))
 
 
-def unrecorded(hit: list[tuple[str, str, str]], texts: list[str], cfg: Config) -> str | None:
+def unrecorded(hit: list[tuple[str, str, str]], texts: list[str], cfg: Config, records: list[dict]) -> str | None:
     """Why the turn may not end while no text of the record reports one of its failed tools, or None."""
     left = [f for f in hit if not any(reports(t, f[2], cfg) for t in texts)]
     if not left:
@@ -269,7 +330,7 @@ def unrecorded(hit: list[tuple[str, str, str]], texts: list[str], cfg: Config) -
     names = " and ".join(dict.fromkeys(f"`{name}`" for _tool, _text, name in left))
     first = " ".join(left[0][1].split())[:160]
     return (f"From the raise-gate hook. This turn a call to {names} failed, and nothing you recorded in this turn "
-            f"reports it:\n\n    {first}\n\n"
+            f"reports it:\n\n    {first}\n\n{_count_lines(left, call_counts(records, cfg))}"
             f"Send an item to the owner of the tool now, one that names {names} and says what failed (a tool that is "
             f"not yours is one you are the only witness to). If the fault was your own mistake or not worth an item, "
             f"say that with the name of the tool in a note on the item you work on. Your message needs no line about it.")
@@ -284,7 +345,7 @@ def check(records: list[dict], cfg: Config, session: str = "") -> str | None:
         return None
     texts = recorded(cfg, session, str(records[_turn_start(records)].get("timestamp") or ""))
     if texts is not None:
-        return unrecorded(hit, texts, cfg)
+        return unrecorded(hit, texts, cfg, records)
     if satisfied(final_text(records), cfg.heading, cfg.openings):
         return None
     tool, text, _name = hit[0]
@@ -294,7 +355,7 @@ def check(records: list[dict], cfg: Config, session: str = "") -> str | None:
     return (
         f"From the raise-gate hook. This turn a call to {tool} failed, and your message has no "
         f"{' or '.join(repr(w) for w in (cfg.heading, *cfg.openings))} line that says what was raised about it:\n\n"
-        f"    {first}\n\n"
+        f"    {first}\n\n{_count_lines(hit, call_counts(records, cfg))}"
         f"Raise it now (a tool that is not yours is one you are the only witness to), then end the "
         f"message with {named}. If the fault was your own mistake or not worth an "
         f"item, write {none}."
