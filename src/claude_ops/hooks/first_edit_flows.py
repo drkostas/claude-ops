@@ -34,7 +34,7 @@ COMMITS = 5
 PLACES = 5
 #: how much of the end of a conversation file is searched for a claim
 TRANSCRIPT_BYTES = 64 * 2**20
-#: how often the history is asked for again when git did not answer
+#: how often git is asked for one file when it does not answer
 TRIES = 2
 FORMAT = "--format=%h %ad %s"
 
@@ -211,12 +211,17 @@ def claim(call: flows.Call):
     if got is None:
         return None
     path, note = got
-    if f"claim\t{path}" in _marks(note):
+    had, tried = _marks(note), f"claim-try\t{path}"
+    if f"claim\t{path}" in had or had.count(tried) >= TRIES:
         return None
-    rel = tracked(path)
-    if rel is None:
-        return None
-    repo = github_remote.slug(_git(os.path.dirname(path), "remote", "get-url", "origin"))
+    try:
+        rel = tracked(path)
+        if rel is None:
+            return None
+        repo = github_remote.slug(_git(os.path.dirname(path), "remote", "get-url", "origin"))
+    except BaseException:                            # also the end of the flow's time, which is no `Exception`
+        _mark(note, tried)
+        raise
     # marked before the answer, so that a record that cannot be written ends the flow as broken and never holds for ever
     _mark(note, f"claim\t{path}")
     if repo is None or repo.lower() not in {str(r).lower() for r in named}:

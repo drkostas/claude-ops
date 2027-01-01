@@ -1,5 +1,6 @@
 """Flows that ask git, with a git that gives no answer. Each must end as broken: no answer is not "no"."""
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -28,7 +29,7 @@ ASKS = [
     ("git_flows:lose_edits", {}, "git add a.txt && git commit -m x && git reset --hard", "passed", ["diff", "--cached"]),
     ("git_flows:push_local", {"branches": ["main"]}, "git push", "held", ["symbolic-ref", "get-url"]),
     ("git_flows:push_local", {"branches": ["main"]}, "git push --all", "held", ["for-each-ref"]),
-    ("git_flows:shared_identity", {}, "git switch -c b && git config user.name A", "passed", ["symbolic-ref"]),
+    ("git_flows:push_local", {"branches": ["main"]}, "git switch -c b && git switch - && git push", "held", ["symbolic-ref"]),
     ("pr_flows:body", BODY, PR, "held", ["get-url"]),
     ("pr_flows:body", COST, f"{PR} -R example-org/service", "held", ["get-url", "diff"]),
     ("content_flows:repo_files", {}, COMMIT, "held", ["rev-parse", "diff", "ls-files", "MERGE_HEAD", "get-url"]),
@@ -74,6 +75,8 @@ def judge(tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_OPS_GUIDE_FILES", str(tmp_path / "notes"))
     monkeypatch.setattr(public_voice, "repo_visibility", lambda slug: "PUBLIC")
 
+    said = []
+
     def run(flow, settings, command, program=None, seconds=30):
         if program is not None:
             fake = tmp_path / "bin" / "git"
@@ -86,8 +89,10 @@ def judge(tmp_path, monkeypatch):
             "function": f"claude_ops.hooks.{flow}", "mode": "holds", "seconds": seconds, "settings": settings}}},
             {"tool_name": "Edit" if command is None else "Bash", "tool_input": edit if command is None else {"command": command},
              "cwd": str(repo), "session_id": "s1", "transcript_path": str(tmp_path / "talk.jsonl")})
-        lines = [json.loads(row) for f in tmp_path.glob("log-*.jsonl") for row in f.read_text().splitlines()]
-        return lines[-1]["result"] if lines else "none"
+        lines = [json.loads(row)["result"] for f in tmp_path.glob("log-*.jsonl") for row in f.read_text().splitlines()]
+        new = lines[len(said):]
+        said.extend(new)
+        return new[-1] if new else "none"
     return run
 
 
@@ -119,6 +124,58 @@ def test_a_claim_without_an_answer_is_asked_for_again(judge):
     killed = f"#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = get-url ] && kill -9 $$; done\nexec '{GIT}' \"$@\"\n"
     assert judge("first_edit_flows:claim", CLAIM, None, killed) == "broken"
     assert judge("first_edit_flows:claim", CLAIM, None, f"#!/bin/sh\nexec '{GIT}' \"$@\"\n") == "held"
+
+
+def test_a_claim_without_an_answer_is_asked_for_only_so_often(judge):
+    hangs = f"#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = get-url ] && exec /bin/sleep 20; done\nexec '{GIT}' \"$@\"\n"
+    assert [judge("first_edit_flows:claim", CLAIM, None, hangs, 1) for _ in range(4)] == ["broken", "broken", "none", "none"]
+
+
+def test_edits_before_git_tracks_a_file_use_up_no_claim(judge, tmp_path):
+    repo = tmp_path / "repo"
+    git(repo, "rm", "-q", "--cached", "a.txt")
+    assert [judge("first_edit_flows:claim", CLAIM, None) for _ in range(3)] == ["none"] * 3
+    git(repo, "add", "a.txt")
+    assert judge("first_edit_flows:claim", CLAIM, None) == "held"
+
+
+#: lines that tell the answer, so that git is asked only what the answer needs, or nothing
+TOLD = [
+    ("git_flows:shared_identity", "git switch -c b && git config user.email a@example.org", "held"),
+    ("git_flows:shared_identity", "git checkout a.txt && git config user.email a@example.org", "held"),
+    ("git_flows:shared_identity", "git branch -m b c && git config user.email a@example.org", "held"),
+    ("git_flows:commit_on_main", "git switch -c b && git commit -m x", "passed"),
+    ("git_flows:push_local", "git branch -m b c && git push origin b", "passed"),
+    ("git_flows:lose_edits", "git add a.txt && git commit -m x && git switch -c b", "none"),
+]
+
+
+@pytest.mark.parametrize("flow, command, want", TOLD)
+def test_git_is_not_asked_what_the_line_tells(judge, tmp_path, flow, command, want):
+    git(tmp_path / "repo", "worktree", "add", "-q", "-b", "work", str(tmp_path / "work"))
+    (tmp_path / "work" / "a.txt").write_text("b\n")
+    assert judge(flow, {}, f"cd ../work && {command}", SILENT["is killed"]) == want
+
+
+def test_a_push_of_a_new_local_branch_asks_only_for_the_address(judge):
+    program = f"#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = symbolic-ref ] && kill -9 $$; done\nexec '{GIT}' \"$@\"\n"
+    assert judge("git_flows:push_local", {}, "git switch -c proof/x && git push", program) == "held"
+    assert judge("git_flows:push_local", {}, "git push origin proof/x", SILENT["is killed"]) == "broken"
+
+
+@pytest.mark.parametrize("flow, settings, command, want", [
+    ("git_flows:commit_on_main", {}, "commit -m x", "passed"),
+    ("git_flows:lose_edits", {}, "reset --hard", "passed"),
+    ("content_flows:push_shapes", {"repositories": ["^example-org/"]}, "push", "none")])
+def test_a_folder_nobody_may_enter_is_an_answer(judge, tmp_path, flow, settings, command, want):
+    shut = tmp_path / "repo" / "sub"
+    shut.chmod(0)
+    try:
+        if os.access(shut, os.X_OK):
+            pytest.skip("this user may enter every folder")
+        assert judge(flow, settings, f"git -C sub {command}") == want
+    finally:
+        shut.chmod(0o755)
 
 
 def test_every_flow_asks_through_the_frame():

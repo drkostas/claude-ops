@@ -302,9 +302,10 @@ class Line:
         self.gone: list[str] = []
 
     def tree(self, inv: dict) -> tuple[Git, Tree] | None:
-        """git in the folder of this command and its work tree. None for a folder that is not there yet, or in none."""
+        """git in the folder of this command and its work tree. None for a folder that is not there
+        yet, that nobody may enter, or in none."""
         d = os.path.abspath(inv["dir"])
-        if not os.path.isdir(d):
+        if not os.path.isdir(d) or not os.access(d, os.X_OK):
             return None
         while d not in self.new and not os.path.exists(os.path.join(d, ".git")):
             if d == os.path.dirname(d):

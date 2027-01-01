@@ -133,8 +133,9 @@ IDENTITY = re.compile(r"(?:user|author|committer)\.(?:name|email)", re.I)
 
 
 def ask(folder: str, *args: str) -> str:
-    """git's answer in this folder, or "" when it says no or the folder is not there yet. No answer raises."""
-    if not os.path.isdir(folder):
+    """git's answer in this folder, or "" when it says no, as for a folder that is not there yet or that nobody may enter. No
+    answer raises."""
+    if not os.path.isdir(folder) or not os.access(folder, os.X_OK):
         return ""
     p = flows.ended(["git", "--no-optional-locks", *args], cwd=folder, timeout=GIT_SECONDS)
     return p.stdout.decode(errors="replace").strip() if p.returncode == 0 else ""
@@ -216,12 +217,14 @@ _CLONE_VALUES = {"-b", "--branch", "-o", "--origin", "--depth", "--reference", "
 
 
 class _Line:
-    """What the earlier commands of a line did to each repository: the ones it made, and the branch each is on."""
+    """What the earlier commands of a line did to each repository: the ones it made, and the branch each is on. The
+    commands that may move a branch are kept, and git is asked about them only once a flow needs a branch."""
 
     def __init__(self):
+        self.moves: dict[str, list[dict]] = {}
         self.made: set[str] = set()
         self.on: dict[str, str] = {}
-        self.before: dict[str, str] = {}
+        self.before: dict[str, str | None] = {}     # None is the branch that git has now
 
     def fresh(self, folder: str) -> bool:
         """Whether the folder is in a repository that the line itself made."""
@@ -239,23 +242,34 @@ class _Line:
 
     def branch(self, folder: str) -> str:
         root = self.root(folder)
-        return self.on.get(root) or ask(root, "symbolic-ref", "--quiet", "--short", "HEAD")
+        for inv in self.moves.pop(root, []):
+            self._move(root, inv)
+        return self.on.get(root) or self._head(root)
+
+    @staticmethod
+    def _head(root: str) -> str:
+        return ask(root, "symbolic-ref", "--quiet", "--short", "HEAD")
 
     def _goes(self, root: str, name: str) -> None:
-        self.before[root], self.on[root] = self.branch(root) or NO_BRANCH, name
+        self.before[root], self.on[root] = self.on.get(root), name
 
     def see(self, inv: dict) -> None:
-        sub, args, root = inv["sub"], inv["args"], self.root(inv["dir"])
+        sub, args = inv["sub"], inv["args"]
         if sub == "init":
             if _makes(inv):
                 self.made.add(_made_by(inv))
-        elif sub == "pr-checkout":
-            self._goes(root, NO_BRANCH)              # the branch of the pull request, whose name is not on the line
         elif sub == "clone":
             plain = _plain(args, _CLONE_VALUES)
             if plain:
                 name = plain[1] if plain[1:] else re.sub(r"\.git$", "", re.split(r"[/:]", plain[0].rstrip("/"))[-1])
                 self.made.add(os.path.normpath(os.path.join(inv["dir"], name)))
+        else:
+            self.moves.setdefault(self.root(inv["dir"]), []).append(inv)
+
+    def _move(self, root: str, inv: dict) -> None:
+        sub, args = inv["sub"], inv["args"]
+        if sub == "pr-checkout":
+            self._goes(root, NO_BRANCH)              # the branch of the pull request, whose name is not on the line
         elif sub in _NEW_BRANCH:
             new = _values(args, *_NEW_BRANCH[sub])
             plain = [a for a in args if a == "-" or not a.startswith("-")]
@@ -264,12 +278,12 @@ class _Line:
             elif "--" in args or len(plain) != 1 or (sub == "checkout" and _is_file(inv["dir"], plain[0])):
                 return                               # files, or nothing that moves HEAD
             elif plain[0] in ("-", "@{-1}"):
-                self._goes(root, self.before.get(root, NO_BRANCH))
+                self._goes(root, (self.before[root] or self._head(root) or NO_BRANCH) if root in self.before else NO_BRANCH)
             else:
                 self._goes(root, NO_BRANCH if {"--detach", "-d"} & set(args) else plain[0])
         elif sub == "branch" and {"-m", "-M", "--move"} & set(args):
             plain = _plain(args, set())
-            if len(plain) == 1 or plain[:1] == [self.branch(root)]:
+            if len(plain) == 1 or plain[:1] == [self.on.get(root) or self._head(root)]:
                 self.on[root] = plain[-1]
         elif sub == "symbolic-ref":
             plain = _plain(args, {"-m"})
@@ -412,16 +426,18 @@ def lose_edits(call: flows.Call):
     if not re.search(r"\b(?:reset|checkout|switch|restore)\b", call.command):
         return None
     moment, line = False, _Line()
-    saved: dict[str, _Saved] = {}
+    saved: dict[str, tuple[_Saved, list[dict]]] = {}
     for inv in _placed(call):
         at = line.root(inv["dir"])
-        kept = saved.setdefault(at, _Saved())
-        kept.see(inv)
+        kept, unread = saved.setdefault(at, (_Saved(), []))
+        unread.append(inv)
         line.see(inv)
         lost = None if line.fresh(inv["dir"]) else _would_lose(inv)
         if lost is None:
             continue
         moment = True
+        while lost and unread:                       # what was saved counts only when something is lost
+            kept.see(unread.pop(0))
         left = set(lost.splitlines()) - kept.committed - kept.stashed
         if left and not _copied(call, inv, at, left):
             return flows.Hold("There are edits here that no commit holds, and this deletes them for good. Commit them on a "
