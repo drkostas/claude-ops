@@ -3,10 +3,12 @@ escaped one, a plain shell glob and an unrelated program all go through."""
 import io
 import json
 import pathlib
+import shutil
+import subprocess
 
 import pytest
 
-from claude_ops.hooks import quoted_globs as qg
+from claude_ops.hooks import chain, quoted_globs as qg
 
 
 def why(command, argv=None):
@@ -187,3 +189,95 @@ def test_a_quoted_pattern_that_begins_like_another_one_is_quoted(command):
 
 def test_a_bare_pattern_beside_a_quoted_flag_that_begins_like_it_is_seen():
     assert why("grep -rn x . --include=*.ts '--include=*.tsx'")
+
+
+# --- --repair ---------------------------------------------------------------------------------------
+
+REPAIRS = [
+    ("grep -rn x --include=*.py src", "grep -rn x --include='*.py' src"),
+    ("find . -name *.md", "find . -name '*.md'"),
+    ("find . -name *.py; grep -rn x --include=*.md .", "find . -name '*.py'; grep -rn x --include='*.md' ."),
+    ("grep -r a --include=*.py . && grep -r b --include=*.py .", "grep -r a --include='*.py' . && grep -r b --include='*.py' ."),
+    ("ls *.py; grep -r x --include=*.py .", "ls *.py; grep -r x --include='*.py' ."),
+    ("n=$(find . -name *.py)", "n=$(find . -name '*.py')"),
+    ("timeout 60 grep -r x --include=*.py .", "timeout 60 grep -r x --include='*.py' ."),
+    ("rtk bypass find . -name *.py", "rtk bypass find . -name '*.py'"),
+    ("ls | xargs -n 1 grep x --include=*.py", "ls | xargs -n 1 grep x --include='*.py'"),
+    ("find . -name [ab]?.txt|wc -l", "find . -name '[ab]?.txt'|wc -l"),
+    ("grep -r --include=*.py x . >out 2>&1", "grep -r --include='*.py' x . >out 2>&1"),
+]
+
+NOT_REPAIRED = [
+    "find . -name $P*.py",                                   # quotes would stop the variable
+    "find . -name *.{js,ts}",                                # and the brace list
+    "find ~ -path ~/*.py",
+    "find . -name *(a|b)",                                   # or in brackets
+    "find . -name  *.py",                                    # not written the way it is found
+    "find . -name *.py; echo -name *.py",                    # which one is find's?
+    'echo "a -name *.py "; find . -name  *.py',              # the only plain place is another program's text
+    "bash -c 'grep -r x --include=*.py .'",
+    'bash -c "grep -r x --include=*.py ."',
+    "find . -name *.py; bash -c 'grep -r x --include=*.py .'",
+    "bash <<EOF\ngrep -r x --include=*.py .\nEOF",
+]
+
+
+@pytest.mark.parametrize("command,new", REPAIRS)
+def test_repair_quotes_the_refused_values_and_nothing_else(command, new):
+    assert why(command), "without --repair it is refused"
+    assert qg.repaired(command, qg.flags([])) == new
+    assert why(new) is None
+
+
+@pytest.mark.parametrize("command", NOT_REPAIRED)
+def test_repair_leaves_the_refusal_when_it_is_not_certain(command, monkeypatch, capsys):
+    assert qg.repaired(command, qg.flags([])) is None
+    payload = {"tool_name": "Bash", "tool_input": {"command": command}}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    assert why(command), "a near miss that is not refused at all would prove nothing"
+    assert qg.main(["--repair"]) == 2
+    got = capsys.readouterr()
+    assert got.out == "" and got.err == f"Blocked: {why(command)}\n"
+
+
+def test_main_with_repair_answers_with_the_changed_input(monkeypatch, capsys):
+    tool_input = {"command": "grep -rn x --include=*.py src", "description": "search", "timeout": 5}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"tool_name": "Bash", "tool_input": tool_input})))
+    assert qg.main(["--repair"]) == 0
+    got = capsys.readouterr()
+    spec = json.loads(got.out)["hookSpecificOutput"]
+    assert got.err == "" and set(spec) == {"hookEventName", "updatedInput", "additionalContext"}
+    assert spec["updatedInput"] == {**tool_input, "command": "grep -rn x --include='*.py' src"}
+    assert spec["additionalContext"] == "The hook quoted --include='*.py', which the shell would have expanded."
+
+
+def test_repair_says_nothing_about_a_quoted_command(monkeypatch, capsys):
+    payload = {"tool_name": "Bash", "tool_input": {"command": "find . -name '*.py'; ls *.py"}}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    assert qg.main(["--repair"]) == 0
+    assert capsys.readouterr() == ("", "")
+
+
+def test_a_later_step_of_the_chain_sees_the_repaired_command(tmp_path, monkeypatch):
+    (tmp_path / "h_sees.py").write_text(
+        "import json, sys\ndef main(argv=None):\n"
+        "    print('Blocked: saw ' + json.load(sys.stdin)['tool_input']['command'], file=sys.stderr)\n    return 2\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("CLAUDE_OPS_HOOK_CHAIN_STATE", str(tmp_path / "state"))
+    raw = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                      "tool_input": {"command": "find . -name *.py"}, "cwd": "/"})
+    rc, _, err = chain.chain(raw, [{"module": "claude_ops.hooks.quoted_globs", "args": ["--repair"]}, {"module": "h_sees"}])
+    assert rc == 2 and "saw find . -name '*.py'" in err
+
+
+@pytest.mark.parametrize("shell", ["bash", "zsh"])
+def test_a_repaired_command_finds_the_same_with_and_without_matching_files(shell, tmp_path):
+    if not shutil.which(shell):
+        pytest.skip(f"no {shell}")
+    new = qg.repaired("find . -name *.md", qg.flags([]))
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "deep.md").write_text("")
+    run = lambda: subprocess.run([shell, "-c", new], cwd=tmp_path, capture_output=True, text=True).stdout.split()
+    assert run() == ["./sub/deep.md"]
+    (tmp_path / "top.md").write_text("")
+    assert sorted(run()) == ["./sub/deep.md", "./top.md"]

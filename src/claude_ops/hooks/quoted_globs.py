@@ -22,6 +22,13 @@ it prevents. A bare `ls *.py` is left alone: there the expansion is the point. O
 to a pattern-taking flag of a program that owns that flag is read at all, and a value that appears
 quoted or backslash-escaped anywhere on the line goes through untouched.
 
+With `--repair` the hook puts the quotes in itself where it is certain, so the command does not have
+to be sent a second time: it exits 0 and answers with an `updatedInput` whose command has each
+refused value in single quotes, and a sentence that names them. It gives no permission decision.
+It refuses as without the flag when a value holds a character whose meaning single quotes would
+change, when it cannot tell which text on the line the flag owns, when a pattern stands in a string
+or a here-document given to a shell, or when quoting would change any word of the line.
+
 The flags are in a JSON file, so a program this package has never heard of can be covered without a
 release:
 
@@ -173,11 +180,47 @@ def check(payload: dict, argv: list[str] | None = None) -> str | None:
             f"answer, and under bash it silently searches the wrong set. Write {commandline.named(fixes)}")
 
 
+#: a value with one of these means something else inside single quotes
+UNSAFE = re.compile(r"""[$`{~'"\\]""")
+
+
+def _read(command: str) -> list[tuple]:
+    """What quoting must not change: the words of each simple command and its here-document."""
+    return [(c["words"], c["heredoc"]) for c in commandline.parse(command)]
+
+
+def repaired(command: str, table: dict[str, tuple[str, ...]]) -> str | None:
+    """The command with every refused pattern in single quotes, or None when that is not certain."""
+    bare, fixes, _ = found(command, table)
+    new = command
+    for shown, fix in dict(zip(bare, fixes)).items():
+        written = shown.strip("`")
+        if UNSAFE.search(written):
+            return None
+        # a whole word as written; `(` or a quote right after it would belong to the same word
+        new, places = re.subn(rf"(?<!\S){re.escape(written)}(?=$|[ \t\n;&|)])", lambda _m: fix, new)
+        # more places than findings: one of them is another program's text
+        if places != bare.count(shown):
+            return None
+    if new == command or found(new, table)[0] or _read(new) != _read(command):
+        return None
+    return new
+
+
 @ending.ends
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     payload = json.load(sys.stdin)
     why = check(payload, args)
+    if why and "--repair" in args:
+        tool_input, table = payload["tool_input"], flags(args)
+        command = str(tool_input["command"])
+        new = repaired(command, table)
+        if new is not None:
+            note = f"The hook quoted {commandline.named(found(command, table)[1])}, which the shell would have expanded."
+            spec = {"hookEventName": "PreToolUse", "updatedInput": {**tool_input, "command": new}, "additionalContext": note}
+            print(json.dumps({"hookSpecificOutput": spec}))
+            return 0
     if why:
         print(f"Blocked: {why}", file=sys.stderr)
         return 2
