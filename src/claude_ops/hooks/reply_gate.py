@@ -216,12 +216,12 @@ def _exempt(cfg: Config, deadline: float, session: str) -> bool:
     return done is None or done.returncode != NOT_EXEMPT
 
 
-def _log(folder: Path, session: str, key: str, n: int, counted: bool) -> None:
+def _log(folder: Path, session: str, key: str, n: int, counted: bool, **more) -> None:
     try:
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         with open(folder / "holds.jsonl", "a", encoding="utf-8") as fh:
             fh.write(json.dumps({"at": round(time.time()), "session": session, "key": key, "hold": n,
-                                 **({"counted": True} if counted else {})}) + "\n")
+                                 **({"counted": True} if counted else {}), **more}) + "\n")
     except OSError:
         pass
 
@@ -246,7 +246,11 @@ def check(event: dict, cfg: Config, folder: Path | None = None, records: list[di
     if found is None:
         return None
     wanted: list[tuple[str, str, str]] = []
-    if (why := long_text(records, cfg)) and not _exempt(cfg, deadline, session):
+    why = long_text(records, cfg)
+    if why and _exempt(cfg, deadline, session):
+        # written down all the same, so that a count says how much the exemption leaves out
+        _log(folder or state_folder(), session, "exempt_text", 0, True)
+    elif why:
         wanted.append((f"text:{start.get('uuid') or start.get('timestamp')}", why, ""))
     wanted += found
     if not wanted:
@@ -268,7 +272,9 @@ def check(event: dict, cfg: Config, folder: Path | None = None, records: list[di
             continue
         counts[slot] = [times + 1, now]
         if times < cfg.holds:
-            _log(folder or state_folder(), session, key.partition(":")[0], times + 1, silent)
+            # a fault keeps its whole key, which names what failed
+            name = key if key.startswith("broken:") else key.partition(":")[0]
+            _log(folder or state_folder(), session, name, times + 1, silent, **({"ride": True} if kind == "ride" else {}))
             if not silent:
                 held.append(why)
         elif not silent:
@@ -280,7 +286,9 @@ def check(event: dict, cfg: Config, folder: Path | None = None, records: list[di
         return None
     for key, why in let_go:
         if cfg.gave_up:
-            _run(cfg.gave_up, deadline, session, key, why)
+            done = _run(cfg.gave_up, deadline, session, key, why)
+            if done is None or done.returncode != 0:
+                _log(folder or state_folder(), session, "gave_up_not_told", 0, False, about=key)
     return "\n\n".join(held + riders) if held else None
 
 
