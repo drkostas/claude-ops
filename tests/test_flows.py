@@ -1,8 +1,12 @@
 """The frame that runs many small checks: modes, one answer, alarms, the override, broken and slow flows."""
 import io
 import json
+import os
 import signal
+import subprocess
+import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -142,3 +146,16 @@ def test_unreadable_settings_count_as_not_judged(tmp_path, monkeypatch):
     path.write_text("[")
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(bash("ls"))))
     assert isinstance(flows.main(["--config", str(path)]), ending.Unjudged)
+
+
+def test_run_as_a_program_the_answers_of_a_function_are_still_known(tmp_path):
+    (tmp_path / "mine.py").write_text("from claude_ops.hooks import flows\n\ndef fine(call):\n    return flows.Pass()\n")
+    path = tmp_path / "flows.json"
+    path.write_text(json.dumps({"log": str(tmp_path / "log.jsonl"), "path": [str(tmp_path)],
+                                "flows": {"a": {"function": "mine:fine", "mode": "holds"}}}))
+    source = str(Path(flows.__file__).parents[2])
+    ran = subprocess.run([sys.executable, "-P", "-m", "claude_ops.hooks.flows", "--config", str(path)],
+                         input=json.dumps(bash("ls")), text=True, capture_output=True,
+                         env={**os.environ, "PYTHONPATH": source})
+    assert (ran.returncode, ran.stderr) == (0, "")
+    assert results(tmp_path) == [("a", "passed")]

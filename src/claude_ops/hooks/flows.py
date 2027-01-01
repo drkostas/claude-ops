@@ -397,4 +397,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # `-m` loads this file as `__main__`, a second copy beside the one a function imports, whose `Pass` and `Hold`
+    # would not be these. So the copy that the functions see does the work.
+    from claude_ops.hooks import flows
+
+    sys.exit(flows.main())
