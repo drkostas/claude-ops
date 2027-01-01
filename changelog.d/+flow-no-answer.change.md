@@ -1,0 +1,1 @@
+- A flow that asks git and gets no answer (git takes too long, is killed or does not start) is logged as `broken`. Before, no answer counted as a "no", so a commit on the main branch could pass on a busy machine.

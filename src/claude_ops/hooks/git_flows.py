@@ -1,5 +1,5 @@
 """Flows for git commands, run by `claude_ops.hooks.flows`. The first two read the command line only. The others ask git
-about the repository where the line alone does not tell, and a question git does not answer holds nothing.
+about the repository where the line alone does not tell, and a question git does not answer makes the flow broken.
 
     "git-stage-all": {"function": "claude_ops.hooks.git_flows:stage_all", "tools": "Bash"},
     "git-no-verify": {"function": "claude_ops.hooks.git_flows:no_verify", "tools": "Bash"},
@@ -18,7 +18,6 @@ import fnmatch
 import glob
 import os
 import re
-import subprocess
 
 from claude_ops import github_remote
 from claude_ops.hooks import commandline, flows
@@ -134,11 +133,10 @@ IDENTITY = re.compile(r"(?:user|author|committer)\.(?:name|email)", re.I)
 
 
 def ask(folder: str, *args: str) -> str:
-    """git's answer in this folder, or "" when it gives none."""
-    try:
-        p = subprocess.run(["git", "--no-optional-locks", *args], cwd=folder, capture_output=True, timeout=GIT_SECONDS)
-    except (OSError, ValueError, subprocess.SubprocessError):
+    """git's answer in this folder, or "" when it says no or the folder is not there yet. No answer raises."""
+    if not os.path.isdir(folder):
         return ""
+    p = flows.ended(["git", "--no-optional-locks", *args], cwd=folder, timeout=GIT_SECONDS)
     return p.stdout.decode(errors="replace").strip() if p.returncode == 0 else ""
 
 

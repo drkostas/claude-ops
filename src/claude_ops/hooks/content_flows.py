@@ -49,7 +49,7 @@ from pathlib import Path
 from claude_ops import github_remote, secret_shapes
 from claude_ops.hooks import commandline as cl
 from claude_ops.hooks import public_voice
-from claude_ops.hooks.flows import Call, Hold, Pass
+from claude_ops.hooks.flows import Call, Hold, Pass, ended
 
 INSTRUCTIONS = [r"(^|/)(CLAUDE|AGENTS|GEMINI|MEMORY|SKILL)(\.local)?\.md$", r"(^|/)\.claude/", r"(^|/)memory/[^/]+\.md$"]
 SCRATCH = [r"(?i)(^|/)(([^/]*[-_ ])?(scratch|plan|findings|handover)|notes?|todo)\.md$"]
@@ -72,8 +72,16 @@ LOOKS = 1000
 NAMED = 4
 
 
-class GitDidNotAnswer(Exception):
-    pass
+class Git(cl.Git):
+    """git for a flow: None is git's "no", and no answer raises (`flows.ended`), also in the helpers of `commandline`."""
+
+    def run(self, *args: str, ok: tuple = (0,)) -> bytes | None:
+        p = ended(self.argv(*args), cwd=self.cwd, timeout=cl.GIT_TIMEOUT_S)
+        return p.stdout[:cl.DIFF_LIMIT] if p.returncode in ok else None
+
+
+class GitRefused(Exception):
+    """git said no to a question that it has to answer."""
 
 
 class GitHubDidNotAnswer(Exception):
@@ -84,10 +92,10 @@ class TooMuchToRead(Exception):
     pass
 
 
-def _ask(g: cl.Git, *args: str) -> str:
+def _ask(g: Git, *args: str) -> str:
     out = g.run(*args)
     if out is None:
-        raise GitDidNotAnswer
+        raise GitRefused
     if len(out) >= cl.DIFF_LIMIT:
         raise TooMuchToRead
     return out.decode(errors="replace")
@@ -113,7 +121,7 @@ def _under(patterns: list[str], path: str) -> bool:
 class Commit:
     """What one `git commit` would record: `files` is path -> (whether it is new, whether the index holds its content)."""
 
-    def __init__(self, g: cl.Git, top: str, base: str, files: dict[str, tuple[bool, bool]], untracked: set[str]):
+    def __init__(self, g: Git, top: str, base: str, files: dict[str, tuple[bool, bool]], untracked: set[str]):
         self.g, self.top, self.base, self.files, self.untracked = g, top, base, files, untracked
         self._slug: str | None = None
         self.looks = 0
@@ -121,7 +129,8 @@ class Commit:
     @property
     def slug(self) -> str:
         if self._slug is None:
-            self._slug = github_remote.of_folder(self.top) or ""
+            said = Git(self.top, []).run("remote", "get-url", "origin")
+            self._slug = github_remote.slug((said or b"").decode(errors="replace")) or ""
         return self._slug
 
     def allowed(self, path: str, settings: dict) -> bool:
@@ -184,7 +193,7 @@ class Commit:
 class Tree:
     """One work tree while the line goes on: what the next commit would take, and which commit it comes after."""
 
-    def __init__(self, g: cl.Git, top: str):
+    def __init__(self, g: Git, top: str):
         self.g, self.top, self.base = g, top, g.base()
         self.real = os.path.realpath(top)
         self.removed: list[str] = []               # what the line took out of the index, as absolute paths
@@ -204,7 +213,7 @@ class Tree:
     def full(self, path: str) -> str:
         return os.path.join(self.real, path)
 
-    def _status(self, g: cl.Git, *args: str) -> tuple[dict[str, bool], list[str]]:
+    def _status(self, g: Git, *args: str) -> tuple[dict[str, bool], list[str]]:
         """(the files a diff changes, and whether each is new; the files it deletes)."""
         words = _ask(g, "diff", "--name-status", "--no-renames", "-z", *args).split("\0")
         found = list(zip(words[::2], words[1::2]))
@@ -216,13 +225,13 @@ class Tree:
         held = [p for p, (_, index) in self.files.items() if not index and p not in untracked]
         self.base, self._files = base, None
         if held:
-            now = self._status(cl.Git(self.top, self.g.globals), base, "--", *held)[0]
+            now = self._status(Git(self.top, self.g.globals), base, "--", *held)[0]
             for p in held:
                 self.files.pop(p, None)
             self.files.update({p: (new, False) for p, new in now.items()})
         self.files.update(untracked)
 
-    def take(self, g: cl.Git, specs: list[str], gone: list[str], others: bool, force: bool = False) -> None:
+    def take(self, g: Git, specs: list[str], gone: list[str], others: bool, force: bool = False) -> None:
         """What `git add` of these pathspecs stages (all tracked files for none of them). `gone` was deleted on the line."""
         changed, deleted = self._status(g, self.base, *(["--", *specs] if specs else []))
         # a name with a slash at its end is a repository inside this one, and git records only which commit it is at
@@ -241,7 +250,7 @@ class Tree:
         for p in [p for p in self.files if _under(paths, self.full(p))]:
             del self.files[p]
 
-    def commit(self, g: cl.Git, plan: dict, names: dict, gone: list[str], amend: bool) -> Commit:
+    def commit(self, g: Git, plan: dict, names: dict, gone: list[str], amend: bool) -> Commit:
         if self.unclear or self.lost:
             self.lost = self.lost or amend
             return Commit(g, self.top, self.base, {}, set())
@@ -292,7 +301,7 @@ class Line:
         self.new: dict[str, tempfile.TemporaryDirectory] = {}     # a repository the line creates, and a stand-in for it
         self.gone: list[str] = []
 
-    def tree(self, inv: dict) -> tuple[cl.Git, Tree] | None:
+    def tree(self, inv: dict) -> tuple[Git, Tree] | None:
         """git in the folder of this command and its work tree. None for a folder that is not there yet, or in none."""
         d = os.path.abspath(inv["dir"])
         if not os.path.isdir(d):
@@ -302,7 +311,7 @@ class Line:
                 return None
             d = os.path.dirname(d)
         given = ["--git-dir", self.new[d].name, "--work-tree", d] if d in self.new else inv["globals"]
-        g = cl.Git(inv["dir"], given)
+        g = Git(inv["dir"], given)
         if d not in self.trees:
             self.trees[d] = Tree(g, d)
         return g, self.trees[d]
@@ -312,7 +321,7 @@ class Line:
         d = os.path.abspath(os.path.join(inv["dir"], *named[-1:]))
         if os.path.isdir(d) and not os.path.exists(os.path.join(d, ".git")):
             self.new[d] = tempfile.TemporaryDirectory()
-            _ask(cl.Git(d, []), "init", "-q", "--bare", self.new[d].name)
+            _ask(Git(d, []), "init", "-q", "--bare", self.new[d].name)
 
     def acts(self, command: str, cwd: str, depth: int = 2) -> Iterator[tuple[Commit | dict, Tree]]:
         """Each commit, and each push as `push_plans` gives it, with its work tree at that moment."""
@@ -342,11 +351,11 @@ class Line:
                     yield tree.commit(g, plan, names, self.gone, "--amend" in inv["args"]), tree
             elif inv["sub"] == "push":
                 for plan in cl.push_plans(shlex.join(["git", "-C", inv["dir"], *inv["globals"], "push", *inv["args"]]), here):
-                    yield plan, tree
+                    yield {**plan, "git": Git(plan["git"].cwd, plan["git"].globals)}, tree
             else:
                 self.step(inv, g, tree, names, command)
 
-    def step(self, inv: dict, g: cl.Git, tree: Tree, names: dict, command: str) -> None:
+    def step(self, inv: dict, g: Git, tree: Tree, names: dict, command: str) -> None:
         """One git command that changes what the next commit takes."""
         sub, args = inv["sub"], inv["args"]
         plain = [cl.expand(a, names) for a in args if not a.startswith("-")]
@@ -402,7 +411,7 @@ class Line:
             tree.files.clear()
 
     @staticmethod
-    def commit_of(g: cl.Git, name: str) -> str | None:
+    def commit_of(g: Git, name: str) -> str | None:
         out = g.run("rev-parse", "--verify", "--quiet", "--end-of-options", name + "^{commit}")
         return out.decode().strip() if out else None
 

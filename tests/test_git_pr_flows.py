@@ -283,10 +283,3 @@ def test_without_words_no_body_is_held(place):
 def test_a_repository_that_works_on_its_main_branch(place):
     assert answer(git_flows.commit_on_main, "Bash", {"command": "git commit -m x"}, place / "main",
                   {"direct": ["example-org/*"]}) == "passed"
-
-
-def test_git_that_cannot_run_holds_nothing(place, monkeypatch):
-    monkeypatch.setenv("PATH", "/nowhere")
-    for flow, where, command, _want in CASES:
-        if flow in (git_flows.commit_on_main, git_flows.lose_edits):
-            assert answer(flow, "Bash", {"command": command}, place / where) != "held"
