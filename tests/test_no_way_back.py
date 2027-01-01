@@ -4,6 +4,7 @@ Everything here is invented. No command is run, the folders live in the test's o
 remote nobody ever calls: a branch is known to be there by the note that git keeps of it."""
 import json
 import subprocess
+import time
 import sys
 
 import pytest
@@ -282,12 +283,53 @@ def test_reading_it_goes_through(home, command):
     assert run(home, command, cfg=with_writes(home)) is None
 
 
+@pytest.mark.parametrize("sql", [
+    "SELECT 1 \\gset\nUPDATE t SET a=1", "SELECT 1 \\g\nDELETE FROM t", "SELECT 'x' \\gexec",
+    "CREATE TEMP TABLE t(a int); COPY t FROM STDIN;\n1\n\\.\nUPDATE event SET a=1;",
+    "\\copy event from x.csv", "\\copy event (a, b) from 'x.csv' csv", 'COPY "My Table" FROM STDIN;',
+    "CREATE TEMP TABLE t(a int); DROP TABLE t, event", "CREATE TEMP TABLE t(a int); TRUNCATE t, event",
+    "DO $$ BEGIN UPDATE t SET a=1; END $$", "EXPLAIN ANALYZE UPDATE t SET a=1", "EXPLAIN (ANALYZE, BUFFERS) DELETE FROM t",
+    "PREPARE q AS UPDATE t SET a=1; EXECUTE q", "SELECT * INTO newt FROM t", "WITH a AS (SELECT 1) UPDATE ONLY t x SET a=1",
+    "SELECT $$it's$$; UPDATE t SET a='x'", "SELECT \"a'\"; UPDATE t SET a='b'", 'SELECT "--" ; UPDATE t SET a=1',
+    "CREATE TABLE x AS SELECT * FROM pg_temp.y", "CREATE VIEW v AS SELECT pg_temp.f()", "CREATE INDEX ON event (a)",
+    "UPDATE public.event SET a=1", 'INSERT INTO "Event" VALUES (1)', "/* a /* b */ c */ DELETE FROM t", "CREATE SCHEMA x",
+])
+def test_every_way_to_write_is_seen(sql):
+    assert hook.changing(sql)
+
+
+@pytest.mark.parametrize("sql", [
+    "CREATE TEMP TABLE t(a int); CREATE INDEX ON t(a); CREATE UNIQUE INDEX i ON t (a)", "SELECT 1 INTO TEMP x; INSERT INTO x VALUES (1)",
+    "CREATE TEMP TABLE t(a int); WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x", "INSERT INTO pg_temp.t VALUES (1)",
+    "CREATE TEMP TABLE pg_temp.t(a int); INSERT INTO t VALUES (1); DROP TABLE IF EXISTS t", "DROP FUNCTION pg_temp.f(int)",
+    'SELECT "a; UPDATE b" FROM t', "SELECT E'it\\'s; UPDATE t set a=1; '", "SELECT $a$ it's $a$, 1; SELECT 'x; UPDATE t set a=1'",
+    "/* /* */ ; UPDATE t SET a=1 */ SELECT 1", "\\echo done; UPDATE later", 'WITH a AS (SELECT "UPDATE x set" FROM t) SELECT 1',
+    "SELECT * FROM t FOR UPDATE", "WITH a AS (SELECT 1) SELECT * FROM t FOR UPDATE OF t", "SET statement_timeout = 0; SHOW all", "DO $$ BEGIN PERFORM 1; END $$",
+    "EXPLAIN UPDATE t SET a=1", "EXPLAIN ANALYZE SELECT 1", "SELECT update_x(), update_log FROM created", "\\copy (select * from t) to 'x.csv'",
+    "COPY t TO STDOUT", "BEGIN; SELECT 1; ROLLBACK", "SELECT 1 \\gset\nSELECT :x", "SELECT a::text, $1 FROM t WHERE b = 'DELETE FROM t'", "", ";;",
+])
+def test_every_way_to_read_goes_through(sql):
+    assert hook.changing(sql) is None
+
+
+@pytest.mark.parametrize("sql", ["COPY a" + " " * 200_000, "\n" * 200_000, "".join(f"$a{i}$ " for i in range(30_000)), "/*" * 50_000,
+                                 "'" * 100_001, '"' * 100_001, "SELECT 1;" * 20_000, "(" * 100_000])
+def test_a_long_text_is_read_in_one_pass(sql):
+    began = time.process_time()
+    hook.changing(sql)
+    assert time.process_time() - began < 5
+
+
 @pytest.mark.parametrize("code", [
     "import shutil; shutil.rmtree('{h}/papers')",
     "import shutil, os\nd = '{h}/papers'\nshutil.rmtree(d, ignore_errors=True)",
     "import shutil, os\nshutil.rmtree(os.path.expanduser('~/papers'))",
     "from pathlib import Path\nPath('{h}/papers/tax/2024.pdf').unlink()",
     "import shutil; shutil.rmtree('../papers')",
+    "from shutil import rmtree\nrmtree('{h}/papers')",
+    "import shutil as s, os\ns.rmtree(path=os.path.join('{h}', 'papers'))",
+    "from pathlib import Path\nimport shutil\nh = Path('{h}')\nshutil.rmtree(h / 'papers')",
+    "import shutil\nh = '{h}'\nshutil.rmtree(f'{h}' + '/papers')",
 ])
 def test_python_on_the_line_that_deletes_a_kept_folder_is_refused(home, code, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
@@ -302,9 +344,21 @@ def test_python_on_the_line_that_deletes_a_kept_folder_is_refused(home, code, mo
     "import os; print(os.listdir('{h}/papers'))",
     "print('shutil.rmtree({h}/papers)')",
     "import shutil; shutil.copytree('{h}/papers', '/tmp/x')",
+    "import os; os.rmdir('{h}/papers')",                            # takes only an empty folder
+    "import shutil, sys; shutil.rmtree(sys.argv[1])",
+    "def f(p):\n    p = p.resolve()\n    p.unlink()",
 ])
 def test_other_python_goes_through(home, code):
     assert run(home, f'python3 -c "{code}"') is None
+
+
+@pytest.mark.parametrize("code", ["def f(p):\n    p = p.resolve()\n    p.unlink()", "a = a / 'x'; a.unlink()", "rmtree = " + "1+" * 3000 + "1"])
+def test_code_that_is_hard_to_read_hides_nothing_behind_it(home, code):
+    assert run(home, f"python3 - <<'X'\n{code}\nX\nrm -rf {{h}}/papers")
+
+
+def test_code_in_a_folder_nobody_can_read_here(home):
+    assert run(home, "cd $UNKNOWN && python3 -c \"import shutil; shutil.rmtree('papers')\"", cwd="") is None
 
 
 MAIN, FORCE = "Open a pull request.", "Push a new branch."
