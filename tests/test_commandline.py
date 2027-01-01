@@ -320,3 +320,119 @@ def test_many_here_documents_in_an_inner_shell_are_read_in_a_moment():
     began = time.process_time()
     assert ["ls", "499"] in _all_steps(line, 1)
     assert time.process_time() - began < 3
+
+
+def _all_lines(line, cwd="/tmp", depth=0):
+    """Each step of a line and of the lines its shells get, as words."""
+    out = []
+    for cmd, here in commandline.steps(line, cwd):
+        out.append(" ".join(cmd["words"]))
+        inner = commandline.inner_line(cmd) if depth < 4 else None
+        out += _all_lines(inner, here, depth + 1) if inner else []
+    return out
+
+
+@pytest.mark.parametrize("line", [
+    "echo 'one two' | sh", "echo -n 'one two' | sh -s", "printf '%s\\n' 'one two' | sh", "printf 'one %s' two | sh", "echo 'one two' | tee log | sh",
+    "cat <<'E' | sh\none two\nE", "{ echo a; echo one two; } | sh", "echo 'one two' | cat - | sh",
+    "X='one two'; sh -c \"$X\"", "X='one two'; eval \"$X\"", "X='one two'; $X", "X='one two'; ${X}", "X=two; echo \"one $X\" | sh",
+    "X='one two'; sh <<< $X", "X='one two'; sh <<< \"$X\"", "sh <<< 'one two'", "sh <<< $(echo one two)",
+    "sh <(echo 'one two')", "sh -x <(printf '%s' 'one two')", "source <(echo 'one two')", ". <(echo one two)", "env A=b sh <(echo one two)",
+    "sh -c \"$(echo 'one two')\"", "sh -c \"$(printf '%s' 'one two')\"", "eval \"$(echo one two)\"", "$(echo one two)",
+    "echo 'one two' | sh -s a", "echo 'one two' | sh -o errexit", "echo 'one two' | sh /dev/stdin", "sh -s a <<'E'\none two\nE",
+    "sh <(printf '%s' 'one two') a", "printf '%s%4s' one two | sh", "printf '%b' 'one two' | sh", "echo -E 'one two' | sh",
+    "echo 'one two' > f | sh",                            # zsh gives it to both
+])
+def test_a_line_that_a_shell_gets_in_a_roundabout_way_is_read(line):
+    assert "one two" in _all_lines(line) or "one $X" in _all_lines(line)
+
+
+@pytest.mark.parametrize("line", [
+    "echo 'one two' | grep x", "echo 'one two' | sh x.sh", "echo 'one two'; sh", "git commit -m \"$(echo one two)\"",
+    "X='one two'; git commit -m \"$X\"", "cat <(echo one two)", "sh x.sh <(echo one two)", "echo one two | cat f | sh", "X=one; $X",
+    "M='one two'; [[ -n \"$M\" && \"$M\" == x* ]]", "M='one two'; [[ -z \"$A\" || $M =~ x ]]", "M='one two'; (( $M > 3 ))", "M='one two'; A=(\"$M\" b)",
+    "M='one two'; A=(\n\"$M\"\n\"$M\"\n)", "A=( $(echo one two) )", "echo 'one two' | sh -n", "echo 'one two'; cd /tmp | sh", "printf -v N 'one two' | sh",
+])
+def test_a_text_that_no_shell_gets_is_no_line(line):
+    assert "one two" not in _all_lines(line)
+
+
+@pytest.mark.parametrize("line", ["X='$X b'; $X", "X='$Y a'; Y='$X a'; $X", "X=\"X='\\$X c'; \\$X c\"; $X", "printf '%s' | sh", "printf | sh", "echo | sh", "$()", "sh <()",
+                                  "printf '%d' a b | sh", "printf 'x%%' | sh"])
+def test_an_odd_line_ends(line):
+    def count(text, n=0):
+        assert n < 20
+        return 1 + sum(count(inner, n + 1) for cmd, _ in commandline.steps(text, "/tmp") if (inner := commandline.inner_line(cmd)))
+    assert count(line) < 20
+
+
+def test_variables_that_name_each_other_end_soon():
+    """Each of them stood for all the others, in every order."""
+    line = "; ".join(f"X{i}='" + "; ".join(f"$X{j} a" for j in range(9) if j != i) + "'" for i in range(9)) + "; $X0"
+    assert not _faulted(line)
+    began = time.process_time()
+    assert len(_all_lines(line)) < 200
+    commandline.published_from(line, "/tmp")
+    assert time.process_time() - began < 1
+
+
+def test_a_line_in_a_variable_of_a_line_in_a_variable_is_read():
+    assert "one two b" in _all_lines("Y='one two'; X='$Y b'; $X")
+
+
+def _faulted(line):
+    from claude_ops.hooks import ending
+    seen = []
+    ending.ends(lambda argv=None: seen.append((list(commandline.steps(line, "/tmp")), ending.faulted())) or 0)()
+    return seen[0][1]
+
+
+def test_values_that_double_each_time_end_soon_and_say_so():
+    line = "; ".join(f"X{i}='" + "; ".join(f"$X{j} a" for j in range(30) if j != i) + "'" for i in range(30)) + "; echo done"
+    began = time.process_time()
+    assert _faulted(line)
+    assert [c["words"] for c, _ in commandline.steps(line, "/tmp")] == [["echo", "done"]]
+    assert time.process_time() - began < 2
+
+
+def test_a_command_behind_a_test_or_an_array_is_read():
+    for front in ("[[ -n $A && -n $B ]]", "A=(a b)", "(( 1 > 0 ))"):
+        assert "one two" in _all_lines(f"X='one two'; {front} && $X"), front
+
+
+def test_where_a_bracket_stands_holds_for_the_words_as_parsed_too():
+    for front in ("", "env A=b ", "time "):
+        [cmd] = commandline.parse(front + "sh <(echo one two) a")
+        words = commandline.unwrap(cmd["words"])
+        assert commandline.inner_line({"names": {}, **cmd, "words": words}) == "one two", front
+
+
+@pytest.mark.parametrize("line", ["printf 'x 50%. so it is'; one two", "printf 'x 100% 5 s'; one two", "printf '%.-3s' a; one two", "printf '%\u0663s' a; one two", "printf '%5' a | sh; one two",
+                                  "printf '%*d %1$s' 3 a | sh; one two", "sh --rcfile <(echo x) -c 'one two'", "sh --init-file <(echo x) -c 'one two'",
+                                  "X='one two'; grep '[[' f; $X", "X='one two'; echo [[ ; $X", "X='one two'; if [[ -n $A && -n $B ]]; then $X; fi"])
+def test_an_odd_text_hides_no_command(line):
+    assert "one two" in _all_lines(line)
+
+
+@pytest.mark.parametrize("line", [
+    "printf '%99999s' " + "a " * 900 + "| sh; echo done", "printf '%99s' " + "a " * 3000 + "| sh; echo done",
+    "; ".join(f"X{i}='" + "; ".join(f"$X{j} a" for j in range(14) if j != i) + "'" for i in range(14)) + "; sh -c '" + "; ".join(f"$X{i}" for i in range(14)) + "'; echo done",
+    "Y='" + "a b; " * 9000 + "'; " + "; ".join(f"X{i}=$Y" for i in range(300)) + "; echo done"], ids=["width", "many", "all of them", "copies"])
+def test_a_short_line_that_grows_is_read_soon(line):
+    began = time.process_time()
+    assert "echo done" in _all_lines(line)
+    assert time.process_time() - began < 4
+
+
+def test_a_copy_of_a_long_value_is_no_growth():
+    assert not _faulted("X='" + "a" * 60_000 + "'; Y=\"$X\"; true")
+    assert not _faulted("printf '%s\\n' '" + "a b " * 30_000 + "' > notes.md")
+
+
+def test_a_long_value_leaves_the_short_ones_filled():
+    [cmd] = [c for c, _ in commandline.steps("D=/x; X='" + "a" * 120_000 + "'; E=$D/r; git -C $E log", "/tmp")]
+    assert cmd["names"]["E"] == "/x/r"
+
+
+def test_a_variable_of_the_environment_is_filled_without_any_of_the_line():
+    assert commandline.assignments(["A=$HOME/x"], {}) == {"A": os.path.expanduser("~/x")}

@@ -1,0 +1,1 @@
+- The checks that read a command line see the line a shell gets from a pipe, from `<(...)`, from a variable and from the output of an `echo` or `printf`.
