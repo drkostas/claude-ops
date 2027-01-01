@@ -492,3 +492,11 @@ def test_a_slow_import_of_a_counting_flow_leaves_time_for_a_holding_one(tmp_path
     specs = config(tmp_path, a={"function": "verylate:held", "mode": "counts", **extra}, h=spec("wrong_word"))
     (tmp_path / "f.json").write_text(json.dumps({**specs, "path": [str(tmp_path)], "total_seconds": 2}))
     assert flows.hook(flows.load(str(tmp_path / "f.json")), bash("deploy")) == 2
+
+
+def test_the_flows_that_hold_run_first_and_a_skipped_one_is_logged(tmp_path):
+    specs = config(tmp_path, c=spec("slow_and_silent", "counts", seconds=1), h=spec("wrong_word"))
+    assert flows.judge({**specs, "total_seconds": 0.3}, bash("deploy"))[0][0] == "h: add --dry"
+    flows.judge({**config(tmp_path, h=spec("wrong_word")), "total_seconds": -1}, bash("deploy"))
+    rows = [json.loads(x) for f in tmp_path.glob("*.jsonl") for x in f.read_text().splitlines()]
+    assert [(x["flow"], x.get("skipped")) for x in rows if "skipped" in x] == [("h", "holds")]

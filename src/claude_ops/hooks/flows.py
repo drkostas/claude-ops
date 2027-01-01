@@ -36,8 +36,9 @@ with `say`. A `moment` takes the conditions of `claude_ops.hooks.rule_moments` (
 - `tools`: a pattern that must match the whole tool name. `events`: hook events, `["PreToolUse"]` by default.
 - `word`: a pattern that must be found in the tool's name, the prompt or a text of the input before the flow runs
   at all.
-- `seconds`: its time limit, 0.5 by default. Loading its module falls under the shared limit only. All flows of one call share `total_seconds`, 3 by default,
-  of which the flows that only count use at most half.
+- `seconds`: its time limit, 0.5 by default. Loading its module falls under the shared limit only.
+  All flows of one call share `total_seconds`, 3 by default. The flows that hold run first, each group in the file's
+  order, and the ones that only count get the time that is left. A flow that got no time is logged with `skipped`.
 - `broken`: what happens while it cannot run, `passes` (the default) or `holds`. With `holds` it refuses only the
   calls that `when_broken` names, as in a hook chain: `{"tools": "Bash", "input": "\\\\bgit push\\\\b"}`. Every entry
   needs an `input` pattern. Without one the flow passes while broken and is listed as broken.
@@ -396,13 +397,17 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
         total = float(config.get("total_seconds") or TOTAL_SECONDS)
     except (TypeError, ValueError):
         total = TOTAL_SECONDS
-    counted = 0.0  # what the flows that only count have used, at most half, so they cannot starve one that holds
     session = str(payload.get("session_id") or "")
     read: dict = {}
     said: list[str] | None = None  # the texts of the call, gathered when a flow first asks for them
-    for name, spec in config["flows"].items():
+    # the flows that hold run first, whatever their place, each group in the file's order (a flow that writes a call
+    # anew stands before one that reads it). The ones that only count get the time that is left.
+    ordered = sorted(config["flows"].items(),
+                     key=lambda x: not (isinstance(x[1], dict) and x[1].get("mode") == "holds"))
+    for name, spec in ordered:
         began = time.monotonic()
         answer = None
+        skipped = False
         holds = exit_by_comment = False
         try:
             mode = spec.get("mode", "counts")
@@ -414,18 +419,13 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
             if mode not in MODES:
                 raise ValueError("unknown mode")
             seconds = min(float(spec.get("seconds", SECONDS)), total - (time.monotonic() - started))
-            if not holds:
-                seconds = min(seconds, total / 2 - counted)
             if seconds <= 0 or _no_room(seconds):
+                skipped = True
                 raise TimeoutError("no time left")
             if "word" in spec and said is None:
                 said = _said(call)
-            loading = total - (time.monotonic() - started)
-            if not holds:
-                loading = min(loading, total / 2 - counted)  # a slow import must not starve a flow that holds
-            answer = _run(spec, payload, seconds, read, said, loading)
+            answer = _run(spec, payload, seconds, read, said, total - (time.monotonic() - started))
             if answer is None:
-                counted += 0 if holds else time.monotonic() - began  # a slow look that finds nothing costs too
                 continue
             if isinstance(answer, Pass):
                 result = "passed"
@@ -454,11 +454,11 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
                     and not (alarm or (commented and exit_by_comment)) and _guards(spec, call):
                 refusals.append(f"{name}: the check cannot run ({type(e).__name__})")
                 exits.append(exit_by_comment)
-        if not holds:
-            counted += time.monotonic() - began
         lines.append({"at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "session": session,
                       "flow": name,
                       "tool": call.tool, "result": result, "ms": round((time.monotonic() - began) * 1000, 1)})
+        if skipped:  # never run, which is not the same fault as a flow that failed
+            lines[-1]["skipped"] = "holds" if holds else "counts"
     _write(config.get("log") or LOG, lines)
     # the sentence about the comment is for a call that the comment would let pass whole
     if refusals and all(exits) and call.event == BEFORE and call.tool == "Bash":
