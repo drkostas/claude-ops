@@ -27,9 +27,11 @@ It answers through `ask_what_you_need.feedback`, and fails open on anything unex
       "skip_entrypoints": ["sdk-cli", "sdk-py", "sdk-ts"]
     }
 
-`moments` gets the session id and the time the turn began (ISO 8601) as two more arguments and prints one JSON
-object a line, {"key": "...", "text": "..."}: the key names the thing, so it is held at most `holds` times however
-the turn's words change, and the text says what to do and why. `gave_up` gets the session id, the key and the text as
+`moments` gets the session id, the time the turn began (ISO 8601) and the transcript's path as three more arguments
+and prints one JSON object a line, {"key": "...", "text": "..."}: the key names the thing, so it is held at most
+`holds` times however the turn's words change, and the text says what to do and why. A moment with "count": true is
+only written to `holds.jsonl`, never held, so that a new one can be counted beside others that hold. All that holds a
+turn is said in one list, and one turn is held at most `holds` times in all, whatever the keys. `gave_up` gets the session id, the key and the text as
 three more arguments. `text_exempt` gets the session id, and when it exits 0 the length of the text is not checked,
 for a session whose text is read by another session and not by a person. Every hold is a line in `holds.jsonl` beside
 the counts (time, session, key, which hold), so that a setup can count what the hook costs it. A headless session (`claude -p`, the SDKs) is never held, because its final text is the answer a
@@ -188,18 +190,18 @@ def long_text(records: list[dict], cfg: Config) -> str | None:
             f"{cfg.how}".rstrip())
 
 
-def missing(cfg: Config, session: str, since: str) -> list[tuple[str, str]]:
-    """(key, text) for each moment the setup's command says was not written down."""
+def missing(cfg: Config, session: str, since: str, transcript: str = "") -> list[tuple[str, str, bool]]:
+    """(key, text, only counted) for each moment the setup's command says was not written down."""
     if not (cfg.moments and session and since):
         return []
-    done = _run(cfg.moments, session, since)
+    done = _run(cfg.moments, session, since, transcript)
     if done is None or done.returncode != 0:
         return []
     found = []
     for line in done.stdout.splitlines():
         try:
             one = json.loads(line)
-            found.append((str(one["key"]), str(one["text"])))
+            found.append((str(one["key"]), str(one["text"]), one.get("count") is True))
         except (ValueError, KeyError, TypeError):
             continue
     return found
@@ -234,25 +236,34 @@ def check(event: dict, cfg: Config, folder: Path | None = None, records: list[di
     if kept is None:
         return None
     path, counts = kept
-    wanted: list[tuple[str, str]] = []
+    turn = f"turn:{start.get('uuid') or start.get('timestamp')}"
+    wanted: list[tuple[str, str, bool]] = []
     if (why := long_text(records, cfg)) and not _exempt(cfg, session):
-        wanted.append((f"text:{start.get('uuid') or start.get('timestamp')}", why))
-    wanted += missing(cfg, session, str(start.get("timestamp") or ""))
+        wanted.append((f"text:{start.get('uuid') or start.get('timestamp')}", why, False))
+    wanted += missing(cfg, session, str(start.get("timestamp") or ""), str(event.get("transcript_path") or ""))
     if not wanted or not app_answers(cfg):
         return None
     held, now = [], time.time()
-    for key, why in wanted:
+    turn_holds = counts.get(turn, [0, now])[0]
+    for key, why, only_count in wanted:
+        silent = cfg.count_only or only_count
+        # a turn that was held `holds` times goes, and what it did not do stays for a later turn
+        if not silent and turn_holds >= cfg.holds:
+            continue
         times = counts.get(key, [0, now])[0]
         if times < cfg.holds:
             counts[key] = [times + 1, now]
-            held.append(why)
-            _log(folder or state_folder(), session, key.partition(":")[0], times + 1, cfg.count_only)
+            _log(folder or state_folder(), session, key.partition(":")[0], times + 1, silent)
+            if not silent:
+                held.append(why)
         elif times == cfg.holds:
             counts[key] = [times + 1, now]
-            if cfg.gave_up and not cfg.count_only:
+            if cfg.gave_up and not silent:
                 _run(cfg.gave_up, session, key, why)
+    if held:
+        counts[turn] = [turn_holds + 1, now]
     # a count that cannot be kept cannot end a loop, so nothing is held then
-    return "\n\n".join(held) if _save(path, counts) and held and not cfg.count_only else None
+    return "\n\n".join(held) if _save(path, counts) and held else None
 
 
 def main(argv: list[str] | None = None) -> int:

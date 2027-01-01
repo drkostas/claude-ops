@@ -129,6 +129,23 @@ def test_count_only_writes_the_line_and_holds_nothing(tmp_path):
     assert line["counted"] is True and line["key"] == "text"
 
 
+def test_one_turn_is_held_at_most_twice_in_all(tmp_path):
+    cfg = rg.Config({"moments": _moments(tmp_path, json.dumps({"key": "a:1", "text": "A."}))})
+    turn = [user(), says("ok")]
+    assert run(turn, tmp_path, cfg) and run(turn, tmp_path, cfg)
+    cfg = rg.Config({"moments": _moments(tmp_path, json.dumps({"key": "b:1", "text": "B."}))})
+    assert run(turn, tmp_path, cfg) is None
+    assert run([user(uuid="u2"), says("ok")], tmp_path, cfg) == "B."
+
+
+def test_a_counted_moment_holds_nothing_and_a_held_one_beside_it_does(tmp_path):
+    cfg = rg.Config({"moments": _moments(tmp_path, json.dumps({"key": "a:1", "text": "A.", "count": True}),
+                                         json.dumps({"key": "b:1", "text": "B."}))})
+    assert run([user(), says("ok")], tmp_path, cfg) == "B."
+    lines = [json.loads(line) for line in (tmp_path / "holds.jsonl").read_text().splitlines()]
+    assert [(h["key"], h.get("counted", False)) for h in lines] == [("a", True), ("b", False)]
+
+
 def test_without_a_config_nothing_changes(tmp_path):
     assert rg.load(str(tmp_path / "none.json")) is None
 
