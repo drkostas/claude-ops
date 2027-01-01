@@ -32,3 +32,22 @@ def test_the_user_part_is_not_the_host():
 def test_another_address_or_key_on_the_line_still_counts():
     assert held(f"echo 'a://u:{PASSWORD}@example.com b://u:{PASSWORD}@db.elsewhere.io'")
     assert held("echo 'https://u:ghp_" + "a1B2" * 9 + "@example.com'")
+
+
+KEY = "ghp_" + "a1B2" * 9
+
+
+@pytest.mark.parametrize("address", [
+    f"https://{KEY}:x-oauth-basic@example.com/r", f"https://u:{KEY}@localhost/r", f"https://{KEY}:x-oauth@127.0.0.1",
+    f"a://u:{PASSWORD}@example.com,db.real.io/x", f"a://u:{PASSWORD}@example.com:1,db.real.io:2",
+    f"a://u:{PASSWORD}@example.com?host=db.real.io", f"a://u:{PASSWORD}@db.test/x?hostaddr=192.0.2.9",
+    f"'a://u:{PASSWORD}@example.com'.real.io", f"a://u:{PASSWORD}@example.com`cat h`",
+    f"a://u:{PASSWORD}@example.com\\\n.real.io"])
+def test_no_way_to_a_real_place_or_a_real_key_passes(address):
+    assert held(f"echo {address}")
+
+
+@pytest.mark.parametrize("text", [
+    f'psql "a://u:{PASSWORD}@db.example.com"', f"x = ['a://u:{PASSWORD}@db.test']", f"see `a://u:{PASSWORD}@example.com`."])
+def test_an_example_address_in_quotes_passes(text):
+    assert not held(text)
