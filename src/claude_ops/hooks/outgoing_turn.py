@@ -33,6 +33,7 @@ import datetime as dt
 import json
 import os
 import re
+import urllib.parse
 
 from claude_ops import transcript
 from claude_ops.hooks import flows, outgoing
@@ -42,41 +43,50 @@ BYTES = 4_000_000
 FAR = 40_000_000
 MOST_NAMED = 5
 
-_IMAGE = re.compile(r"\.(?:png|jpe?g|gif|webp|heic)$", re.I)
-_SHOWN = re.compile(r"!\[[^\]\n]{0,300}\]\(([^()\s]{1,1000})[^)\n]{0,200}\)")
+_IMAGE = re.compile(r"\.(?:png|jpe?g|gif|webp|heic|svg)$", re.I)
+_SHOWN = re.compile(r"!\[[^\]\n]{0,300}\]\((?:<([^<>\n]{1,1000})>|([^()\s]{1,1000}))[^)\n]{0,200}\)|<img\b[^<>]{0,500}?\bsrc=[\"']([^\"'<>]{1,1000})")
+_DONE = r"merged|deployed|released|published|fixed|repaired|deleted|removed|installed|failed"
 _STATE = re.compile(
     r"\b(?:is|are|was|were|has been|have been|went|goes|stays?|still)\s+(?:now |already |all |still |not |no longer |finally |fully ){0,2}"
-    r"(?:live|merged|deployed|released|published|fixed|repaired|done|finished|ready|running|up|down|open|closed|green|red|broken|gone"
-    r"|deleted|removed|installed|working|online|offline|paid|sent|approved|waiting|stopped|off|on)\b", re.I)
-_THING = re.compile(r"(?<![\w/#.-])(?:#\d{2,}|(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{7,40}(?![\w-])"
-                    r"|[\w-]+\.(?:py|sh|sql|json|jsonl|md|toml|ya?ml|tsx?|css)\b)")
-_ANNOUNCES = re.compile(r"\b(?:let me|I(?:'ll| will| am going to)(?: just| quickly| now)?) (?:check|verify|look (?:at|into)|confirm|investigate)\b", re.I)
+    rf"(?:{_DONE}|live|done|finished|ready|running|up(?! to)|down|open|closed|green|red|broken|failing|passing|gone|working"
+    r"|online|offline|paid|sent|approved|waiting|stopped|off|on(?! \w))\b"
+    rf"|\b(?:has|have) (?:{_DONE})\b|#\d+ (?:{_DONE})\b|\b(?:{_DONE}) (?:#|PR )\d", re.I)
+#: a sentence that claims no state: a condition, a question, a gap that is named
+_NO_CLAIM = re.compile(r"\?\W*$|\b(?:if|once|when|whenever|until|unless|whether|as soon as|did not|have not|has not|could not|cannot tell|unknown)\b"
+                       r"|^\W*(?:no|none|nothing|nobody)\b", re.I)
+_THING = re.compile(r"(?<![\w/#.-])(?:#\d{2,}|PR \d{2,}|(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{7,40}(?![\w-])"
+                    r"|[\w-]{1,100}\.(?:py|sh|sql|jsonl?|md|toml|ya?ml|[jt]sx?|css|html|txt)\b)")
+_ANNOUNCES = re.compile(r"\b(?:let me|I(?:'ll| will| am going to)(?: just| quickly| now)?) (?:check|verify|look (?:at|into)|confirm|investigate)\b"
+                        r"(?![^.!?]{0,200}\b(?:by|on|at|when|after|until|tomorrow|tonight|next|as soon as)\b [\w(])", re.I)
 _MONTH = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*"
 #: what holds a digit and counts nothing: an address, a name, a date, a time, a version, a list's own number
 _NO_COUNT = re.compile(
-    rf"\b\w+://\S+|\b\d{{1,2}}(?:st|nd|rd|th)?(?: (?:and|to|or) \d{{1,2}})? {_MONTH}\b(?: \d{{4}})?|\b{_MONTH} \d{{1,2}}\b"
-    r"|\b(?:19|20)\d\d\b|\b\d{1,2}:\d\d\b|#\d+|\b\d+\.\d+\.\d+\b|(?m:^\s*\d+[.)] )|\(\d\)|\b\d+[A-Za-z]\w*|\b[A-Za-z][\w.-]*\d[\w.-]*", re.I)
-_NUMBER = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?")
-#: 388,18 as much of Europe writes it
-_COMMA = re.compile(r"(?<![\d,.])(\d{1,6}),(\d{1,2})(?![\d,])")
-_PERCENT = re.compile(r"\d\s?(?:%|percent\b|per cent\b)", re.I)
-_BASE = re.compile(r"\b(?:of|from|than|between|by|over|above|below|under|at|to)\b", re.I)
+    rf"\b\w{{1,20}}://\S+|\b\d{{4}}-\d\d-\d\d\b|\b\d{{1,2}}/\d{{1,2}}(?:/\d{{2,4}})?\b"
+    rf"|\b\d{{1,2}}(?:st|nd|rd|th)?(?: (?:and|to|or) \d{{1,2}})? {_MONTH}\b(?:\.? \d{{4}})?|\b{_MONTH}\.? \d{{1,2}}\b"
+    r"|\bin (?:about )?\d{1,4} (?:seconds?|minutes?|hours?|days?|weeks?|months?)\b"
+    r"|\b(?:19|20)\d\d\b(?![.,]\d)|\b\d{1,2}:\d\d\b|#\d+|\b\d+\.\d+\.\d[\d.]*|(?m:^\s{0,20}\d+[.)] )|\(\d\)|\b\d+(?:st|nd|rd|th)\b"
+    r"|(?<![\w.,-])\d+[A-Za-z]+[\w-]*\d[\w-]*|(?<![\w.-])[A-Za-z_][\w.-]*", re.I)
+_NUMBER = re.compile(r"(?<!\d)(?:\d{1,3}(?:,\d{3}){1,4}(?:\.\d{1,9})?|\d{1,15}(?:\.\d{1,9})?)(?!\d)")
+#: every number of a long text in one quick pass, read by _numbers
+_ANY = re.compile(r"\d+(?:[.,]\d+)*")
+_PERCENT = re.compile(r"(?<!\b100)(?<!\b100 )(?<=\d)\s?(?:%|percent\b|per cent\b)", re.I)
+_BASE = re.compile(r"\b(?:of|from|than|between|by|over|above|below)\b", re.I)
 #: smaller numbers are counted by eye, and stand in nearly every result anyway
 SMALL = 12
 
 
-def records(call: flows.Call, size: int = BYTES, word: str | None = None) -> list[dict] | None:
-    """The newest records of the conversation, oldest first, or None when nobody can read it. With `word` only the lines
-    that hold it are read."""
+def records(call: flows.Call, size: int = BYTES, wanted=None) -> list[dict] | None:
+    """The newest records of the conversation, oldest first, or None when nobody can read it. `wanted` says of a line
+    whether it is worth reading."""
     given = call.payload.get("records")
     if isinstance(given, list):
-        return given
+        return [r for r in given if isinstance(r, dict)]
     path = call.payload.get("transcript_path")
-    if not path or not os.path.exists(path):
+    if not isinstance(path, str) or not os.path.isfile(path):
         return None
     found = []
     for line in transcript.lines_from_end(path, limit=size):
-        if word is not None and word not in line:
+        if wanted is not None and not wanted(line):
             continue
         try:
             record = json.loads(line)
@@ -111,7 +121,7 @@ def read_before(found: list[dict], call: flows.Call) -> str:
             kind = b.get("type")
             if kind == "tool_result":
                 parts.append(_text(b.get("content")))
-            elif kind == "tool_use" and b.get("name") not in call.settings.get("texts", {}):
+            elif kind == "tool_use" and str(b.get("name")) not in call.settings.get("texts", {}):
                 parts.append(json.dumps(b.get("input"), ensure_ascii=False))
             elif kind == "text" and record.get("type") == "user":
                 parts.append(str(b.get("text") or ""))
@@ -121,10 +131,18 @@ def read_before(found: list[dict], call: flows.Call) -> str:
     return "\n".join(parts)
 
 
+def _said_to_it(record: dict) -> str:
+    """A message to the session, from the user or another session, and "" for what a program put there."""
+    if record.get("type") != "user" or record.get("isMeta") or record.get("isCompactSummary") or transcript.is_tool_result(record):
+        return ""
+    text = "\n".join(str(b.get("text") or "") for b in _blocks(record) if b.get("type") == "text").strip()
+    return "" if text.startswith("<") else text
+
+
 def newest_turn(found: list[dict]) -> list[dict]:
     """The records from the newest message to the session on."""
     for n in range(len(found) - 1, -1, -1):
-        if found[n].get("type") == "user" and not found[n].get("isMeta") and not transcript.is_tool_result(found[n]):
+        if _said_to_it(found[n]):
             return found[n:]
     return found
 
@@ -144,8 +162,8 @@ def _answer(faults: list[str]):
 
 def _paths(value) -> list[str]:
     if isinstance(value, str):
-        shown = [m.group(1) for m in _SHOWN.finditer(value[:outgoing.MOST_READ])]
-        return [value] if _IMAGE.search(value) and "\n" not in value and not shown else shown
+        shown = [a or b or c for a, b, c in _SHOWN.findall(outgoing._CODE.sub(" ", value[:outgoing.MOST_READ]))]
+        return [value] if not shown and _IMAGE.search(value) and "\n" not in value and len(value) < 1000 else shown
     if isinstance(value, list):
         return [p for v in value for p in _paths(v)]
     if isinstance(value, dict):
@@ -153,35 +171,39 @@ def _paths(value) -> list[str]:
     return []
 
 
+def _file(path: str, folder: str) -> str | None:
+    """The file that a picture's address names, or None for one that is no file of this machine."""
+    if path.startswith("file://"):
+        path = path[7:]
+    if "://" in path or path.startswith("data:") or "\0" in path:
+        return None
+    full = os.path.join(folder, os.path.expanduser(path))
+    return full if os.path.exists(full) else os.path.join(folder, os.path.expanduser(urllib.parse.unquote(path)))
+
+
 def _pictures(call: flows.Call) -> list[str]:
-    found = [p for f in call.settings.get("pictures", {}).get(call.tool, []) for p in _paths(call.input.get(f))]
+    here = str(call.payload.get("cwd") or "")
+    found = [_file(p, here) for f in call.settings.get("pictures", {}).get(call.tool, []) for p in _paths(call.input.get(f))]
     page = call.input.get(call.settings.get("pages", {}).get(call.tool, ""))
-    if isinstance(page, str) and page.endswith(".md"):
-        page = os.path.expanduser(page)
-        try:
-            with open(page, encoding="utf-8", errors="replace") as f:
-                text = f.read(outgoing.MOST_READ)
-        except OSError:
-            text = ""
-        found += [os.path.join(os.path.dirname(page), os.path.expanduser(p)) for p in _paths(text + "\n")]
-    return list(dict.fromkeys(os.path.expanduser(p) for p in found if "://" not in p and not p.startswith("data:")))
+    if isinstance(page, str) and page.endswith(".md") and (page := _file(page, here)) and os.path.isfile(page):
+        with open(page, encoding="utf-8", errors="replace") as f:
+            found += [_file(p, os.path.dirname(page)) for p in _paths(f.read(outgoing.MOST_READ) + "\n")]
+    return list(dict.fromkeys(p for p in found if p))
 
 
 def _looked(found: list[dict], path: str) -> float:
     """When the session last saw this picture, as a time, or 0."""
-    name, real, calls, last = os.path.basename(path), os.path.realpath(path), {}, 0.0
+    real, calls, last = os.path.realpath(path), set(), 0.0
+    name = re.compile(r"(?<![\w.-])" + re.escape(os.path.basename(path)) + r"(?![\w.-])")
     for record in found:
         for b in _blocks(record):
-            if b.get("type") == "tool_use" and name in json.dumps(b.get("input"), ensure_ascii=False):
-                given = b.get("input") or {}
-                file = str(given.get("file_path") or "")
-                if b.get("name") == "Read" and os.path.realpath(os.path.expanduser(file)) != real:
-                    continue
-                calls[b.get("id")] = b.get("name")
-            elif b.get("type") == "tool_result" and b.get("tool_use_id") in calls and not b.get("is_error"):
+            if b.get("type") == "tool_use" and name.search(json.dumps(b.get("input"), ensure_ascii=False)):
+                given = b.get("input") if isinstance(b.get("input"), dict) else {}
+                if b.get("name") != "Read" or os.path.realpath(os.path.expanduser(str(given.get("file_path") or ""))) == real:
+                    calls.add(str(b.get("id")))
+            elif b.get("type") == "tool_result" and str(b.get("tool_use_id")) in calls and not b.get("is_error"):
                 content = b.get("content")
-                if calls[b["tool_use_id"]] == "Read" or isinstance(content, list) and any(
-                        isinstance(x, dict) and x.get("type") == "image" for x in content):
+                if isinstance(content, list) and any(isinstance(x, dict) and x.get("type") == "image" for x in content):
                     last = max(last, _when(record))
     return last
 
@@ -199,7 +221,8 @@ def pictures(call: flows.Call):
             faults.append(f"The picture {path} does not exist.")
             continue
         if found is None:
-            found = records(call, FAR)
+            names = [os.path.basename(p) for p in paths]
+            found = records(call, FAR, lambda line: '"image"' in line or any(n in line for n in names))
             if found is None:
                 return None
         seen = _looked(found, path)
@@ -212,6 +235,14 @@ def pictures(call: flows.Call):
 
 # -- claims and numbers
 
+def _names(read: str, thing: str) -> bool:
+    """Whether what was read names this thing, and not only a longer word or number that holds it."""
+    number = re.sub(r"^(?:#|PR )", "", thing)
+    end = r"(?!\d)" if number != thing else "" if re.fullmatch(r"[0-9a-f]+", thing) else r"(?![\w-])"
+    start = r"(?<!\d)" if number != thing else r"(?:(?<![\w-])|(?<=\\n))"
+    return re.search(start + re.escape(number) + end, read) is not None
+
+
 def sourced(call: flows.Call):
     parts = outgoing.texts(call)
     if not parts:
@@ -219,28 +250,32 @@ def sourced(call: flows.Call):
     found = records(call)
     if found is None:
         return None
-    before, faults = None, []
     turn = newest_turn(found) if call.settings.get("turn") else None
-    lately = "in this turn" if turn is not None else "lately"
+    lately, source = ("lately", found) if turn is None else ("in this turn", turn)
+    worked = any(transcript.is_tool_result(x) for x in source)
+    told = " ".join(_said_to_it(x) for x in source).lower()
+    read, before, faults = None, None, []
     for _name, where, text in parts:
         for s in outgoing.sentences(outgoing.own(text)):
             if m := _ANNOUNCES.search(s):
                 faults.append(f'{where} announces a check ("{m.group(0)}"). Run it, and write what it showed.')
             state = _STATE.search(s)
-            if not state:
-                continue
-            if turn is not None and not any(transcript.is_tool_result(x) for x in turn):
-                faults.append(f'{where} says how something stands ("{outgoing._shown(s)}"), and you read nothing in this turn. Read it now.')
+            if not state or _NO_CLAIM.search(s):
                 continue
             things = _THING.findall(s)
-            read = read_before(found if turn is None else turn, call) if things else ""
+            if turn is not None and not worked and not things:
+                if state.group(0).lower().split()[-1] not in told:
+                    faults.append(f'{where} says how something stands ("{outgoing._shown(s)}"), and you read nothing in this turn. Read it now.')
+                continue
+            if things and read is None:
+                read = read_before(source, call)
             for t in things:
-                if t.lstrip("#") not in read:
+                if not _names(read, t):
                     faults.append(f"{where} says what state {t} is in, and nothing you read {lately} names {t}. Read it now and write what it says.")
         for m in outgoing._URL.finditer(text):
             address = m.group(0).rstrip(".,;:!?*_")
             before = read_before(found, call) if before is None else before
-            if address not in before:
+            if not re.search(re.escape(address) + r"(?![\w/?=&%#-])", before):
                 faults.append(f"{where} has the address {outgoing._shown(address, 90)}, which stands in nothing you read lately. Open it, or "
                               "take the one that a tool gave you.")
     return _answer(faults[:MOST_NAMED])
@@ -248,6 +283,18 @@ def sourced(call: flows.Call):
 
 def _value(number: str) -> float:
     return float(number.replace(",", ""))
+
+
+def _numbers(read: str) -> set[float]:
+    """Every number in what was read, and 388,18 also as much of Europe means it."""
+    known = set()
+    for n in set(_ANY.findall(read)):
+        if len(n) < 20:
+            known.update(_value(x) for x in _NUMBER.findall(n))
+            whole, comma, rest = n.replace(".", "").rpartition(",")
+            if comma and len(rest) < 3:
+                known.add(float(f"{whole.replace(',', '')}.{rest}"))
+    return known
 
 
 def counted(call: flows.Call):
@@ -258,23 +305,27 @@ def counted(call: flows.Call):
     if found is None:
         return None
     known: set[float] | None = None
-    faults, unknown, moment = [], [], False
+    faults, unknown, stated, moment = [], [], set(), False
     for _name, where, text in parts:
-        own = _NO_COUNT.sub(" ", outgoing.own(text))
-        for s in outgoing.sentences(outgoing.own(text)):
+        whole = outgoing.own(text)
+        own = _NO_COUNT.sub(lambda m: " " * len(m.group(0)), whole)   # every number keeps its place in the whole text
+        for s in outgoing.sentences(whole):
             if _PERCENT.search(s) and not _BASE.search(s):
                 faults.append(f'{where} has a percentage that does not say of what ("{outgoing._shown(s)}").')
         for m in _NUMBER.finditer(own):
             n = m.group(0)
             value = _value(n)
+            stated.add(value)
+            if value == 100 and re.match(r"\s?(?:%|percent|per cent)", whole[m.end():m.end() + 10]):
+                continue
             if value <= SMALL:
                 continue
             moment = True
             if known is None:
-                read = read_before(found, call)
-                known = {_value(x) for x in _NUMBER.findall(read)} | {float(f"{a}.{b}") for a, b in _COMMA.findall(read)}
-            if not _known(value, known, n.endswith("00") or bool(_ABOUT.search(own[max(0, m.start() - 40):m.start()]))):
+                known = _numbers(read_before(found, call))
+            if not _known(value, known, n.endswith("00") or bool(_ABOUT.search(whole[max(0, m.start() - 40):m.start()]))):
                 unknown.append(n)
+    unknown = [n for n in unknown if not _sum(_value(n), stated)]
     if unknown:
         faults.append(f"These numbers stand in nothing you read lately: {', '.join(list(dict.fromkeys(unknown))[:MOST_NAMED])}. Say what was "
                       "counted and over what, and read it again before you write it.")
@@ -282,6 +333,12 @@ def counted(call: flows.Call):
 
 
 _ABOUT = re.compile(r"\b(?:about|around|nearly|almost|roughly|some|over|under|more than|less than|up to|close to)\W+(?:\w+\W+)?$", re.I)
+
+
+def _sum(value: float, stated: set[float]) -> bool:
+    """Whether the text itself shows where this number comes from: two or all of its other numbers make it."""
+    rest = [x for x in stated if x != value][:60]
+    return len(rest) > 1 and (sum(rest) == value or any(a + b == value or abs(a - b) == value for n, a in enumerate(rest) for b in rest[:n]))
 
 
 def _known(value: float, known: set[float], loose: bool) -> bool:
@@ -297,57 +354,73 @@ def _known(value: float, known: set[float], loose: bool) -> bool:
 _ITEM = re.compile(r"\b[0-9a-f]{8}\b")
 
 
+_QUOTES = str.maketrans("\u2018\u2019\u201c\u201d", "''\"\"")
+#: where the words of an order end in what a tool gave back
+_END = re.compile(r"(?m)^(?:State: |#{1,6} )")
+
+
 def _plain(words: str) -> str:
-    return " ".join(words.replace("**", "").split()).lower()
+    return " ".join(re.sub(r"(?m)^[\s>*-]+|\*\*", " ", words.translate(_QUOTES)).split()).lower()
+
+
+def _all(value) -> str:
+    if isinstance(value, dict):
+        value = list(value.values())
+    return "\n".join(_all(v) for v in value) if isinstance(value, list) else value if isinstance(value, str) else ""
 
 
 def passed_on(call: flows.Call):
+    """Only work for another session passes an order on. A message in a tool of `signed` says with `kind` that it is work."""
     parts = outgoing.texts(call)
-    if not parts or call.input.get("reply_to") or outgoing.to_itself(call):
+    if not parts or call.input.get("reply_to") or call.input.get("go_ask") or outgoing.to_itself(call):
         return None
-    text = "\n".join(t for _n, _w, t in parts)
-    ids = set(_ITEM.findall(text)) | set(_ITEM.findall(str(call.input.get("items") or "")))
-    if not ids or call.input.get("kind") not in (None, "", "work") or call.input.get("go_ask"):
+    if call.tool in call.settings.get("signed", []) and call.input.get("kind") != "work":
         return None
-    found = records(call, FAR, "ot allowed")
-    if found is None:
+    said = _all(call.input)
+    ids = set(_ITEM.findall(said))
+    found = records(call, FAR, lambda line: "ot allowed" in line or "OT ALLOWED" in line) if ids else None
+    if not found:
         return None
-    said, missing, moment = _plain(text), [], False
+    lines: dict[str, list[str]] = {}
     for record in found:
         for b in _blocks(record):
-            got = _text(b.get("content")) if b.get("type") == "tool_result" else b.get("text") if record.get("type") == "user" else ""
-            # the order itself: what the item asks stands after its own id, and the lines beside it belong to it
-            for part in re.split(r"(?m)^(?=Item: )", str(got or "")):
+            got = _text(b.get("content")) if b.get("type") == "tool_result" else str(b.get("text") or "") if record.get("type") == "user" else ""
+            got = got.replace("\\n", "\n") if got.lstrip().startswith("{") else got
+            # the order itself: what the item asks stands after its own id, and the newest reading of it counts
+            for part in re.split(r"(?m)^(?=Item: )", got):
                 head = re.match(r"Item: ([0-9a-f]{8})", part)
-                if not head or head.group(1) not in ids:
-                    continue
-                for line in outgoing._LINE.findall(part):
-                    moment = True
-                    if _plain(line) not in said:
-                        missing.append(" ".join(line.split()))
+                if head and head.group(1) in ids and (own := outgoing._LINE.findall(_END.split(part)[0])):
+                    lines[head.group(1)] = own
+    if not lines:
+        return None
+    said = _plain(said)
+    missing = [" ".join(x.split()) for own in lines.values() for x in own if _plain(x) not in said]
     if missing:
         return flows.Hold("The order you pass on has a line that yours does not carry word for word. Copy it: "
                           + " ".join(f'"{x}"' for x in list(dict.fromkeys(missing))[:MOST_NAMED]))
-    return flows.Pass() if moment else None
+    return flows.Pass()
 
 
 # -- helpers
 
-def _typed(record: dict) -> str:
-    """What the user wrote, without what a program put into the conversation."""
-    if record.get("type") != "user" or record.get("isMeta") or transcript.is_tool_result(record):
-        return ""
-    text = "\n".join(str(b.get("text") or "") for b in _blocks(record) if b.get("type") == "text")
-    return "" if text.lstrip().startswith(("<", "[")) else text
+_NOT = re.compile(r"\b(?:not|never|don'?t|without|no)\W+(?:\w+\W+){0,2}$", re.I)
+
+
+def _asked(record: dict, words: str) -> bool:
+    """Whether the user asked for it here. A message that a program or another session wrote is no word of the user."""
+    text, origin = _said_to_it(record).translate(_QUOTES), record.get("origin")
+    if isinstance(origin, dict) and origin.get("kind") not in (None, "human", "user") or re.match(r"\[(?!Image)", text):
+        return False
+    return any(not _NOT.search(text[max(0, m.start() - 60):m.start()]) for m in re.finditer(words, text, re.I))
 
 
 def helper(call: flows.Call):
     asked = call.settings.get("asked", {}).get(call.tool)
     if asked:
-        found = records(call, FAR, '"user"')
+        found = records(call, FAR, lambda line: '"user"' in line and '"tool_result"' not in line)
         if found is None:
             return None
-        if any(re.search(asked, _typed(r), re.I) for r in found):
+        if any(_asked(r, asked) for r in found):
             return flows.Pass()
         return flows.Hold(f"{call.tool} starts only after the user asked for it in their own words. Use single helpers, or ask first.")
     kinds = call.settings.get("kinds")

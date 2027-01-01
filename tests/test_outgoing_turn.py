@@ -49,7 +49,8 @@ def test_the_conversation_is_read_from_its_file(tmp_path):
 @pytest.mark.parametrize("body, words", [
     ("The change #13 is merged.", "names #13"), ("The file plan.py is fixed now.", "names plan.py"),
     ("Let me check the door.", "announces a check"), ("I will verify it.", "announces a check"),
-    ("Open [the page](https://example.org/b).", "https://example.org/b"),
+    ("Open [the page](https://example.org/b).", "https://example.org/b"), ("I merged #13.", "names #13"), ("PR 13 has failed.", "names PR 13"),
+    ("The change #1 is merged, and #120 is merged.", "names #120"), ("Open [the page](https://example.org/).", "https://example.org/"),
 ])
 def test_a_claim_without_its_source_is_held(body, words):
     records = [use("Bash", {"command": "show 12"}), result("12 merged, see https://example.org/a"), use("send", {"body": "#13 and plan.py"}, number="t2")]
@@ -59,6 +60,8 @@ def test_a_claim_without_its_source_is_held(body, words):
 @pytest.mark.parametrize("body", [
     "The change #12 is merged.", "The change #13 comes later.", "I checked the door.",
     "Open [the page](https://example.org/a).", "Open [the page](https://example.org/a). It is short.", "The door is open.",
+    "If #13 is merged, the door opens.", "Is #13 merged, or is it still open?", "I did not read whether #13 is merged.", "Once plan.py is fixed, I send it.",
+    "The list in notes.md is up to you.", "I will confirm by Friday.", "I will look at it on Monday.",
 ])
 def test_a_claim_with_its_source_passes(body):
     records = [user("please"), use("Bash", {"command": "show 12"}), result([{"type": "text", "text": "12 merged, see https://example.org/a"}])]
@@ -72,10 +75,15 @@ def test_a_state_needs_a_reading_since_the_newest_message():
     assert outgoing_turn.sourced(call("send", body, fresh, old)) == flows.Pass()
     asked = [*old, user("and now?")]
     assert outgoing_turn.sourced(call("send", body, TEXTS, asked)) == flows.Pass()
-    assert holds(outgoing_turn.sourced(call("send", body, fresh, asked)), "you read nothing in this turn")
+    assert holds(outgoing_turn.sourced(call("send", body, fresh, asked)), "nothing you read in this turn names #12")
+    assert holds(outgoing_turn.sourced(call("send", {"body": "That is repaired now."}, fresh, [user("and now?")])), "you read nothing in this turn")
     assert outgoing_turn.sourced(call("send", {"body": "I will begin on Monday."}, fresh, asked)) == flows.Pass()
     other = [*asked, use("Bash", {"command": "show 13"}), result("13 open")]
     assert holds(outgoing_turn.sourced(call("send", body, fresh, other)), "nothing you read in this turn names #12")
+    told = [user("the door is open, tell Bob")]
+    assert outgoing_turn.sourced(call("send", {"body": "The door is open."}, fresh, told)) == flows.Pass()
+    assert outgoing_turn.sourced(call("send", {"body": "Nothing is waiting for you."}, fresh, told)) == flows.Pass()
+    assert outgoing_turn.sourced(call("send", body, fresh, [*old, user("<note>a job ended</note>")])) == flows.Pass()
     meta = [*old, user("a reminder", isMeta=True)]
     assert outgoing_turn.sourced(call("send", body, fresh, meta)) == flows.Pass()
 
@@ -88,10 +96,11 @@ def test_a_number_from_nowhere_is_held(body, words):
 
 
 @pytest.mark.parametrize("body", [
-    "We counted 412 doors.", "It takes about 1,200 steps.", "It costs 40 percent of the price, which is 412.",
+    "We counted 412 doors.", "It takes about 1,200 steps.", "It costs 40 percent of the price, which is 412.", "I am 100% sure about 412.",
+    "It has 412MB.", "There are 30 open and 25 closed doors, 55 together, of 412.", "The 40k rows cost 412.",
 ])
 def test_a_number_that_was_read_passes(body):
-    assert outgoing_turn.counted(call("send", {"body": body}, TEXTS, [result("412 doors, 1,171 steps, 40%")])) == flows.Pass()
+    assert outgoing_turn.counted(call("send", {"body": body}, TEXTS, [result("412 doors, 1,171 steps, 40%, 30 open, 25 closed")])) == flows.Pass()
 
 
 @pytest.mark.parametrize("body, known", [
@@ -103,7 +112,8 @@ def test_a_rounded_number_is_known_and_a_near_one_only_when_it_says_so(body, kno
     assert holds(answer) == (body in ("It took 415.", "It took 41 minutes."))
 
 
-@pytest.mark.parametrize("body", ["We have 3 doors.", "It is 14:55 on 28 December 2026.", "See #431 and version 2.14.99.", "They said \"431 doors\"."])
+@pytest.mark.parametrize("body", ["We have 3 doors.", "It is 14:55 on 28 December 2026.", "See #431 and version 2.14.99.", "They said \"431 doors\".", "Meet on 2026-01-28.",
+                                  "Meet on 28/01/2026.", "Meet on Jan. 28.", "I ask again in 30 minutes.", "It is there 24/7.", "a-" * 50_000, "a." * 50_000])
 def test_a_text_without_a_count_is_no_moment(body):
     assert outgoing_turn.counted(call("send", {"body": body}, TEXTS, [result("nothing")])) is None
 
@@ -167,11 +177,22 @@ def test_an_order_that_loses_the_line_is_held(brief):
     assert holds(answer, "Not allowed: touching the roses. Only the owner can lift that.")
 
 
+def test_the_line_is_the_same_in_other_marks_and_the_newest_reading_counts():
+    line = "Not allowed: touching the owner\u2019s roses. Only the owner can lift that."
+    got = ITEM.replace("Not allowed: touching the roses. Only the owner can lift that.", f"- {line}") + "\n## Another note\nNot allowed: smoking."
+    brief = f"Order 1a2b3c4d\n## Limits\n> {line}"
+    assert outgoing_turn.passed_on(call("start", {"brief": brief}, PASS_ON, [result(ITEM), result(got)])) == flows.Pass()
+    assert holds(outgoing_turn.passed_on(call("start", {"brief": brief}, PASS_ON, [result(got), result(ITEM)])), "touching the roses")
+    assert holds(outgoing_turn.passed_on(call("start", {"brief": "1a2b3c4d"}, PASS_ON, [result(json.dumps({"order": ITEM}))])), "the roses")
+    assert holds(outgoing_turn.passed_on(call("message", {"chat": "garden", "kind": "work", "text": "Do 1a2b3c4d."}, PASS_ON, [result(ITEM)], facts={"chat": "me"})))
+
+
 @pytest.mark.parametrize("tool, given, wanted", [
     ("start", {"brief": "Order 1a2b3c4d: cut it.\nNot allowed:  touching the roses. Only the owner\ncan lift that."}, flows.Pass()),
     ("start", {"brief": "Order 9a9b9c9d: cut the hedge."}, None),
     ("message", {"chat": "garden", "text": "About 1a2b3c4d: done.", "reply_to": "1a2b3c4d"}, None),
     ("message", {"chat": "garden", "text": "1a2b3c4d is done.", "kind": "note"}, None),
+    ("message", {"chat": "garden", "text": "1a2b3c4d is done."}, None),
     ("message", {"chat": "garden", "text": "May 1a2b3c4d go out?", "go_ask": True}, None),
     ("message", {"chat": "me", "text": "Go on with 1a2b3c4d.", "kind": "work"}, None),
 ])
@@ -203,6 +224,41 @@ def test_a_helper_of_its_kind_passes(given):
 
 def test_a_tool_that_waits_for_the_word_of_the_user():
     for no in ([], [result("run many")], [user("<note>run many</note>")], [user("[bot] run many")], [user("run many", isMeta=True)],
+               [user("do not run many")], [user("Never run many again")], [user("run many", isCompactSummary=True)],
+               [user("run many", origin={"kind": "peer"})],
                [use("Bash", {"command": "run many"})]):
         assert holds(outgoing_turn.helper(call("Many", {}, HELPER, no)), "after the user asked")
     assert outgoing_turn.helper(call("Many", {}, HELPER, [user("Please run many today"), result("x")])) == flows.Pass()
+    assert outgoing_turn.helper(call("Many", {}, HELPER, [user("[Image #1] run many please")])) == flows.Pass()
+
+
+def test_the_address_of_a_picture_is_read_as_a_page_shows_it(tmp_path):
+    path = tmp_path / "my map.png"
+    path.write_bytes(b"x")
+    os.utime(path, (900, 900))
+    look = [use("Read", {"file_path": str(path)}), result([{"type": "image"}])]
+    page = tmp_path / "page.md"
+    for shown in ("![x](my%20map.png)", "![x](<my map.png>)", '<img src="my map.png">', f"![x](file://{tmp_path}/my%20map.png)"):
+        page.write_text(f"{shown}\n\n```\n![x](example.png)\n```\n")
+        assert outgoing_turn.pictures(call("publish", {"path": str(page)}, PICTURES, look)) == flows.Pass(), shown
+        assert holds(outgoing_turn.pictures(call("publish", {"path": str(page)}, PICTURES, [])), "have not looked"), shown
+    assert outgoing_turn.pictures(call("ask", {"pictures": ["my map.png"]}, PICTURES, look, cwd=str(tmp_path))) == flows.Pass()
+    (tmp_path / "map.png").write_bytes(b"x")
+    other = [use("screenshot", {"q": "othermap.png"}), result([{"type": "image"}])]
+    assert holds(outgoing_turn.pictures(call("ask", {"pictures": [str(tmp_path / "map.png")]}, PICTURES, other)), "have not looked")
+
+
+@pytest.mark.parametrize("records", [
+    [None, "x", 7, ["y"]], [{"type": "user"}, {"type": "user", "message": None}, {"type": "assistant", "message": "x"}],
+    [use("Read", "map.png"), result("x", number=["t"])], [use(["a"], {"a": 1}, number=["t"])],
+])
+def test_odd_records_break_nothing(records, tmp_path):
+    path = tmp_path / "map.png"
+    path.write_bytes(b"x")
+    body = {"body": "#13 is merged, 431 doors, " + "9" * 400}
+    outgoing_turn.sourced(call("send", body, TEXTS, records))
+    outgoing_turn.counted(call("send", body, TEXTS, records))
+    outgoing_turn.pictures(call("ask", {"pictures": [str(path)]}, PICTURES, records))
+    outgoing_turn.passed_on(call("start", {"brief": "1a2b3c4d"}, PASS_ON, records))
+    outgoing_turn.helper(call("Many", {}, HELPER, records))
+    outgoing_turn.pictures(call("publish", {"path": "a\0.md"}, PICTURES, records))
