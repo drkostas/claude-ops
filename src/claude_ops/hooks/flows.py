@@ -132,7 +132,7 @@ class Call:
         key = (self.command, self.cwd)
         if key not in self._read:
             self._read[key] = list(commandline.steps(*key)) if self.command else []
-        return [({**cmd, "words": list(cmd["words"])}, here) for cmd, here in self._read[key]]
+        return copy.deepcopy(self._read[key])
 
 
 def load(path: str | None) -> dict:
@@ -210,10 +210,13 @@ def _no_room(seconds: float) -> bool:
     return 0 < left <= seconds + 0.2
 
 
-def _run(spec: dict, payload: dict, seconds: float, read: dict | None = None):
+def _run(spec: dict, payload: dict, seconds: float, read: dict | None = None, said: list[str] | None = None):
     """One flow's answer. The function gets its own copy of the payload, and nothing it prints or warns reaches the
     hook's answer. The limit covers loading its module too."""
     def whole(call: Call):
+        # the word is searched inside the limit too, since a bad pattern can take for ever
+        if "word" in spec and not _has_word(spec, said if said is not None else _said(call)):
+            return None  # a cheap look before the flow reads anything
         return _function(spec)(call)
 
     # the streams belong to the whole process, so a worker thread must not move them
@@ -396,11 +399,6 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
                 continue
             holds = mode == "holds"
             exit_by_comment = _exit_by_comment(spec)
-            if "word" in spec:  # a cheap look before the flow reads anything
-                if said is None:
-                    said = _said(call)
-                if not _has_word(spec, said):
-                    continue
             overridden = commented and exit_by_comment
             if mode not in MODES:
                 raise ValueError("unknown mode")
@@ -409,7 +407,9 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
                 seconds = min(seconds, total / 2 - counted)
             if seconds <= 0 or _no_room(seconds):
                 raise TimeoutError("no time left")
-            answer = _run(spec, payload, seconds, read)
+            if "word" in spec and said is None:
+                said = _said(call)
+            answer = _run(spec, payload, seconds, read, said)
             if answer is None:
                 continue
             if isinstance(answer, Pass):
@@ -527,8 +527,6 @@ def outcome(config: dict, name: str, payload: dict) -> tuple[str, Hold | None]:
     try:
         spec = config["flows"][name]
         if not _wants(spec, str(payload.get("hook_event_name") or BEFORE), str(payload.get("tool_name") or "")):
-            return "none", None
-        if "word" in spec and not _has_word(spec, _said(Call(payload))):
             return "none", None
         before = ending._fault
         try:

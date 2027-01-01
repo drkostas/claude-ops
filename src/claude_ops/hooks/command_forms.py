@@ -36,7 +36,7 @@ def _anew(call: Call, command: str, say: str) -> Hold:
 def _programs(call: Call, *names: str):
     for cmd, here in call.steps():
         words = cmd["words"]
-        if words and words[0] in names:
+        if words and os.path.basename(words[0]) in names:
             yield words, here
 
 

@@ -445,3 +445,24 @@ def test_a_word_is_searched_in_the_text_as_it_is(tmp_path, command):
     assert flows.hook(specs, bash(command)) == 2
     assert flows.outcome(specs, "a", bash(command))[0] == "held"
     assert flows.outcome(specs, "a", bash("ls"))[0] == "none"
+
+
+def takes_the_rest(call):
+    call.steps()[0][0]["env"]["A"] = "changed"
+
+
+def sees_the_env(call):
+    return flows.Hold("not so") if call.steps()[0][0]["env"].get("A") == "1" else None
+
+
+def test_a_flow_cannot_change_any_part_of_a_read_line(tmp_path):
+    specs = config(tmp_path, a=spec("takes_the_rest", "counts"), h=spec("sees_the_env"))
+    assert flows.hook(specs, bash("A=1 deploy")) == 2
+
+
+def test_the_search_for_a_word_has_the_flows_limit(tmp_path):
+    specs = config(tmp_path, a=spec("wrong_word", word="(a+)+$", seconds=0.2))
+    began = time.monotonic()
+    flows.judge(specs, bash("a" * 60 + "!"))
+    assert time.monotonic() - began < 1.5
+    assert results(tmp_path) == [("a", "broken")]
