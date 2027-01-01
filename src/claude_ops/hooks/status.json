@@ -123,6 +123,10 @@
       "status": "conditional",
       "reason": "it brings nothing until its settings name the moments and the rules that belong to them"
     },
+    "standing_text": {
+      "status": "conditional",
+      "reason": "it does nothing until a setup names the file whose text every session keeps"
+    },
     "stale_status": {
       "status": "in_use"
     },
