@@ -1,1 +1,0 @@
-- `claude_ops.hooks.command_forms` has checks for commands and tool calls that are read differently from what was meant, for example a zsh variable followed by a colon, or `\|` in a BSD sed pattern.
