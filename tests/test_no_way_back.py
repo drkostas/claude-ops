@@ -259,6 +259,9 @@ def with_writes(h):
     "echo 'GRANT ALL ON event TO me' | psql production",
     "psql trial <<'X'\n\\c production\nINSERT INTO event VALUES (1);\nX",
     "psql production -c 'DROP VIEW recent'",
+    r'psql production -c "DO \$\$ BEGIN DELETE FROM event; END \$\$"',
+    "psql production -c 'DO $$ BEGIN DELETE FROM event; END $$'",
+    "psql production <<X\nDO \\$\\$ BEGIN DELETE FROM event; END \\$\\$;\nX",
 ])
 def test_a_database_not_written_by_hand(home, command):
     why = run(home, command, cfg=with_writes(home))
