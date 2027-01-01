@@ -1479,6 +1479,21 @@ when = cron.due("0 10 * * sat", last_run, now, zone="Europe/Berlin")   # None, o
 The wall time stays the same across a clock change: Saturday 10:00 in Berlin is 09:00 UTC in
 winter and 08:00 UTC in summer. `cron.parse` raises ValueError for a schedule that is not one.
 
+## Move a due date back to a banking day
+
+A payment that goes through a bank cannot arrive on a weekend or a bank holiday. `claude_ops.bank_days`
+says which days banks work and moves a date back to the last one that does, into the month before when it
+has to.
+
+```python
+import datetime
+from claude_ops import bank_days
+bank_days.last_banking_day(datetime.date(2027, 1, 1), country="GR")   # datetime.date(2026, 12, 31)
+```
+
+Greece (`"GR"`) is the only country so far, with its fixed holidays and the four that follow Orthodox Easter,
+for the years 1900 to 2099. A holiday that is moved or added for a single year is not known to it.
+
 ## End a block of database reads after a time
 
 `claude_ops.bounded.bounded(conn, seconds)` runs a group of reads under a Postgres statement time limit

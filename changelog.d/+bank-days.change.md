@@ -1,0 +1,1 @@
+`claude_ops.bank_days` knows the days Greek banks work (weekends, fixed holidays and the ones that follow Orthodox Easter) and moves a due date back to the last banking day with `last_banking_day(date, country="GR")`.
