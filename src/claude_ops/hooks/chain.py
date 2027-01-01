@@ -628,14 +628,14 @@ def chain(raw: str, steps: list[dict], state: str | None = None, limit: float = 
             if clock.over:
                 raise OutOfTime
             at = todo[0]
-            if late is None and len(todo) > 1 and not guards[at]:
-                clock.share(_own_limit(steps[at]))
-            streams = sys.stdout, sys.stderr
+            judged, streams = None, (sys.stdout, sys.stderr)
             try:
+                if late is None and len(todo) > 1 and not guards[at]:
+                    clock.share(_own_limit(steps[at]))
                 judged = run.ask(at)
                 clock.whole()
-            except StepSlow:
-                judged = None
+            except StepSlow:                                    # an answer that was whole when it rang is kept
+                pass
             if clock.slow:
                 clock.slow = False
                 sys.stdout, sys.stderr = streams                # the alarm can ring while the step's output is given back

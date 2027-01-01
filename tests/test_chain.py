@@ -588,14 +588,44 @@ def test_what_an_ended_step_still_says_is_thrown_away(hooks, tmp_path):
 
 def test_the_output_is_given_back_when_the_alarm_rings_on_the_way_out(hooks, monkeypatch):
     import sys
-    out = sys.stdout
+    out, err = sys.stdout, sys.stderr
 
     def ask(self, i):
         if step_names.append(i) or len(step_names) > 1:
             return 0, "", ""
-        sys.stdout = None
+        sys.stdout = sys.stderr = None
         time.sleep(1)
     step_names: list = []
     monkeypatch.setattr(chain._Run, "ask", ask)
     assert chain.chain(call("ls"), [limited("h_allow", 0.1), {"module": "h_refuse"}], None, limit=5) == (0, "", "")
-    assert sys.stdout is out and step_names == [0, 1, 0]
+    assert sys.stdout is out and sys.stderr is err and step_names == [0, 1, 0]
+
+
+def test_a_refusal_on_the_way_out_counts(hooks):
+    folder, marker = hooks
+    (folder / "h_says_no.py").write_text("import sys, time\ndef main(argv=None):\n    try:\n        time.sleep(2)\n    except BaseException:\n"
+                                         "        print('Blocked: seen in time', file=sys.stderr)\n        return 2\n    return 0\n")
+    rc, _, err = chain.chain(call("ls"), [limited("h_says_no", 0.1), {"module": "h_allow"}], None, limit=5)
+    assert rc == 2 and "seen in time" in err and ran(marker) == []
+
+
+@pytest.mark.parametrize("where", ["share", "whole"])
+def test_an_alarm_beside_the_step_neither_leaves_the_chain_nor_loses_a_refusal(hooks, monkeypatch, where):
+    real = getattr(chain.Clock, where)
+
+    def rings(self, *args):
+        if where == "share":
+            real(self, *args)
+        if self._sharing:
+            self._ring()
+        real(self, *args)
+    monkeypatch.setattr(chain.Clock, where, rings)
+    rc, _, err = chain.chain(call("bad"), [limited("h_refuse", 3), {"module": "h_allow"}], None, limit=5)
+    assert rc == 2 and err.startswith("Blocked:")
+
+
+def test_an_alarm_of_something_else_ends_nothing():
+    clock = chain.Clock(5)
+    clock._ring()
+    clock.stop()
+    assert not clock.over and not clock.slow
