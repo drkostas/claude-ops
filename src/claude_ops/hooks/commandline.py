@@ -2809,6 +2809,16 @@ def _only_reads(words: list[str]) -> bool:
     return prog in READERS and not (unlike and unlike.search(line)) and in_place(words) is None
 
 
+def only_reads(command: str, cwd: str) -> bool:
+    """Whether every step of this line only reads and writes no file. A line that this cannot follow does not."""
+    if not command.strip():
+        return True
+    if not simple_commands(command) or "$(" in command or "`" in command or "<(" in command or ">(" in command \
+            or _FUNCTION.search(without_heredoc_bodies(command)) or _OTHER_FD.search(command):
+        return False
+    return all(_only_reads(cmd["words"]) and all(t in NOT_FILES for t in cmd["writes"]) for cmd, _here in steps(command, cwd))
+
+
 def _substituted(command: str, cwd: str) -> list[tuple[str, bool]] | None:
     """The parts of each `$(...)` the shell runs inside a word or a here-document, read as lines of their own, or
     None when one of them cannot be read. An unquoted one is a step like any other, so `steps` gives it."""

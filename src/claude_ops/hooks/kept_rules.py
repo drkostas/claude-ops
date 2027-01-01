@@ -4,7 +4,11 @@
 
     SessionStart    notes that the conversation has the copy when Claude Code has just built the system prompt (a new
                     conversation, /clear or a compaction), and adds the lines that changed in the files since the copy.
-                    At a resume it adds them for the copy that the conversation has
+                    At a resume it adds them for the copy that the conversation has. Lines too long to add go to one
+                    file, which the session is told to read
+    PreToolUse      while such a file is owed, refuses a call that changes something until the conversation shows every
+                    line of it since the last compaction. The tools and command lines that only read are not refused, and after WAVES tries the call goes
+                    on and the person is told
     PreToolUse      on Agent, puts the files before the helper's task, unless the helper's kind never had them. On Workflow
                     it does the same for every helper that the script starts (see `_workflow`)
     SubagentStart   points a helper that has no copy in its task to the files. That is one of a workflow started by its
@@ -13,7 +17,7 @@
                     reading (2 of 4 did in a trial). After TRIES times it may end, and the person at the session is told.
                     Claude Code's own helper of a compaction ends here too, with an empty kind, and is left alone
 
-It refuses no tool. To change a helper's task it has to answer "allow", and a deny or ask rule in the settings still goes
+It refuses only what the second entry says. To change a helper's task it has to answer "allow", and a deny or ask rule in the settings still goes
 before that. For a workflow it does not answer "allow", so whoever is asked about a workflow today is still asked. When the
 files cannot be read it says so to the session, because it then has the older text. Any other error ends the program with
 its message, which Claude Code shows. A silent end would leave a helper without its instructions, and nobody would know.
@@ -21,12 +25,16 @@ its message, which Claude Code shows. A silent end would leave a helper without 
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import re
 import sys
+import time
 from pathlib import Path
 
 from .. import kept_rules as kr
+from ..transcript import lines_from_end
+from . import commandline
 
 #: the starts at which Claude Code builds the system prompt anew. A resume takes the one it had
 BUILT = ("startup", "clear", "compact")
@@ -38,6 +46,16 @@ SENT_BACK = "You have not read the instructions of the person you work for."
 READ, START = 0.95, 120
 #: how long a script the Workflow tool takes. A longer one would be refused, so it runs as it is, with the line for its helpers
 LONGEST = 524_288
+#: how often calls are refused before one goes on anyway, so that a session whose record this cannot read is never stuck.
+#: Calls within WAVE_S of each other were made together and count as one try
+WAVES, WAVE_S = 3, 5
+#: how long the last result may take to reach the transcript, looked at LOOKS times
+LAG_S, LOOKS = 0.5, 3
+#: the tools that change something whatever they are given
+CHANGING = {"Edit", "Write", "NotebookEdit", "REPL", "PowerShell", "SendMessage", "Artifact", "CronCreate", "CronDelete",
+            "RemoteTrigger", "PushNotification", "SendUserFile", "Workflow"}
+#: an MCP tool whose name begins with one of these words reads
+READ_WORDS = {"get", "list", "read", "search", "find", "fetch", "view", "show", "describe", "status"}
 #: what a script of ours begins with after its `meta`, and what its last line begins with
 WRAP, TEXT = "; const __agent = agent;", "function __before() { return "
 
@@ -121,6 +139,111 @@ def _unread(given: str, files: list[str]) -> list[str]:
     return out
 
 
+def changes(payload: dict) -> bool:
+    """Whether this call can change something. A command line counts unless every step of it is known to only read."""
+    tool, given = str(payload.get("tool_name") or ""), payload.get("tool_input") or {}
+    if tool in CHANGING:
+        return True
+    if tool in ("Agent", "Task"):
+        return given.get("subagent_type") not in ("Explore", "Plan")
+    if tool in ("Bash", "Monitor"):
+        return not commandline.only_reads(str(given.get("command") or ""), payload.get("cwd") or ".")
+    if tool.startswith("mcp__"):
+        word = re.split(r"[_-]|(?<=[a-z])(?=[A-Z])", tool.split("__", 2)[-1])[0]
+        return word.lower() not in READ_WORDS
+    return False
+
+
+def shown(transcript: str, since: float, call: str, want: set[str]) -> set[str]:
+    """Which of the lines in `want` a tool showed to the session since its last compaction and since `since`. A result of
+    the message that makes this call does not count, because the session has not seen it when it makes the call."""
+    results, made_by = [], {}
+    for line in lines_from_end(Path(transcript).expanduser()):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict) or entry.get("isSidechain") or entry.get("isCompactSummary"):
+            continue
+        if entry.get("subtype") == "compact_boundary":
+            break
+        at = entry.get("timestamp")
+        if at and dt.datetime.fromisoformat(at.replace("Z", "+00:00")).timestamp() < since:
+            continue                # a message that waited is written later and keeps its old time, so older ones do not end the search
+        message = entry.get("message") or {}
+        parts = message.get("content")
+        for part in parts if isinstance(parts, list) else []:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "tool_use" and entry.get("type") == "assistant":
+                made_by[part.get("id")] = message.get("id")
+            elif part.get("type") == "tool_result" and entry.get("type") == "user":
+                results.append((part.get("tool_use_id"), part.get("content")))
+    now = made_by.get(call)
+    got = set()
+    for use, content in results:
+        if now is not None and made_by.get(use) == now:
+            continue
+        texts = [content] if isinstance(content, str) else [p.get("text") for p in content or [] if isinstance(p, dict)]
+        for text in texts:
+            for ln in str(text or "").splitlines():
+                bare = re.sub(r"^\s*\d+\t", "", ln).strip()
+                if bare in want:
+                    got.add(bare)
+    return got
+
+
+def _waves(times: list[float]) -> int:
+    count, start = 0, None
+    for t in times:
+        if start is None or t - start > WAVE_S:
+            count, start = count + 1, t
+    return count
+
+
+def gate(payload: dict, folder: Path, sleep=None) -> tuple[str | None, str | None]:
+    """(why this call is refused, what the person is told), each None for nothing."""
+    session = str(payload.get("session_id") or "")
+    if payload.get("agent_id") or not re.fullmatch(r"[\w-]+", session):
+        return None, None
+    debt = kr.owed(folder, session)
+    if debt is None or not changes(payload):
+        return None, None
+    file, since, times = debt
+    want = {ln.strip() for ln in Path(file).read_text(encoding="utf-8").splitlines() if ln.strip()}
+    for look in range(LOOKS):
+        missing = want - shown(payload["transcript_path"], since, str(payload.get("tool_use_id") or ""), want)
+        if not missing:
+            kr.settle(folder, session)
+            return None, None
+        if look + 1 < LOOKS:
+            (sleep or time.sleep)(LAG_S)
+    at = time.time()
+    if _waves([*times, at]) > WAVES:
+        kr.settle(folder, session)
+        return None, f"This session goes on without having shown {file}, the lines of your instructions that changed."
+    kr.refused(folder, session, at)
+    return (f"Not yet. Your instructions changed, and {len(missing)} of the changed lines in {file} do not stand in this "
+            "conversation. Read that file whole with the Read tool (allow_large true), follow it, and then make this call "
+            "again. Reading that file is not refused."), None
+
+
+def _before_helpers(payload: dict, copy: str, sources: list[str], without: set[str]) -> dict | None:
+    """The input of an Agent or Workflow call with the files in front of each helper's task, or None."""
+    given, flow = payload.get("tool_input") or {}, payload.get("tool_name") == "Workflow"
+    if not flow and (not isinstance(given.get("prompt"), str) or given.get("subagent_type") in without):
+        return None
+    try:
+        text = kr.text_of(sources)
+    except (OSError, ValueError):
+        text = Path(copy).read_text(encoding="utf-8")
+    before = f"<rules>\n{text}</rules>\n\nYour task:\n"
+    if flow:
+        new = _workflow(given, payload.get("cwd") or ".", before, without)
+        return {"updatedInput": new} if new else None
+    return {"permissionDecision": "allow", "updatedInput": {**given, "prompt": before + given["prompt"]}}
+
+
 def answer(payload: dict, copy: str, sources: list[str], skip: list[str]) -> dict | None:
     """What the hook prints for this event, or None for nothing."""
     event = payload.get("hook_event_name")
@@ -131,11 +254,18 @@ def answer(payload: dict, copy: str, sources: list[str], skip: list[str]) -> dic
             return None
         built = payload.get("source") in BUILT
         # a resumed conversation still has the copy its prompt was built with, which may be older than the one named here
-        has = copy if built else kr.loaded(Path(copy).parent, session)
+        folder = Path(copy).parent
+        kr.settle(folder, session)          # first, so that a fault further down leaves no old refusal standing
+        has = copy if built else kr.loaded(folder, session)
         if not has:
             return None
         try:
-            said = kr.changed(has, sources)
+            said = kr._lines_since(has, sources)
+            if len(said) > kr.MOST:
+                file = kr.change_file(has, said)
+                said = kr.read_first(file)
+                # the compaction is not in the transcript yet when this runs, so only what comes from now on counts
+                kr.owe(folder, session, file, time.time() if built else 0)
         except (OSError, ValueError) as e:
             there = [s for s in sources if Path(s).is_file()]
             said = (f"What changed in your instruction files since this session was started cannot be told ({e}). "
@@ -147,18 +277,17 @@ def answer(payload: dict, copy: str, sources: list[str], skip: list[str]) -> dic
             mark.write_text(copy + "\n", encoding="utf-8")
         return {"additionalContext": said} if said else None
     if event == "PreToolUse":
-        given, flow = payload.get("tool_input") or {}, payload.get("tool_name") == "Workflow"
-        if not flow and (not isinstance(given.get("prompt"), str) or given.get("subagent_type") in without):
-            return None
+        tool = str(payload.get("tool_name") or "")
         try:
-            text = kr.text_of(sources)
-        except (OSError, ValueError):
-            text = Path(copy).read_text(encoding="utf-8")
-        before = f"<rules>\n{text}</rules>\n\nYour task:\n"
-        if flow:
-            new = _workflow(given, payload.get("cwd") or ".", before, without)
-            return {"updatedInput": new} if new else None
-        return {"permissionDecision": "allow", "updatedInput": {**given, "prompt": before + given["prompt"]}}
+            why, note = gate(payload, Path(copy).parent)
+        except Exception as e:              # a fault of the check never locks a session out of its tools
+            why, note = None, f"The check for changed instructions could not run, so the call goes on ({type(e).__name__}: {e})."
+        if why:
+            return {"permissionDecision": "deny", "permissionDecisionReason": why}
+        if tool and tool not in ("Agent", "Task", "Workflow"):
+            return {"systemMessage": note} if note else None
+        out = _before_helpers(payload, copy, sources, without)
+        return {**(out or {}), "systemMessage": note} if note else out
     if event == "SubagentStart" and payload.get("agent_type") not in without:
         files = " and ".join(sources if all(Path(s).is_file() for s in sources) else [copy])
         return {"additionalContext": (
@@ -186,8 +315,13 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     payload = json.load(sys.stdin)
     if out := answer(payload, a.copy, a.source, a.skip):
-        plain = payload["hook_event_name"] == "SubagentStop"        # its answer stands at the top level
-        print(json.dumps(out if plain else {"hookSpecificOutput": {"hookEventName": payload["hook_event_name"], **out}}))
+        if payload["hook_event_name"] == "SubagentStop":             # its answer stands at the top level
+            print(json.dumps(out))
+        else:
+            top = {"systemMessage": out.pop("systemMessage")} if "systemMessage" in out else {}
+            if out:
+                top["hookSpecificOutput"] = {"hookEventName": payload["hook_event_name"], **out}
+            print(json.dumps(top))
     return 0
 
 

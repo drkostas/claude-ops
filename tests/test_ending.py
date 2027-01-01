@@ -19,7 +19,7 @@ OTHERS = {"ask_what_you_need": "a Stop hook", "raise_gate": "a Stop hook", "cont
           "zulu_time": "adds the time after a tool ran", "open_question": "keeps a question's text",
           "permission_request": "answers a permission prompt", "gone_folders": "adds what it knows, refuses nothing", "chain": "runs the others",
           "end_turn": "runs after a tool and may end the turn, refuses no call",
-          "kept_rules": "gives a session its instructions, refuses nothing"}
+          "kept_rules": "gives a session its instructions, and refuses changing calls only while changed lines are unread"}
 
 
 def bash(text):
