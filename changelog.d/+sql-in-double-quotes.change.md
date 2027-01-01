@@ -1,0 +1,1 @@
+- `no-way-back` with `"writes": true` also reads a `DO` block whose dollar signs stand escaped in double quotes (`psql -c "DO \$\$ ..."`).
