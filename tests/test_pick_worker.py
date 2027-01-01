@@ -184,6 +184,113 @@ def test_a_near_miss_of_those_lists_stays_cheap(config, file, near):
     assert pw.choose(find(**near), config, file).worker == "small"
 
 
+GUARDED = ["p*", "pay", "pay/", "./pay", "./pay/rates.py", "pay//rates.py", "Pay/rates.py", "PAY", ".", "./", "*", "shop/../pay/rates.py"]
+
+
+@pytest.mark.parametrize("path", GUARDED)
+def test_no_way_to_write_a_guarded_path_brings_code_to_a_cheap_worker(config, file, job, path):
+    folder, card = job
+    pw.before(card, config, file, folder)
+    c = pw.choose({**card, "writes": [path]}, config, file, held=HELD)
+    assert c.worker == ("asker" if "*" in path else "strong"), c.why
+    assert "pattern" in c.why if "*" in path else "nobody has seen" not in c.why
+
+
+@pytest.mark.parametrize("path, to", [("shop", "strong"), (".", "strong"), ("x.PY", "strong"), ("./x.py", "strong"), ("x.py/", "strong"),
+                                      ("*", "asker"), ("x.p?", "asker"), ("[x].py", "asker"), ("{x,y}.py", "asker"), ("~/x.txt", "strong"),
+                                      ("./Rules/a.md", "strong"), ("Makefile", "strong")])
+def test_no_way_to_write_a_code_file_brings_it_to_a_kind_that_is_not_code(config, file, path, to):
+    assert pw.choose(find(writes=[path]), config, file, held=HELD).worker == to
+
+
+@pytest.mark.parametrize("path", ["payload/a.txt", "shop/total.py", "./shop//total.py", "Shop/Total.PY", "payload/b.py"])
+def test_a_near_miss_of_a_guarded_path_stays_cheap(config, file, job, path):
+    folder, card = job
+    pw.before(card, config, file, folder)
+    assert pw.choose({**card, "writes": [path]}, config, file, held=HELD).worker == "small"
+
+
+def test_a_folder_stays_only_when_a_guarded_file_can_lie_in_it(config, file, job):
+    folder, card = job
+    pw.before(card, config, file, folder)
+    def worker(path):
+        return pw.choose({**card, "writes": [path]}, config, file, held=HELD).worker
+    assert worker("shop") == "strong"                       # a file there could be called login.py
+    config["stays"]["name_words"] = []
+    assert worker("shop") == "small" and worker("pay") == "strong"
+    config["stays"]["files"] = ["a/pay.d/*"]
+    assert worker("a") == worker("A/pay.d") == worker("a/pay.d/b") == "strong" and worker("b") == worker("a/pay.x") == "small"
+    config["stays"]["files"] = ["*/rates.txt"]
+    assert worker("b") == "strong" and worker("b/total.py") == "small"
+
+
+def test_a_guarded_path_is_guarded_for_reading_however_it_is_written(config, file):
+    for path in ("./pay/rates.txt", "PAY/rates.txt", "pay//rates.txt", "pay", "pay/"):
+        assert pw.choose(find(where=[path]), config, file).worker == "strong", path
+
+
+@pytest.mark.parametrize("writes", [*GUARDED, "total.py"])
+@pytest.mark.parametrize("name", ["pay/rates.py", "Pay/rates.py", "shop/login.py"])
+def test_a_guarded_file_that_was_really_changed_is_a_failed_try_whatever_the_card_says(config, file, job, writes, name):
+    folder, card = job
+    card = {**card, "writes": [writes, "total.py", "shop/login.py"]}
+    pw.before({**card, "writes": ["total.py"]}, config, file, folder)
+    (folder / "total.py").write_text("def total(x):\n    return x + 1\n")
+    (folder / name).parent.mkdir()
+    (folder / name).write_text("x = 1\n")
+    r = pw.after(card, config, file, folder, worker="small", price=0.3)
+    assert not r["right"] and "stays with strong" in r["why"] and name in r["why"]
+    assert pw.choose({**card, "writes": ["total.py"]}, config, file, held=HELD).worker == "strong"
+
+
+def test_a_near_miss_that_was_really_changed_is_right(config, file, job):
+    folder, card = job
+    card["writes"] = ["./Total.py", "payload"]
+    pw.before(card, config, file, folder)
+    (folder / "total.py").write_text("def total(x):\n    return x + 1\n")
+    (folder / "payload").mkdir()
+    (folder / "payload/a.txt").write_text("x")
+    assert pw.after(card, config, file, folder, worker="small", price=0.3)["right"]
+
+
+def test_a_pattern_in_the_card_allows_no_file(config, file, job):
+    folder, card = job
+    pw.before(card, config, file, folder)
+    (folder / "total.py").write_text("def total(x):\n    return x + 1\n")
+    assert "outside the card" in pw.after({**card, "writes": ["*"]}, config, file, folder, worker="small", price=0.3)["why"]
+
+
+def test_the_workers_for_guarded_files_may_change_them(config, file, job):
+    folder, card = job
+    config["workers"]["careful"] = {"model": "model-l", "price": 5}
+    config["stays"]["first"] = "careful"
+    stays = {**card, "writes": ["total.py", "pay/rates.py"]}
+    pw.before(stays, config, file, folder)
+    (folder / "total.py").write_text("def total(x):\n    return x + 1\n")
+    (folder / "pay").mkdir()
+    (folder / "pay/rates.py").write_text("x = 1\n")
+    def right(card, worker, **more):
+        return pw.after(card, config, file, folder, worker=worker, price=1, **more)["right"]
+    assert right(stays, "strong") and right(stays, "careful") and not right(stays, "small")
+    assert not right({**stays, "writes": ["total.py"]}, "careful")       # it was chosen for an ordinary job
+    assert right(card, "small", caller_wrote=["./pay/rates.py"]) and not right(card, "small", caller_wrote=["pay"])
+
+
+def test_a_kind_that_is_not_code_is_looked_at_too_when_its_start_is_known(config, file, job):
+    folder, card = job
+    job = find(where=["tests"], check={"name": "words", "args": ["import sys", "tests/check.py"]}, writes=["notes.txt"])
+    def right(**more):
+        return pw.after({**job, **more}, config, file, folder, worker="small", price=1)
+    (folder / "notes.txt").write_text("x")
+    assert right(**{"from": card["from"]})["right"]
+    (folder / "x.PY").write_text("x = 1\n")
+    assert "is code" in right(**{"from": card["from"]})["why"]
+    assert right()["right"]                                              # without a start nobody can see what was changed
+    for start in ("--output=notes.txt", "0" * 40):
+        with pytest.raises(ValueError, match="see"):
+            right(**{"from": start})
+
+
 def test_a_card_without_an_id_is_refused(config, file):
     with pytest.raises(ValueError):
         pw.choose(find(id=""), config, file)

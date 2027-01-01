@@ -32,7 +32,9 @@ THE CONFIG is one JSON object:
   - `test_first`: the check has to fail before the job begins, and the test files may not change
   - `read`: "every", or {"first": 20, "then_one_in": 10}: which right results somebody still reads
 - `last`: the strongest worker, for a job whose files are on the list `stays`: {"files", "written"
-  (files that a cheap worker may read and not change), "name_words", "words", "first": who tries such a job once before `last`}
+  (files that a cheap worker may read and not change), "name_words", "words", "first": who tries such a job once before `last`}.
+  A folder that a card writes stays too when such a file, or a code file in a job that is not code, could lie in it. `after` asks the
+  same lists about the files that were really changed
 - `unclear`: who gets a card without a known kind or check, or with something missing. Whoever wrote it knows why (else `last`)
 - `waited`: {"right": 8, "of": 10}, what a worker needs in real jobs before it may do one that somebody waits for
 - `newer` (0.9): what a result is worth once the next one is there. `again_every` (10): a worker that was left out gets one job again
@@ -60,6 +62,7 @@ import re
 import signal
 import subprocess
 import sys
+import unicodedata
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -187,12 +190,70 @@ def _check_config(config: dict) -> None:
             raise BadConfig(f"{where} names {w!r}, which is not among the workers")
 
 
+def one_form(path: str) -> str:
+    """Pure. The one way to write a path, for every comparison in here: no "./", no doubled and no last slash, and no difference
+    between large and small letters, because on many disks Pay/rates.txt and pay/rates.txt are one file. The folder itself is ""."""
+    path = unicodedata.normalize("NFC", unicodedata.normalize("NFC", path.strip()).casefold())
+    return ("/" if path.startswith("/") else "") + "/".join(x for x in path.split("/") if x not in ("", "."))
+
+
+def is_pattern(path: str) -> bool:
+    """Pure. Whether this stands for several files and names none."""
+    return any(c in path for c in "*?[{")
+
+
+def leaves(path: str) -> bool:
+    """Pure. Whether this path can lead out of its folder."""
+    return ".." in one_form(path).split("/") or one_form(path).startswith(("/", "~"))
+
+
+def match(path: str, globs) -> "str | None":
+    """Pure. The first of `globs` that this path is one of, however either is written. pay and pay/ are both one of pay/*."""
+    form = one_form(path)
+    return next((g for g in globs if any(fnmatch.fnmatchcase(x, one_form(g)) for x in (form, form + "/"))), None)
+
+
+def _may_hold(path: str, globs) -> "str | None":
+    """The first of `globs` that a file under `path` could be one of, when `path` is a folder. A last name with an ending, such as
+    total.py, counts as a file unless a glob names it as a folder. Any other name could be a folder, so it is taken for one."""
+    form = one_form(path)
+    under = form + "/" if form else ""
+    folder = not form or path.strip().endswith("/") or not re.search(r"[^/]\.[^/.]*[a-z][^/.]*$", form)
+    for g in globs:
+        start = re.split(r"[*?[]", one_form(g))[0]
+        if start.startswith(under) or folder and under.startswith(start):
+            return g
+    return None
+
+
 def _touches(path: str, spec: dict) -> "str | None":
-    glob = next((g for g in spec.get("files", []) if fnmatch.fnmatch(path, g)), None)
-    if glob:
+    if glob := match(path, spec.get("files", [])):
         return f"{path} is one of {glob}"
-    words = set(re.findall(r"[a-z]+", re.sub(r"([a-z])([A-Z])", r"\1 \2", path).lower())) & set(spec.get("name_words", []))
+    said = re.sub(r"([a-z])([A-Z])", r"\1 \2", path).lower() + " " + one_form(path)
+    words = set(re.findall(r"[a-z]+", said)) & set(spec.get("name_words", []))
     return f"the name {path} says {', '.join(sorted(words))}" if words else None
+
+
+def _not_to_write(path: str, config: dict, kind: str) -> "str | None":
+    """Why only the last worker may change this file in a job of this kind, or None. The choice asks it about what the card names,
+    and `after` about what was really changed."""
+    spec = config.get("stays") or {}
+    if hit := _touches(path, {**spec, "files": [*spec.get("files", []), *spec.get("written", [])]}):
+        return hit
+    if not config["kinds"][kind].get("code") and match(path, config.get("code_files", [])):
+        return f"it writes {path}, which is code, and the card says {kind}"
+    return None
+
+
+def _folder_to_write(path: str, config: dict, kind: str) -> "str | None":
+    """Why only the last worker may write in this folder, or None: a file that stays could lie in it."""
+    spec = config.get("stays") or {}
+    globs = [*spec.get("files", []), *spec.get("written", []), *([] if config["kinds"][kind].get("code") else config.get("code_files", []))]
+    if glob := _may_hold(path, globs):
+        return f"{path} can be a folder with a file that is one of {glob}"
+    if spec.get("name_words") and _may_hold(path, ["*"]):
+        return f"{path} can be a folder with a file whose name says one of the words that stay"
+    return None
 
 
 def command(card: dict, config: dict) -> "list[str] | None":
@@ -232,6 +293,8 @@ def unclear(card: dict, config: dict) -> "str | None":
         v = card.get(f, [] if f == "tests" else None)
         if not isinstance(v, list) or (f in full and not v) or not all(isinstance(x, str) and x.strip() for x in v):
             return f"the card does not say {f}, as a list of words"
+    if several := [p for p in card["writes"] if is_pattern(p)]:
+        return f"the card writes {several[0]}, which is a pattern and names no file"
     if command(card, config) is None:
         return "the card names no check that this program knows"
     return None
@@ -241,17 +304,13 @@ def stays(card: dict, config: dict) -> "str | None":
     """Why this job is only for the last worker, or None. It goes by the files and not by the word of whoever wrote the card."""
     spec = config.get("stays") or {}
     for p in [*card["where"], *card["writes"], *card.get("tests", [])]:
-        if ".." in Path(p).parts or Path(p).is_absolute() and p in card["writes"]:
+        if ".." in one_form(p).split("/") or p in card["writes"] and leaves(p):
             return f"{p} leaves its folder"
         if hit := _touches(p, spec):
             return hit
     for p in card["writes"]:
-        if hit := _touches(p, {"files": spec.get("written", [])}):
+        if hit := _not_to_write(p, config, card["kind"]) or _folder_to_write(p, config, card["kind"]):
             return hit
-    if not config["kinds"][card["kind"]].get("code"):
-        for p in card["writes"]:
-            if any(fnmatch.fnmatch(p, g) for g in config.get("code_files", [])):
-                return f"it writes {p}, which is code, and the card says {card['kind']}"
     for pattern in spec.get("words", []):
         if hit := re.search(pattern, f"{card['what']}\n{card['done_when']}", re.I):
             return f"the job speaks of {hit[0]!r}"
@@ -479,25 +538,50 @@ def _changed(folder: Path, commit: str) -> list[str]:
 
 
 def _inside(path: str, where: list[str]) -> bool:
-    return any(path == w.rstrip("/") or path.startswith(w.rstrip("/") + "/") or fnmatch.fnmatch(path, w) for w in where)
+    form = one_form(path)
+    return any(not is_pattern(w) and (one_form(w) in ("", form) or form.startswith(one_form(w) + "/")) for w in where)
+
+
+def _start(was: "dict | None", card: dict) -> "str | None":
+    """The commit the work began from: the one `before` saw, else the one the card names, else None."""
+    if was or not card.get("from"):
+        return was and was["commit"]
+    if not isinstance(card["from"], str) or not re.fullmatch(r"[0-9a-f]{7,64}", card["from"]):
+        raise ValueError("the card's from is no commit, so nobody can see what was changed")
+    return card["from"]
 
 
 def after(card: dict, config: dict, file: "Path | str", folder: "Path | str", *, worker: str, price: float,
-          seconds: "float | None" = None, took: "float | None" = None, env: "dict | None" = None) -> dict:
+          seconds: "float | None" = None, took: "float | None" = None, env: "dict | None" = None,
+          caller_wrote: "list[str] | tuple[str, ...]" = ()) -> dict:
     """Run the check on what the worker left in the folder and keep the result. For a kind with `test_first`, a changed test or a
-    change outside `writes` is wrong before the check even runs."""
+    change outside `writes` is wrong before the check even runs. So is, for every kind, a changed file that stays with the last
+    worker, whatever the card says. That is seen in the folder when `before` ran there or the card names `from`.
+    `caller_wrote` names files that whoever gave the job wrote there, which are no work of this worker."""
     folder, why, argv = Path(folder), "", command(card, config)
     if argv is None:
         raise ValueError("the card names no check that this program knows")
     how = config["checks"][card["check"]["name"]]
-    if config["kinds"][card["kind"]].get("test_first"):
-        was = _proved(load(file), card, config)
-        if not was:
-            raise ValueError("nobody saw this check fail before the start (`before`), so it can prove nothing now")
+    first, was = config["kinds"][card["kind"]].get("test_first"), _proved(load(file), card, config)
+    if first and not was:
+        raise ValueError("nobody saw this check fail before the start (`before`), so it can prove nothing now")
+    if commit := _start(was, card):
+        others = {one_form(p) for p in caller_wrote}
+        try:
+            changed = [p for p in _changed(folder, commit) if one_form(p) not in others]
+        except (subprocess.CalledProcessError, OSError) as e:
+            raise ValueError(f"what was changed since {commit[:12]} could not be seen, so nothing is known about the work") from e
+        # the last worker may change such a file, and the one that begins these jobs may in a job that stays
+        begins = worker == (config.get("stays") or {}).get("first") and not unclear(card, config) and stays(card, config)
+        if worker != config["last"] and not begins:
+            hit = next(filter(None, (_not_to_write(p, config, card["kind"]) or
+                                      (_folder_to_write(p, config, card["kind"]) if p.endswith("/") else None) for p in changed)), None)
+            why = f"it changed a file that stays with {config['last']}: {hit}" if hit else ""
+    if first:
         tests = [p for p, h in _hashes(folder, list(was["tests"])).items() if h != was["tests"][p]]
-        outside = [p for p in _changed(folder, was["commit"]) if p not in was["tests"] and not _inside(p, card["writes"])]
-        why = (f"it changed the test {', '.join(tests)}" if tests else
-               f"it changed files outside the card: {', '.join(outside[:5])}" if outside else "")
+        outside = [p for p in changed if p not in was["tests"] and not _inside(p, card["writes"])]
+        why = (f"it changed the test {', '.join(tests)}" if tests else why or
+               (f"it changed files outside the card: {', '.join(outside[:5])}" if outside else ""))
     if not why:
         try:
             code = _run(argv, folder, seconds or how.get("seconds", 600), env)
