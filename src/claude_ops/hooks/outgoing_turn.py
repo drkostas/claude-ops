@@ -21,7 +21,7 @@ conversation (`transcript_path` of the payload), 4 million bytes unless the sett
     "pages": {"publish": "path"}                           a field with the path of a markdown file whose pictures go out
     "drafts": {"publish": {"show": false}}                 input that only stores a page, so that the session can look at it
     "stored": {"tool": "publish", "name": "title", "file": "path", "address": "book://page/"}     for `page_seen`, how a page
-                                                       is stored and the address that a text names it by
+                                                       is stored, and the address (or a list) that a text names it by
     "named": {"ask": ["page"]}                             fields that hold the bare name of a page
     "kinds": {"look": {"type": "reader", "model": "haiku"}, "other": {}}     a kind stands before a colon in `description`,
                                                        and the model "*" means that one has to be named.
@@ -266,29 +266,57 @@ def _pages_sent(call: flows.Call, stored: dict) -> set[str]:
     if call.tool == stored["tool"]:
         kept = draft and all(k in call.input and call.input[k] == v for k, v in draft.items())
         return set() if kept else {str(call.input.get(stored["name"]) or "")} - {""}
-    address = re.compile(re.escape(stored["address"]) + r"([\w.-]{1,200})")
-    found = {m.rstrip(".") for s in _strings_in(call.input) for m in address.findall(s)}
+    forms = stored["address"] if isinstance(stored["address"], list) else [stored["address"]]
+    address = re.compile(r"(?:" + "|".join(map(re.escape, forms)) + r")([\w.-]{1,200})")
+    found = {m.rstrip("._-") for s in _strings_in(call.input) for m in address.findall(s)}
     return found | {x for f in call.settings.get("named", {}).get(call.tool, []) if isinstance(x := call.input.get(f), str) and x and "/" not in x}
 
 
+#: a tool's own word that it did not do it
+_REFUSED = re.compile(r'\\?"ok\\?"\s*:\s*false')
+
+
+def _pictured(result: dict) -> bool:
+    content = result.get("content")
+    return isinstance(content, list) and any(isinstance(x, dict) and x.get("type") == "image" for x in content)
+
+
 def page_seen(call: flows.Call):
-    stored = call.settings["stored"]
+    stored = call.settings.get("stored")
+    if not stored:
+        return None
     names = _pages_sent(call, stored)
-    found = records(call, FAR, lambda line: '"image"' in line or stored["tool"] in line) if names else None
+    found = records(call, FAR, lambda line: '"image"' in line or stored["tool"] in line or '"tool_use"' in line) if names else None
     if found is None:
         return None
-    given = [(0.0, call.input)] if call.tool == stored["tool"] else []
-    given += [(_when(record), b["input"]) for record in found for b in _blocks(record)
-              if b.get("type") == "tool_use" and b.get("name") == stored["tool"] and isinstance(b.get("input"), dict)]
+    answers = {str(b.get("tool_use_id")): b for record in found for b in _blocks(record) if b.get("type") == "tool_result"}
+    back_at = {str(b.get("tool_use_id")): record for record in found for b in _blocks(record) if b.get("type") == "tool_result"}
+    given, looks = [(0.0, call.input)] if call.tool == stored["tool"] else [], []
+    for record in found:
+        for b in _blocks(record):
+            if b.get("type") != "tool_use" or not isinstance(b.get("input"), dict):
+                continue
+            back = answers.get(str(b.get("id")), {})
+            if b.get("name") == stored["tool"]:
+                if not back.get("is_error") and not _REFUSED.search(_text(back.get("content"))[:4000]):
+                    given.append((_when(record), b["input"]))
+            elif not back.get("is_error") and _pictured(back):
+                shown = _file(str(b["input"].get("file_path") or ""), "") if b.get("name") == "Read" else None
+                # an older picture cannot show the newer page. A look without a time is taken as a good one
+                made = os.path.getmtime(shown) if shown and os.path.isfile(shown) else float("inf")
+                looks.append(min(_when(back_at.get(str(b.get("id")), record)) or float("inf"), made))
+    looked = max(looks, default=0.0)
     changed: dict[str, float] = {}
     for at, page in given:   # a look before the page was stored counts when its text has not changed since
-        name = str(page.get(stored["name"]) or "")
+        name = str(page.get(stored["name"]) or "").strip()
         if name in names:
-            path = _file(str(page.get(stored["file"]) or ""), str(call.payload.get("cwd") or ""))
-            written = os.path.getmtime(path) if path and os.path.isfile(path) else 0.0
-            changed[name] = max(changed.get(name, 0.0), min(written or at, at or written))
-    looked = max((_when(record) for record in found for b in _blocks(record) if b.get("type") == "tool_result" and not b.get("is_error")
-                  and isinstance(b.get("content"), list) and any(isinstance(x, dict) and x.get("type") == "image" for x in b["content"])), default=0.0)
+            path = _file(str(page.get(stored["file"]) or "").strip(), str(call.payload.get("cwd") or ""))
+            if path and os.path.isfile(path):
+                written = os.path.getmtime(path)
+                at = min(written, at or written)
+            elif looks:   # the file is gone, so nobody can say whether the page changed after the look
+                at = 0.0
+            changed[name] = max(changed.get(name, 0.0), at)
     if not changed:   # another session stored it, or it was made outside the conversation
         return None
     return _answer([f"You have not looked at the page {n} since it last changed. Open it in the size of a phone, read the picture, and then send it."

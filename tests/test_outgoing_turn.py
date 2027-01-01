@@ -339,8 +339,23 @@ def test_a_page_goes_out_after_it_was_seen(tmp_path):
         assert seen(look(3) + store) == seen(store + look(7)) == flows.Pass(), "a look before the page was stored counts too"
     os.utime(path, (minute(4), minute(4)))
     assert holds(outgoing_turn.page_seen(call("ask", {"page": "plan"}, PAGE, look(3) + store)), "plan")
+    small = tmp_path / "cat.png"
+    small.write_text("x")
+    os.utime(small, (minute(1), minute(1)))
+    cat = [use("Read", {"file_path": str(small)}, at(7), "b"), result([{"type": "image"}], at(7), "b")]
+    assert holds(outgoing_turn.page_seen(call("ask", {"page": "plan"}, PAGE, store + cat))), "a picture from before the page shows something else"
+    os.utime(small, (minute(6), minute(6)))
+    assert outgoing_turn.page_seen(call("ask", {"page": "plan"}, PAGE, store + cat)) == flows.Pass()
     path.unlink()
-    assert holds(outgoing_turn.page_seen(call("ask", {"page": "plan"}, PAGE, look(3) + store)), "plan"), "without the file the time of storing counts"
+    again = [use("publish", {"title": "plan", "path": str(path), "show": False}, at(10), "c"), result(json.dumps({"ok": False}), at(10), "c")]
+    assert outgoing_turn.page_seen(call("ask", {"page": "plan"}, PAGE, again)) is None, "a store that was refused stored nothing"
+    assert outgoing_turn.page_seen(call("ask", {"page": "plan"}, PAGE, look(3) + store)) == flows.Pass(), "without the file nobody can say"
+    assert holds(outgoing_turn.page_seen(call("ask", {"page": "plan"}, PAGE, store)), "plan"), "but no look at all is still none"
+    untimed = [use("screenshot", {}, "", "b"), result([{"type": "image"}], "", "b")]
+    assert outgoing_turn.page_seen(call("ask", {"page": "plan"}, PAGE, store + untimed)) == flows.Pass()
+    several = {**PAGE, "stored": {**PAGE["stored"], "address": ["book://page/", "/go/page/"]}}
+    for body in ("See https://example.org/go/page/plan", "See _book://page/plan_.", "See book://page/plan#part"):
+        assert holds(outgoing_turn.page_seen(call("send", {"body": body}, several, store)), "plan")
     blind = [use("screenshot", {}, at(7), "b"), result([{"type": "image"}], at(7), "b", is_error=True)]
     assert holds(outgoing_turn.page_seen(call("ask", {"page": "plan"}, PAGE, store + blind)))
 
