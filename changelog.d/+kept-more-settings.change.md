@@ -1,0 +1,1 @@
+The kept instructions of a session take extra settings through `more`. A key is set, a list is joined, and the hooks in `more` are added after the built-in ones, and each set of settings gets its own settings file.

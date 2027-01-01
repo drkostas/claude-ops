@@ -327,6 +327,18 @@ def test_a_verify_that_names_no_command_refuses_and_never_opens_the_folder(cfg, 
     assert mg.decide(cfg, call(to="someone@example.org", thread_id=None), NOW)[0] == "refused"
 
 
+def test_verify_is_told_every_argument_of_the_send_but_the_body(cfg, tmp_path):
+    cfg["verify"] = _verifier(tmp_path, "print('allow')\n")
+    bill = tmp_path / "bill.pdf"
+    bill.write_bytes(b"a bill")
+    given = {"account": "work", "to": "Someone <someone@example.org>", "subject": "The bill", "html": True,
+             "plain_only": False, "an_argument_of_tomorrow": [1],
+             "attachments": [{"path": str(bill), "filename": "other.pdf"}]}
+    assert mg.decide(cfg, {"tool_name": SEND, "tool_input": {**given, "body": "Hi, the secret word"}}, NOW)[0] == "approval"
+    asked = (tmp_path / "asked.json").read_text()
+    assert json.loads(asked)["arguments"] == given and "secret word" not in asked
+
+
 def test_verify_is_told_every_attached_file_and_is_not_asked_when_one_cannot_be_read(cfg, tmp_path):
     cfg["verify"] = _verifier(tmp_path, "print('allow')\n")
     asked, bill = tmp_path / "asked.json", tmp_path / "bill.pdf"

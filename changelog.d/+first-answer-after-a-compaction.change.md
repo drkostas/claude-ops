@@ -1,0 +1,1 @@
+`update.prompt_size` leaves out an answer that was kept from before a compaction. Claude Code can write a few old answers after the compaction's line, with their old times, and one of them was taken for the first answer afterwards. `after_boundary` could then be nearly as large as the conversation before it was compacted, so a long session could look as if it had not grown since.

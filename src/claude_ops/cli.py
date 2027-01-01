@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import shutil
@@ -316,6 +317,7 @@ def cmd_merge(a) -> int:
                                             timeout_s=a.timeout, poll_s=a.poll,
                                             allow_no_checks=a.allow_no_checks,
                                             follow_head=a.follow_head, update_behind=True,
+                                            refresh_after_s=a.refresh_checks_after,
                                             dependency_bump=a.dependency_bump, dependency_follow=a.dependency_follow,
                                             dependency_bots=tuple(merge.dependency_bump.UPDATERS) + tuple(a.bot or ()))
         print(said, file=sys.stdout if code == 0 else sys.stderr)
@@ -326,7 +328,8 @@ def cmd_merge(a) -> int:
         return 2
     code, said = merge.cascade(a.numbers, a.repo, method=a.method, timeout_s=a.timeout,
                                poll_s=a.poll, confirm_prod=a.confirm_prod, follow_head=a.follow_head,
-                               prod_environment=a.prod_environment)
+                               prod_environment=a.prod_environment,
+                               merge_one=functools.partial(merge.merge_when_green, refresh_after_s=a.refresh_checks_after))
     print(said, file=sys.stdout if code == 0 else sys.stderr)
     return code
 
@@ -531,6 +534,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--follow-head", action="store_true",
                    help="merge whatever head is green at the end; without it a head that moves while this "
                         "waits ends it (exit 8) with nothing merged")
+    s.add_argument("--refresh-checks-after", type=span("m"), default="2h", metavar="TIME",
+                   help="when the checks began longer ago than this and the base has gained commits since, bring the "
+                        "pull request up to date once and wait for new checks, 90m or 2h (default 2h)")
     s.add_argument("--prod-environment",
                    help="with --confirm-prod, keep only deployments whose environment name contains this")
     s.set_defaults(func=cmd_merge)
@@ -704,6 +710,7 @@ def build_parser() -> argparse.ArgumentParser:
 #: commands whose module parses its own arguments: name -> (module, one line for --help)
 TOOLS = {"union": ("union", "settle a rebase conflict where both sides only added lines"),
          "share-files": ("share_files", "let a new git worktree share equal files with another checkout (APFS)"),
+         "left-browsers": ("left_browsers", "list test browsers that go on running after the program that started them"),
          "secret-shapes": ("secret_shapes", "refuse commits that add a line of a known secret shape"),
          "secret-lines": ("secret_lines", "which lines of a text show a password or key, never the value"),
          "mutate": ("mutate", "change code on purpose and check the tests catch it"),
@@ -736,6 +743,7 @@ TOOLS = {"union": ("union", "settle a rebase conflict where both sides only adde
          "mcp-share": ("mcp_share", "run one copy of a stdio MCP server for every session, started when it is used"),
          "mcp-park": ("mcp_park", "move MCP servers between the configuration and a parked file, or keep only some"),
          "instructions": ("instruction_history", "what changed in the instruction files a chat loaded, from kept copies"),
+         "chain-step": ("chain_step", "take one step out of the hook chain and put it back, with the reason written down"),
          "go-facts": ("go_facts", "the checkable facts of a branch tested at one commit and merged at another"),
          "pr-changes": ("pr_changes", "what the open pull requests change, by file and function, against a text"),
          "pr-list": ("pr_list", "every pull request gh lists, never only the newest page, or a reason"),

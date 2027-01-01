@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import pty
 import signal
 import subprocess
 import sys
@@ -106,13 +107,15 @@ def test_a_list_nobody_could_read_is_not_an_empty_one(monkeypatch, tmp_path):
 
 def test_every_process_is_listed_by_ps_only_where_the_kernel_gives_no_list():
     """`ps` over every process waits on a loaded machine, so each such call stands behind a reading of `proclist`. A new
-    one belongs there too, or it is counted here with the reason."""
+    one belongs there too, or it is counted here with the reason. sessions.py asks `ps` in _programs_of_ps, only when
+    `proclist.listing` gives no list."""
     import re
     from pathlib import Path
     src = Path(proclist.__file__).parent
     lists = {f.name: n for f in sorted(src.rglob("*.py"))
              if (n := len(re.findall(r"""["'](?:/bin/)?ps["'],\s*["']-(?:A|ax|e)""", f.read_text(encoding="utf-8"))))}
-    assert lists == {"config.py": 1, "killguard.py": 1, "iterm.py": 2, "mcp_containers.py": 1, "update.py": 1}, lists
+    assert lists == {"config.py": 1, "killguard.py": 1, "iterm.py": 2, "mcp_containers.py": 1, "sessions.py": 1,
+                     "update.py": 1}, lists
 
 
 @mac
@@ -365,3 +368,62 @@ def test_the_count_is_unknown_when_the_kernel_does_not_say(monkeypatch):
     assert proclist.starts() is None
     monkeypatch.setattr(proclist, "_libraries", lambda: None)
     assert proclist.starts() is None and proclist.path(1) is None
+
+
+@mac
+def test_a_process_with_a_terminal_is_told_from_one_with_none(monkeypatch):
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.write(1, b"x")
+        time.sleep(60)
+        os._exit(0)
+    bare = None
+    try:
+        assert os.read(fd, 1) == b"x", "the child writes once its terminal is its own"
+        bare = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True, stdin=subprocess.DEVNULL)
+        monkeypatch.setattr(subprocess, "Popen", _no_program)
+        got = cc.terminals([pid, bare.pid, 2 ** 22])
+        assert got is not None, "the reading failed"
+        assert got.get(pid) is True, f"no terminal read for the one that has one: {got}"
+        assert got == {pid: True, bare.pid: False}, "and a process that does not run is left out"
+        assert proclist.one(pid).terminal is not None and proclist.one(bare.pid).terminal is None
+    finally:
+        monkeypatch.undo()
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+        os.close(fd)
+        if bare:
+            bare.kill()
+            bare.wait()
+
+
+def test_where_there_is_no_such_kernel_ps_says_which_have_a_terminal(monkeypatch):
+    monkeypatch.setattr(proclist, "_libraries", lambda: None)
+    said = []
+
+    def ps(code, out, err=""):
+        def run(argv, **_k):
+            said.append(argv)
+            return subprocess.CompletedProcess(argv, code, out, err)
+        monkeypatch.setattr(subprocess, "run", run)
+        return cc.terminals([7, 8, 9])
+
+    assert ps(0, "    7 pts/0\n    8 ?\n    9 ??\n") == {7: True, 8: False, 9: False}
+    assert said[-1] == ["/bin/ps", "-o", "pid=,tty=", "-p", "7,8,9"]
+    assert ps(1, "") == {}, "none of them runs"
+    assert ps(1, "", "ps: unknown option") is None and ps(2, "") is None, "a ps that failed is not an answer"
+
+    def late(argv, **_k):
+        raise subprocess.TimeoutExpired(argv, 10)
+
+    monkeypatch.setattr(subprocess, "run", late)
+    assert cc.terminals([7]) is None and cc.terminals([]) == {}
+
+
+@mac
+def test_a_kernel_that_refuses_gives_no_answer_about_terminals(monkeypatch):
+    def refuses(pid):
+        raise OSError(12, "no memory")
+
+    monkeypatch.setattr(proclist, "one", refuses)
+    assert proclist.terminals([os.getpid()]) is None

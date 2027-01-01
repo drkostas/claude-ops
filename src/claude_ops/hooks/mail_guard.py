@@ -40,11 +40,17 @@ configuration has a `verify` command, the hook never reads the folder. It asks `
 one JSON object on its standard input:
 
     {"account": "work", "recipients": ["someone@example.org"], "thread": "", "body_sha256": "...",
-     "attachments": [{"path": "/path/to/invoice.pdf", "sha256": "..."}], "tool": "mcp__mail__send_email",
-     "time": "2026-01-01T12:10:00+00:00", "spend": true}
+     "attachments": [{"path": "/path/to/invoice.pdf", "sha256": "..."}],
+     "arguments": {"account": "work", "to": "Someone <someone@example.org>", "subject": "The invoice", "html": true,
+                   "attachments": ["/path/to/invoice.pdf"]},
+     "tool": "mcp__mail__send_email", "time": "2026-01-01T12:10:00+00:00", "spend": true}
 
 `attachments` always lists every file the send names, so the verifier can refuse one that was not
-approved, and a send whose files the hook cannot read is refused without asking. `spend` is false in
+approved, and a send whose files the hook cannot read is refused without asking. `arguments` holds every
+argument of the send as the tool gets it, the body alone left out, since its hash stands beside it. The
+same text can go out as plain text or as HTML, a person can be named in Bcc or in To, and a file can be
+given another name, so a verifier that compares them can hold a send to the message the person saw. A
+verifier should refuse an argument it does not know. `spend` is false in
 observe mode, where the question must use nothing up. A send goes through only when `verify` exits 0
 with `allow` as its first line within its time (the same contract as the permission_request hook).
 Anything else refuses it, a crash and a `verify` that is no command included. The verifier has to answer
@@ -312,7 +318,7 @@ def use_approval(cfg: dict, account: str, thread: str, to: list[str], digest: st
 
 
 def ask_verify(cfg: dict, tool: str, account: str, thread: str, to: list[str], digest: str, now: datetime,
-               files: Attachments, *, spend: bool) -> tuple[bool, str]:
+               files: Attachments, arguments: dict, *, spend: bool) -> tuple[bool, str]:
     """(whether the configured `verify` allows exactly this message, what it said)."""
     why = files.unreadable()
     if why:
@@ -320,7 +326,7 @@ def ask_verify(cfg: dict, tool: str, account: str, thread: str, to: list[str], d
     ok, said = verified(cfg, {
         "account": account, "recipients": to, "thread": thread, "body_sha256": digest,
         "attachments": [{"path": p, "sha256": d} for p, d in zip(files.paths or [], files.digests())],
-        "tool": tool, "time": now.isoformat(), "spend": spend})
+        "arguments": {k: v for k, v in arguments.items() if k != "body"}, "tool": tool, "time": now.isoformat(), "spend": spend})
     return ok, said if ok else f"the approval check did not allow this exact message ({said})"
 
 
@@ -348,7 +354,7 @@ def decide(cfg: dict, payload: dict, now: datetime | None = None) -> tuple[str, 
         return "rule", name
     files = Attachments(ti)
     if "verify" in cfg:                        # even one that names no command: it refuses, and never opens the folder
-        ok, said = ask_verify(cfg, tool, account, thread, to, body_hash(ti), now, files, spend=not observe)
+        ok, said = ask_verify(cfg, tool, account, thread, to, body_hash(ti), now, files, ti, spend=not observe)
         if ok:
             return "approval", said
         why = (f"no rule allows a send from {repr(account) if account else 'this account'} to {', '.join(to) or 'nobody'}"

@@ -1,0 +1,1 @@
+`claude_ops.bank_days` refuses a `datetime` or a string with a message that asks for a `datetime.date`. Before, a `datetime` on a weekday ended in a bare `TypeError` and one on a weekend was answered.

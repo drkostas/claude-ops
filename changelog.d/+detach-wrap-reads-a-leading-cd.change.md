@@ -1,0 +1,1 @@
+`claude-ops detach` lines that start with one `cd <folder> &&`, where the folder is an absolute path, `~` or `~/...`, are started through the wrapper too, with that folder as the job's folder unless the line gives `--cwd`. A relative folder or another `~` form stays as written, since the shell may resolve it elsewhere.

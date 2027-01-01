@@ -443,6 +443,30 @@ def unread(table: Mapping[int, dict]) -> bool:
     return table.unread if isinstance(table, _Asked) else not table
 
 
+def terminals(pids, *, env: Mapping[str, str] | None = None) -> dict[int, bool] | None:
+    """{pid: whether it has a controlling terminal} for those of `pids` that run, or None when that could not be read.
+
+    A process with none, such as one that a script, a scheduler or a service started, runs in no terminal window and
+    no tmux pane. On macOS the kernel is asked (`proclist.terminals`) and no program is started. Elsewhere one `ps`
+    with `env` is asked."""
+    wanted = sorted(set(pids))
+    if not wanted:
+        return {}
+    known = proclist.terminals(wanted)
+    if known is not None:
+        return known
+    try:
+        r = subprocess.run(["/bin/ps", "-o", "pid=,tty=", "-p", ",".join(map(str, wanted))],
+                           capture_output=True, text=True, timeout=10, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    # ps exits 1 with nothing said when none of them runs
+    if r.returncode != 0 and (r.returncode != 1 or r.stdout.strip() or r.stderr.strip()):
+        return None
+    # "?" is no terminal on Linux, "??" on macOS
+    return {int(w[0]): w[1] not in ("?", "??", "-") for w in map(str.split, r.stdout.splitlines()) if len(w) == 2}
+
+
 #: the conversation a `claude --resume <id>` process was started for: only a session id, never a title
 _RESUME_ID = re.compile(r"(?:^|\s)--resume(?:=|\s+)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\s|$)")
 

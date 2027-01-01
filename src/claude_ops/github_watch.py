@@ -191,3 +191,170 @@ def item_state(repo: str, number: int, *, get: Callable = _get) -> str:
     if (issue.get("pull_request") or {}).get("merged_at"):
         return "merged"
     return issue.get("state", "")
+
+
+# Posts since a time: what a reader of a repository, or of the threads that name the user, has not seen yet.
+#
+# Everything below only reads. Reading notifications with GET does not mark them as read.
+
+#: the reasons GitHub gives for a notification that asks the user personally, rather than one about a
+#: repository the user only watches
+ASKED_REASONS = ("mention", "team_mention", "review_requested", "assign")
+
+
+class ListCut(RuntimeError):
+    """A list on GitHub is longer than this module reads, so the part that was read is not the whole list."""
+
+
+def _whole(path: str, get: Callable, max_pages: int = MAX_PAGES) -> list:
+    """Every entry of a list that GitHub serves in pages of 100. Raises ListCut rather than return a part."""
+    sep = "&" if "?" in path else "?"
+    out: list = []
+    for page in range(1, max_pages + 1):
+        batch = get(f"{path}{sep}per_page=100&page={page}")
+        out.extend(batch)
+        if len(batch) < 100:
+            return out
+    raise ListCut(f"{path.split('?')[0]} has more than {max_pages} pages of 100")
+
+
+def _number(url: str) -> int:
+    return int(str(url).rstrip("/").rsplit("/", 1)[1])
+
+
+def _post(kind: str, pid: str, repo: str, number: int, title: str, user, at: str, url: str, body) -> dict:
+    return {"id": pid, "kind": kind, "repo": repo, "number": number, "title": title or "",
+            "who": _login(user), "at": at or "", "url": url or "", "body": body or ""}
+
+
+def _keep(post: dict, user, since: str, me: str) -> bool:
+    """A post counts when someone other than `me` wrote it, it is no bot's, and it was written at or after `since`.
+    GitHub writes every time as "YYYY-MM-DDTHH:MM:SSZ", so two such times compare as text."""
+    return post["at"] >= since and post["who"] != me and not _is_bot(user)
+
+
+def _reviews(repo: str, number: int, title: str, since: str, me: str, get: Callable) -> list[dict]:
+    out = []
+    for r in _whole(f"/repos/{repo}/pulls/{number}/reviews", get):
+        if r.get("state") == "PENDING":
+            continue
+        p = _post(f"review:{str(r.get('state', '')).lower()}", f"review:{r['id']}", repo, number, title,
+                  r.get("user"), r.get("submitted_at") or "", r.get("html_url", ""), r.get("body"))
+        if _keep(p, r.get("user"), since, me):
+            out.append(p)
+    return out
+
+
+def repository_posts(repo: str, since: str, *, me: str = "", get: Callable = _get) -> list[dict]:
+    """Every post written in `repo` at or after `since` by anyone but `me` and bot accounts, oldest first.
+
+    A post is an issue or pull request that was opened ("issue", "pull_request"), a comment on one
+    ("comment"), a review ("review:approved" and the like) or a review comment ("review_comment"), as
+    {"id", "kind", "repo", "number", "title", "who", "at", "url", "body"}, with the post's whole text in
+    `body`. Each id is unique on GitHub and never changes, so a seen-set holds what was already told.
+    `since` is a UTC time as GitHub writes it, "2026-01-31T09:00:00Z". A post edited later keeps the
+    time it was written, so an edit is not a new post.
+
+    Three lists are read, and the reviews of each pull request that changed since then, one request each.
+    A list longer than MAX_PAGES pages raises ListCut, so a caller never takes a part for the whole."""
+    base = f"/repos/{repo}"
+    posts: list[dict] = []
+    titles: dict[int, str] = {}
+    pulls: list[int] = []
+    for i in _whole(f"{base}/issues?state=all&since={since}", get):
+        is_pr = "pull_request" in i
+        titles[i["number"]] = i.get("title", "")
+        if is_pr:
+            pulls.append(i["number"])
+        p = _post("pull_request" if is_pr else "issue", f"{'pull_request' if is_pr else 'issue'}:{repo}#{i['number']}",
+                  repo, i["number"], i.get("title", ""), i.get("user"), i.get("created_at", ""),
+                  i.get("html_url", ""), i.get("body"))
+        if _keep(p, i.get("user"), since, me):
+            posts.append(p)
+    for c in _whole(f"{base}/issues/comments?since={since}", get):
+        n = _number(c.get("issue_url", ""))
+        p = _post("comment", f"comment:{c['id']}", repo, n, titles.get(n, ""), c.get("user"),
+                  c.get("created_at", ""), c.get("html_url", ""), c.get("body"))
+        if _keep(p, c.get("user"), since, me):
+            posts.append(p)
+    for c in _whole(f"{base}/pulls/comments?since={since}", get):
+        n = _number(c.get("pull_request_url", ""))
+        p = _post("review_comment", f"review_comment:{c['id']}", repo, n, titles.get(n, ""), c.get("user"),
+                  c.get("created_at", ""), c.get("html_url", ""), c.get("body"))
+        if _keep(p, c.get("user"), since, me):
+            posts.append(p)
+    for n in pulls:
+        posts += _reviews(repo, n, titles.get(n, ""), since, me, get)
+    return sorted(posts, key=lambda p: (p["at"], p["id"]))
+
+
+def thread_posts(repo: str, number: int, since: str, *, me: str = "", get: Callable = _get) -> list[dict]:
+    """The posts of one issue or pull request written at or after `since`, as `repository_posts` gives them.
+    An issue is two requests, a pull request four."""
+    base = f"/repos/{repo}"
+    i = get(f"{base}/issues/{number}")
+    is_pr, title = "pull_request" in i, i.get("title", "")
+    posts: list[dict] = []
+    p = _post("pull_request" if is_pr else "issue", f"{'pull_request' if is_pr else 'issue'}:{repo}#{number}",
+              repo, number, title, i.get("user"), i.get("created_at", ""), i.get("html_url", ""), i.get("body"))
+    if _keep(p, i.get("user"), since, me):
+        posts.append(p)
+    for c in _whole(f"{base}/issues/{number}/comments?since={since}", get):
+        p = _post("comment", f"comment:{c['id']}", repo, number, title, c.get("user"),
+                  c.get("created_at", ""), c.get("html_url", ""), c.get("body"))
+        if _keep(p, c.get("user"), since, me):
+            posts.append(p)
+    if is_pr:
+        for c in _whole(f"{base}/pulls/{number}/comments?since={since}", get):
+            p = _post("review_comment", f"review_comment:{c['id']}", repo, number, title, c.get("user"),
+                      c.get("created_at", ""), c.get("html_url", ""), c.get("body"))
+            if _keep(p, c.get("user"), since, me):
+                posts.append(p)
+        posts += _reviews(repo, number, title, since, me, get)
+    return sorted(posts, key=lambda p: (p["at"], p["id"]))
+
+
+def changed_repositories(owner: str, since: str, *, get: Callable = _get) -> list[str]:
+    """The repositories of `owner` in which an issue or pull request changed at or after `since`, sorted.
+    One search request covers 100 changed threads. The search sees the private repositories the token can
+    read. It can lag behind by a minute or so, so a repository that must never be missed is also read
+    directly. Raises ListCut when GitHub says its answer is incomplete or it has more pages than are read."""
+    query = urllib.parse.quote_plus(f"user:{owner} updated:>={since}", safe=":")
+    repos: set[str] = set()
+    for page in range(1, MAX_PAGES + 1):
+        found = get(f"/search/issues?q={query}&sort=updated&order=desc&per_page=100&page={page}")
+        if found.get("incomplete_results"):
+            raise ListCut(f"GitHub's search for changes in {owner}'s repositories answered only in part")
+        items = found.get("items", [])
+        repos.update(i["repository_url"].split("/repos/", 1)[1] for i in items)
+        if len(items) < 100:
+            return sorted(repos)
+    raise ListCut(f"more than {MAX_PAGES * 100} threads changed in {owner}'s repositories")
+
+
+def _web_url(api_url: str) -> str:
+    """The page of an issue or pull request, from its API address."""
+    if not api_url:
+        return ""
+    path = api_url.split("/repos/", 1)[-1].replace("/pulls/", "/pull/")
+    return f"https://github.com/{path}"
+
+
+def asked_threads(since: str, *, reasons: tuple[str, ...] = ASKED_REASONS, get: Callable = _get) -> list[dict]:
+    """The threads in which the token's user was named or asked personally (a mention, a requested review, an
+    assignment) and which changed at or after `since`, read or not, as {"id", "reason", "repo", "type",
+    "number", "title", "url", "updated_at"}. `number` is None for a subject that has no issue number, such as
+    a discussion or a commit. Needs a token that may read notifications. It reads them with GET only, which
+    leaves them unread on GitHub."""
+    out = []
+    for n in _whole(f"/notifications?all=true&participating=true&since={since}", get):
+        if n.get("reason") not in reasons:
+            continue
+        subject = n.get("subject") or {}
+        url = subject.get("url") or ""
+        number = _number(url) if subject.get("type") in ("Issue", "PullRequest") and url else None
+        out.append({"id": str(n.get("id", "")), "reason": n.get("reason", ""),
+                    "repo": (n.get("repository") or {}).get("full_name", ""), "type": subject.get("type", ""),
+                    "number": number, "title": subject.get("title", ""), "url": _web_url(url),
+                    "updated_at": n.get("updated_at", "")})
+    return out

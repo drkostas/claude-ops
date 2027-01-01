@@ -11,7 +11,8 @@ shapes and has no approval path, because a person who is away cannot give one:
   and a negative pid built from a variable (only `-$!` is let through; write the group's number);
 - `killall`, `killall5`, `skill`, `pkill -u`/`-U` (a whole user) and `pkill -v` (everything else);
 - a pattern kill (`pkill`, or `pgrep`, `ps` or `pidof` feeding `kill` through `$(...)`, backticks,
-  `xargs` or a `read`, as in `pgrep x | while read p; do kill $p; done`) whose pattern matches a protected process, or matches more than a few processes. The
+  `xargs` or a `read`, as in `pgrep x | while read p; do kill $p; done`, or through a file the line writes
+  first, as in `pgrep x > f; kill $(cat f)`) whose pattern matches a protected process, or matches more than a few processes. The
   matching processes are read with `pgrep`, and a pattern that is read as a regular expression is also
   tried against the protected names, labels and paths, so a pattern that would reach one is refused
   even when it is not running. Every pattern of the line counts, since a process that matches one of them
@@ -45,6 +46,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from collections.abc import Callable
@@ -376,56 +378,6 @@ def producers(steps: list[list[str]], cfg: dict, resolve: Resolver, strict: bool
     return None
 
 
-def _bracket_after(text: str, i: int) -> int | None:
-    """The index of the `)` that ends what began just before `i`, as the shell finds it. A bracket in quotes, behind a
-    backslash or in a comment is a letter, and a `$(...)` between double quotes has quotes of its own. None when it never ends."""
-    depth, start = 0, i
-    while i < len(text):
-        c = text[i]
-        if c == "\\":
-            i += 2
-            continue
-        if c == "'":
-            ansi = i > start and text[i - 1] == "$"
-            i += 1
-            while i < len(text) and text[i] != "'":
-                i += 2 if ansi and text[i] == "\\" else 1
-        elif c == '"':
-            i += 1
-            while i < len(text) and text[i] != '"':
-                if text.startswith("$(", i):
-                    end = _bracket_after(text, i + 2)
-                    if end is None:
-                        return None
-                    i = end
-                i += 2 if text[i] == "\\" else 1
-        elif c == "#" and (i == start or text[i - 1] in " \t\n;&|("):
-            end = text.find("\n", i)
-            if end < 0:
-                return None
-            i = end
-        elif c == ")" and depth == 0:
-            return i
-        else:
-            depth += (c == "(") - (c == ")")
-        i += 1
-    return None
-
-
-def _end_of_substitution(text: str, i: int) -> int | None:
-    """Where the substitution ends whose text begins at `i`. When the quotes in it do not pair, the brackets alone are
-    counted, so that it is still read."""
-    end = _bracket_after(text, i)
-    if end is not None:
-        return end
-    depth = 0
-    for j in range(i, len(text)):
-        if text[j] == ")" and depth == 0:
-            return j
-        depth += (text[j] == "(") - (text[j] == ")")
-    return None
-
-
 def split_substitutions(command: str) -> tuple[str, list[str]]:
     """The command with each `$(...)`, `<(...)` and backtick substitution replaced by a marker word, and
     the text of each. Single-quoted text and here-document bodies are data and are never read."""
@@ -449,7 +401,7 @@ def split_substitutions(command: str) -> tuple[str, list[str]]:
             double = not double
         elif command.startswith("$(", i) and not command.startswith("$((", i) or \
                 command.startswith("<(", i) and not double and not command.startswith("<((", i):
-            end = _end_of_substitution(command, i + 2)
+            end = commandline.end_of_substitution(command, i + 2)
             if end is not None:
                 subs.append(command[i + 2:end])
                 out.append(f"__sub{len(subs) - 1}__")
@@ -705,10 +657,61 @@ def shell_script(words: list[str]) -> str | None:
     return None
 
 
+#: programs that list processes, and those that hand on all or a part of the file they name last
+_LISTS = {"pgrep", "pidof", "ps", "lsof"}
+_READS_LAST = r"(?:e|f)?grep|awk|cut|head|sed|sort|tail|tr|uniq"
+
+
+def listings_in_place(command: str) -> str:
+    """The line with each file that a process listing was written into earlier on it read as that listing, so
+    `pgrep x > f; kill $(cat f)` becomes `pgrep x > f; kill $(pgrep x)` and is judged by the same rules. A file the
+    line only reads (`kill $(cat server.pid)`) stays as it is, since nothing here says what it holds. The same goes
+    for a listing that `<(...)` hands to `cat` or `xargs`."""
+    command = re.sub(r"(\bxargs\b[^|;&\n<]*)<\s*<\(([^()]*)\)", r"\2 | \1", command)
+    command = re.sub(r"\bcat\s+<\(([^()]*)\)", r"\1", command)
+    steps = commandline.parse(split_substitutions(command)[0])
+    for i, step in enumerate(steps):
+        targets = [*step["writes"], *step["appends"]]
+        words = commandline.unwrap(step["words"])
+        if words and os.path.basename(words[0]) == "tee":
+            targets += [w for w in words[1:] if not w.startswith("-")]
+        first = i
+        while first > 0 and steps[first]["piped"]:
+            first -= 1
+        line = [commandline.unwrap(st["words"]) for st in steps[first:i + 1]]
+        if not any(w and os.path.basename(w[0]) in _LISTS for w in line):
+            continue
+        listing = " | ".join(shlex.join(w) for w in line if w and os.path.basename(w[0]) != "tee")
+        for target in set(targets) - commandline.NOT_FILES:
+            name = r"""["']?""" + re.escape(target) + r"""["']?(?![\w./-])"""
+            wrote = re.search(r"(?:>|\btee\b(?:\s+-\w+)*)\s*" + name, command)
+            if not wrote:
+                continue
+            rest = command[wrote.end():]
+            for pattern, instead in (
+                    (r"(\$\(|`)\s*(?:cat\s+|<\s*)" + name + r"\s*(\)|`)", r"\1{}\2"),
+                    (r"\bcat\s+" + name + r"(?=\s*\|)", "{}"),
+                    (r"\b((?:" + _READS_LAST + r")\b[^|;&\n()`]*?)\s" + name + r"(?=\s*(?:[|;&)`\n]|$))", r"{} | \1"),
+                    (r"(\bxargs\b[^|;&\n<]*)<\s*" + name, r"{} | \1"),
+                    (r"(?<![<\d])<\s*" + name, "< <({})")):
+                rest = re.sub(pattern, lambda m, instead=instead: m.expand(instead.replace("{}", "\0")).replace("\0", listing), rest)
+            command = command[:wrote.end()] + rest
+    return command
+
+
 def check_command(command: str, cfg: dict, resolve: Resolver, depth: int = 0,
                   owns: Callable[[], set[int] | None] = session_groups) -> str | None:
+    """Why the line signals too much, or None. It is judged as it stands, and once more with `listings_in_place`."""
     if "kill" not in command or depth > MAX_DEPTH:
         return None
+    why = _check_as_written(command, cfg, resolve, depth, owns)
+    if why is None and (read := listings_in_place(command)) != command:
+        why = _check_as_written(read, cfg, resolve, depth, owns)
+    return why
+
+
+def _check_as_written(command: str, cfg: dict, resolve: Resolver, depth: int,
+                      owns: Callable[[], set[int] | None]) -> str | None:
     text, subs = split_substitutions(command)
     steps = commandline.parse(text)
     kills = False

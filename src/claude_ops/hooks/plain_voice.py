@@ -65,7 +65,7 @@ from datetime import datetime, timezone
 
 from . import ending
 from claude_ops import markdown
-from claude_ops.hooks.commandline import read_note
+from claude_ops.hooks.commandline import named, read_notes
 from claude_ops.hooks.public_voice import GH_FILE_FLAGS, GITHUB_READS, published_from
 
 DEFAULT_CONFIG = "~/.config/claude-ops/plain-voice.json"
@@ -147,10 +147,11 @@ def refused_match(pattern: re.Pattern, line: str, limit: int | None) -> tuple[bo
     return False, passed
 
 
-def phrase_hit(text: str, cfg: Config) -> tuple[str, str] | None:
-    """(the line, why) for the first listed phrase in the prose of `text`, or None."""
+def phrase_hits(text: str, cfg: Config) -> list[tuple[str, str]]:
+    """(the line, why) for each line of the prose of `text` that holds a listed phrase, once a line."""
+    out: list[tuple[str, str]] = []
     if not cfg.patterns:
-        return None
+        return out
     for line in prose(text).splitlines():
         cleaned = line
         for a in cfg.allow:
@@ -158,9 +159,18 @@ def phrase_hit(text: str, cfg: Config) -> tuple[str, str] | None:
         for pattern, why in cfg.patterns:
             hit, passed = refused_match(pattern, cleaned, cfg.quoted_ok.get(pattern))
             if hit:
-                return line.strip(), why
+                out.append((line.strip(), why))
+                break
             cfg.passed += passed
-    return None
+    return out
+
+
+def said(where: str, hits: list[tuple[str, str]]) -> str:
+    """What is wrong in one text, each fault with the lines that hold it, so one more try is enough."""
+    by_why: dict[str, list[str]] = {}
+    for line, why in hits:
+        by_why.setdefault(why, []).append(repr(line))
+    return f"{where} has " + ", and ".join(f"{why}, in {named(lines)}" for why, lines in by_why.items())
 
 
 def log_quoted(cfg: Config) -> None:
@@ -417,6 +427,10 @@ def sourced_texts(payload: dict) -> list[tuple[str, str, str | None]]:
     return []
 
 
+def _rewrite(hits: list) -> str:
+    return "Rewrite that sentence" if len(hits) == 1 else "Rewrite each of these sentences"
+
+
 def check_text(text: str, cfg: Config, where: str = "the text") -> str | None:
     """Why `text` may not go to GitHub, or None."""
     if markdown.is_wrapped(text):
@@ -426,9 +440,9 @@ def check_text(text: str, cfg: Config, where: str = "the text") -> str | None:
                 f"break, so each sentence is cut in the middle of a line, and on a phone half the line "
                 f"stays empty. Write each paragraph on one line. The same text with its paragraphs "
                 f"joined is saved in {path}; send that file instead (for gh, --body-file {path})")
-    hit = phrase_hit(text, cfg)
-    if hit:
-        return f"{where} has {hit[1]}, in {hit[0]!r}. Rewrite that sentence and send it again"
+    hits = phrase_hits(text, cfg)
+    if hits:
+        return f"{said(where, hits)}. {_rewrite(hits)} and send it again"
     return None
 
 
@@ -438,14 +452,17 @@ def review(payload: dict, cfg: Config) -> tuple[str | None, dict | None, str]:
     the joined text, so joining never lets one through."""
     sourced = sourced_texts(payload)
     texts = [(where, text) for where, text, _source in sourced]
+    found, sources, faults = [], [], []
     for where, text, source in sourced:
-        hit = phrase_hit(markdown.unwrap(text) if markdown.is_wrapped(text) else text, cfg)
-        if hit:
-            todo = "Rewrite that sentence and send it again"
-            if source:
-                command = str((payload.get("tool_input") or {}).get("command", ""))
-                todo = "Rewrite that sentence. " + read_note(source, command, payload.get("cwd") or os.getcwd())
-            return f"{where} has {hit[1]}, in {hit[0]!r}. {todo}", None, ""
+        hits = phrase_hits(markdown.unwrap(text) if markdown.is_wrapped(text) else text, cfg)
+        if hits:
+            found += hits
+            faults.append(said(where, hits))
+            sources.append(source)
+    if found:
+        note = read_notes(sources, payload).strip().removesuffix(".")
+        todo = f"{_rewrite(found)}. {note}" if note else f"{_rewrite(found)} and send it again"
+        return f"{'. '.join(dict.fromkeys(faults))}. {todo}", None, ""
     wrapped = [(where, text) for where, text in texts if markdown.is_wrapped(text)]
     if not wrapped:
         return None, None, ""

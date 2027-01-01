@@ -712,12 +712,9 @@ def _given_by(body: str) -> list[str]:
             i += 2
             continue
         if body.startswith("$(", i) and not body.startswith("$((", i):
-            depth, j = 1, i + 2
-            while j < len(body) and depth:
-                depth += (body[j] == "(") - (body[j] == ")")
-                j += 1
-            out.append(body[i + 2:j - 1] if depth == 0 else body[i + 2:])
-            i = j
+            end = commandline.end_of_substitution(body, i + 2)
+            out.append(body[i + 2:end])
+            i = len(body) if end is None else end + 1
             continue
         if body[i] == "`":
             end = body.find("`", i + 1)
@@ -804,12 +801,9 @@ def piped_status(command: str) -> str | None:
 def piped_status_why(shape: str) -> str:
     return (
     "this command has " + shape + ". $? is the exit status of the LAST program of a pipeline, so after "
-    "`cmd | grep x` it is grep's status and not cmd's: a grep that matches nothing exits 1 when cmd "
-    "succeeded, and one that matches exits 0 when cmd failed, which reports success for a check that did "
-    "not pass. Capture the status before any pipe exists: run the command, then `rc=$?` on the next line, "
-    "and only then pipe or filter, using $rc. That form is correct in bash and in zsh alike, where "
-    "${PIPESTATUS[0]} reads empty with no error. (This refusal names only the shape it found, never any "
-    "text from the command.)"
+    "`cmd | grep x` it is grep's status and not cmd's, and a cmd that failed can read as a success. Capture "
+    "the status before any pipe exists: run the command, then `rc=$?` on the next line, and only then pipe or "
+    "filter, using $rc. That form is correct in bash and in zsh alike. (This refusal names only the shape it found, never any text from the command.)"
     )
 
 

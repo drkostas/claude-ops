@@ -34,6 +34,10 @@ yet carries a link, trailer or id in a line, a file name or its message. The com
 `commandline`'s, shared with the public-voice hook, and its names (`commit_lines` among them) stay
 importable from here.
 
+A body, notes or input file that `gh`, or a `curl` to GitHub's API, would send and that cannot be read
+before the command runs is refused too, since its text was not judged: a file a program makes earlier in the
+same call, or a name the line does not show. Written in one call, it can be read and sent in the next.
+
 A refusal for a file the command names says the file was read as it is before the command runs,
 so a command that rewrites the file and sends it in the same call is refused again
 (`commandline.read_note`).
@@ -57,6 +61,7 @@ import re
 import sys
 
 from . import ending
+from . import commandline
 from .commandline import (  # noqa: F401 - the parser's names stay importable from here
     ADD_SWEEPING, ADD_WITH_VALUE, ASSIGNMENT, COMMIT_SHORT_ATTACHED, COMMIT_SHORT_REQUIRED,
     COMMIT_WITH_VALUE, CONTINUATION, DIFF_LIMIT, GIT_GLOBAL_DROPPED, GIT_GLOBAL_WITH_VALUE,
@@ -64,7 +69,7 @@ from .commandline import (  # noqa: F401 - the parser's names stay importable fr
     SHELLS, gh_only_reads, push_plans, published_from, pushed, unescape, without_sent_files,
     WRAPPERS, Git, Row, add_plan, added_lines, change_dir, commit_lines, commit_plan, diff_rows,
     expand, folder, git_invocations, hidden_commit_dirs, may_send, names_sent, parse_git, read_note, recorded, simple_commands,
-    untracked_rows, unwrap, walk,
+    unread_files, untracked_rows, unwrap, walk,
 )
 
 #: a link to a Claude Code session. The pattern is written in two parts so that the whole address
@@ -91,14 +96,17 @@ def session_ids() -> set[str]:
     if _sessions is None:
         found: set[str] = set()
         root = os.environ.get("CLAUDE_OPS_PROJECTS") or os.path.join(config_dir(), "projects")
+        # no folder means no sessions. A folder that is there and cannot be listed is an error, never "no sessions":
+        # nothing could be judged then, and `ending.ends` says so to the hook chain
         try:
-            for d in os.scandir(root):
-                if d.is_dir():
-                    for f in os.scandir(d.path):
-                        if f.name.endswith(".jsonl"):
-                            found.add(f.name[:-6])
-        except OSError:
-            pass
+            folders = [d.path for d in os.scandir(root) if d.is_dir()]
+        except FileNotFoundError:
+            folders = []
+        for path in folders:
+            try:
+                found.update(f.name[:-6] for f in os.scandir(path) if f.name.endswith(".jsonl"))
+            except FileNotFoundError:           # removed since the listing
+                continue
         _sessions = found
     return _sessions
 
@@ -224,6 +232,22 @@ def review(payload: dict) -> tuple[str | None, str]:
     return (why[0], why[1]) if isinstance(why, tuple) else (why, "")
 
 
+def holders(command: str) -> str:
+    """Which steps of a line hold what may not be published, by their program, never the words themselves. The
+    line is refused already, so words that cannot be found give "" and never an error."""
+    try:
+        words = [c.get("words") or [] for c in commandline.parse(command)]
+        bad = [os.path.basename(w[0]) for w in words if w and why_not(" ".join(w), True)]
+    except Exception:  # noqa: BLE001 - a refusal stands without this sentence
+        return ""
+    if not bad:
+        return ""
+    said = f"It stands in the words of {commandline.named([f'`{b}`' for b in bad])}"
+    if set(bad) <= {"gh", "git"}:
+        return said
+    return f"{said}. When that step publishes nothing, run it in a call of its own"
+
+
 def _why(payload: dict) -> str | tuple[str, str] | None:
     tool = payload.get("tool_name", "")
     ti = payload.get("tool_input") or {}
@@ -252,7 +276,7 @@ def _why(payload: dict) -> str | tuple[str, str] | None:
             # a path is left out above, since most only say where a file is. Where one becomes text, it is judged
             why = next(filter(None, map(real_session, names_sent(cmd, cwd))), None)
         if why:
-            return f"this would put {why} into git, GitHub or a file"
+            return f"this would put {why} into git, GitHub or a file", holders(cmd)
         # every text and every file the command sends, as the one reading of it gives them
         for where, _target, text, source in sent_texts:
             why = why_not(text, True)
@@ -260,6 +284,13 @@ def _why(payload: dict) -> str | tuple[str, str] | None:
                 at = f"from {os.path.basename(source)}" if source else f"in {where}"
                 return (f"this would put {why} {at} into git or GitHub",
                         read_note(source, cmd, cwd) if source else "")
+        # nothing was found, and a text nobody can read was not judged. What it is made from is judged in its place
+        for name, made_from in unread_files(cmd, cwd, sent_texts):
+            if made_from is not None and not any(why_not(text, True) for text in made_from):
+                continue
+            return (f"this would send {name} to GitHub, and that file cannot be read before the command runs, so nobody "
+                    "can say whether it holds a session id",
+                    "Write the file in one call and send it by its full name in the next")
         if any(inv["sub"] == "commit" for inv in invs):
             hits = commit_content(cmd, cwd)
         else:

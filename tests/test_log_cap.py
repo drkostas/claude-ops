@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 
 import pytest
 
@@ -79,3 +80,113 @@ def test_the_command_needs_a_file(capsys):
     with pytest.raises(SystemExit) as e:
         cli.main(["log-cap"])
     assert e.value.code == 2
+
+
+def mode(p):
+    return stat.S_IMODE(os.stat(p).st_mode)
+
+
+@pytest.mark.parametrize("rights", [0o600, 0o640, 0o664], ids=oct)
+def test_the_kept_part_has_the_rights_of_the_log(tmp_path, rights):
+    log = tmp_path / "app.log"
+    log.write_text("line\n" * 100)
+    log.chmod(rights)
+    before = os.umask(0o027)        # neither widens nor narrows what the log allows
+    try:
+        assert log_cap.cap(log, max_bytes=10, keep_bytes=20).cut
+    finally:
+        os.umask(before)
+    assert (mode(tmp_path / "app.log.1"), mode(log)) == (rights, rights)
+
+
+def test_older_files_with_wider_rights_do_not_pass_them_on(tmp_path):
+    log = tmp_path / "app.log"
+    log.write_text("line\n" * 100)
+    log.chmod(0o600)
+    for name in ("app.log.1", "app.log.1.tmp"):
+        (tmp_path / name).write_text("old\n")
+        (tmp_path / name).chmod(0o666)
+    assert log_cap.cap(log, max_bytes=10, keep_bytes=20).cut
+    assert mode(tmp_path / "app.log.1") == 0o600
+    assert (tmp_path / "app.log.1").read_text() == "line\n" * 3
+
+
+def a_log(tmp_path, rights=0o600):
+    log = tmp_path / "app.log"
+    log.write_text("line\n" * 100)
+    log.chmod(rights)
+    return log
+
+
+def test_a_second_cut_at_the_same_time_does_not_empty_the_kept_part(tmp_path, monkeypatch):
+    log = a_log(tmp_path)
+    real, second = log_cap.tail, []
+
+    def and_meanwhile_another(path, keep_bytes):
+        data = real(path, keep_bytes)
+        if not second:
+            second.append(None)
+            second[0] = log_cap.cap(log, max_bytes=10, keep_bytes=20)
+        return data
+
+    monkeypatch.setattr(log_cap, "tail", and_meanwhile_another)
+    assert log_cap.cap(log, max_bytes=10, keep_bytes=20).cut
+    assert not second[0].cut
+    assert (tmp_path / "app.log.1").read_text() == "line\n" * 3
+
+
+def test_a_cut_that_ran_while_this_one_waited_to_begin_is_not_done_again(tmp_path, monkeypatch):
+    log = a_log(tmp_path)
+    real, done = log_cap.fcntl.flock, []
+
+    def another_one_finishes_first(fd, how):
+        if not done:
+            done.append(None)
+            assert log_cap.cap(log, max_bytes=10, keep_bytes=20).cut
+        return real(fd, how)
+
+    monkeypatch.setattr(log_cap.fcntl, "flock", another_one_finishes_first)
+    assert not log_cap.cap(log, max_bytes=10, keep_bytes=20).cut
+    assert (tmp_path / "app.log.1").read_text() == "line\n" * 3
+
+
+def test_a_file_system_that_refuses_new_rights_does_not_stop_the_cut(tmp_path, monkeypatch):
+    log = a_log(tmp_path, 0o640)
+
+    def refuse(*a):
+        raise PermissionError
+
+    monkeypatch.setattr(log_cap.os, "chmod", refuse)
+    assert log_cap.cap(log, max_bytes=10, keep_bytes=20).cut
+    assert mode(tmp_path / "app.log.1") & ~0o640 == 0 and log.stat().st_size == 0
+
+
+def test_when_the_group_cannot_be_given_others_get_no_more_than_that_group_had(tmp_path, monkeypatch):
+    log = a_log(tmp_path, 0o604)           # the log's group is shut out, everybody else may read
+    about = log.stat()
+    elsewhere = os.stat_result((*about[:5], about.st_gid + 1, *about[6:10]))
+
+    def refuse(*a):
+        raise PermissionError
+
+    monkeypatch.setattr(log_cap.os, "chown", refuse)
+    log_cap._write_as(tmp_path / "copy", b"x", elsewhere)
+    assert mode(tmp_path / "copy") == 0o600
+
+
+def test_a_file_that_takes_the_logs_name_during_the_cut_is_not_touched(tmp_path, monkeypatch):
+    log = a_log(tmp_path, 0o644)
+    real, done = log_cap.fcntl.flock, []
+
+    def then_another_file_takes_the_name(fd, how):
+        real(fd, how)
+        if not done:
+            done.append(None)
+            os.rename(log, tmp_path / "moved")
+            log.write_text("private\n" * 100)
+            log.chmod(0o600)
+
+    monkeypatch.setattr(log_cap.fcntl, "flock", then_another_file_takes_the_name)
+    assert log_cap.cap(log, max_bytes=10, keep_bytes=20).cut
+    assert (tmp_path / "app.log.1").read_text() == "line\n" * 3
+    assert log.read_text() == "private\n" * 100 and (tmp_path / "moved").read_bytes() == b""

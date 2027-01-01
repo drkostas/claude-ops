@@ -19,11 +19,12 @@ from __future__ import annotations
 import ast
 import functools
 import glob
+import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
+import warnings
 
 from . import ending
 
@@ -63,6 +64,8 @@ WRAPPER_PROGRAMS = {
     "caffeinate": ({"-t", "-w"}, 0),
     "stdbuf": ({"-i", "-o", "-e"}, 0),
     "ionice": ({"-c", "-n", "-p"}, 0),
+    "time": ({"-o", "-f"}, 0),                    # by its path, `/usr/bin/time -p`. The shell's own `time` is in WRAPPERS
+    "doas": ({"-u", "-C"}, 0),
 }
 WRAPPERS = {"command", "exec", "nohup", "time", "builtin", "{", "}",
             "if", "elif", "then", "else", "while", "until", "do", "!"}
@@ -277,25 +280,89 @@ def without_heredoc_bodies(command: str) -> str:
     return "".join(out)
 
 
+def bracket_after(text: str, i: int) -> int | None:
+    """The index of the `)` that ends what began just before `i`, as the shell finds it. A bracket in quotes, behind a
+    backslash or in a comment is a letter, and a `$(...)` between double quotes has quotes of its own. None when it never ends."""
+    depth, start = 0, i
+    while i < len(text):
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'":
+            ansi = i > start and text[i - 1] == "$"
+            i += 1
+            while i < len(text) and text[i] != "'":
+                i += 2 if ansi and text[i] == "\\" else 1
+        elif c == '"':
+            i += 1
+            while i < len(text) and text[i] != '"':
+                if text.startswith("$(", i):
+                    end = bracket_after(text, i + 2)
+                    if end is None:
+                        return None
+                    i = end
+                i += 2 if text[i] == "\\" else 1
+        elif c == "#" and (i == start or text[i - 1] in " \t\n;&|("):
+            end = text.find("\n", i)
+            if end < 0:
+                return None
+            i = end
+        elif c == ")" and depth == 0:
+            return i
+        else:
+            depth += (c == "(") - (c == ")")
+        i += 1
+    return None
+
+
+def end_of_substitution(text: str, i: int) -> int | None:
+    """Where the substitution ends whose text begins at `i`. When the quotes in it do not pair, the brackets alone are
+    counted, so that it is still read."""
+    end = bracket_after(text, i)
+    if end is not None:
+        return end
+    depth = 0
+    for j in range(i, len(text)):
+        if text[j] == ")" and depth == 0:
+            return j
+        depth += (text[j] == "(") - (text[j] == ")")
+    return None
+
+
 def strip_comments(command: str) -> str:
     """The command line without its comments: a `#` that starts a word, outside quotes, to the end
     of its line (the newline stays, so the next line is still a command of its own)."""
     return _walked(command)
 
 
+def without_quoted(command: str) -> str:
+    """The command line without its comments, with its here-document bodies and all text in quotes
+    blanked, so a pattern that looks for a command does not find one that is only named in a message."""
+    return _walked(without_heredoc_bodies(command), bare=True)
+
+
 #: text that opens and ends nothing, so a walk over a line takes it in one step
 _PLAIN_TEXT = re.compile(r"[^\\$`\"'#()]+")
 
 
-def _walked(command: str, flat: bool = False) -> str:
+def _walked(command: str, flat: bool = False, bare: bool = False) -> str:
     """The command line without its comments, read as a shell reads it: a quote inside `"$(...)"` starts anew
     there. With `flat` each quote and backslash of such an inner command gets a backslash, so shlex, which knows one
-    level of quotes alone, reads the outer word whole and gives the inner command back as it was written."""
+    level of quotes alone, reads the outer word whole and gives the inner command back as it was written. With `bare`
+    each quoted text is blanked to spaces, keeping its newlines and the marks of a single quote, while a command
+    inside `"$(...)"` or backquotes stays readable."""
     out: list[str] = []
     opened: list[str] = []                         # what is open here, outermost first: `"`, `(` or a backquote
     i, n = 0, len(command)
 
     def put(text: str) -> None:
+        if bare and opened and opened[-1] == '"':  # the whole piece is quoted text
+            text = re.sub(r"[^\n]", " ", text)
+        elif bare and text.startswith("'"):        # keep the marks of a single quote, blank what is between
+            closed = len(text) > 1 and text.endswith("'")
+            body = text[1:-1] if closed else text[1:]
+            text = "'" + re.sub(r"[^\n]", " ", body) + ("'" if closed else "")
         inner = flat and '"' in opened[:-1]        # a quote is open around the one that is open now
         out.append(text.replace("\\", "\\\\").replace('"', '\\"') if inner else text)
 
@@ -724,11 +791,18 @@ def inline_scripts(command: str, cwd: str) -> list[tuple[str, str]]:
     return [(code, here) for _program, code, here in inline_programs(command, cwd)]
 
 
+def _code_tree(code: str) -> ast.Module:
+    """The syntax tree of code that stands on a line, without Python's warnings about it on a hook's own output."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return ast.parse(code)
+
+
 def script_literals(code: str) -> list[str]:
     """The string literals in a piece of code: every str constant when it parses as Python (an
     f-string's fixed parts included), else every quoted string on one line."""
     try:
-        tree = ast.parse(code)
+        tree = _code_tree(code)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         # code nested too deeply for the parser (RecursionError) is read the plain way too, so a hook never
         # stops on odd input
@@ -774,12 +848,13 @@ WRITE_MODE = re.compile(r"[wax+]")
 #: writes (the destination of copyFile and rename too), Perl's open for writing, unlink and mkdir, and
 #: Ruby's File writes
 OTHER_WRITES = (
-    re.compile(r"""\b(?:writeFile|appendFile|mkdir|rmdir|rm|unlink|truncate|chmod)(?:Sync)?\(\s*(['"`])([^'"`]+)\1"""),
-    re.compile(r"""\b(?:copyFile|rename|cp|symlink)(?:Sync)?\(\s*(['"`])[^'"`]*\1\s*,\s*(['"`])([^'"`]+)\2"""),
-    re.compile(r"""\bopen\s*\(?\s*(?:my\s+)?\\?[$\w]+\s*,\s*(['"])(?:\+?>>?|\+<)\1\s*,\s*(['"])([^'"]+)\2"""),
-    re.compile(r"""\bopen\s*\(?\s*(?:my\s+)?\\?[$\w]+\s*,\s*(['"])\s*(?:\+?>>?|\+<)\s*([^'"]+)\1"""),
-    re.compile(r"""\b(?:unlink|mkdir|rmdir)\s*\(?\s*(['"])([^'"]+)\1"""),
-    re.compile(r"""\bFile(?:Utils)?\.(?:write|delete|unlink|mkdir_p|rm_rf|rm|touch)\(\s*(['"])([^'"]+)\1"""),
+    # kept as texts: compiling them at import would cost every hook time at its start, and re caches each one on first use
+    r"""\b(?:writeFile|appendFile|mkdir|rmdir|rm|unlink|truncate|chmod)(?:Sync)?\(\s*(['"`])([^'"`]+)\1""",
+    r"""\b(?:copyFile|rename|cp|symlink)(?:Sync)?\(\s*(['"`])[^'"`]*\1\s*,\s*(['"`])([^'"`]+)\2""",
+    r"""\bopen\s*\(?\s*(?:my\s+)?\\?[$\w]+\s*,\s*(['"])(?:\+?>>?|\+<)\1\s*,\s*(['"])([^'"]+)\2""",
+    r"""\bopen\s*\(?\s*(?:my\s+)?\\?[$\w]+\s*,\s*(['"])\s*(?:\+?>>?|\+<)\s*([^'"]+)\1""",
+    r"""\b(?:unlink|mkdir|rmdir)\s*\(?\s*(['"])([^'"]+)\1""",
+    r"""\bFile(?:Utils)?\.(?:write|delete|unlink|mkdir_p|rm_rf|rm|touch)\(\s*(['"])([^'"]+)\1""",
 )
 
 
@@ -875,7 +950,7 @@ def _python_write_targets(tree) -> list[str]:
 
 def _other_write_targets(code: str) -> list[str]:
     """The literal paths inside the parentheses of a write call in code that is not Python (OTHER_WRITES)."""
-    return [m.group(m.lastindex) for pattern in OTHER_WRITES for m in pattern.finditer(code)]
+    return [m.group(m.lastindex) for pattern in OTHER_WRITES for m in re.finditer(pattern, code)]
 
 
 def code_write_targets(program: str, code: str) -> list[str]:
@@ -985,6 +1060,24 @@ def read_note(path: str, command: str, cwd: str) -> str:
                 f"the command runs. Write {shown} in a call of its own, then send the command again")
     return (f"That text was read from {shown} as it is now, before the command runs. Change {shown} "
             f"in a call of its own, then send the command again")
+
+
+def read_notes(sources: list[str | None], payload: dict) -> str:
+    """What to know about each file the refused texts of one call were read from, each with a space before it,
+    or "" when every text stood in the call itself."""
+    command = str((payload.get("tool_input") or {}).get("command", ""))
+    cwd = payload.get("cwd") or os.getcwd()
+    return "".join(f" {read_note(s, command, cwd)}." for s in dict.fromkeys(sources) if s)
+
+
+def named(found: list[str], most: int = 6) -> str:
+    """The findings of one refusal as one phrase, each once and at most `most` of them, with the count of the
+    rest. A refusal that names one place of several costs one more try for each of the others."""
+    each = list(dict.fromkeys(found))
+    shown, left = each[:most], len(each) - most
+    if left > 0:
+        return ", ".join(shown) + f" and {left} more"
+    return shown[0] if len(shown) == 1 else ", ".join(shown[:-1]) + " and " + shown[-1]
 
 
 # --- edits in place -------------------------------------------------------------------------------
@@ -1349,6 +1442,7 @@ class Git:
 
     def run(self, *args: str, ok: tuple = (0,)) -> bytes | None:
         """git's output, or None when it ended with an exit not in `ok`, took too long or could not start."""
+        import shutil  # slow to load, and most hooks never run git, so import it only here
         exe = shutil.which("git") or "/usr/bin/git"
         try:
             p = subprocess.run([exe, "--no-pager", *self.globals, "-c", "core.quotePath=false", *args],
@@ -1735,6 +1829,11 @@ MESSAGE_SUBCOMMANDS = ("commit", "tag", "merge", "notes")
 GH_FILE_FLAGS = {"--body-file", "-F", "--notes-file"}
 #: `git commit|tag` options that name a message file
 GIT_FILE_FLAGS = {"-F", "--file"}
+class Unread(str):
+    """The path of a file a command sends whose text nobody can read before the command runs: it is not there yet, or
+    cannot be opened, or the line does not show its name. It stands where a text's file stands, beside an empty text."""
+
+
 def _read(path: str, written: dict | None = None) -> str:
     """A file's text: what an earlier command on the same line writes into it, else what it holds."""
     return _read_from(path, written)[0]
@@ -1742,17 +1841,23 @@ def _read(path: str, written: dict | None = None) -> str:
 
 def _read_from(path: str, written: dict | None = None) -> tuple[str, str | None]:
     """(a file's text, the path when that text is what the file holds now, else None). The text is
-    what an earlier command on the same line writes into it when the line shows it, else the file's."""
+    what an earlier command on the same line writes into it when the line shows it, else the file's. A file that cannot be
+    read gives "" and its path as `Unread`. A pattern that fits one file is that file, as the shell reads it."""
     path = os.path.normpath(path)
     if written and path in written:
         return written[path], None
-    if not os.path.isfile(path):               # opening a named pipe or a terminal waits for whoever writes to it
+    if path == os.devnull:
         return "", None
+    if not os.path.isfile(path):               # opening a named pipe or a terminal waits for whoever writes to it
+        fits = glob.glob(path) if glob.has_magic(path) else []
+        if len(fits) != 1 or not os.path.isfile(fits[0]):
+            return "", Unread(path)
+        path = fits[0]
     try:
         with open(path, errors="replace") as f:
             return f.read(READ_LIMIT), path
     except OSError:
-        return "", None
+        return "", Unread(path)
 
 
 def _given(heredoc: str | None, stdin: list[str], here: str, written: dict | None,
@@ -1762,8 +1867,10 @@ def _given(heredoc: str | None, stdin: list[str], here: str, written: dict | Non
     of them that was read."""
     if heredoc is not None or not stdin:
         return _with_cat(heredoc or "", here, written, names), None
-    read = [_read_from(os.path.join(here, expand(f, names)), written) for f in stdin]
-    return "\n".join(text for text, _source in read), next((source for _text, source in read if source), None)
+    # any word of the program in front of the pipe may stand in `stdin`, so one that is no file says nothing
+    named = [os.path.join(here, expand(f, names)) for f in stdin]
+    read = [_read_from(f, written) for n in named for f in (sorted(glob.glob(n))[:MAX_FILES] if glob.has_magic(n) else [n])]
+    return "\n".join(text for text, _source in read), next((s for _t, s in read if s and not isinstance(s, Unread)), None)
 
 
 def _message_texts(args: list[str], here: str, stdin: str | None = None,
@@ -1829,6 +1936,22 @@ def _with_cat(text: str, here: str, written: dict | None, names: dict | None = N
 
 #: a target whose repository the line names in a way nothing here can read, with that name after it
 UNREAD_TARGET = "unread:"
+#: GitHub's GraphQL address. Its path names no repository, and a change names what it changes by an id
+GRAPHQL = "graphql"
+#: what a GraphQL document says without asking for it: a text, a long text and a comment
+_GRAPHQL_SAID = re.compile(r'"""(?:\\"""|.)*?"""|"(?:\\.|[^"\\\n])*"|#[^\n]*', re.S)
+#: GraphQL reads a comma and a byte order mark as a space, so either may stand before the word
+_GRAPHQL_CHANGE = re.compile("(?:^|[\\s,\ufeff}])mutation\\b(?=[\\s,\ufeff]*[\\w({@])")
+#: the arguments of a GraphQL change whose text a person reads on GitHub. The others name a thing by its id, or a
+#: repository by its owner and name, and what they hold is shown to nobody
+_GRAPHQL_SHOWN = ("body", "title", "name", "description", "text", "shortDescription", "readme", "message", "headline",
+                  "commitHeadline", "commitBody", "summary")
+_GRAPHQL_ARGUMENT = re.compile(
+    r'#[^\n]*|\b(\w+)[\s,]*:[\s,]*("""(?:\\"""|.)*?"""|"(?:\\.|[^"\\\n])*"|\$\w+)|"""(?:\\"""|.)*?"""|"(?:\\.|[^"\\\n])*"', re.S)
+#: a repository a document only looks up, `repository(owner: "o", name: "r")`
+_GRAPHQL_LOOKUP = re.compile(r'\brepository\s*\([^)]*\)')
+#: what is left in a text when the shell fills in something nothing here can read
+_LEFT_TO_THE_SHELL = re.compile(r"\$[A-Za-z_({]|`")
 #: what `gh api` fills in with the repository of the folder it runs in
 _THIS_REPO = "{owner}/{repo}"
 
@@ -1855,11 +1978,70 @@ def _api_target(slug: str, here: str, env: dict | None = None) -> str:
     return slug if slug.startswith(UNREAD_TARGET) else "slug:" + slug
 
 
+def _graphql_document(text: str, names: dict | None) -> tuple[str | None, dict]:
+    """(the document of a GraphQL request, the variables its body gives with it). `text` is the `query` field, or the
+    whole body. The document is None when it cannot be read here (an empty file, a variable nobody set)."""
+    text = _as_the_shell_reads(text, names) if re.match(r"\s*[$`]", text) else text
+    given: dict = {}
+    try:
+        body = json.loads(text)
+    except ValueError:
+        body = None
+    if isinstance(body, dict):
+        text = str(body.get("query") or "")
+        given = body["variables"] if isinstance(body.get("variables"), dict) else {}
+    return (None if not text.strip() or re.match(r"\s*[$`]", text) else text), given
+
+
+def _shown_inside(value, key: str = "") -> list[str]:
+    """The texts a person reads in a variable that is a whole object (`{"title": ..., "body": ...}`)."""
+    if isinstance(value, dict):
+        return [t for k, v in value.items() for t in _shown_inside(v, k)]
+    if isinstance(value, list):
+        return [t for v in value for t in _shown_inside(v, key)]
+    return [value] if isinstance(value, str) and key in _GRAPHQL_SHOWN else []
+
+
+def _shown_by_graphql(documents: list[str], fields: list[tuple[str, tuple[str, str | None]]],
+                      names: dict | None) -> list[tuple[str, str | None]] | None:
+    """The texts that a GraphQL request puts where a person reads them, each with its file, or None for a request that
+    only reads. `documents` are the texts of its `query` field, or the request's whole body, and `fields` its other
+    fields. A document that cannot be read counts as a change that shows every field, because nobody can say that it
+    does not."""
+    shown: list[tuple[str, str | None]] = []
+    changes = not documents
+    for text in documents:
+        document, given = _graphql_document(text, names)
+        if document is None:
+            changes = True
+            shown += [t for _name, t in fields]
+            continue
+        if not _GRAPHQL_CHANGE.search(_GRAPHQL_SAID.sub(" ", document)):
+            continue
+        changes = True
+        for m in _GRAPHQL_ARGUMENT.finditer(_GRAPHQL_LOOKUP.sub(" ", document)):
+            name, value = m.group(1), m.group(2)
+            if name not in _GRAPHQL_SHOWN:
+                continue
+            if not value.startswith("$"):
+                shown.append((_as_the_shell_reads(value.strip('"'), names), None))
+                continue
+            shown += [t for field, t in fields if field == value[1:]]
+            shown += [(t, None) for t in _shown_inside(given.get(value[1:]), name)]
+        shown += [(t, None) for t in _shown_inside(given)]
+        # `-f input[body]=...`, a field inside an object
+        shown += [t for field, t in fields if "[" in field and field.rstrip("[]").rsplit("[", 1)[-1] in _GRAPHQL_SHOWN]
+    if not documents:
+        shown += [t for _name, t in fields]
+    return list(dict.fromkeys(shown)) if changes else None
+
+
 def _gh_api(words: list[str], here: str, written: dict, heredoc: str | None = None,
             names: dict | None = None) -> tuple[str | None, list[str]]:
     """The repository a `gh api` call writes to (from its `repos/OWNER/REPO/...` path) and the text
-    it sends, or (None, []) for a read or a call with no repository in its path. `--input -` sends
-    the command's here-document."""
+    it sends, or (None, []) for a read or a call with no repository in its path. A GraphQL change has no
+    repository in its path either, and it can write to any, so it is `unread:graphql`, with only the texts that a
+    person reads there. `--input -` sends the command's here-document."""
     slug, sources = _gh_api_sources(words, here, written, heredoc, names=names)
     return slug, [text for text, _source in sources]
 
@@ -1869,7 +2051,7 @@ def _gh_api_sources(words: list[str], here: str, written: dict,
                     names: dict | None = None,
                     stdin: list[str] = ()) -> tuple[str | None, list[tuple[str, str | None]]]:
     """`_gh_api` with each text's file: the path when the text is what a file holds now."""
-    method, slug, texts = None, None, []
+    method, slug, texts, documents, fields = None, None, [], [], []
     i = 2
     while i < len(words):
         a = words[i]
@@ -1886,11 +2068,18 @@ def _gh_api_sources(words: list[str], here: str, written: dict,
                          if a in ("-F", "--field") and value[:1] == "@" and value[1:] in STDIN_NAMES
                          else _read_from(os.path.join(here, expand(value[1:], names)), written)
                          if a in ("-F", "--field") and value.startswith("@") else (value, None))
+            if nxt.startswith("query="):
+                cat = CAT_SUBST.fullmatch(value.strip())
+                documents.append(_read(os.path.join(here, expand(cat.group(1), names)), written) if cat else texts[-1][0])
+            else:
+                fields.append((nxt.split("=", 1)[0], (_as_the_shell_reads(texts[-1][0], names), texts[-1][1])
+                               if texts[-1][1] is None else texts[-1]))
             i += 1
         elif a == "--input" and nxt is not None:
             if files is not None and nxt not in STDIN_NAMES:
                 files.append(_word_pattern(nxt, r"--input(?:\s+|=)"))
             texts.append(_given(heredoc, stdin, here, written, names) if nxt in STDIN_NAMES else _read_from(os.path.join(here, expand(nxt, names)), written))
+            documents.append(texts[-1][0])
             i += 1
         elif not a.startswith("-") and slug is None:
             said = _as_the_shell_reads(a, names)
@@ -1901,7 +2090,13 @@ def _gh_api_sources(words: list[str], here: str, written: dict,
                 slug = f"{m.group(1)}/{m.group(2)}"
                 if slug == ":owner/:repo":         # gh's older way to say the same
                     slug = _THIS_REPO
+            elif said.strip("/") == GRAPHQL:
+                slug = UNREAD_TARGET + GRAPHQL
         i += 1
+    if slug == UNREAD_TARGET + GRAPHQL:
+        shown = _shown_by_graphql(documents, fields, names)
+        # a document in a file nobody can read may say anything, so that file is named beside the fields
+        return (None, []) if shown is None else (slug, list(dict.fromkeys([*shown, *(t for t in texts if isinstance(t[1], Unread))])))
     if slug is None or not texts or method == "GET":
         return None, []
     return slug, texts
@@ -1971,6 +2166,45 @@ def _gh_file(name: str, cmd: dict, here: str, written: dict, files: list | None 
     if name in STDIN_NAMES:
         return _given(cmd["heredoc"], cmd["stdin"], here, written, cmd["names"])
     return _read_from(os.path.join(here, expand(name, cmd.get("names"))), written)
+
+
+#: `curl` options whose value is sent: as it stands, as it stands unless it starts with `@`, as a form's field
+_CURL_TEXT = {"--data-raw", "--form-string"}
+_CURL_DATA = {"-d", "--data", "--data-ascii", "--data-binary", "--data-urlencode", "--json"}
+_CURL_FORM = {"-F", "--form"}
+_CURL_FILE = {"-T", "--upload-file"}
+_CURL_JOINED = re.compile(r"(-[dFT])(.+)", re.S)
+_GITHUB_API = re.compile(r"https?://(?:api|uploads)\.github\.com/(?:repos/([^/\s]+)/([^/?#\s]+))?")
+
+
+def _curl_sources(words: list[str], here: str, written: dict, heredoc: str | None, names: dict | None,
+                  stdin: list[str] = ()) -> tuple[str | None, list[tuple[str, str | None]]]:
+    """What a `curl` that calls GitHub's API sends it, as `_gh_api_sources` gives it: (the repository, the texts, each
+    with its file). A curl to any other address, or one that sends nothing, gives (None, [])."""
+    address = next((m for w in words[1:] for m in [_GITHUB_API.match(w)] if m), None)
+    if not address:
+        return None, []
+
+    def held(name: str) -> tuple[str, str | None]:
+        if name in STDIN_NAMES:
+            return _given(heredoc, stdin, here, written, names)
+        return _read_from(os.path.join(here, expand(name, names)), written)
+
+    texts: list[tuple[str, str | None]] = []
+    apart = [x for w in words[1:] for m in [_CURL_JOINED.fullmatch(w)] for x in (m.groups() if m else (w,))]
+    for flag, value in zip(apart, apart[1:]):
+        if flag in _CURL_TEXT:
+            texts.append((value, None))
+        elif flag in _CURL_FILE:
+            texts.append(held(value))
+        elif flag in _CURL_FORM:
+            said = value.split("=", 1)[-1]
+            texts.append(held(re.split(r";(?:type|filename|headers|encoder)=", said[1:])[0]) if said[:1] in ("@", "<") else (value, None))
+        elif flag in _CURL_DATA:
+            named = re.match(r"[\w.\[\]-]*@", value) if flag == "--data-urlencode" else re.match("@", value)
+            texts.append(held(value[named.end():]) if named else (value, None))
+    slug = f"{address.group(1)}/{address.group(2)}" if address.group(1) else UNREAD_TARGET + GRAPHQL
+    return (slug, texts) if texts else (None, [])
 
 
 def published(command: str, cwd: str) -> list[tuple[str, str, str]]:
@@ -2113,18 +2347,191 @@ def _with_each_value(command: str, cwd: str) -> list[str]:
     return out[:VALUES_MAX]
 
 
+#: the head of a shell function, up to its opening brace
+_FUNCTION_HEAD = re.compile(r"(?:^|(?<=[;&|(\n]))[ \t]*(?:function[ \t]+)?([A-Za-z_][\w-]*)[ \t]*\(\)\s*\{", re.M)
+
+
+def _function_calls(command: str, cwd: str) -> list[str]:
+    """The body of each function the line defines, once for each call of it, with the words of the call where the body
+    says `$1` or `${2}`. The values that the line knows at the call stand in front as assignments."""
+    bodies: dict[str, str] = {}
+    for m in _FUNCTION_HEAD.finditer(command):
+        depth, end = 1, m.end()
+        while end < len(command) and depth:
+            depth += {"{": 1, "}": -1}.get(command[end], 0)
+            end += 1
+        if not depth:
+            bodies[m.group(1)] = command[m.end():end - 1]
+    if not bodies:
+        return []
+    out = []
+    for cmd, here in steps(command, cwd):
+        words = cmd["words"]
+        body = bodies.get(words[0])
+        if body is None or words[1:2] == ["("]:
+            continue
+        said = re.sub(r"\$(?:\{([1-9])\}|([1-9]))", lambda m, words=words: re.sub(r'([\\"`])', r"\\\1", words[n])
+                      if (n := int(m.group(1) or m.group(2))) < len(words) else m.group(0), body)
+        out.append(f"cd {shlex.quote(here)}; " + _with_names(said, cmd["names"]))
+    return list(dict.fromkeys(out))[:VALUES_MAX]
+
+
 def published_from(command: str, cwd: str, files: list | None = None,
                    inside: bool = True) -> list[tuple[str, str, str, str | None]]:
     """`_published_as_written`, the texts of the files the line sends by a name that only a loop, a command's
-    output or `read` gives (see `_with_each_value`), and, unless `inside` is false, what a shell the line starts with a
-    line of its own sends (see `inner_line`)."""
+    output or `read` gives (see `_with_each_value`) or a call gives a function of the line, and, unless `inside` is
+    false, what a shell the line starts with a line of its own sends (see `inner_line`)."""
     found = _published_as_written(command, cwd, files)
     if inside:
         found += _published_inside(command, cwd)
     for line in _with_each_value(command, cwd):
         more = _published_as_written(line, cwd) + (_published_inside(line, cwd) if inside else [])
         found += [t for t in more if t[3] and t not in found]
+    calls = _function_calls(command, cwd)
+    before = dict(writes(command, cwd, edits=False)) if calls else {}
+    found += [t for line in calls for t in _published_as_written(line, cwd, before=before) if t not in found]
     return found
+
+
+def _sent_by_value(command: str, cwd: str) -> list[str]:
+    """The files the line, or a shell it starts with a line of its own, sends once a variable has one of its values."""
+    out = [t[3] for line in _with_each_value(command, cwd)
+           for t in [*_published_as_written(line, cwd), *_published_inside(line, cwd)] if t[3]]
+    return out + [f for cmd, here in steps(command, cwd) for inner in [inner_line(cmd)] if inner for f in _sent_by_value(inner, here)]
+
+
+#: what code uses to get a text that the line does not show: it lists a folder, runs a program or asks somewhere else
+_CODE_GETS_MORE = {"subprocess", "system", "popen", "Popen", "exec", "eval", "listdir", "scandir", "iterdir", "glob", "rglob", "walk",
+                   "stdin", "input", "urllib", "requests", "socket", "http", "sqlite3", "psycopg", "child_process", "readdir",
+                   "readdirSync", "fetch", "importlib", "__import__", "runpy"}
+
+
+def _code_names(code: str) -> set[str]:
+    """The names a piece of code uses, without the words of its texts."""
+    try:
+        tree = _code_tree(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return set(re.findall(r"\w+", QUOTED_LITERAL.sub(" ", code)))
+    found: set[str] = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name):
+            found.add(n.id)
+        elif isinstance(n, ast.Attribute):
+            found.add(n.attr)
+        elif isinstance(n, ast.Import):
+            found |= {a.name.split(".")[0] for a in n.names}
+        elif isinstance(n, ast.ImportFrom):
+            found |= {(n.module or "").split(".")[0], *(a.name for a in n.names)}
+    return found
+
+
+#: modules that give code no text from elsewhere but the files and variables it names
+_CODE_PLAIN_MODULES = {"re", "json", "sys", "os", "io", "pathlib", "textwrap", "string", "datetime", "time", "math", "collections",
+                       "itertools", "functools", "html", "difflib", "shutil", "typing", "copy", "fs", "path"}
+
+
+def _code_reads_unnamed(code: str) -> bool:
+    """Whether code imports a module that is not known to be plain, or opens a path it puts together from values."""
+    try:
+        tree = _code_tree(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return bool(set(re.findall(r"(?:require\(|from\s+|import\s+)['\"](?:node:)?([\w./@-]+)", code)) - _CODE_PLAIN_MODULES)
+    given = [x.id for x in ast.walk(tree) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)]
+    fixed = {n.targets[0].id for n in ast.walk(tree) if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
+             and isinstance(n.value, ast.Constant) and given.count(n.targets[0].id) == 1}
+    for n in ast.walk(tree):
+        modules = [a.name for a in n.names] if isinstance(n, ast.Import) else [n.module or "."] if isinstance(n, ast.ImportFrom) else []
+        if any(m.split(".")[0] not in _CODE_PLAIN_MODULES for m in modules):
+            return True
+        if isinstance(n, ast.Call) and n.args and (getattr(n.func, "id", "") or getattr(n.func, "attr", "")) in ("open", "Path"):
+            # a folder that one plain assignment names is known: f"{S}/notes.md" after S = "/a/folder"
+            if any(isinstance(x, (ast.FormattedValue, ast.Mod, ast.Call)) and getattr(getattr(x, "func", None), "attr", "") != "expanduser"
+                   and not (isinstance(x, ast.FormattedValue) and getattr(x.value, "id", "") in fixed) for x in ast.walk(n.args[0])):
+                return True
+    return False
+
+
+def _read_by_code(code: str, here: str, names: dict, words: list[str], written: dict) -> list[str] | None:
+    """The code itself and the texts of the files and the variables of the environment that it names (or is given as
+    `words`), which is all it can write, or None when it can get more or names a file that cannot be read."""
+    if _code_names(code) & _CODE_GETS_MORE or _code_reads_unnamed(code):
+        return None
+    said = [x for x in dict.fromkeys([*script_literals(code), *words]) if x and "\n" not in x and len(x) < 400]
+    given = [os.environ[x] for x in said if x in os.environ]
+    folders = [f for f in dict.fromkeys([*names.values(), *given, *said])
+               if f.startswith(("/", "~")) and os.path.isdir(os.path.expanduser(f))]
+    if len(said) > 200 or len(folders) > 9:
+        return None
+    paths = dict.fromkeys(os.path.normpath(os.path.join(here, os.path.expanduser(p)))
+                          for x in said for p in [x, *(f"{f}/{x}" for f in folders)])
+    texts = []
+    for p in paths:
+        text, source = _read_from(p, written)
+        if source and not isinstance(source, Unread) or text:
+            texts.append(text)
+        elif os.path.isfile(p):
+            return None                                 # it is there, and it could not be read
+    if not texts and re.search(r"\bread(?:_text|FileSync|File|lines?)?\s*\(", code):
+        return None                                     # it reads a file, and none that it names is there
+    return [code, *words, *given, *texts]
+
+
+def _made_from(command: str, cwd: str) -> list[tuple[str, str, list[str] | None]]:
+    """(file, code, texts) for what the line shows of the files it makes: a file a step writes and the texts it is made
+    from, or None for texts nobody can see, and with "" for the file the code of a program, which may write any file it names."""
+    written = dict(writes(command, cwd, edits=False))
+    out: list[tuple[str, str, list[str] | None]] = []
+    for cmd, here in steps(command, cwd):
+        words, names = unwrap(cmd["words"]), cmd["names"]
+        if not words:
+            continue
+        prog = os.path.basename(words[0])
+        texts: list[str] | None = None
+        if SCRIPT_PROGRAM.match(prog):
+            codes = [cmd["heredoc"]] if cmd["heredoc"] else [words[i + 1] for i, w in enumerate(words[:-1]) if w in SCRIPT_FLAGS]
+            script = next((w for w in words[1:] if not w.startswith("-")), None)
+            if not codes and script:
+                codes = [_read(os.path.join(here, expand(script, names)), written)]
+            for code in filter(None, codes):
+                texts = _read_by_code(code, here, names, [expand(w, names) for w in words[1:] if w != code], written)
+                out.append(("", code, texts))
+        elif prog == "gh" and words[1:2] and words[1] in ("pr", "issue", "release", "api") and not _sends(words):
+            texts = []                                  # what it reads stands on GitHub already
+        else:
+            read = [_read_from(os.path.join(here, expand(f, names)), written) for f in [*cmd["prints"], *cmd["stdin"]]]
+            texts = [text for text, source in read if source and not isinstance(source, Unread) or text] or None
+        out += [(os.path.normpath(os.path.join(here, expand(target, names))), "", texts) for target in cmd["writes"]
+                if os.path.normpath(os.path.join(here, expand(target, names))) not in written]
+    # code that names a file of which nobody can say what another step puts in it cannot be judged either
+    unknown = {os.path.basename(target) for target, _code, texts in out if target and texts is None}
+    return [(target, code, None if code and any(u in code for u in unknown) else texts) for target, code, texts in out]
+
+
+def unread_files(command: str, cwd: str, found: list[tuple[str, str, str, str | None]]) -> list[tuple[str, list[str] | None]]:
+    """(name, texts) for each file a gh or curl call on the line sends and nobody can read yet. `found` is what
+    `published_from` gave for the line. The texts are those the file is made from, when the line shows all of them: a
+    program that only prints what its files hold (`sed`, `cat`, `grep`), code that stands on the line or in a script,
+    or a call that reads GitHub. Else they are None. A git message is left out, because a commit is read again when it
+    is pushed, and so is a variable whose value led to a file that was read."""
+    def unread(given: list[tuple[str, str, str, str | None]]) -> list[str]:
+        return list(dict.fromkeys(s for where, _t, _x, s in given if isinstance(s, Unread) and not where.endswith(" message")))
+
+    names = unread(found)
+    if not names:
+        return []
+    values = _sent_by_value(command, cwd)
+    followed = any(not isinstance(s, Unread) for s in values) or any(
+        not unread(_published_as_written(line, cwd)) for line in _with_each_value(command, cwd))
+    called = bool(_function_calls(command, cwd))
+    made = _made_from(command, cwd)
+    out: list[tuple[str, list[str] | None]] = []
+    for s in names:
+        if followed and (s in values or "$" in s) or called and re.search(r"\$\{?[1-9]", s):
+            continue
+        base = os.path.basename(s)
+        makers = [texts for target, code, texts in made if target == s or code and base in code]
+        out.append((base, None if not makers or None in makers else [x for texts in makers for x in texts or ()]))
+    return out
 
 
 def _published_inside(command: str, cwd: str) -> list[tuple[str, str, str, str | None]]:
@@ -2133,13 +2540,15 @@ def _published_inside(command: str, cwd: str) -> list[tuple[str, str, str, str |
             for t in published_from(inner, here)]
 
 
-def _published_as_written(command: str, cwd: str, files: list | None = None) -> list[tuple[str, str, str, str | None]]:
+def _published_as_written(command: str, cwd: str, files: list | None = None, before: dict | None = None) -> list[tuple[str, str, str, str | None]]:
     """`published` with each text's file: the path when the text is what a file the command names
     holds now (a body, notes, message or input file), else None (the text is in the command, or is
-    what an earlier command on the line writes into the file). `files`, when given, collects a
+    what an earlier command on the line writes into the file). A file nobody can read yet is
+    an `Unread` path beside "". `files`, when given, collects a
     pattern for each place the command names a file it sends (see `sent_file_words`)."""
     command, inside = _outputs_as_files(command)
-    written = dict(writes(command, cwd, edits=False))     # a whole file, not an edit's new text
+    # `before` is what the line around this one wrote. A whole file, not an edit's new text
+    written = {**(before or {}), **dict(writes(command, cwd, edits=False))}
     written.update(_what_they_print(command, inside, cwd, written))
     found: list[tuple[str, str, str, str | None]] = []
     for inv in git_invocations(command, cwd):
@@ -2148,6 +2557,10 @@ def _published_as_written(command: str, cwd: str, files: list | None = None) -> 
                                                  inv["stdin_files"]):
                 found.append((f"the {inv['sub']} message", inv["dir"], _with_cat(text, inv["dir"], written, inv["names"]), source))
     for cmd, here in steps(command, cwd):
+        if os.path.basename(cmd["words"][0]) == "curl":
+            slug, sources = _curl_sources(cmd["words"], here, written, cmd.get("heredoc"), cmd.get("names"), cmd["stdin"])
+            found += [("the call to GitHub", _api_target(slug, here, cmd.get("env")), t, s) for t, s in sources] if slug else []
+            continue
         words, repo = _gh_words(cmd["words"])
         if os.path.basename(words[0]) != "gh" or len(words) < 2:
             continue
@@ -2180,14 +2593,19 @@ def _published_as_written(command: str, cwd: str, files: list | None = None) -> 
 def publish_targets(command: str, cwd: str) -> list[str]:
     """Every repository the line publishes text to (a folder, `slug:owner/repo`, or `unread:NAME`): git commands
     that record a message, gh commands that write, and the folder a commit runs in when it hides
-    behind a shell given a string (the folder a `cd` earlier on the line left the shell in)."""
+    behind a shell given a string (the folder a `cd` earlier on the line left the shell in). A GraphQL change is one
+    only while a text of it cannot be read from the line, since only then does the line say more than that text."""
     targets = [inv["dir"] for inv in git_invocations(command, cwd) if inv["sub"] in MESSAGE_SUBCOMMANDS]
     for cmd, here in steps(command, cwd):
         words, repo = _gh_words(cmd["words"])
         if os.path.basename(words[0]) != "gh" or len(words) < 2:
             continue
         if words[1] == "api":
-            slug, _ = _gh_api(words, here, {}, names=cmd.get("names"))
+            # a GraphQL call says only in its text whether it changes something, so that text is read here too
+            given = dict(writes(command, cwd, edits=False)) if any(w.strip("/") == GRAPHQL for w in words[2:]) else {}
+            slug, said = _gh_api_sources(words, here, given, cmd.get("heredoc"), names=cmd.get("names"), stdin=cmd["stdin"])
+            if slug == UNREAD_TARGET + GRAPHQL and not any(_LEFT_TO_THE_SHELL.search(t) for t, source in said if not source):
+                continue        # `published_from` reads all that a person sees of it, and the rest are ids
             if slug:
                 targets.append(_api_target(slug, here, cmd.get("env")))
         elif len(words) >= 3 and words[2] in GH_WRITES.get(words[1], ()):
@@ -2389,6 +2807,16 @@ def _only_reads(words: list[str]) -> bool:
         return _sed_only_prints(words[1:])
     unlike = _NOT_ONLY_READING.get(prog)
     return prog in READERS and not (unlike and unlike.search(line)) and in_place(words) is None
+
+
+def only_reads(command: str, cwd: str) -> bool:
+    """Whether every step of this line only reads and writes no file. A line that this cannot follow does not."""
+    if not command.strip():
+        return True
+    if not simple_commands(command) or "$(" in command or "`" in command or "<(" in command or ">(" in command \
+            or _FUNCTION.search(without_heredoc_bodies(command)) or _OTHER_FD.search(command):
+        return False
+    return all(_only_reads(cmd["words"]) and all(t in NOT_FILES for t in cmd["writes"]) for cmd, _here in steps(command, cwd))
 
 
 def _substituted(command: str, cwd: str) -> list[tuple[str, bool]] | None:

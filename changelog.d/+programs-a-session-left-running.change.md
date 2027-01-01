@@ -1,0 +1,1 @@
+`sessions.programs_left(session, claude)` names the programs that a session's commands started and that run on outside its Claude process, such as a detached test run. A caller that closes sessions with nothing to do can leave such a session open. A `ps` that does not answer raises, and is never read as no program.

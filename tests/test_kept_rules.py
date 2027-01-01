@@ -41,7 +41,7 @@ def says(k, rules, monkeypatch, capsys, skip=(), **payload):
     assert hook.main(argv) == 0
     out = capsys.readouterr().out
     said = json.loads(out) if out else None
-    return said.get("hookSpecificOutput", said) if said else None
+    return {**said.pop("hookSpecificOutput", {}), **said} if said else None
 
 
 def test_the_copy_holds_every_line_and_the_settings_leave_the_file_out(tmp_path, rules):
@@ -236,7 +236,7 @@ def test_a_change_too_long_for_a_hook_names_the_file_to_read(tmp_path, rules, mo
     k = kept(tmp_path, rules)
     rules.write_text("- Another rule.\n" * 900)
     said = says(k, rules, monkeypatch, capsys, hook_event_name="SessionStart", source="compact", session_id="s")["additionalContext"]
-    assert str(rules) in said and len(said) < kr.MOST and "Another rule" not in said
+    assert str(tmp_path / "kept" / "changed") in said and len(said) < kr.MOST and "Another rule" not in said
 
 
 def test_files_that_went_away_are_said_and_the_helper_gets_the_copy(tmp_path, rules, monkeypatch, capsys):
@@ -377,3 +377,277 @@ def test_a_hook_that_cannot_work_is_loud(tmp_path, monkeypatch):
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"hook_event_name": "PreToolUse", "tool_input": {"prompt": "x"}})))
     with pytest.raises(OSError):
         hook.main(["--copy", str(tmp_path / "gone.md"), "--source", str(tmp_path / "gone too.md")])
+
+
+def test_extra_settings_reach_both_settings_files(tmp_path, rules):
+    k = kept(tmp_path, rules, more={"model": "some-model"})
+    assert json.loads(Path(k.settings).read_text())["model"] == "some-model"
+    assert json.loads(Path(k.ultracode).read_text())["model"] == "some-model"
+
+
+def test_hooks_of_more_are_appended_after_the_built_in_ones(tmp_path, rules):
+    extra = {"hooks": [{"type": "command", "command": "echo extra", "timeout": 5}]}
+    stop = [{"hooks": [{"type": "command", "command": "echo stop"}]}]
+    k = kept(tmp_path, rules, more={"hooks": {"SessionStart": [extra], "Stop": stop}})
+    hooks = json.loads(Path(k.settings).read_text())["hooks"]
+    assert len(hooks["SessionStart"]) == 2 and hooks["SessionStart"][1] == extra
+    assert hooks["Stop"] == stop and set(hooks) == {"SessionStart", "SubagentStart", "SubagentStop", "PreToolUse", "Stop"}
+
+
+def test_claude_md_excludes_of_more_are_joined_to_the_built_in_list(tmp_path, rules):
+    k = kept(tmp_path, rules, more={"claudeMdExcludes": ["/x/OTHER.md"]})
+    assert json.loads(Path(k.settings).read_text())["claudeMdExcludes"] == [str(rules), "/x/OTHER.md"]
+
+
+def test_two_different_more_give_two_settings_files_and_one_copy(tmp_path, rules):
+    a = kept(tmp_path, rules, more={"model": "a"})
+    b = kept(tmp_path, rules, more={"model": "b"})
+    assert a.settings != b.settings and a.ultracode != b.ultracode and a.file == b.file
+    assert Path(a.file).read_text() == Path(kept(tmp_path, rules).file).read_text()
+
+
+def test_no_more_gives_the_settings_as_before(tmp_path, rules):
+    k = kept(tmp_path, rules)
+    plain = kr.settings_of(Path(k.file), [rules])
+    assert kr.settings_of(Path(k.file), [rules], more=None) == plain
+    assert json.loads(Path(k.settings).read_text()) == plain
+
+
+# ---------------------------------------------------------------- a change too long to add: the file, and the wait for it
+
+def big(tmp_path, rules, monkeypatch, capsys, source="compact", extra="- Rule number {}.\n"):
+    rules.write_text(rules.read_text() + "".join(f"- An old habit, number {i}.\n" for i in range(100)))    # so the whole text is longer than the list
+    k = kept(tmp_path, rules)
+    rules.write_text(rules.read_text() + "".join(extra.format(i) for i in range(600)))
+    said = says(k, rules, monkeypatch, capsys, hook_event_name="SessionStart", source=source, session_id="s-1")
+    file, since, _ = kr.owed(tmp_path / "kept", "s-1")
+    return k, Path(file), said["additionalContext"], tmp_path / "t.jsonl"
+
+
+def record(*results, call="now", sidechain=False, kind="tool_result", at="2099-01-01T00:00:00Z", boundary=False):
+    """A transcript: a boundary, then for each text a call and its result, then the call that is made now."""
+    out = [{"type": "system", "subtype": "compact_boundary", "timestamp": at}] if boundary else []
+    for i, text in enumerate(results):
+        out.append({"type": "assistant", "timestamp": at, "message": {"id": f"m{i}", "content": [{"type": "tool_use", "id": f"u{i}"}]}})
+        part = {"type": "tool_result", "tool_use_id": f"u{i}", "content": [{"type": "text", "text": text}]} if kind == "tool_result" else {"type": "text", "text": text}
+        out.append({"type": "user", "timestamp": at, "isSidechain": sidechain, "message": {"content": [part]}})
+    out.append({"type": "assistant", "timestamp": at, "message": {"id": "mn", "content": [{"type": "tool_use", "id": call}]}})
+    return "".join(json.dumps(x) + "\n" for x in out)
+
+
+def numbered(text):
+    return "".join(f"{i}\t{ln}\n" for i, ln in enumerate(text.splitlines(), 1))
+
+
+def acts(k, rules, monkeypatch, capsys, transcript, tool="Edit", given=None, **more):
+    monkeypatch.setattr(hook.time, "sleep", lambda _s: None)
+    return says(k, rules, monkeypatch, capsys, hook_event_name="PreToolUse", tool_name=tool, tool_input=given or {},
+                session_id="s-1", tool_use_id="now", transcript_path=str(transcript), cwd=str(rules.parent), **more)
+
+
+def denied(said):
+    return bool(said) and said.get("permissionDecision") == "deny"
+
+
+def test_a_change_too_long_to_add_goes_to_one_file_with_only_the_changed_lines(tmp_path, rules, monkeypatch, capsys):
+    k, file, said, _ = big(tmp_path, rules, monkeypatch, capsys)
+    assert str(file) in said and str(rules) not in said and len(said) < 1000
+    assert "Rule number 599" in file.read_text() and "Answer in whole sentences" not in file.read_text()
+
+
+@pytest.mark.parametrize("more, whole", [(-1, False), (0, False), (1, True)])
+def test_a_list_longer_than_the_new_text_gives_the_new_text_whole(tmp_path, rules, monkeypatch, capsys, more, whole):
+    same = "# Rules\n\n" + "- Keep this one.\n" * 40
+    new = same + ("- A new rule" + "n" * 400 + ".\n") * 30
+    def old(n): return same + "- " + "o" * n + "\n"
+    def over(n):                                       # by how many letters the list is longer than the new text
+        k = kr.keep([write(rules, old(n))], tmp_path / f"try-{n}", today=DAY)
+        write(rules, new)
+        return len(kr._lines_since(k.file, [rules])) - len(kr.text_of([rules]))
+    n = 1 - over(1)
+    assert n > 0 and over(n + more) == more
+    k = kept(tmp_path, write(rules, old(n + more)))
+    write(rules, new)
+    said = says(k, rules, monkeypatch, capsys, hook_event_name="SessionStart", source="compact", session_id="s-1")["additionalContext"]
+    file = Path(kr.owed(tmp_path / "kept", "s-1")[0])
+    assert str(file) in said and ("in place of the older one" in said) is whole and "every call that changes something is refused" in said
+    assert ("- Keep this one." in file.read_text()) is whole and ("o" * 50 not in file.read_text()) is whole and "A new rule" in file.read_text()
+    assert file.stat().st_size <= len(kr.text_of([rules])) + len(file.read_text().splitlines())
+    t = tmp_path / "t.jsonl"
+    t.write_text(record(boundary=True))
+    assert denied(acts(k, rules, monkeypatch, capsys, t))
+    t.write_text(record(numbered(file.read_text()), boundary=True))
+    assert acts(k, rules, monkeypatch, capsys, t) is None and kr.owed(tmp_path / "kept", "s-1") is None
+
+
+def test_a_way_out_is_not_refused_while_a_file_is_owed_and_pays_nothing(tmp_path, rules, monkeypatch, capsys):
+    k, file, _, t = big(tmp_path, rules, monkeypatch, capsys)
+    t.write_text(record(boundary=True))
+    out = {"session_id": "s-1", "tool_use_id": "now", "transcript_path": str(t), "cwd": str(tmp_path), "hook_event_name": "PreToolUse",
+           "tool_input": {}}
+    monkeypatch.setattr(hook.time, "sleep", lambda _s: None)
+    def ask(tool): return hook.answer({**out, "tool_name": tool}, k.file, [str(rules)], [], ["mcp__ops__ask_restart"])
+    assert ask("mcp__ops__ask_restart") is None
+    assert kr.owed(tmp_path / "kept", "s-1")[0] == str(file) and kr.owed(tmp_path / "kept", "s-1")[2] == []
+    assert denied(ask("mcp__ops__ask_restart_all")) and denied(ask("Edit"))
+
+
+def test_the_ways_out_stand_in_the_hook_of_the_settings(tmp_path, rules):
+    line = json.loads(Path(kept(tmp_path, rules, ways_out=["mcp__ops__ask_restart"]).settings).read_text())["hooks"]["PreToolUse"][1]["hooks"][0]["command"]
+    assert line.endswith("--way-out mcp__ops__ask_restart") and "--way-out" not in Path(kept(tmp_path, rules).settings).read_text()
+
+
+def test_a_change_of_exactly_the_limit_is_added_and_nothing_is_owed(tmp_path, rules, monkeypatch, capsys):
+    k, before = kept(tmp_path, rules), rules.read_text()
+    room = kr.MOST - len(kr.changed(k.file, [write(rules, before + "x\n")])) + 1
+    write(rules, before + "x" * room + "\n")
+    says(k, rules, monkeypatch, capsys, hook_event_name="SessionStart", source="compact", session_id="s-1")
+    assert kr.owed(tmp_path / "kept", "s-1") is None
+
+
+def test_a_changing_call_waits_for_the_whole_file_and_then_goes_on(tmp_path, rules, monkeypatch, capsys):
+    k, file, _, t = big(tmp_path, rules, monkeypatch, capsys)
+    t.write_text(record(boundary=True))
+    refusal = acts(k, rules, monkeypatch, capsys, t)
+    assert denied(refusal) and str(file) in refusal["permissionDecisionReason"]
+    t.write_text(record(numbered(file.read_text()), boundary=True))
+    assert acts(k, rules, monkeypatch, capsys, t) is None and kr.owed(tmp_path / "kept", "s-1") is None
+
+
+def test_two_parts_of_the_file_count_together(tmp_path, rules, monkeypatch, capsys):
+    k, file, _, t = big(tmp_path, rules, monkeypatch, capsys)
+    lines = file.read_text().splitlines(keepends=True)
+    t.write_text(record("".join(lines[:300]), "".join(lines[300:]), boundary=True))
+    assert acts(k, rules, monkeypatch, capsys, t) is None
+
+
+def test_a_very_long_line_is_cut_and_still_counts(tmp_path, rules, monkeypatch, capsys):
+    k, file, _, t = big(tmp_path, rules, monkeypatch, capsys, extra="- " + "word " * 300 + "{}\n")
+    assert max(len(ln) for ln in file.read_text().splitlines()) <= kr.WIDE
+    t.write_text(record(numbered(file.read_text()), boundary=True))
+    assert acts(k, rules, monkeypatch, capsys, t) is None
+
+
+@pytest.mark.parametrize("near", ["one line missing", "inside a longer line", "only said, not shown", "a helper's", "before the compaction",
+                                  "older than the start", "in the same message"])
+def test_what_looks_like_a_reading_and_is_not_one(tmp_path, rules, monkeypatch, capsys, near):
+    k, file, _, t = big(tmp_path, rules, monkeypatch, capsys)
+    whole = file.read_text()
+    body = {"one line missing": lambda: record(whole.replace("+- Rule number 7.\n", ""), boundary=True),
+            "inside a longer line": lambda: record("".join(f"> {ln} more\n" for ln in whole.splitlines()), boundary=True),
+            "only said, not shown": lambda: record(whole, kind="text", boundary=True),
+            "a helper's": lambda: record(whole, sidechain=True, boundary=True),
+            "before the compaction": lambda: record(whole) + record(boundary=True),
+            "older than the start": lambda: record(whole, at="2000-01-01T00:00:00Z"),
+            "in the same message": lambda: record(whole, boundary=True).replace('"id": "mn"', '"id": "m0"')}[near]()
+    t.write_text(body)
+    assert denied(acts(k, rules, monkeypatch, capsys, t))
+
+
+def test_a_result_that_reaches_the_record_late_still_counts(tmp_path, rules, monkeypatch, capsys):
+    k, file, _, t = big(tmp_path, rules, monkeypatch, capsys)
+    t.write_text(record(boundary=True))
+    refusal, note = hook.gate({"session_id": "s-1", "tool_name": "Edit", "tool_use_id": "now", "transcript_path": str(t)},
+                              tmp_path / "kept", sleep=lambda _s: t.write_text(record(file.read_text(), boundary=True)))
+    assert refusal is None and note is None
+
+
+@pytest.mark.parametrize("tool, given", [("Read", {}), ("Grep", {}), ("WebSearch", {}), ("ToolSearch", {}), ("Skill", {}),
+                                         ("Bash", {"command": "git status"}), ("Bash", {"command": "cd /tmp && grep -r x . 2>/dev/null"}),
+                                         ("Bash", {"command": "cat a | head -5"}), ("mcp__notes__list_items", {}),
+                                         ("Agent", {"subagent_type": "Explore", "prompt": "look"})])
+def test_reading_is_never_refused(tmp_path, rules, monkeypatch, capsys, tool, given):
+    k, _, _, t = big(tmp_path, rules, monkeypatch, capsys)
+    t.write_text(record(boundary=True))
+    assert not denied(acts(k, rules, monkeypatch, capsys, t, tool=tool, given=given))
+
+
+@pytest.mark.parametrize("tool, given", [("Write", {}), ("Bash", {"command": "grep x f > g"}), ("Bash", {"command": "sed -i s/a/b/ f"}),
+                                         ("Bash", {"command": "cat $(rm x)"}), ("Bash", {"command": "git push"}),
+                                         ("Bash", {"command": "find . -delete"}), ("Bash", {"command": "ls; touch x"}),
+                                         ("mcp__notes__mark_read", {}), ("SendMessage", {}),
+                                         ("Agent", {"subagent_type": "general-purpose", "prompt": "do"}),
+                                         ("CronCreate", {"prompt": "x"})])
+def test_a_call_that_changes_something_waits(tmp_path, rules, monkeypatch, capsys, tool, given):
+    k, _, _, t = big(tmp_path, rules, monkeypatch, capsys)
+    t.write_text(record(boundary=True))
+    assert denied(acts(k, rules, monkeypatch, capsys, t, tool=tool, given=given))
+
+
+def test_a_scheduled_prompt_is_never_rewritten(tmp_path, rules, monkeypatch, capsys):
+    k = kept(tmp_path, rules)
+    assert says(k, rules, monkeypatch, capsys, hook_event_name="PreToolUse", tool_name="CronCreate", tool_input={"prompt": "x"},
+                session_id="s-2") is None
+
+
+def test_a_helper_has_the_new_files_already_and_is_not_held(tmp_path, rules, monkeypatch, capsys):
+    k, _, _, t = big(tmp_path, rules, monkeypatch, capsys)
+    t.write_text(record(boundary=True))
+    assert not denied(acts(k, rules, monkeypatch, capsys, t, agent_id="a1"))
+
+
+def test_after_three_tries_the_call_goes_on_and_the_person_is_told(tmp_path, rules, monkeypatch, capsys):
+    k, _, _, t = big(tmp_path, rules, monkeypatch, capsys)
+    t.write_text(record(boundary=True))
+    clock = [1000.0]
+    monkeypatch.setattr(hook.time, "time", lambda: clock[0])
+    for _wave in range(hook.WAVES):
+        for _call in range(5):                       # calls made together are one try
+            assert denied(acts(k, rules, monkeypatch, capsys, t))
+        clock[0] += 60
+    out = acts(k, rules, monkeypatch, capsys, t)
+    assert "without having shown" in out["systemMessage"] and kr.owed(tmp_path / "kept", "s-1") is None
+
+
+@pytest.mark.parametrize("fault", ["no transcript", "no file", "broken note"])
+def test_a_fault_of_the_check_lets_the_call_go_on_and_says_so(tmp_path, rules, monkeypatch, capsys, fault):
+    k, file, _, t = big(tmp_path, rules, monkeypatch, capsys)
+    if fault == "no file":
+        file.unlink()
+    if fault == "broken note":
+        (tmp_path / "kept" / "owed" / "s-1").write_text("{")
+    out = acts(k, rules, monkeypatch, capsys, t)
+    assert not denied(out) and "could not run" in out["systemMessage"]
+
+
+def test_each_compaction_owes_again_and_a_resume_counts_what_was_read(tmp_path, rules, monkeypatch, capsys):
+    k, file, _, t = big(tmp_path, rules, monkeypatch, capsys)
+    t.write_text(record(file.read_text(), boundary=True))
+    assert acts(k, rules, monkeypatch, capsys, t) is None
+    says(k, rules, monkeypatch, capsys, hook_event_name="SessionStart", source="resume", session_id="s-1")
+    assert acts(k, rules, monkeypatch, capsys, t) is None        # the reading since the last compaction still holds
+    says(k, rules, monkeypatch, capsys, hook_event_name="SessionStart", source="compact", session_id="s-1")
+    t.write_text(record(boundary=True))
+    assert denied(acts(k, rules, monkeypatch, capsys, t))
+
+
+def test_the_settings_send_changing_tools_to_the_hook_and_never_block_on_a_fault(tmp_path, rules):
+    k = kept(tmp_path, rules)
+    entries = json.loads(Path(k.settings).read_text())["hooks"]["PreToolUse"]
+    assert [e["matcher"] for e in entries] == ["Agent|Task|Workflow", kr.ACTS] and "onFailure" not in Path(k.settings).read_text()
+    assert all(re.search(kr.ACTS, t) for t in ("Bash", "Edit", "mcp__a__b")) and not re.search(kr.ACTS, "Read")
+
+
+def test_a_message_that_waited_and_is_written_after_the_result_hides_nothing(tmp_path, rules, monkeypatch, capsys):
+    k, file, _, t = big(tmp_path, rules, monkeypatch, capsys)
+    queued = json.dumps({"type": "user", "timestamp": "2000-01-01T00:00:00Z", "message": {"content": "hello"}}) + "\n"
+    t.write_text(record(file.read_text(), boundary=True) + queued)
+    assert acts(k, rules, monkeypatch, capsys, t) is None
+
+
+def test_the_person_is_told_also_when_the_call_that_goes_on_starts_a_helper(tmp_path, rules, monkeypatch, capsys):
+    k, _, _, t = big(tmp_path, rules, monkeypatch, capsys)
+    t.write_text(record(boundary=True))
+    clock = [1000.0]
+    monkeypatch.setattr(hook.time, "time", lambda: clock[0])
+    given = {"subagent_type": "general-purpose", "prompt": "do"}
+    for _wave in range(hook.WAVES):
+        assert denied(acts(k, rules, monkeypatch, capsys, t, tool="Agent", given=given))
+        clock[0] += 60
+    out = acts(k, rules, monkeypatch, capsys, t, tool="Agent", given=given)
+    assert "without having shown" in out["systemMessage"] and "<rules>" in out["updatedInput"]["prompt"]
+
+
+def test_a_refusal_after_the_debt_is_settled_leaves_no_broken_note(tmp_path):
+    kr.refused(tmp_path, "s-1", 1.0)
+    assert kr.owed(tmp_path, "s-1") is None
