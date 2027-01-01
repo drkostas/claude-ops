@@ -166,7 +166,7 @@ def parse(command: str) -> list[dict]:
     "heredoc": the body of a here-document, or the text of a here-string (`<<<`), or None,
     "piped": whether a pipe feeds it, "after": the operator that ends it (`&&`, `||`, `|`, `;`, `&`,
     a newline as "\\n", or "" for the last command), "frames": the subshells it runs in, each `(` or
-    `$(` as its own number, outermost first, "inside": the bodies of the here-documents inside its words}.
+    `$(` as its own number, outermost first}, and "inside", the bodies of the here-documents inside its words, where there are any.
     A command of a `case` branch is one of its own: the patterns in front of it are no words of it, and
     those of the first branch stay with the `case`. The commands of a function's body are commands of the line, and its
     name is no word of the first one.
@@ -182,7 +182,7 @@ def parse(command: str) -> list[dict]:
 
     def fresh(piped: bool = False) -> dict:
         return {"words": [], "writes": [], "appends": [], "errors": [], "reads": [], "heredoc": None,
-                "piped": piped, "after": "", "frames": (), "inside": []}
+                "piped": piped, "after": "", "frames": ()}
 
     out = [fresh()]
     opened: list[int] = []                    # the subshells open at this token, outermost first
@@ -193,7 +193,7 @@ def parse(command: str) -> list[dict]:
     pattern: int | None = None                # how many words stood before the pattern being read, or None
     for at, t in enumerate(tokens):
         if MARKS in t and pending != "<<":       # a here-document inside a word: "$(cat <<EOF ...)"
-            out[-1]["inside"] += [bodies[int(n)] for n in HEREDOC_MARK.findall(t)]
+            out[-1].setdefault("inside", []).extend(bodies[int(n)] for n in HEREDOC_MARK.findall(t))
             t = HEREDOC_MARK.sub(lambda m: bodies[int(m.group(1))], t)
         if pending is not None:
             mark = HEREDOC_MARK.fullmatch(t)
@@ -1807,6 +1807,39 @@ def shell_scripts(command: str, cwd: str, limit: int) -> list[dict]:
 _POSITION = re.compile(r"\$(?:\{([0-9])\}|([0-9]))")
 
 
+def _in_double_quotes(text: str) -> bool:
+    """Whether a double quote is open at the end of this text."""
+    double = single = skip = False
+    for c in text:
+        if skip:
+            skip = False
+        elif c == "\\" and not single:
+            skip = True
+        elif c == "'" and not double:
+            single = not single
+        elif c == '"' and not single:
+            double = not double
+    return double
+
+
+def _with_bodies(line: str, bodies: list[str]) -> str:
+    """A line for an inner shell in which the here-documents of its `cat`s stand as the shell gets them: outside quotes the
+    body, which then runs, and inside double quotes, where it is a value, the whole here-document again."""
+    done, around, at = [], "", 0
+    for n, body in enumerate(bodies):
+        m = re.compile(r"\$\(\s*(?:command\s+)?(?:\S*/)?cat(?:\s+-)?\s+<<-?\s*" + re.escape(body) + r"\s*-?\s*\)").search(line, at)
+        if m is None:
+            continue
+        around += line[at:m.start()]                 # what stands between the bodies, whose own quotes do not count
+        end = f"INNER_{n}"
+        while end in body:
+            end += "_"
+        done += [line[at:m.start()], f"$(cat <<'{end}'\n{body}" + ("" if body.endswith("\n") or not body else "\n") + f"{end}\n)"
+                 if _in_double_quotes(around) else body]
+        at = m.end()
+    return "".join(done) + line[at:]
+
+
 def inner_line(cmd: dict) -> str | None:
     """The line a shell this step starts runs (a string after `-c` or `eval`, or a here-document it reads as its
     commands), or None. The values the outer line knows stand in front as assignments, so that a file the inner line
@@ -1815,15 +1848,16 @@ def inner_line(cmd: dict) -> str | None:
     inner = shell_string(words)
     if inner is not None and os.path.basename(words[0]) != "eval":
         after = words[words.index(inner) + 1:]
+        inner = _with_bodies(inner, cmd.get("inside", []))
         inner = _POSITION.sub(lambda m: after[int(m.group(1) or m.group(2))]
                               if int(m.group(1) or m.group(2)) < len(after) else m.group(0), inner)
     elif inner is None and os.path.basename(words[0]) in SHELLS - {"eval", "xargs", "ssh"} and (
             all(w.startswith("-") for w in words[1:])):
-        inner = cmd["heredoc"]
+        inner = cmd["heredoc"] and _with_bodies(cmd["heredoc"], cmd.get("inside", []))
+    elif inner is not None:
+        inner = _with_bodies(inner, cmd.get("inside", []))
     if not inner:
         return None
-    for body in cmd.get("inside", ()):        # the shell gets what the `cat` prints, which is the body
-        inner = re.sub(r"\$\(\s*(?:\S*/)?cat\s+<<-?\s*" + re.escape(body) + r"\s*\)", lambda _, b=body: b, inner)
     return _with_names(inner, cmd["names"])
 
 

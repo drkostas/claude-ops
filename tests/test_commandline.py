@@ -281,8 +281,30 @@ def test_a_here_document_inside_a_here_string_or_a_file_name_is_read():
 @pytest.mark.parametrize("line", [
     'bash -c "$(cat <<E\ngit push\nE\n)"', 'bash <<< "$(cat <<E\ngit push\nE\n)"', 'eval "$(cat <<\'E\'\ngit push\nE\n)"',
     'sh -c "set -e; $(cat <<E\ngit push\nE\n); ls"', 'zsh -c "$(/bin/cat <<-E\n\tgit push\n\tE\n)"', "bash <<E\ngit push\nE", "bash -c 'git push'",
-    'bash -c "$(cat <<A\nls\nA\n); $(cat <<B\ngit push\nB\n)"', 'sudo bash -c "$(cat <<E\nls\ngit push\nE\n)"'])
+    'bash -c "$(cat <<A\nls\nA\n); $(cat <<B\ngit push\nB\n)"', 'bash -c "$(cat - <<E\ngit push\nE\n)"', 'bash -c "$(cat <<E -\ngit push\nE\n)"', 'bash -c "$(command cat <<E\ngit push\nE\n)"',
+    'bash -c "$(cat <<\'E\'\ngit push $1\nls\nE\n)" _ a', 'sudo bash -c "$(cat <<E\nls\ngit push\nE\n)"'])
 def test_a_shell_runs_the_text_it_gets_in_every_form(line):
     inner = [commandline.inner_line(c) for c, _ in commandline.steps(line, "/tmp")]
     said = [c["words"][:2] for i in inner if i for c, _ in commandline.steps(i, "/tmp")]
     assert ["git", "push"] in said
+
+
+def _all_steps(line, depth=3):
+    found = []
+    for c, _ in commandline.steps(line, "/tmp"):
+        found.append(c["words"])
+        if depth and (inner := commandline.inner_line(c)):
+            found += _all_steps(inner, depth - 1)
+    return found
+
+
+@pytest.mark.parametrize("line", [
+    "bash -c 'git commit -m \"$(cat <<E\nTitle\n\nRead \"cd x && git push -f y\" as one line\nE\n)\"'",
+    "bash -c 'X=\"$(cat <<E\n\"a; git push b\"\nE\n)\"; echo done'", "bash -c 'gh pr create --body \"$(cat <<E\na 5\" disk; git push\nE\n)\"; ls'"])
+def test_a_text_for_an_inner_shells_command_is_no_command(line):
+    found = _all_steps(line)
+    assert len(found) > 1 and not any(w[:2] == ["git", "push"] for w in found)
+
+
+def test_a_shell_inside_a_shell_runs_its_text():
+    assert ["hit"] in _all_steps("bash -c 'bash -c \"$(cat <<E\necho \"a b\"\nhit\nE\n)\"'")
