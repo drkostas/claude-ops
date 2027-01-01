@@ -1,0 +1,1 @@
+`claude_ops.bank_days` knows the days Greek banks send a payment to another bank (no weekends, national holidays or TARGET closing days) and moves a due date back to the last banking day with `last_banking_day(date, country="GR")`.
