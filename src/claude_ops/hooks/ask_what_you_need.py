@@ -37,7 +37,8 @@ a hook that crashes would be worse than one missed question. And it cannot loop:
 already held once (`stop_hook_active`), the second stop goes through.
 
 With a config for `claude_ops.hooks.reply_gate`, the same hook also holds a final text that is too long for the chat,
-and what that module says there (it counts its own holds, so it may hold a second stop too).
+and what that module says there (it counts its own holds, so it may hold a second stop too). An ask that is held for
+is said first and alone.
 """
 from __future__ import annotations
 
@@ -290,7 +291,9 @@ def main() -> int:
             why = check(records)
         except Exception:  # noqa: BLE001 - fail open
             why = None
-    reason = "\n\n".join(r for r in (why, _reply_gate(event, records)) if r)
+    # the ask is said alone and at once: the gate runs programs of the setup, and the time a Stop hook has may end
+    # before they do
+    reason = why or _reply_gate(event, records)
     if reason:
         print(json.dumps(feedback(reason)))
     return 0

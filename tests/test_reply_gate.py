@@ -3,6 +3,7 @@ were not written down hold too, each thing at most twice, and nothing is held wh
 import io
 import json
 import sys
+import time
 
 from claude_ops.hooks import ask_what_you_need as ask
 from claude_ops.hooks import reply_gate as rg
@@ -71,10 +72,25 @@ def test_the_next_turn_is_held_again(tmp_path):
 
 
 def test_app_that_does_not_answer_holds_nothing(tmp_path):
-    cfg = rg.Config({"max_chars": 40, "available": ["false"]})
+    for command in (["false"], ["/no/such"]):
+        assert run([user(), says(LONG)], tmp_path, rg.Config({"max_chars": 40, "moments": command})) is None
+    assert run([user(), says(LONG)], tmp_path, rg.Config({"max_chars": 40, "moments": ["true"]}))
+
+
+def test_commands_that_hang_share_one_limit_and_hold_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(rg, "BUDGET_S", 0.5)
+    cfg = rg.Config({"max_chars": 40, "moments": ["sleep", "5"], "text_exempt": ["sleep", "5"]})
+    began = time.monotonic()
     assert run([user(), says(LONG)], tmp_path, cfg) is None
-    assert run([user(), says(LONG)], tmp_path, rg.Config({"max_chars": 40, "available": ["/no/such"]})) is None
-    assert run([user(), says(LONG)], tmp_path, rg.Config({"max_chars": 40, "available": ["true"]}))
+    assert time.monotonic() - began < 3
+
+
+def test_counts_from_counting_do_not_spend_the_holds(tmp_path):
+    turn = [user(), says(LONG)]
+    counting = rg.Config({"max_chars": 40, "count_only": True})
+    for _ in range(3):
+        assert run(turn, tmp_path, counting) is None
+    assert run(turn, tmp_path)
 
 
 def test_headless_session_is_never_held(tmp_path):
@@ -107,12 +123,12 @@ def test_moments_hold_twice_and_tell_who_gave_up(tmp_path):
 
 
 def test_exempt_session_is_not_held_for_its_text_but_still_for_moments(tmp_path):
-    cfg = rg.Config({"max_chars": 40, "text_exempt": ["true"]})
-    assert run([user(), says(LONG)], tmp_path, cfg) is None
+    for command in (["true"], ["false"], ["/no/such"]):
+        assert run([user(), says(LONG)], tmp_path, rg.Config({"max_chars": 40, "text_exempt": command})) is None
     cfg = rg.Config({"max_chars": 40, "text_exempt": ["true"],
                      "moments": _moments(tmp_path, json.dumps({"key": "a:1", "text": "Write."}))})
     assert run([user(), says(LONG)], tmp_path, cfg) == "Write."
-    assert run([user(), says(LONG)], tmp_path, rg.Config({"max_chars": 40, "text_exempt": ["false"]}))
+    assert run([user(), says(LONG)], tmp_path, rg.Config({"max_chars": 40, "text_exempt": ["sh", "-c", "exit 3"]}))
 
 
 def test_each_hold_is_counted(tmp_path):

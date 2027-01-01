@@ -7,8 +7,8 @@ the setup's own, holds the turn for things that had to be written down and were 
 finished request the person was never told about).
 
 Two guards keep it from looping. Each thing is held at most `holds` times (2 by default), then the turn may end and
-`gave_up` is told. And when `available` fails, the app cannot be reached, so the text stays in the chat and nothing
-is held.
+`gave_up` is told. And when `moments` fails or takes too long, the app cannot be reached, so the text stays in the
+chat and nothing is held. All the commands of one Stop share `BUDGET_S` seconds.
 
 It answers through `ask_what_you_need.feedback`, and fails open on anything unexpected. It reads this JSON file, from
 `CLAUDE_OPS_REPLY_GATE_CONFIG` or `~/.config/claude-ops/reply-gate.json`. With no file nothing is held.
@@ -20,7 +20,6 @@ It answers through `ask_what_you_need.feedback`, and fails open on anything unex
       "count_only": false,
       "app_tools": ["mcp__service__tell", "mcp__service__note"],
       "how": "Put it there with tell, comment, note or a page.",
-      "available": ["app", "ping"],
       "moments": ["app", "missing-notes"],
       "gave_up": ["app", "report-to-a-coordinator"],
       "text_exempt": ["app", "writes-for-another-session"],
@@ -32,8 +31,9 @@ and prints one JSON object a line, {"key": "...", "text": "..."}: the key names 
 `holds` times however the turn's words change, and the text says what to do and why. A moment with "count": true is
 only written to `holds.jsonl`, never held, so that a new one can be counted beside others that hold. All that holds a
 turn is said in one list, and one turn is held at most `holds` times in all, whatever the keys. `gave_up` gets the session id, the key and the text as
-three more arguments. `text_exempt` gets the session id, and when it exits 0 the length of the text is not checked,
-for a session whose text is read by another session and not by a person. Every hold is a line in `holds.jsonl` beside
+three more arguments. `text_exempt` gets the session id. Exit 3 says that the text is for a person, and only then is its
+length checked. Exit 0 says that another session reads it, and a fault or a timeout is read the same way, so that a
+broken command holds nothing. Every hold is a line in `holds.jsonl` beside
 the counts (time, session, key, which hold), so that a setup can count what the hook costs it. A headless session (`claude -p`, the SDKs) is never held, because its final text is the answer a
 program reads.
 
@@ -54,7 +54,10 @@ from ..transcript import ended_turn, is_tool_result
 
 DEFAULT_CONFIG = "~/.config/claude-ops/reply-gate.json"
 CONFIG_ENV = "CLAUDE_OPS_REPLY_GATE_CONFIG"
-COMMAND_TIMEOUT_S = 8
+#: the seconds all commands of one Stop share, under the usual limit of the hook itself
+BUDGET_S = 5
+#: the exit of `text_exempt` that says the text is for a person
+NOT_EXEMPT = 3
 HEADLESS = ("sdk-cli", "sdk-py", "sdk-ts")
 #: how long the count of a held thing is kept
 KEEP_S = 7 * 24 * 3600
@@ -76,7 +79,6 @@ class Config:
         self.holds = number("holds", 2)
         self.app_tools = words("app_tools")
         self.how = str(data.get("how") or "")
-        self.available = words("available")
         self.moments = words("moments")
         self.gave_up = words("gave_up")
         self.count_only = data.get("count_only") is True
@@ -126,19 +128,15 @@ def _save(path: Path, counts: dict) -> bool:
     return True
 
 
-def _run(argv: tuple[str, ...], *more: str) -> subprocess.CompletedProcess | None:
+def _run(argv: tuple[str, ...], deadline: float, *more: str) -> subprocess.CompletedProcess | None:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return None
     try:
         return subprocess.run([*(os.path.expanduser(a) for a in argv), *more], capture_output=True, text=True,
-                              timeout=COMMAND_TIMEOUT_S, check=False, stdin=subprocess.DEVNULL)
+                              timeout=left, check=False, stdin=subprocess.DEVNULL)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
-
-
-def app_answers(cfg: Config) -> bool:
-    if not cfg.available:
-        return True
-    done = _run(cfg.available)
-    return done is not None and done.returncode == 0
 
 
 def _turn_start(records: list[dict]) -> int:
@@ -190,13 +188,15 @@ def long_text(records: list[dict], cfg: Config) -> str | None:
             f"{cfg.how}".rstrip())
 
 
-def missing(cfg: Config, session: str, since: str, transcript: str = "") -> list[tuple[str, str, bool]]:
-    """(key, text, only counted) for each moment the setup's command says was not written down."""
-    if not (cfg.moments and session and since):
+def missing(cfg: Config, deadline: float, session: str, since: str,
+            transcript: str = "") -> list[tuple[str, str, bool]] | None:
+    """(key, text, only counted) for each moment the setup's command says was not written down, or None when it
+    could not say."""
+    if not cfg.moments:
         return []
-    done = _run(cfg.moments, session, since, transcript)
+    done = _run(cfg.moments, deadline, session, since, transcript)
     if done is None or done.returncode != 0:
-        return []
+        return None
     found = []
     for line in done.stdout.splitlines():
         try:
@@ -207,9 +207,11 @@ def missing(cfg: Config, session: str, since: str, transcript: str = "") -> list
     return found
 
 
-def _exempt(cfg: Config, session: str) -> bool:
-    done = _run(cfg.text_exempt, session) if cfg.text_exempt else None
-    return done is not None and done.returncode == 0
+def _exempt(cfg: Config, deadline: float, session: str) -> bool:
+    if not cfg.text_exempt:
+        return False
+    done = _run(cfg.text_exempt, deadline, session)
+    return done is None or done.returncode != NOT_EXEMPT
 
 
 def _log(folder: Path, session: str, key: str, n: int, counted: bool) -> None:
@@ -236,34 +238,44 @@ def check(event: dict, cfg: Config, folder: Path | None = None, records: list[di
     if kept is None:
         return None
     path, counts = kept
+    deadline = time.monotonic() + BUDGET_S
     turn = f"turn:{start.get('uuid') or start.get('timestamp')}"
-    wanted: list[tuple[str, str, bool]] = []
-    if (why := long_text(records, cfg)) and not _exempt(cfg, session):
-        wanted.append((f"text:{start.get('uuid') or start.get('timestamp')}", why, False))
-    wanted += missing(cfg, session, str(start.get("timestamp") or ""), str(event.get("transcript_path") or ""))
-    if not wanted or not app_answers(cfg):
+    found = missing(cfg, deadline, session, str(start.get("timestamp") or ""), str(event.get("transcript_path") or ""))
+    if found is None:
         return None
-    held, now = [], time.time()
+    wanted: list[tuple[str, str, bool]] = []
+    if (why := long_text(records, cfg)) and not _exempt(cfg, deadline, session):
+        wanted.append((f"text:{start.get('uuid') or start.get('timestamp')}", why, False))
+    wanted += found
+    if not wanted:
+        return None
+    held, let_go, now = [], [], time.time()
     turn_holds = counts.get(turn, [0, now])[0]
     for key, why, only_count in wanted:
         silent = cfg.count_only or only_count
-        # a turn that was held `holds` times goes, and what it did not do stays for a later turn
-        times = counts.get(key, [0, now])[0]
+        # what was only counted has a count of its own, so that switching a thing on starts it at zero
+        slot = f"counted:{key}" if silent else key
+        times = counts.get(slot, [0, now])[0]
         if not silent and times < cfg.holds and turn_holds >= cfg.holds:
             continue
+        if times > cfg.holds:
+            continue
+        counts[slot] = [times + 1, now]
         if times < cfg.holds:
-            counts[key] = [times + 1, now]
             _log(folder or state_folder(), session, key.partition(":")[0], times + 1, silent)
             if not silent:
                 held.append(why)
-        elif times == cfg.holds:
-            counts[key] = [times + 1, now]
-            if cfg.gave_up and not silent:
-                _run(cfg.gave_up, session, key, why)
+        elif not silent:
+            let_go.append((key, why))
     if held:
         counts[turn] = [turn_holds + 1, now]
-    # a count that cannot be kept cannot end a loop, so nothing is held then
-    return "\n\n".join(held) if _save(path, counts) and held else None
+    # a count that cannot be kept cannot end a loop, so nothing is held and nobody is told then
+    if not _save(path, counts):
+        return None
+    for key, why in let_go:
+        if cfg.gave_up:
+            _run(cfg.gave_up, deadline, session, key, why)
+    return "\n\n".join(held) or None
 
 
 def main(argv: list[str] | None = None) -> int:
