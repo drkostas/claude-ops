@@ -130,7 +130,7 @@ def _history(call: flows.Call, path: str) -> str | bool | None:
 def _texts(value: object):
     if isinstance(value, str):
         yield value
-    elif isinstance(value, dict | list):
+    elif isinstance(value, (dict, list)):
         for v in value.values() if isinstance(value, dict) else value:
             yield from _texts(v)
 
