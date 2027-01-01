@@ -15,8 +15,9 @@ in `reads` and in their answers, in the session's own transcript:
                    "settings": {"only": {"action": "mail"}, "keys": ["thread_id", "to"], "reads": "read_mail|search_mail",
                                 "say": "Read the conversation with this person first."}}
 
-With `only`, a call counts when its fields have these values. Of a long transcript the last `most_bytes` are read, and
-when the value is not in them nothing is said, because the read may stand before them.
+With `only`, a call counts when its fields have these values. Of a long transcript the last `most_bytes` are read. When the
+value is not in them, the read may stand before them, and nothing is said. With `"older": "holds"` such a call is held
+too, for a session that no longer remembers what it read so long ago.
 
 `asked_well` reads the field `questions`, a list of objects with `text` and `choices`, and a choice is a string or an object
 with `title` and `text`. `mark` is the sign of a recommended choice, and a question that matches one of `empty` asks for nothing.
@@ -84,7 +85,7 @@ def read_first(call: flows.Call):
     if not values:
         return None
     read = was_read(str(call.payload.get("transcript_path") or ""), values, s["reads"], int(s.get("most_bytes", MOST_BYTES)))
-    if read is None:
+    if read is None and not (s.get("older") == "holds" and os.path.isfile(str(call.payload.get("transcript_path") or ""))):
         return None
     return flows.Pass() if read else flows.Hold(s["say"])
 

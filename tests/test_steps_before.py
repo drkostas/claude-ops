@@ -46,7 +46,10 @@ def test_a_conversation_nobody_read_is_held(tmp_path, calls):
 def test_nothing_is_said_when_it_cannot_be_known(tmp_path):
     path = transcript(tmp_path / "t", ("read_mail", {"id": "thread-0001"}, "Hello"), ("other", {}, "x" * 5000))
     assert read_first(path, most_bytes=2000) is None           # the read stands before the part that was looked at
+    assert read_first(path, most_bytes=2000, older="holds") == flows.Hold("Read the conversation first.")
+    assert read_first(path, older="holds") == flows.Pass()
     assert read_first(str(tmp_path / "missing")) is None
+    assert read_first(str(tmp_path / "missing"), older="holds") is None
     assert read_first(path, {**MAIL, "action": "unlock"}) is None
     assert read_first(path, {"action": "mail", "to": []}) is None
 
