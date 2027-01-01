@@ -1,0 +1,1 @@
+New flows for `claude_ops.hooks.flows` see a commit on the main branch, a reset or checkout over edits no commit holds, an identity set for all worktrees, a push of a branch kept for local proofs, a squash merge, and a pull request body without the words your settings ask for (also only when the branch changes files you name).
