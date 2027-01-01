@@ -34,7 +34,8 @@ with `say`. A `moment` takes the conditions of `claude_ops.hooks.rule_moments` (
 
 - `mode`: `off`, `counts` (the default: it only writes what it would have done) or `holds`.
 - `tools`: a pattern that must match the whole tool name. `events`: hook events, `["PreToolUse"]` by default.
-- `word`: a pattern that must be found in the tool's name and input (as JSON) before the flow runs at all.
+- `word`: a pattern that must be found in the tool's name, the prompt or a text of the input before the flow runs
+  at all.
 - `seconds`: its time limit, 0.5 by default. All flows of one call share `total_seconds`, 3 by default,
   of which the flows that only count use at most half.
 - `broken`: what happens while it cannot run, `passes` (the default) or `holds`. With `holds` it refuses only the
@@ -331,6 +332,26 @@ def meant(call: Call) -> bool:
     return len(_MEANT.findall(text)) > len(_MEANT.findall(commandline.strip_comments(text)))
 
 
+def _said(call: Call) -> list[str]:
+    """The tool's name, the prompt and every text in the input, each as it is, so that a line break or a quote in it
+    is the character itself."""
+    out: list[str] = []
+    todo: list = [call.tool, call.payload.get("prompt"), call.input]
+    while todo:
+        x = todo.pop()
+        if isinstance(x, str):
+            out.append(x)
+        elif isinstance(x, dict):
+            todo += [*x.keys(), *x.values()]
+        elif isinstance(x, list):
+            todo += x
+    return out
+
+
+def _has_word(spec: dict, said: list[str]) -> bool:
+    return any(re.search(spec["word"], text) for text in said)
+
+
 def judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | None]:
     """(words that refuse or add, words about a change, the changed input or None). Writes the log.
 
@@ -364,7 +385,7 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
     counted = 0.0  # what the flows that only count have used, at most half, so they cannot starve one that holds
     session = str(payload.get("session_id") or "")
     read: dict = {}
-    said: str | None = None  # the tool and its input as one text, made when a flow first asks for it
+    said: list[str] | None = None  # the texts of the call, gathered when a flow first asks for them
     for name, spec in config["flows"].items():
         began = time.monotonic()
         answer = None
@@ -377,8 +398,8 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
             exit_by_comment = _exit_by_comment(spec)
             if "word" in spec:  # a cheap look before the flow reads anything
                 if said is None:
-                    said = call.tool + " " + json.dumps(call.input, ensure_ascii=False)
-                if not re.search(spec["word"], said):
+                    said = _said(call)
+                if not _has_word(spec, said):
                     continue
             overridden = commented and exit_by_comment
             if mode not in MODES:
@@ -506,6 +527,8 @@ def outcome(config: dict, name: str, payload: dict) -> tuple[str, Hold | None]:
     try:
         spec = config["flows"][name]
         if not _wants(spec, str(payload.get("hook_event_name") or BEFORE), str(payload.get("tool_name") or "")):
+            return "none", None
+        if "word" in spec and not _has_word(spec, _said(Call(payload))):
             return "none", None
         before = ending._fault
         try:

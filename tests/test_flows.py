@@ -437,3 +437,11 @@ def test_a_flow_with_a_word_runs_only_when_the_call_holds_it(tmp_path):
     assert results(tmp_path) == []
     flows.hook(specs, bash("git push"))
     assert results(tmp_path) == [("a", "broken")]
+
+
+@pytest.mark.parametrize("command", ["ls\ndeploy", 'x "deploy"', "a\tdeploy"])
+def test_a_word_is_searched_in_the_text_as_it_is(tmp_path, command):
+    specs = config(tmp_path, a=spec("wrong_word", word=r"\bdeploy\b"))
+    assert flows.hook(specs, bash(command)) == 2
+    assert flows.outcome(specs, "a", bash(command))[0] == "held"
+    assert flows.outcome(specs, "a", bash("ls"))[0] == "none"
