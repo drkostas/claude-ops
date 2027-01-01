@@ -1,0 +1,1 @@
+`log-cap` and `adb-log` give the part they keep in `<log>.1` the same permissions as the log. Until now it got the usual ones, so other accounts could read the end of a log that only its owner may read. Two cuts of the same log at the same time no longer replace the kept part with an empty file. The second one leaves the log as it is and does not wait.
