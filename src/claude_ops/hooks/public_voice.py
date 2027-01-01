@@ -266,31 +266,34 @@ def repo_visibility(slug: str) -> str | None:
     return vis if vis in ("PUBLIC", "PRIVATE", "INTERNAL") else None
 
 
-def is_public(slug: str | None, cfg: Config) -> bool:
-    """owner/repo is public on GitHub. Cached for TTL_S; an unknown answer is False (fail open)."""
-    if not slug:
-        return False
+def visibility(slug: str, cache_file: str, ttl_s: float) -> str | None:
+    """What `repo_visibility` says, kept in `cache_file` for `ttl_s`. An unknown answer (None) is not kept."""
     try:
-        with open(cfg.visibility_cache) as f:
+        with open(cache_file) as f:
             cache = json.load(f)
         if not isinstance(cache, dict):
             cache = {}
     except (OSError, ValueError):
         cache = {}
     hit = cache.get(slug)
-    if isinstance(hit, list) and len(hit) == 2 and time.time() - hit[1] < TTL_S:
-        return hit[0] == "PUBLIC"
+    if isinstance(hit, list) and len(hit) == 2 and time.time() - hit[1] < ttl_s:
+        return hit[0]
     vis = repo_visibility(slug)
     if vis is None:
-        return False
+        return None
     cache[slug] = [vis, time.time()]
     try:
-        os.makedirs(os.path.dirname(cfg.visibility_cache), exist_ok=True)
-        with open(cfg.visibility_cache, "w") as f:
+        os.makedirs(os.path.dirname(cache_file), exist_ok=True)
+        with open(cache_file, "w") as f:
             json.dump(cache, f)
     except OSError:
         pass
-    return vis == "PUBLIC"
+    return vis
+
+
+def is_public(slug: str | None, cfg: Config) -> bool:
+    """owner/repo is public on GitHub. Cached for TTL_S; an unknown answer is False (fail open)."""
+    return bool(slug) and visibility(slug, cfg.visibility_cache, TTL_S) == "PUBLIC"
 
 
 # --- what a tool call would publish ---------------------------------------------------------------

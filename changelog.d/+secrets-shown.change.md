@@ -1,0 +1,1 @@
+- `claude_ops.hooks.secrets_shown` holds checks for `flows` that keep a key out of texts, keep a saved secret off the screen, and say when a sign-in has ended.

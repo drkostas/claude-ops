@@ -1,0 +1,226 @@
+"""Flows for pull requests, run by `claude_ops.hooks.flows`.
+
+    "pr-squash": {"function": "claude_ops.hooks.pr_flows:squash"},
+    "pr-body": {"function": "claude_ops.hooks.pr_flows:body",
+                "settings": {"repositories": ["example-org/*"], "words": ["\\\\b(part of|closes) #\\\\d+"],
+                             "say": "Name its issue: Part of #N."}},
+    "pr-cost": {"function": "claude_ops.hooks.pr_flows:body",
+                "settings": {"paths": ["src/*/hooks/*.py"], "words": ["before", "after", "memory", "processes"],
+                             "say": "State what one run costs before and after."}}
+
+`body` asks for every pattern of `words` (any case) in the body of a new or edited pull request. `repositories` (all
+when absent) limits it, and so does `paths`: then only a new pull request counts whose branch changes a matching file.
+Without `words` nothing is held, and neither is a body, a repository or a branch that cannot be read from here: a body
+with a command's output in it, for example, or a file that an earlier step of the line may have changed.
+"""
+from __future__ import annotations
+
+import fnmatch
+import os
+import re
+
+from claude_ops import github_remote
+from claude_ops.hooks import commandline, flows, merge_gate
+from claude_ops.hooks.git_flows import ask
+
+PR_TOOL = re.compile(r"mcp__\w*github\w*__(create|update)_pull_request", re.I)
+MERGE_TOOL = re.compile(r"mcp__\w*github\w*__merge_pull_request", re.I)
+MERGE_PATH = re.compile(r"/?repos/[^/]+/[^/]+/pulls/[^/]+/merge/?(?:\?.*)?")
+#: pull requests in the REST API: the list for a new one, a number for a change
+PULLS_PATH = re.compile(r"/?repos/([^/]+)/([^/]+)/pulls(?:/(\d+))?/?")
+COMMENT = re.compile(r"<!--.*?-->", re.S)
+
+
+def squash(call: flows.Call):
+    """A merge that squashes, in any of the ways to ask for it."""
+    moment = held = False
+    if MERGE_TOOL.fullmatch(call.tool):
+        moment, held = True, str(call.input.get("merge_method")).lower() == "squash"
+    for cmd, _here in call.steps() if "merge" in call.command else []:
+        words = merge_gate.as_program(cmd["words"])
+        program = os.path.basename(words[0])
+        if "--help" in words or "-h" in words:
+            continue
+        if program == "claude-ops" and words[1:2] == ["merge"]:
+            moment, held = True, held or merge_gate.option(words, "--method") == "squash"
+        if program != "gh":
+            continue
+        words, _repo = commandline._gh_words(words)
+        if words[1:3] == ["pr", "merge"]:
+            moment, held = True, held or _gh_squashes(words[3:])
+        elif words[1:2] == ["api"] and any(MERGE_PATH.fullmatch(w) for w in words):
+            moment, held = True, held or any(re.search(r"(?:^|[?&])merge_method=squash\b", w) for w in words)
+        elif words[1:3] == ["api", "graphql"] and "mergePullRequest" in " ".join(words):
+            moment, held = True, held or bool(re.search(r"\bSQUASH\b", " ".join(words)))
+    if held:
+        return flows.Hold("A squash makes one new commit, so a check that follows the parents of a merge finds no earlier run, "
+                          "and branches built on this one conflict. Merge with --merge.")
+    return flows.Pass() if moment else None
+
+
+def _gh_squashes(words: list[str]) -> bool:
+    valued, rest = merge_gate.VALUE_OPTIONS["gh"], iter(words)
+    for w in rest:
+        if w in valued:
+            next(rest, None)
+        elif w in ("--squash", "--squash=true"):
+            return True
+        elif w.startswith("-") and not w.startswith("--"):
+            for at, letter in enumerate(w[1:], 1):   # bundled: -sd, or -st with its title as the next word
+                if letter == "s":
+                    return True
+                if "-" + letter in valued:
+                    if at == len(w) - 1:
+                        next(rest, None)
+                    break
+    return False
+
+
+def _slug_of(folder: str) -> str:
+    return (github_remote.slug(ask(folder, "remote", "get-url", "origin")) or "").lower()
+
+
+#: programs that change no file besides the one their output goes to. After any other one, a body file may be new
+STILL = {"cat", "echo", "printf", "git", "gh", "sleep", "true", "test", "[", "export", "mkdir", "ls", "head", "tail", "grep", "wc",
+         "date", "set", "tr", "cut", "jq"}
+LEFT = re.compile(r"\$[A-Za-z_({]|`")
+#: a here-document whose word has no quotes, so the shell fills in its text
+_FILLED_IN = re.compile(r"<<-?\s*[^\s'\"\\<-]")
+
+
+def _document(text: str, command: str) -> str | None:
+    """The text of a here-document as the shell gives it on, or None when it fills something in."""
+    return None if LEFT.search(text) and _FILLED_IN.search(command) else text
+
+
+def _filled(text: str, call: flows.Call, names: dict) -> str | None:
+    """A body typed on the line as the shell sends it, or None when the line does not tell it."""
+    inside = re.fullmatch(r"\$\(\s*cat << (.*?)\s*\)\s*", text, re.S)
+    if inside:
+        return _document(inside.group(1), call.command)
+    if "$'" in call.command and "$" in text:
+        return None
+    if f"'{text}'" in call.command:
+        return text
+    text = commandline.VARIABLE.sub(lambda m: names.get(m.group(1) or m.group(2), m.group(0)), text)
+    return None if LEFT.search(text) else text
+
+
+def _held_by(name: str, cmd: dict, here: str, call: flows.Call) -> str | None:
+    """The text of a body file at the moment the command reads it, or None when that is not known."""
+    if name in commandline.STDIN_NAMES:
+        return None if cmd["heredoc"] is None or cmd["piped"] else _document(cmd["heredoc"], call.command)
+    name = commandline.expand(name, cmd["names"])
+    if name.startswith("-") or re.search(r"[$`]", name) or "<(" in commandline.without_heredoc_bodies(call.command):
+        return None
+    path, text, wrote = os.path.normpath(os.path.join(here, name)), None, False
+    for step, at in call.steps():
+        if step["at"] >= cmd["at"]:
+            break
+        words, program = step["words"], os.path.basename(step["words"][0])
+        into = [os.path.normpath(os.path.join(at, commandline.expand(w, step["names"]))) for w in step["writes"]]
+        if program not in STILL or any("$" in w or "`" in w for w in into):
+            return None
+        if path in into:
+            if wrote or words != ["cat"] or step["heredoc"] is None or step["appends"] or step["piped"]:
+                return None
+            wrote, text = True, _document(step["heredoc"], call.command)
+        elif program in ("git", "gh") and any(os.path.basename(w) == os.path.basename(path) for w in words[1:]):
+            return None                              # a checkout or a download may bring the file
+    if wrote:
+        return text
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read(commandline.READ_LIMIT)
+    except OSError:
+        return None
+
+
+def _asks(call: flows.Call) -> list[dict]:
+    """Each pull request the call opens or gives a new body: its body (None when nobody can read it here), its
+    repository ("" when nobody can read it, None for the one of the folder), its folder, and its base and head."""
+    tool = PR_TOOL.fullmatch(call.tool)
+    if tool:
+        given = call.input
+        if tool.group(1).lower() == "update" and given.get("body") is None:
+            return []
+        return [{"new": tool.group(1).lower() == "create", "body": str(given.get("body") or ""), "folder": call.cwd,
+                 "slug": f"{given.get('owner')}/{given.get('repo')}".lower(), "base": given.get("base"), "head": given.get("head")}]
+    if "gh" not in call.command or not re.search(r"\bpr\b|/pulls", call.command):
+        return []
+    found = []
+    for cmd, here in call.steps():
+        if os.path.basename(cmd["words"][0]) != "gh":
+            continue
+        words, repo = commandline._gh_words(cmd["words"])
+        one = _by_api(words, cmd, call) if words[1:2] == ["api"] else _by_pr(words, cmd, here, call)
+        if one:
+            repo = commandline.expand(repo or cmd["env"].get("GH_REPO") or "", cmd["names"])
+            slug = "" if re.search(r"[$`]", repo) else "/".join(repo.split("/")[-2:]).lower() or None
+            found.append({"slug": slug, "folder": here, **one})
+    return found
+
+
+def _by_pr(words: list[str], cmd: dict, here: str, call: flows.Call) -> dict | None:
+    if words[1:2] != ["pr"] or words[2:3] not in (["create"], ["new"], ["edit"]) or "--help" in words:
+        return None
+    text, name = merge_gate.option(words, "-b", "--body"), merge_gate.option(words, "-F", "--body-file")
+    if words[2] == "edit" and text is None and name is None:
+        return None
+    body = _filled(text, call, cmd["names"]) if text is not None else _held_by(name, cmd, here, call) if name else None
+    return {"new": words[2] != "edit", "body": body, "base": merge_gate.option(words, "-B", "--base"),
+            "head": merge_gate.option(words, "-H", "--head")}
+
+
+def _by_api(words: list[str], cmd: dict, call: flows.Call) -> dict | None:
+    """The same for `gh api repos/<owner>/<name>/pulls -f title=... -f body=...`."""
+    path = next((m for w in words[2:] if (m := PULLS_PATH.fullmatch(commandline.expand(w, cmd["names"])))), None)
+    fields = {w.partition("=")[0]: (flag, w.partition("=")[2]) for flag, w in zip(words, words[1:])
+              if flag in commandline.GH_API_FIELDS and "=" in w}
+    if not path or (merge_gate.option(words, "-X", "--method") or "").upper() == "GET":
+        return None
+    new = path.group(3) is None
+    if "body" not in fields and not (new and "title" in fields):
+        return None
+    flag, text = fields.get("body", ("", ""))
+    of_file = flag in ("-F", "--field") and text.startswith("@")
+    slug = f"{path.group(1)}/{path.group(2)}".lower()
+    return {"new": new, "body": None if of_file or "--input" in words else _filled(text, call, cmd["names"]),
+            "base": fields.get("base", ("", None))[1], "head": fields.get("head", ("", None))[1],
+            **({} if "{" in slug or ":" in slug else {"slug": "" if "$" in slug else slug})}
+
+
+def _changes(pr: dict, patterns: list[str]) -> bool:
+    """Whether the branch of a new pull request changes a file that matches, as the folder's own git knows it."""
+    if not pr["new"] or (pr["slug"] and _slug_of(pr["folder"]) != pr["slug"]):
+        return False
+    bases = [f"origin/{pr['base']}"] if pr["base"] else ["origin/HEAD", "origin/main", "origin/master"]
+    head = str(pr["head"] or "HEAD").split(":")[-1]
+    for base in bases:
+        names = ask(pr["folder"], "-c", "core.quotePath=false", "diff", "--name-only", f"{base}...{head}", "--")
+        if names:
+            return any(fnmatch.fnmatch(n, p) for n in names.splitlines() for p in patterns)
+    return False
+
+
+def body(call: flows.Call):
+    """The body of a pull request says what the settings ask for."""
+    words = call.settings.get("words")
+    if not words:
+        return None
+    moment = False
+    for pr in _asks(call):
+        if "paths" in call.settings and not _changes(pr, call.settings["paths"]):
+            continue
+        if "repositories" in call.settings:
+            slug = _slug_of(pr["folder"]) if pr["slug"] is None else pr["slug"]
+            if not slug or not any(fnmatch.fnmatch(slug, str(r).lower()) for r in call.settings["repositories"]):
+                continue
+        moment = True
+        if pr["body"] is None:
+            continue
+        text = COMMENT.sub("", pr["body"])
+        missing = [w for w in words if not re.search(w, text, re.I)]
+        if missing:
+            return flows.Hold(f"The body of this pull request lacks: {', '.join(missing)}. {call.settings.get('say', '')}".strip())
+    return flows.Pass() if moment else None

@@ -1,0 +1,1 @@
+- `outgoing.form` takes `only_phrases`, so that one phrase can be counted apart, and `outgoing_turn.counted` reads amounts as much of Europe writes them (1.250,00).
