@@ -307,37 +307,59 @@ def run_cases(config: dict, path: str) -> int:
     return 1 if wrong or not total else 0
 
 
-def past_calls(root: str, since: str, until: str):
-    """Each tool call of the conversation files under `root`, once, as a payload."""
+def past_calls(root: str, since: str, until: str, stops: bool = False):
+    """Each tool call of the conversation files under `root`, once, as a payload. With `stops` also a `Stop` payload at
+    each end of a turn: `transcript_path`, `last_assistant_message`, and `transcript_lines`, how many lines the file
+    had then, past which a function must not read."""
     seen: set[str] = set()
     for path in glob.iglob(os.path.join(os.path.expanduser(root), "**", "*.jsonl"), recursive=True):
+        turns = stops and f"{os.sep}subagents{os.sep}" not in path  # a helper's turn is no turn of a session
+        said = None  # the last words of the session in this turn, and where they stand
+
+        def stop(last):
+            return {"hook_event_name": "Stop", "transcript_path": path, "transcript_lines": last[0],
+                    "last_assistant_message": last[1], "cwd": last[3]}
+
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    if '"tool_use"' not in line:
+                for number, line in enumerate(f, 1):
+                    if '"tool_use"' not in line and not turns:
                         continue
                     try:
                         entry = json.loads(line)
                         at = str(entry.get("timestamp", ""))
                         content = entry["message"]["content"]
-                    except (ValueError, KeyError, TypeError):
+                        role = entry["message"].get("role")
+                    except (ValueError, KeyError, TypeError, AttributeError):
                         continue
-                    if not since <= at < until or not isinstance(content, list):
+                    blocks = [x for x in content if isinstance(x, dict)] if isinstance(content, list) else []
+                    if turns and role == "assistant":
+                        text = "\n".join(str(x.get("text", "")) for x in blocks if x.get("type") == "text")
+                        if text:
+                            said = (number, text, at, entry.get("cwd"))
+                    elif turns and said and role == "user" and not any(x.get("type") == "tool_result" for x in blocks):
+                        if since <= said[2] < until:
+                            yield stop(said)
+                        said = None
+                    if not since <= at < until:
                         continue
-                    for block in content:
-                        if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("id") not in seen:
+                    for block in blocks:
+                        if block.get("type") == "tool_use" and block.get("id") not in seen:
                             seen.add(block.get("id"))
                             yield {"hook_event_name": BEFORE, "tool_name": block.get("name"),
                                    "tool_input": block.get("input"), "cwd": entry.get("cwd")}
         except OSError:
             continue
+        if said and since <= said[2] < until:
+            yield stop(said)
 
 
 def run_past(config: dict, names: list[str], root: str, since: str, until: str, sample: int, out) -> None:
     """What each flow would have done. The sample holds the calls themselves, so keep what is printed private."""
     found = {n: {"moments": 0, "held": 0, "broken": 0, "sample": []} for n in names}
     calls = 0
-    for payload in past_calls(root, since, until):
+    stops = any("Stop" in config["flows"][n].get("events", []) for n in names)
+    for payload in past_calls(root, since, until, stops):
         calls += 1
         for name in names:
             try:
@@ -354,8 +376,11 @@ def run_past(config: dict, names: list[str], root: str, since: str, until: str, 
                 kept, count = found[name]["sample"], found[name]["held"]
                 slot = len(kept) if len(kept) < sample else random.randrange(count)
                 if slot < sample:
-                    old = payload["tool_input"]
-                    entry = {"tool": payload["tool_name"], "old": old.get("command", old), "say": hold.say}
+                    old = payload.get("tool_input", payload.get("last_assistant_message", ""))
+                    old = old.get("command", old) if isinstance(old, dict) else old
+                    entry = {"tool": payload.get("tool_name", "Stop"), "old": old, "say": hold.say}
+                    if "transcript_path" in payload:
+                        entry["at"] = f"{payload['transcript_path']}:{payload['transcript_lines']}"
                     if hold.new_input is not None:
                         entry["new"] = hold.new_input.get("command", hold.new_input)
                     kept[slot:slot + 1] = [entry]

@@ -159,3 +159,18 @@ def test_run_as_a_program_the_answers_of_a_function_are_still_known(tmp_path):
                          env={**os.environ, "PYTHONPATH": source})
     assert (ran.returncode, ran.stderr) == (0, "")
     assert results(tmp_path) == [("a", "passed")]
+
+
+def test_past_replays_the_end_of_each_turn(tmp_path, capsys):
+    def line(role, content):
+        return json.dumps({"timestamp": "2026-05-02T10:00:00Z", "message": {"role": role, "content": content}})
+
+    said = [{"type": "text", "text": "done"}]
+    (tmp_path / "talk.jsonl").write_text("\n".join([line("user", "go"), line("assistant", said), line("user", "more"),
+                                                    line("assistant", said)]) + "\n")
+    path = tmp_path / "flows.json"
+    path.write_text(json.dumps(config(tmp_path, a={"function": f"{__name__}:always", "events": ["Stop"]})))
+    assert flows.main(["past", "--config", str(path), "--root", str(tmp_path)]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["flows"]["a"]["held"] == 2
+    assert sorted(x["at"].rsplit(":", 1)[1] for x in out["flows"]["a"]["sample"]) == ["2", "4"]
