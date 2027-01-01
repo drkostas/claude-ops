@@ -434,3 +434,19 @@ def test_it_does_nothing_without_settings_and_says_when_they_cannot_be_read(plac
     (place / "good.json").write_text(json.dumps(CFG))
     assert run("--config", str(place / "good.json")) == 2
     assert capsys.readouterr().err.startswith("Blocked: this sends a message, and a helper leaves that to the session")
+
+
+def test_a_long_line_of_many_commands_is_judged_soon():
+    import time
+    line = "\n".join(f"A{n}=x; echo $(ls {n}) > /dev/null; grep -c 'some text that is long' file{n}.txt" for n in range(60)) + "\nexport A1"
+    acts = [{"what": f"act {n}", "commands": [rf"^never{n}\b"], "but": ["PGOPTIONS"]} for n in range(25)]
+    began = time.process_time()
+    assert hook.check({"tool_name": "Bash", "tool_input": {"command": line}, "cwd": "/tmp", "agent_id": "a"}, {"acts": acts}) is None
+    assert time.process_time() - began < 1.5                       # it took 3 s when each command searched the whole line
+
+
+@pytest.mark.parametrize("patterns", [[r"^git push\b"], [r"(git) push \1?", r"^x"], [r"(?i)^GIT PUSH"], [r"(", r"^git push\b"], r"^git push\b"])
+def test_each_way_to_write_a_pattern_is_asked(patterns):
+    acts = [{"what": "pushes", "commands": patterns}, {"what": "never", "commands": [r"^never$"]}]
+    said = hook.check({"tool_name": "Bash", "tool_input": {"command": "ls; git push origin"}, "cwd": "/tmp", "agent_id": "a"}, {"acts": acts})
+    assert said and "pushes" in said
