@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import html
 import json
 import os
 import re
@@ -84,6 +85,8 @@ _PERCENT = re.compile(r"(?<!\b100)(?<!\b100 )(?<=\d)\s?(?:%|percent\b|per cent\b
 _BASE = re.compile(r"\b(?:of|from|than|between|by|over|above|below)\b|\b(?:at|to)\s+(?=\d)", re.I)
 #: unknown numbers after which a text is judged by what was found so far
 MOST_LOOKED = 50
+#: addresses of one text that are judged, and the unknown ones among them that are searched far back
+MOST_LINKS, MOST_FAR = 1000, 10
 #: smaller numbers are counted by eye, and stand in nearly every result anyway
 SMALL = 12
 
@@ -137,13 +140,17 @@ def _told(text: str) -> str:
 def read_before(found: list[dict], call: flows.Call) -> str:
     """Everything the session was given or asked for: results, messages to it and its other calls. Its own words, this
     call and earlier sends of the same tool are left out, because a claim is no source for itself."""
-    parts = []
+    parts, sends = [], set()
     for record in found:
         for b in _blocks(record):
             kind = b.get("type")
-            if kind == "tool_result":
-                parts.append(_text(b.get("content")))
-            elif kind == "tool_use" and str(b.get("name")) not in call.settings.get("texts", {}):
+            if kind == "tool_use" and str(b.get("name")) in call.settings.get("texts", {}):
+                sends.add(str(b.get("id")))
+            elif kind == "tool_result":
+                # a send that was refused gets its own words back
+                if str(b.get("tool_use_id")) not in sends or not _refused(b):
+                    parts.append(_text(b.get("content")))
+            elif kind == "tool_use":
                 parts.append(json.dumps(b.get("input"), ensure_ascii=False))
             elif kind == "text" and record.get("type") == "user":
                 parts.append(_told(str(b.get("text") or "")))
@@ -360,22 +367,37 @@ def _names(read: str, thing: str) -> bool:
 
 
 def _opened(read: str, address: str) -> bool:
-    """Whether what was read holds this address, with or without its last slash or what stands after a question mark."""
-    address = address.rstrip("/")
-    if "/" not in address.partition("://")[2]:
-        return address in read
+    """Whether what was read holds this address, with or without its last slash and the place on its page."""
     at = read.find(address)
+    bare = "/" not in address
     while at >= 0:
-        if re.match(r"/?(?![\w/=&%#-])", read[at + len(address):at + len(address) + 2] + " "):
+        before, after = read[max(0, at - 4):at], read[at + len(address):at + len(address) + 2]
+        whole = before.endswith("://") or before.lower() == "www." or not re.search(r"[\w./-]\Z", before)
+        if whole and (re.match(r"(?![\w-]|\.\w)", after + " ") if bare else re.match(r"/?(?![\w/=&%-])", after + " ")):
             return True
         at = read.find(address, at + 1)
     return False
 
 
+def _spelled(text: str) -> str:
+    """Text whose addresses are written in one way, however a tool escaped them."""
+    text = text.replace("\\/", "/").replace("\\u0026", "&")
+    for _ in range(2):
+        text = html.unescape(text)
+    return re.sub(r"/(?=[#?])", "", urllib.parse.unquote(text))
+
+
 def _page(address: str) -> str:
-    """An address without the place on its page. What begins with a slash or "!" there names a page of its own."""
-    page, _, place = address.partition("#")
-    return address if place[:1] in ("/", "!") else page.rstrip("/")
+    """An address in that one way, without `https://www.`. The place on its page stays when it names a thing of its own
+    (#comment-12, #inbox/a) and goes when it is a heading in words."""
+    page, _, place = _spelled(re.sub(r"\A(?:https?://)?(?:www\.)?", "", address, flags=re.I)).partition("#")
+    host, slash, rest = page.rstrip("/").partition("/")
+    return host.lower() + slash + rest + (f"#{place}" if re.search(r"[\d/!]", place) else "")
+
+
+def _piece(page: str) -> str:
+    """The longest plain word of an address, which stands the same way in every spelling of it."""
+    return max(re.findall(r"[A-Za-z0-9_-]+", page.partition("/")[2]), key=len, default="") or page.partition("/")[0]
 
 
 def _claims(s: str, state: re.Match) -> bool:
@@ -396,7 +418,8 @@ def sourced(call: flows.Call):
     worked = any(transcript.is_tool_result(x) for x in source)
     told = " ".join(_told(_said_to_it(x)) for x in source)
     read, faults, linked, unread = None, [], {}, []
-    built = tuple(x for x in call.settings.get("built", []) if isinstance(x, str) and x)
+    built = call.settings.get("built")
+    built = tuple(x for x in built if isinstance(x, str) and x) if isinstance(built, list) else ()
     for _name, where, text in parts:
         for s in outgoing.sentences(outgoing.own(text)):
             if m := _ANNOUNCES.search(s):
@@ -416,17 +439,17 @@ def sourced(call: flows.Call):
                     faults.append(f"{where} says what state {t} is in, and nothing you read {lately} names {t}. Read it now and write what it says.")
         for m in outgoing._URL.finditer(text):
             address = m.group(0).rstrip(".,;:!?*_")
-            if len(linked) < MOST_LOOKED and not address.startswith(built):
-                linked.setdefault(address, where)
+            if len(linked) < MOST_LINKS and not address.startswith(built):
+                linked.setdefault(_page(address), (address, where))
     if linked:
         before = read_before(found, call)
-        unread = [(where, a) for a, where in linked.items() if not _opened(before, _page(a))]
+        unread = [p for p in linked if not _opened(before, p)][:MOST_FAR]
     if unread:
-        # only now the long way back: a page that was read hours ago is still one that was read
-        pages = [_page(a) for _where, a in unread]
-        far = read_before(records(call, FAR, lambda line: any(p in line for p in pages)) or [], call)
-        faults += [f"{where} has the address {outgoing._shown(a, 90)}, which stands in nothing you read. Open it, or take the one that a tool gave you."
-                   for where, a in unread if not _opened(far, _page(a))]
+        # only now the long way back and every spelling: a page that was read hours ago is still one that was read
+        pieces = [_piece(p) for p in unread]
+        far = _spelled(read_before(records(call, FAR, lambda line: any(x in line for x in pieces)) or [], call))
+        faults += [f"{linked[p][1]} has the address {outgoing._shown(linked[p][0], 90)}, which stands in nothing you read. Open it, or take the "
+                   "one that a tool gave you." for p in unread if not _opened(far, p)]
     return _answer(faults[:MOST_NAMED])
 
 

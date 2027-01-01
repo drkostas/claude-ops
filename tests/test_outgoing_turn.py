@@ -396,7 +396,7 @@ def test_what_is_no_page_of_this_session_is_no_moment():
 ])
 def test_an_address_is_known_by_its_page(address, want):
     records = [use("Bash", {"command": "list"}), result("https://example.org/a and https://example.org/app")]
-    settings = {**TEXTS, "built": ["https://maps.example.org/search?", "", 7]}
+    settings = {**TEXTS, "built": ["https://maps.example.org/search?", "", 7]}   # an empty start would let every address pass
     assert holds(outgoing_turn.sourced(call("send", {"body": f"Open [it]({address})."}, settings, records)), "stands in nothing you read") == want
 
 
@@ -410,3 +410,44 @@ def test_an_address_read_long_ago_is_known(tmp_path):
     assert answer("a") == flows.Pass()
     got = answer("b")                                   # the session only wrote it itself
     assert holds(got, "https://example.org/b") and got.say.count("example.org/b") == 1
+
+
+@pytest.mark.parametrize("read, sent, want", [
+    ("https://example.org/pull/1#c-5", "https://example.org/pull/1#c-5", False), ("https://example.org/pull/1/#c-5", "https://example.org/pull/1#c-5", False),
+    ("https://example.org/pull/1#c-5", "https://example.org/pull/1", False), ("https://example.org/pull/1", "https://example.org/pull/1#c-999", True),
+    ("https://example.org/mail/", "https://example.org/mail/#inbox/zzz", True), ("https://example.org/a?x=1&amp;y=2", "https://example.org/a?x=1&y=2", False),
+    ("https://example.org/a?x=1\\u0026y=2", "https://example.org/a?x=1&y=2", False), ("https:\\/\\/example.org\\/a", "https://example.org/a", False),
+    ("https://example.org/café", "https://example.org/caf%C3%A9", False), ("http://www.example.org/a", "https://example.org/a", False),
+    ("https://example.org/a", "https://Example.org/a", False), ("https://example.org/b/?x=1", "https://example.org/b?x=1", False),
+    ("https://notexample.org/a", "https://example.org/a", True), ("https://example.organic", "https://example.org", True),
+    ("It is on example.org.", "https://example.org", False),
+])
+def test_an_address_is_the_same_in_every_spelling(read, sent, want, tmp_path):
+    near = [use("Bash", {"command": "list"}), result(read)]
+    assert holds(outgoing_turn.sourced(call("send", {"body": f"Open [it]({sent})."}, TEXTS, near)), "address") == want
+    path = tmp_path / "talk.jsonl"
+    path.write_text("\n".join(json.dumps(r) for r in [*near, *[result("x" * 900_000, number=f"n{n}") for n in range(6)]]) + "\n")
+    far = flows.Call({"tool_name": "send", "transcript_path": str(path), "tool_input": {"body": f"Open [it]({sent})."}}, TEXTS)
+    assert holds(outgoing_turn.sourced(far), "address") == want
+
+
+@pytest.mark.parametrize("answer", [{"content": "no", "is_error": True}, {"content": '{"ok": false, "why": "%s"}'}])
+def test_a_refusal_that_repeats_the_address_is_no_source(answer):
+    body = {"body": "Open https://example.org/zzz and 431 doors."}
+    first = outgoing_turn.sourced(call("send", body, TEXTS, [result("x")]))
+    content = answer["content"] % first.say if "%s" in answer["content"] else first.say
+    again = [result("x"), use("send", body, number="t9"), result(content, number="t9", **{k: v for k, v in answer.items() if k != "content"})]
+    assert outgoing_turn.sourced(call("send", body, TEXTS, again)) == first
+    sent = [result("x"), use("send", body, number="t9"), result('{"ok": true, "see": "https://example.org/zzz"}', number="t9")]
+    assert outgoing_turn.sourced(call("send", body, TEXTS, sent)) == flows.Pass()
+
+
+@pytest.mark.parametrize("built", ["https://maps.example.org/", None, 5, {}])
+def test_an_odd_setting_lets_no_address_pass(built):
+    assert holds(outgoing_turn.sourced(call("send", {"body": "Open https://example.org/zzz."}, {**TEXTS, "built": built}, [result("x")])), "zzz")
+
+
+def test_an_unknown_address_behind_many_known_ones_is_found():
+    known = " ".join(f"https://example.org/k{n}" for n in range(60))
+    got = outgoing_turn.sourced(call("send", {"body": f"{known} https://example.org/zzz"}, TEXTS, [result(known)]))
+    assert holds(got, "zzz") and "/k" not in got.say
