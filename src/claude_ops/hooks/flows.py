@@ -390,6 +390,10 @@ def past_calls(root: str, since: str, until: str, stops: bool = False):
     each end of a turn: `transcript_path`, `last_assistant_message`, and `transcript_lines`, how many lines the file
     had then, past which a function must not read."""
     seen: set[str] = set()
+    try:
+        oldest = datetime.datetime.fromisoformat(since).timestamp() - 86400 if since else 0.0  # a day for the zone
+    except ValueError:
+        oldest = 0.0
     for path in glob.iglob(os.path.join(os.path.expanduser(root), "**", "*.jsonl"), recursive=True):
         turns = stops and f"{os.sep}subagents{os.sep}" not in path  # a helper's turn is no turn of a session
         said = None  # the last words of the session in this turn, and where they stand
@@ -399,6 +403,8 @@ def past_calls(root: str, since: str, until: str, stops: bool = False):
                     "last_assistant_message": last[1], "cwd": last[3]}
 
         try:
+            if os.path.getmtime(path) < oldest:
+                continue  # last written before the time asked for
             with open(path, encoding="utf-8", errors="replace") as f:
                 for number, line in enumerate(f, 1):
                     if '"tool_use"' not in line and not turns:
