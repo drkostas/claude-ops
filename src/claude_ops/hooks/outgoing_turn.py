@@ -71,12 +71,14 @@ _NUMBER = re.compile(r"(?<!\d)(?:\d{1,3}(?:,\d{3}){1,4}(?:\.\d{1,9})?|\d{1,15}(?
 _THREES = r"\d{1,3}(?:\.\d{3}){1,4}"
 #: 1.250,00 and 45,20, and beside a currency also 1.250, are amounts as much of Europe writes them
 _AMOUNT = re.compile(rf"(?P<whole>(?<![\d.,])(?:{_THREES}|\d{{1,9}})),(?P<cents>\d{{1,2}})(?![\d,])(?!\.\d)"
-                     rf"|(?:€|£|\bEUR)\s{{0,2}}(?P<after>{_THREES})(?![\d,]|\.\d)"
-                     rf"|(?<![\d.,])(?P<before>{_THREES})(?:,-)?(?=\**\s{{0,2}}(?:€|£|euros?\b|EUR\b))", re.I)
+                     rf"|(?:€|£|\bEUR)\s{{0,2}}(?P<after>{_THREES})(?![\d]|[.,]\d)"
+                     rf"|(?<![\d.,])(?P<before>{_THREES})(?:,-)?(?=(?:\s?(?:to|and|or|-|–)\s?{_THREES})?\**\s{{0,2}}(?:€|£|euros?\b|EUR\b))", re.I)
 #: every number of a long text in one quick pass, read by _numbers
 _ANY = re.compile(r"\d+(?:[.,]\d+)*")
 _PERCENT = re.compile(r"(?<!\b100)(?<!\b100 )(?<=\d)\s?(?:%|percent\b|per cent\b)", re.I)
 _BASE = re.compile(r"\b(?:of|from|than|between|by|over|above|below)\b|\b(?:at|to)\s+(?=\d)", re.I)
+#: unknown numbers after which a text is judged by what was found so far
+MOST_LOOKED = 50
 #: smaller numbers are counted by eye, and stand in nearly every result anyway
 SMALL = 12
 
@@ -345,9 +347,15 @@ def _amounts(text: str) -> tuple[str, list[tuple[str, int, list[float], list[str
     """The amounts that are written as in much of Europe, and the text without them. Each has the writer's own form, its
     place, what it can mean, and its parts, because "rows 14,15" are two numbers."""
     found = []
+    # a date, an address or a name in front of a comma stays what it is. 1.250.000 looks like a version and is none
+    kept = [m.span() for m in _NO_COUNT.finditer(text) if not re.fullmatch(_THREES, m[0])][::-1]
 
     def take(m: re.Match) -> str:
         group = "whole" if m["whole"] else "after" if m["after"] else "before"
+        while kept and kept[-1][1] <= m.start(group):
+            kept.pop()
+        if kept and kept[-1][0] <= m.start(group):
+            return m[0]
         digits, cents = m[group], m["cents"]
         values = [float(digits.replace(".", "") + (f".{cents}" if cents else ""))]
         if not cents and digits.count(".") == 1:
@@ -380,10 +388,12 @@ def counted(call: flows.Call):
             if _PERCENT.search(s) and not _BASE.search(s):
                 faults.append(f'{where} has a percentage that does not say of what ("{outgoing._shown(s)}").')
         for m in _NUMBER.finditer(own):
-            value, after = _value(m[0]), whole[m.end():m.end() + 10]
-            if not (value == 100 and re.match(r"\s?(?:%|percent|per cent)", after)):
-                numbers.append((m[0], m.start(), [value, value * 1000] if re.match(r"[kK]\b", after) else [value], []))
+            numbers.append((m[0], m.start(), [_value(m[0])], []))
         for form, start, values, pieces in numbers:
+            after = whole[start + len(form):start + len(form) + 10]
+            if values[0] == 100 and re.match(r"\s?(?:%|percent|per cent)", after):
+                continue
+            thousands = [values[0] * 1000] if re.match(r"[kK]\b", after) else []
             stated.update(values[:1])
             if max([values[0], *(float(x) for x in pieces if x.count(".") < 2)] if pieces and "." not in pieces[0] and not _money(whole, start) else values[:1]) <= SMALL:
                 continue
@@ -391,12 +401,16 @@ def counted(call: flows.Call):
             if known is None:
                 known, tokens = _numbers(read_before(found, call))
             loose = bool(_ABOUT.search(whole[max(0, start - 40):start]))
-            if any(_known(v, known, loose or n > 0 or form.endswith("00")) for n, v in enumerate(values)):
+            if any(_known(v, known, loose or form.endswith("00")) for v in values[:1]) or any(_known(v, known, False) for v in values[1:]) \
+                    or any(_known(v, known, True) for v in thousands):
                 continue
             # "rows 14,15": each part was read by itself, or is small enough to be counted by eye
-            if pieces and all(x in tokens or x.isdigit() and int(x) <= SMALL and x == str(int(x)) for x in pieces):
+            if pieces and not _money(whole, start) and all(x in tokens or x.isdigit() and int(x) <= SMALL and x == str(int(x)) for x in pieces):
+                stated.update(float(x) for x in pieces if x.count(".") < 2)
                 continue
             unknown.append((form, values[0]))
+            if len(unknown) >= MOST_LOOKED:
+                break
     if unknown and any(isinstance(x, dict) and x.get("type") == "image" for record in newest_turn(found) for b in _blocks(record)
                        for x in (b.get("content") if isinstance(b.get("content"), list) else [b])):
         unknown = []  # a number that was read from a picture stands in no text
