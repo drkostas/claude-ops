@@ -192,6 +192,8 @@ def parse(command: str) -> list[dict]:
     asked: int | None = None                  # the same for a `case` whose `in` has not come yet
     pattern: int | None = None                # how many words stood before the pattern being read, or None
     for at, t in enumerate(tokens):
+        if MARKS in t and pending != "<<":       # a here-document inside a word: "$(cat <<EOF ...)"
+            t = HEREDOC_MARK.sub(lambda m: bodies[int(m.group(1))], t)
         if pending is not None:
             mark = HEREDOC_MARK.fullmatch(t)
             if pending == "<<" and mark:
@@ -254,8 +256,6 @@ def parse(command: str) -> list[dict]:
             # a command belongs to the deepest subshell any of its words is in: `X=$(cd a` is the cd's
             if len(opened) >= len(out[-1]["frames"]):
                 out[-1]["frames"] = tuple(opened)
-            if MARKS in t:                # a here-document inside a word: "$(cat <<EOF ...)"
-                t = HEREDOC_MARK.sub(lambda m: bodies[int(m.group(1))], t)
             words = out[-1]["words"]
             if asked == len(opened) and not words and t != "in":
                 asked = None                     # another command begins, so no `in` of a later loop belongs to that `case`

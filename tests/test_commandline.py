@@ -270,3 +270,9 @@ def test_no_text_of_a_command_is_taken_for_a_here_document(text):
         assert not any("body" in w for c in said for w in c["words"])
     said = commandline.parse(f"cat <<E && echo {text}\nbody\nE\ngit push")
     assert [c["heredoc"] for c in said] == ["body\n", None, None]
+
+
+def test_a_here_document_inside_a_here_string_or_a_file_name_is_read():
+    assert commandline.parse('bash <<< "$(cat <<E\ngit push\nE\n)"')[0]["heredoc"].count("git push") == 1
+    assert "f" in commandline.parse('cat > "$(cat <<E\nf\nE\n)"')[0]["writes"][0]
+    assert not any(commandline.MARKS in str(c) for c in commandline.parse('cat > "$(cat <<E\nf\nE\n)"; bash <<< "$(cat <<E\nx\nE\n)"'))
