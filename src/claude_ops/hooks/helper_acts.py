@@ -159,7 +159,7 @@ def found(patterns: object, text: str) -> bool:
         try:
             if re.search(p, text):
                 return True
-        except re.error:
+        except (re.error, OverflowError, RecursionError):
             ending.fault("a pattern in its settings does not compile")
     return False
 
