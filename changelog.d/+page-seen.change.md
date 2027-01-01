@@ -1,0 +1,1 @@
+- `outgoing_turn.page_seen` finds a page that goes out although the session saw no picture since the page last changed.
