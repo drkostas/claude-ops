@@ -360,7 +360,9 @@ def _amounts(text: str) -> tuple[str, list[tuple[str, int, list[float], list[str
         groups = re.split(r"[.\s]", digits)
         values = [float("".join(groups) + (f".{cents}" if cents else ""))]
         if cents and len(groups) > 1 and "." not in digits:
-            values.append(float(f"{groups[-1]}.{cents}"))   # "room 12 250,00" are two numbers
+            # "room 12 250,00" are two numbers, and the first is looked at by itself when the whole is unknown
+            found.append((f"{digits},{cents}", m.start(group), values, [" ".join(groups[:-1]), groups[-1], cents]))
+            return " " * len(m[0])
         if not cents and digits.count(".") == 1:
             values = [float(digits)] if digits.startswith("0") else [*values, float(digits)]   # 1.085 € is a price too
         found.append((f"{digits},{cents}" if cents else digits, m.start(group), values, [digits, cents] if cents else []))
@@ -373,10 +375,14 @@ def _money(text: str, at: int) -> bool:
     return re.search(r"€|£|\b(?:EUR|euros?)\b", text[max(0, at - 6):at + 24], re.I) is not None
 
 
+#: a currency right after a number, and one right before it that belongs to no number of its own
+_CURRENCY_AFTER = re.compile(r"(?:,-)?\**[ \u00a0\u202f]{0,2}(?:€|£|euros?\b(?! coins?\b| notes?\b)|EUR\b)", re.I)
+_CURRENCY_BEFORE = re.compile(r"(?<!\d)(?<!\d[ \u00a0\u202f])(?<!\d\*\*[ \u00a0\u202f])(?:[€£]|\bEUR)[ \u00a0\u202f]{0,2}\**\Z", re.I)
+
+
 def _price(text: str, start: int, end: int) -> bool:
     """Whether a currency stands directly beside the number, so that a small one is no count made by eye."""
-    return re.match(r"(?:,-)?\**\s{0,2}(?:€|£|euros?\b|EUR\b)", text[end:end + 12], re.I) is not None \
-        or re.search(r"(?:€|£|\bEUR)\s{0,2}\**$", text[max(0, start - 8):start], re.I) is not None
+    return _CURRENCY_AFTER.match(text, end, end + 20) is not None or _CURRENCY_BEFORE.search(text[max(0, start - 12):start]) is not None
 
 
 def counted(call: flows.Call):
@@ -404,7 +410,7 @@ def counted(call: flows.Call):
                 continue
             thousands = [values[0] * 1000] if re.match(r"[kK]\b", after) else []
             stated.update(values[:1])
-            if max([values[0], *(float(x) for x in pieces if x.count(".") < 2)] if pieces and "." not in pieces[0] and not _money(whole, start) else values[:1]) <= SMALL \
+            if max([values[0], *(float(x) for x in pieces if x.count(".") < 2)] if len(pieces) == 2 and "." not in pieces[0] and not _money(whole, start) else values[:1]) <= SMALL \
                     and not (values[0] and _price(whole, start, start + len(form))):
                 continue
             moment = True
@@ -415,7 +421,11 @@ def counted(call: flows.Call):
                     or any(_known(v, known, True) for v in thousands):
                 continue
             # "rows 14,15": each part was read by itself, or is small enough to be counted by eye
-            if pieces and not _money(whole, start) and all(x in tokens or x.isdigit() and int(x) <= SMALL and x == str(int(x)) for x in pieces):
+            if len(pieces) == 3:
+                if _known(float(f"{pieces[1]}.{pieces[2]}"), known, loose) and all(
+                        float(x) <= SMALL or float(x) in known for x in {pieces[0].replace(" ", ""), pieces[0].split()[-1]}):
+                    continue
+            elif pieces and not _money(whole, start) and all(x in tokens or x.isdigit() and int(x) <= SMALL and x == str(int(x)) for x in pieces):
                 stated.update(float(x) for x in pieces if x.count(".") < 2)
                 continue
             unknown.append((form, values[0]))
