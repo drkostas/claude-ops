@@ -259,12 +259,20 @@ class Tree:
         return self.made[-1]
 
 
+def _matched(pattern: str, here: str) -> list[str]:
+    """What the shell's pattern names in the folder `here`, written as the pattern is (glob's root_dir needs 3.10)."""
+    if os.path.isabs(pattern):
+        return glob.glob(pattern, recursive=True)
+    base = os.path.join(here, "")
+    return [p[len(base):] for p in glob.glob(glob.escape(base) + pattern, recursive=True)]
+
+
 def _specs(words: list[str], names: dict, here: str, command: str) -> list[str]:
     """The pathspecs as git gets them: a pattern outside quotes is the shell's, which gives git the names it matches."""
     out = []
     for word in (cl.expand(w, names) for w in words):
         shells = re.search(r"[*?\[]", word) and not word.startswith(":") and f"'{word}'" not in command and f'"{word}"' not in command
-        out += [f":(literal){p}" for p in glob.glob(word, root_dir=here, recursive=True)] if shells else []
+        out += [f":(literal){p}" for p in _matched(word, here)] if shells else []
         out += [] if shells and out else [word]
     return out
 
@@ -296,7 +304,7 @@ class Line:
         named = [a for a in inv["args"] if not a.startswith("-")]
         d = os.path.abspath(os.path.join(inv["dir"], *named[-1:]))
         if os.path.isdir(d) and not os.path.exists(os.path.join(d, ".git")):
-            self.new[d] = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+            self.new[d] = tempfile.TemporaryDirectory()
             _ask(cl.Git(d, []), "init", "-q", "--bare", self.new[d].name)
 
     def acts(self, command: str, cwd: str, depth: int = 2) -> Iterator[tuple[Commit | dict, Tree]]:
