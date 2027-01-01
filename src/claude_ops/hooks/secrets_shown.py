@@ -37,7 +37,7 @@ KEYCHAIN = {"find-generic-password", "find-internet-password"}
 BITWARDEN = {"bw": {"password", "item", "notes", "totp"}, "rbw": None}
 #: `xxd` and `base64` show it in other letters, which anybody turns back
 CODED = {"xxd", "od", "hexdump", "strings", "base64"}
-SHOWS = {"cat", "bat", "head", "tail", "less", "more", "nl", "diff"} | CODED
+SHOWS = {"cat", "bat", "head", "tail", "less", "more", "nl", "diff", "sort", "uniq", "tac", "column"} | CODED
 #: a file of settings with values in it, and not the sample of one that a repository holds
 ENV_FILE = re.compile(r"^\.env(?!.*(?:example|sample|template|dist)$)(?:\.[\w.-]+)?$")
 ENDED = re.compile(r"(?i)\binvalid_grant\b|\bexpired[_ ]token\b|\btoken (?:has )?(?:been )?(?:expired|revoked)\b|\bre-?authenticate\b"
@@ -61,6 +61,8 @@ WORTH = re.compile(r"\b(?:security|bw|rbw|gh|env|printenv|gcloud)\b|\.env\b")
 #: an assignment or a group over several lines, which is read as if it stood on one
 GROUP = re.compile(r"(?:^|(?<=[;&(\n]))\s{0,20}\{\s+([^{}\n]{1,300}?);?\s*\}(?=\s*[|>])")
 SAYS = {"echo", "printf"}
+#: the name that stands for the output of a `<(...)`
+MADE_FILE = "/dev/fd/made-"
 DEPTH = 2
 
 
@@ -141,15 +143,31 @@ def _on_one_line(line: str) -> str:
     return GROUP.sub(r"(\1)", _caught(line))
 
 
+def _closed(line: str, j: int) -> int | None:
+    """Where the bracket ends that was opened just before `j`, or None."""
+    depth = 1
+    while depth and j < len(line):
+        depth += (line[j] == "(") - (line[j] == ")")
+        j += 1
+    return None if depth else j
+
+
+def _files_made(line: str) -> tuple[str, list[str]]:
+    """The line with a name in place of each `<(...)`, and what stood inside them."""
+    out, inside, i = [], [], 0
+    while (at := line.find("<(", i)) >= 0 and (j := _closed(line, at + 2)):
+        out += [line[i:at], f"{MADE_FILE}{len(inside)}"]
+        inside.append(line[at + 2:j - 1])
+        i = j
+    return "".join(out) + line[i:], inside
+
+
 def _caught(line: str) -> str:
     """The line without each `NAME=$(...)`, whose output the variable takes, unless an `echo` says it."""
     out, i = [], 0
     while m := VARIABLE.search(line, i):
-        depth, j = 1, m.end()
-        while depth and j < len(line):
-            depth += (line[j] == "(") - (line[j] == ")")
-            j += 1
-        if depth:
+        j = _closed(line, m.end())
+        if not j:
             break
         said = SAID.search(line, max(0, m.start() - 300), m.start())
         out += [line[i:j]] if said else [line[i:m.end() - 2], "x"]
@@ -159,6 +177,7 @@ def _caught(line: str) -> str:
 
 def _shown(line: str, here: str, files: list[re.Pattern], depth: int = 0) -> str | None:
     """Where a secret comes from that this line puts on the screen, or None."""
+    line, inside = _files_made(line)
     steps = list(commandline.steps(line, here))
     for i, (cmd, folder) in enumerate(steps):
         words = commandline.unwrap(cmd["words"])
@@ -175,6 +194,10 @@ def _shown(line: str, here: str, files: list[re.Pattern], depth: int = 0) -> str
                 continue
             if where := _prints(words, files, cmd["reads"]):
                 return where
+            for w in [*words[1:], *cmd["reads"]] if _hands_on(words) and depth < DEPTH else ():
+                number = w.rpartition(MADE_FILE)[2] if MADE_FILE in w else ""
+                if number.isdigit() and int(number) < len(inside) and (where := _shown(inside[int(number)], folder, files, depth + 1)):
+                    return where
             inner = commandline.inner_line(cmd) if depth < DEPTH else None
             if inner and (where := _shown(_on_one_line(inner), folder, files, depth + 1)):
                 return where
