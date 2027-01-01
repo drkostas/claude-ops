@@ -30,6 +30,7 @@ def bash(text):
 #: hook -> (its settings, or None, a call it refuses). A new judging hook needs its line here
 CASES = {
     "busy_logs": (None, None),
+    "flows": ({"flows": {"a": {"moment": {"command": "^quuxcorp"}, "say": "Not that.", "mode": "holds"}}}, bash("quuxcorp")),
     "no_session_links": (None, bash(f'gh pr comment 5 -R o/r --body "see {FAKE_ID}"')),
     "refused_tools": ({"refuse": [{"tools": "Bash", "message": "Not here."}]}, bash("ls")),
     "public_voice": ({"terms": ["quuxcorp"]}, bash('gh pr comment 5 -R example-org/service --body "see quuxcorp"')),

@@ -513,9 +513,12 @@ def main(argv: list[str] | None = None) -> int:
         config = load(a.config)
         run_past(config, a.flow or list(config["flows"]), a.root, a.since, a.until, a.sample, sys.stdout)
         return 0
-    if not os.path.exists(os.path.expanduser(a.config)):
+    try:
+        config = load(a.config)
+    except (OSError, ValueError) as e:
+        ending.unread(e, a.config, DEFAULT)
         return 0
-    return hook(load(a.config), json.load(sys.stdin))
+    return hook(config, json.load(sys.stdin))
 
 
 if __name__ == "__main__":

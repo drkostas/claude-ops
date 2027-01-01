@@ -11,6 +11,11 @@ from claude_ops.hooks import standing_text as st
 SESSION = "0d0e0f10-1111-4222-8333-444455556666"
 
 
+def named(value):
+    """A name for a case that holds a conversation: its time of day would differ between two collections."""
+    return "talk" if isinstance(value, str) and '"timestamp"' in value else None
+
+
 def line(kind, ago=0.0, **more):
     at = dt.datetime.fromtimestamp(time.time() - ago, dt.timezone.utc).isoformat().replace("+00:00", "Z")
     return json.dumps({"type": kind, "timestamp": at, **more}, separators=(",", ":")) + "\n"
@@ -130,7 +135,7 @@ def test_a_person_who_writes_with_the_session_is_left_alone(run):
     (queued("wait, not that one", 60), True), (queued("[bot] new work", 60), False),
     (typed([{"type": "image", "source": {}}], 60), True), (typed("something nobody knows", 60, origin=None), True),
     (typed("a skill's text", 60, isMeta=True), False), (typed("summary", 60, isCompactSummary=True), False),
-    (result_of_a_tool(60) + line("assistant", 50), False)])
+    (result_of_a_tool(60) + line("assistant", 50), False)], ids=named)
 def test_whose_message_it_was(run, record, a_person):
     run.talk.write_text(line("assistant", 9000) + record + line("assistant", 30))
     assert bool(run("UserPromptSubmit", *SENT, prompt="[bot] go on")) != a_person
@@ -150,7 +155,7 @@ def test_the_present_message_is_not_the_persons_last_one(run):
     (line("assistant", 9, message={"stop_reason": "tool_use", "content": [{"type": "thinking", "thinking": ""}]}), True),
     (line("assistant", 9, message={"stop_reason": "end_turn", "content": [{"type": "text", "text": "I looked."}]}), False),
     (call_of_a_tool(9) + typed("[Request interrupted by user]", 8), False),
-    (line("assistant", 9) + call_of_a_tool(8).replace("}\n", ',"isSidechain":true}\n'), False)])
+    (line("assistant", 9) + call_of_a_tool(8).replace("}\n", ',"isSidechain":true}\n'), False)], ids=named)
 def test_nothing_is_added_in_the_middle_of_a_turn(run, talk, runs):
     """Claude Code calls the prompt hook also for a message that waited and comes between two results."""
     run.talk.write_text(talk)
