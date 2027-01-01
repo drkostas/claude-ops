@@ -9,17 +9,20 @@ moment and not what held everything up. A standstill that passes shows it, when 
 
 `watch` asks three small things again and again, each in a thread of its own: a file made safe on the disk, a program started
 and a user's name looked up. It also notices when it got no turn itself. When one of them has had no answer for `after`
-seconds (30) it calls you once, while the standstill still lasts. On a Mac with ten processors and a load of 450 the slowest of 45 answers took
-half a second, so 30 seconds is no ordinary busy moment. Time asleep does not count.
+seconds (30) it calls you once, while the standstill still lasts. On a Mac with ten processors and a load of 450 the
+slowest of 128 answers took half a second, so 30 seconds is no ordinary busy moment. Time asleep does not count.
 
 `picture` runs macOS's own `spindump`, which needs root, and keeps the newest few files. `held_up(path)` reads one: who the
-waiting threads wait for, and which lock it is, most waits first. ⚠️ One picture took 15 seconds of one processor, spread
-over four to seven minutes on a busy Mac, and 13 to 20 MB. ⚠️ It holds the paths of running programs, so treat it as private. macOS only.
+waiting threads wait for, and which lock it is, most waits first. `taken_at(path)` says when it really began: `spindump` is
+a program too, and in a complete standstill it can begin only when that is over. ⚠️ One picture took 15 seconds of one
+processor, spread over four to seven minutes on a busy Mac, and 13 to 20 MB. ⚠️ It holds the paths of running programs, so
+treat it as private. macOS only.
 """
 from __future__ import annotations
 
 import collections
 import datetime as dt
+import itertools
 import os
 import pathlib
 import re
@@ -95,8 +98,8 @@ class _Ask:
                 self.since = time.monotonic()
             try:
                 self.run()
-            except OSError:
-                pass                                   # a refusal is an answer
+            except Exception:  # noqa: BLE001
+                pass                                   # a refusal is an answer, and a thread that ended would never give one
             with self.lock:
                 took = time.monotonic() - self.since
                 if took > self.slowest:
@@ -162,6 +165,18 @@ def picture(folder: str | os.PathLike, *, seconds: int = 2, keep: int = 5, timeo
     for old in ours[:-keep] if keep > 0 else []:
         old.unlink(missing_ok=True)
     return path if said is not None and path.exists() and path.stat().st_size else None
+
+
+def taken_at(path: str | os.PathLike) -> dt.datetime | None:
+    """When the picture really began, as it says itself, or None when it does not say."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in itertools.islice(f, 40):
+            if line.startswith("Date/Time:"):
+                try:
+                    return dt.datetime.strptime(line.split(":", 1)[1].strip(), "%Y-%m-%d %H:%M:%S.%f %z")
+                except ValueError:
+                    return None
+    return None
 
 
 def held_up(path: str | os.PathLike, most: int = 8) -> list[tuple[str, int]]:

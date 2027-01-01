@@ -1,0 +1,1 @@
+`kept_rules.keep` takes `ways_out`, the tools with which a session asks for a new start on the newest copy of its instructions. They are not refused while the session still has to read a changed file.

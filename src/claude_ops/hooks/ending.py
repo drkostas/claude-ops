@@ -43,6 +43,11 @@ def fault(why: str) -> None:
     _fault = _fault or why
 
 
+def faulted() -> bool:
+    """Whether something of the hook's own is missing for this call, so that an answer of it would count as not judged."""
+    return _fault is not None
+
+
 def unread(error: Exception, path: str, default: str | None = None) -> None:
     """The settings file at `path` could not be read. No file at the place a hook looks by itself (`default`) only
     means that nobody wrote one, and every other failure is a `fault`."""

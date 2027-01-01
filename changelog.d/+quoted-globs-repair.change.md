@@ -1,0 +1,1 @@
+The quoted-globs hook takes `--repair`: where it can prove which text is a pattern flag's value, it puts single quotes around it and lets the command run, with a note that says what it quoted, so the command does not have to be sent again. Otherwise it refuses as before.

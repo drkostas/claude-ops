@@ -1,0 +1,1 @@
+The new hook `claude_ops.hooks.standing_text` keeps the text of one file in front of every session. It adds the text when a session begins, after each compaction and once in a session that runs already, and it looks into the transcript whether the text arrived.

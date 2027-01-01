@@ -31,7 +31,7 @@ solve = ["ortools>=9.12"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-claude_ops = ["skills/*/SKILL.md", "rover/*.sh", "rover/*.plist", "rover/*.example"]
+claude_ops = ["skills/*/SKILL.md", "mods/*/.claude-plugin/plugin.json", "mods/*/hooks/*", "rover/*.sh", "rover/*.plist", "rover/*.example"]
 
 [tool.towncrier]
 # one file for each change, gathered into CHANGELOG.md when a version is released (changelog.d/README.md)

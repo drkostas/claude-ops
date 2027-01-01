@@ -1,0 +1,1 @@
+New hook `claude_ops.hooks.end_turn` (PostToolBatch). A session that ends its work with a tool call needs no further answer: the hook runs every Stop hook on the text of the same step and ends the turn when all of them pass. When a check objects, breaks, is slow, or is one the hook cannot find or run, the turn goes on and ends as usual.

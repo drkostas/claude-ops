@@ -1,0 +1,1 @@
+`guide_count` prints nothing when its command in a hook has a misspelled option. By hand it still says how to call it. A result that begins with thousands of blanks no longer slows its look at the conversation.

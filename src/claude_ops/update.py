@@ -40,6 +40,7 @@ from . import chat as _chat
 from . import config as _config
 from . import frame as _frame
 from . import inject as _inject
+from . import kept_rules
 from . import waiting as _waiting
 
 SHELLS = {"zsh", "bash", "sh", "fish"}
@@ -434,7 +435,8 @@ def permission_mode(screen: str | None) -> str | None:
 KEEP_FLAGS = {"--allow-dangerously-skip-permissions": False, "--dangerously-skip-permissions": False,
               "-n": True, "--name": True, "--remote-control": True, "--model": True,
               "--add-dir": True, "--effort": True, "--settings": True,
-              "--strict-mcp-config": False, "--mcp-config": True}
+              "--strict-mcp-config": False, "--mcp-config": True,
+              kept_rules.FILE_FLAG: True, kept_rules.SHARE_FLAG: False}
 #: the two flags that give a chat its own MCP servers: only the servers in one file
 MCP_FLAGS = ("--strict-mcp-config", "--mcp-config")
 
@@ -839,7 +841,9 @@ def resume_line(args: str | None, chat_id: str, mode: str | None = None,
 
     `ultracode` is whether ultracode was on (`ultracode_of`): True starts it with ultracode on again,
     False without, and None keeps what its command line said. A chat with a settings file of its own
-    keeps that file and is not given ultracode, since a second settings flag would replace it."""
+    keeps that file and is not given ultracode, since a second settings flag would replace it. A chat
+    that keeps its instructions in the system prompt (`kept_rules`) keeps that, and has a file for each. When
+    its copy is gone, the line comes back without it, and the chat reads the files again."""
     argv = (args or "").split()
     out = ["claude"]
     if argv and Path(argv[0]).name == "claude":
@@ -869,6 +873,25 @@ def resume_line(args: str | None, chat_id: str, mode: str | None = None,
         del out[k:k + 2]
         had_ultracode = True
 
+    # a chat with its instructions in the system prompt has a settings file for that alone, which names no model
+    kept = kept_rules.FILE_FLAG in out and "--settings" in out and kept_rules.ours(out[out.index("--settings") + 1])
+    # without its files it would not start at all, so it reads its instructions as every other chat does
+    if kept and not all(Path(out[out.index(f) + 1]).is_file() for f in (kept_rules.FILE_FLAG, "--settings")):
+        # what is known of it goes with it: it no longer has a copy, and it may have had ultracode on
+        try:
+            kept_rules.forget(Path(out[out.index(kept_rules.FILE_FLAG) + 1]).parent, chat_id)
+        except OSError:
+            pass        # the session is closed by now, and a mark that stays is a smaller harm than one that never opens again
+        had_ultracode = kept_rules.has_ultracode(out[out.index("--settings") + 1])
+        for f, words in ((kept_rules.FILE_FLAG, 2), ("--settings", 2), (kept_rules.SHARE_FLAG, 1)):
+            if f in out:
+                k = out.index(f)
+                del out[k:k + words]
+        kept = False
+    if kept and ultracode is not None:
+        k = out.index("--settings") + 1
+        out[k] = kept_rules.with_ultracode(out[k], ultracode)
+
     if name:
         if "--name" in out:
             out[out.index("--name") + 1] = name
@@ -877,9 +900,9 @@ def resume_line(args: str | None, chat_id: str, mode: str | None = None,
         if "--remote-control" in out and out.index("--remote-control") + 1 < len(out) \
                 and not out[out.index("--remote-control") + 1].startswith("-"):
             out[out.index("--remote-control") + 1] = name
-    if model and "--settings" not in out:
+    if model and (kept or "--settings" not in out):
         put("--model", model)
-    if effort and "--settings" not in out:
+    if effort and (kept or "--settings" not in out):
         put("--effort", effort)
     if remote_control and "--remote-control" not in out:
         name = remote_control if isinstance(remote_control, str) else next(
@@ -1874,12 +1897,12 @@ def prompt_size(path: Path | None, limit: int = PROMPT_SCAN) -> dict | None:
     caller that acts on the size reads it here: a compacted conversation has no known size until it
     next answers, and a second compaction at that moment would pay for nothing. `post` leaves out the
     standing instructions and tools, so it is much smaller than the next prompt. `after_boundary` is
-    the next prompt. A subagent's responses are left out."""
+    the next prompt. An answer written after the compaction with a time before it was kept from before
+    it and is left out. A subagent's responses are left out."""
     if path is None:
         return None
     out: dict = {"tokens": None, "at": None, "boundary": None, "after_boundary": None}
-    seen_response = False
-    earliest = None
+    answers: list = []                # (timestamp, prompt size) of each response, newest first
     try:
         for line in _lines_from_end(Path(path), limit=limit):
             if '"compact_boundary"' not in line and '"usage"' not in line:
@@ -1895,7 +1918,9 @@ def prompt_size(path: Path | None, limit: int = PROMPT_SCAN) -> dict | None:
                 ms = meta.get("durationMs")
                 out["boundary"] = {"at": d.get("timestamp"), "trigger": meta.get("trigger"), "pre": meta.get("preTokens"),
                                    "post": meta.get("postTokens"), "seconds": None if ms is None else round(ms / 1000, 1)}
-                out["after_boundary"] = earliest
+                kept = [a for a in answers if _written_after(a[0], d.get("timestamp"))]
+                out.update(tokens=kept[0][1] if kept else None, at=kept[0][0] if kept else None,
+                           after_boundary=kept[-1][1] if kept else None)
                 return out
             m = d.get("message") if d.get("type") == "assistant" else None
             use = m.get("usage") if isinstance(m, dict) else None
@@ -1904,13 +1929,22 @@ def prompt_size(path: Path | None, limit: int = PROMPT_SCAN) -> dict | None:
             size = _prompt_of(use)
             if not size:                  # the client's own stand-in for a response, which no call paid for
                 continue
-            if not seen_response:
-                seen_response = True
-                out.update(tokens=size, at=d.get("timestamp"))
-            earliest = size
+            answers.append((d.get("timestamp"), size))
     except OSError:
         return None
+    if answers:
+        out.update(tokens=answers[0][1], at=answers[0][0])
     return out
+
+
+def _written_after(at: str | None, boundary_at: str | None) -> bool:
+    """Whether a response stamped `at` counts as written after a compaction at `boundary_at`. A time
+    that cannot be read, on either side, counts as after."""
+    try:
+        t, boundary = _utc(at), _utc(boundary_at)
+    except (AttributeError, OverflowError):      # a time that is no text, or one outside the calendar
+        return True
+    return t is None or boundary is None or t >= boundary
 
 
 #: how much of a transcript's end `tools_called` reads at most; a call older than that is not found
@@ -2215,16 +2249,28 @@ def _local_command(d: dict) -> bool:
 ORPHAN_SUMMARY = "__orphan_summary__"
 
 
+#: the words of the note about one single task, which carries no ORPHAN_SUMMARY (seen in 2.1.358)
+ORPHAN_WORDS = "before the previous session ended"
+
+
 def _resume_note(d: dict) -> bool:
     """Whether a record is a resumed session's note of the background tasks the restart stopped (a
-    task notification naming ORPHAN_SUMMARY), or the dequeue of a queued message, whose own user
-    record follows it. A resume writes both and starts no turn."""
+    task notification naming ORPHAN_SUMMARY or saying ORPHAN_WORDS, or a user record that Claude Code
+    marks `queueTranscriptOnly`), or the dequeue of a queued message, whose own user record follows it.
+    A resume writes these and starts no turn. The queued notice of a task that was killed is the same:
+    an exit writes it while it ends the tasks, and in a session that goes on its user record follows."""
     if d.get("type") == "queue-operation" and d.get("operation") == "dequeue":
+        return True
+    if d.get("queueTranscriptOnly") is True:
         return True
     body = d.get("content") if d.get("type") == "queue-operation" else (d.get("message") or {}).get("content")
     if isinstance(body, list):
         body = " ".join(str(x.get("text") or x.get("content") or "") for x in body if isinstance(x, dict))
-    return isinstance(body, str) and "<task-notification>" in body and ORPHAN_SUMMARY in body
+    if not isinstance(body, str) or not body.lstrip().startswith("<task-notification>"):
+        return False
+    if d.get("type") == "queue-operation" and "<status>killed</status>" in body:
+        return True
+    return ORPHAN_SUMMARY in body or ORPHAN_WORDS in body
 
 
 def _moves(d) -> bool:

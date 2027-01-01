@@ -17,7 +17,9 @@ cached), and it checks:
   `gh repo` command that writes (title, body, notes, subject, description, and their files), a
   `gh api` call to `repos/OWNER/REPO/...` and its fields, with `-R`, `--repo` or `GH_REPO`. A
   repository named through a variable the line sets is read, and one that cannot be read counts as
-  public, since nobody can say that it is private;
+  public, since nobody can say that it is private. A `gh api graphql` call that changes something
+  names no repository, so it counts as public too. Only the texts it shows a person are read there
+  (`_GRAPHQL_SHOWN`), and a call that only reads is left alone;
 - what a `git commit` would record: the staged changes, the tracked changes for `-a`, what a
   `git add` on the same line would stage and the paths the commit names, with the file names
   (read through `commandline`, which follows `git -C`, `cd`, line continuations, here-documents,
@@ -89,7 +91,7 @@ import time
 from . import ending
 from .. import github_remote
 from .commandline import (
-    GIT_TIMEOUT_S, PATH_WORD, READ_LIMIT, UNREAD_TARGET, commit_plan, commit_repos, expand, git_invocations, hidden_commit,
+    GIT_TIMEOUT_S, GRAPHQL, PATH_WORD, READ_LIMIT, UNREAD_TARGET, commit_plan, commit_repos, expand, git_invocations, hidden_commit,
     hidden_commit_dirs, push_plans, push_url, pushed, read_note, recorded, steps, unescape, without_sent_files,
     writes,
 )
@@ -264,31 +266,34 @@ def repo_visibility(slug: str) -> str | None:
     return vis if vis in ("PUBLIC", "PRIVATE", "INTERNAL") else None
 
 
-def is_public(slug: str | None, cfg: Config) -> bool:
-    """owner/repo is public on GitHub. Cached for TTL_S; an unknown answer is False (fail open)."""
-    if not slug:
-        return False
+def visibility(slug: str, cache_file: str, ttl_s: float) -> str | None:
+    """What `repo_visibility` says, kept in `cache_file` for `ttl_s`. An unknown answer (None) is not kept."""
     try:
-        with open(cfg.visibility_cache) as f:
+        with open(cache_file) as f:
             cache = json.load(f)
         if not isinstance(cache, dict):
             cache = {}
     except (OSError, ValueError):
         cache = {}
     hit = cache.get(slug)
-    if isinstance(hit, list) and len(hit) == 2 and time.time() - hit[1] < TTL_S:
-        return hit[0] == "PUBLIC"
+    if isinstance(hit, list) and len(hit) == 2 and time.time() - hit[1] < ttl_s:
+        return hit[0]
     vis = repo_visibility(slug)
     if vis is None:
-        return False
+        return None
     cache[slug] = [vis, time.time()]
     try:
-        os.makedirs(os.path.dirname(cfg.visibility_cache), exist_ok=True)
-        with open(cfg.visibility_cache, "w") as f:
+        os.makedirs(os.path.dirname(cache_file), exist_ok=True)
+        with open(cache_file, "w") as f:
             json.dump(cache, f)
     except OSError:
         pass
-    return vis == "PUBLIC"
+    return vis
+
+
+def is_public(slug: str | None, cfg: Config) -> bool:
+    """owner/repo is public on GitHub. Cached for TTL_S; an unknown answer is False (fail open)."""
+    return bool(slug) and visibility(slug, cfg.visibility_cache, TTL_S) == "PUBLIC"
 
 
 # --- what a tool call would publish ---------------------------------------------------------------
@@ -311,6 +316,9 @@ def _known_public(target: str) -> bool:
 
 def _unread(target: str) -> str:
     """What a refusal adds when the repository's name could not be read."""
+    if target == UNREAD_TARGET + GRAPHQL:
+        return (" (a GraphQL change names no repository, so it counts as public. For a private repository use the gh command "
+                "or the `gh api repos/OWNER/REPO/...` path that does the same)")
     return (f" ({target.removeprefix(UNREAD_TARGET)} names a repository that this check cannot read, so it counts as public. "
             f"Write owner/repo out)" if target.startswith(UNREAD_TARGET) else "")
 

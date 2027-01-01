@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import shutil
@@ -169,7 +170,7 @@ def cmd_restore(a) -> int:
 def cmd_hook(a) -> int:
     if a.name == "no-session-links":
         from .hooks import no_session_links
-        return no_session_links.main()
+        return no_session_links.main(["--refuse-coauthor"] if a.refuse_coauthor else [])
     if a.name == "permission-request":
         from .hooks import permission_request
         return permission_request.main([])
@@ -316,6 +317,7 @@ def cmd_merge(a) -> int:
                                             timeout_s=a.timeout, poll_s=a.poll,
                                             allow_no_checks=a.allow_no_checks,
                                             follow_head=a.follow_head, update_behind=True,
+                                            refresh_after_s=a.refresh_checks_after,
                                             dependency_bump=a.dependency_bump, dependency_follow=a.dependency_follow,
                                             dependency_bots=tuple(merge.dependency_bump.UPDATERS) + tuple(a.bot or ()))
         print(said, file=sys.stdout if code == 0 else sys.stderr)
@@ -326,7 +328,8 @@ def cmd_merge(a) -> int:
         return 2
     code, said = merge.cascade(a.numbers, a.repo, method=a.method, timeout_s=a.timeout,
                                poll_s=a.poll, confirm_prod=a.confirm_prod, follow_head=a.follow_head,
-                               prod_environment=a.prod_environment)
+                               prod_environment=a.prod_environment,
+                               merge_one=functools.partial(merge.merge_when_green, refresh_after_s=a.refresh_checks_after))
     print(said, file=sys.stdout if code == 0 else sys.stderr)
     return code
 
@@ -360,7 +363,14 @@ def cmd_meter(a) -> int:
     if a.what == "statusline":
         return meter.statusline_main()
     if a.what == "serve":
-        meter.serve(port=a.port)
+        meter.serve(port=a.port, limits_every=a.limits_every)
+        return 0
+    if a.what == "limits":
+        from . import limit_readings
+        try:
+            print(json.dumps(limit_readings.take(), indent=1))
+        except limit_readings.NoReading as e:
+            raise SystemExit(f"meter limits: {e}")
         return 0
     if a.what == "read":
         since = time.time() - a.days * 86400 if a.days else None
@@ -524,6 +534,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--follow-head", action="store_true",
                    help="merge whatever head is green at the end; without it a head that moves while this "
                         "waits ends it (exit 8) with nothing merged")
+    s.add_argument("--refresh-checks-after", type=span("m"), default="2h", metavar="TIME",
+                   help="when the checks began longer ago than this and the base has gained commits since, bring the "
+                        "pull request up to date once and wait for new checks, 90m or 2h (default 2h)")
     s.add_argument("--prod-environment",
                    help="with --confirm-prod, keep only deployments whose environment name contains this")
     s.set_defaults(func=cmd_merge)
@@ -635,7 +648,10 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("meter", help="what each chat spends: keep the status line, read the transcripts, "
                                      "collect telemetry, report")
     s.add_argument("what", choices=["statusline", "serve", "read", "env", "on", "prune", "report", "standing", "items", "fit",
-                                     "keep", "spent"])
+                                     "keep", "spent", "limits"])
+    s.add_argument("--limits-every", type=float, metavar="SECONDS",
+                   help="serve: also keep how much of the limits is used, in tenths of a point, asked of Claude Code this often "
+                        "(60 at least)")
     s.add_argument("--session", help="items: the conversation whose spend is split by the work items its turns name")
     s.add_argument("--folder", help="standing: read what a chat started in this folder loads (default: this folder)")
     s.add_argument("--days", type=float, default=1.0, help="report over this many days, or read only files written "
@@ -667,6 +683,7 @@ def build_parser() -> argparse.ArgumentParser:
                                     "merge-gate", "held-worktrees", "conflict-markers", "guarded-labels", "kept-out", "no-restore", "mail-guard", "wide-kill",
                                     "clock-ahead", "relative-time", "stale-status", "stray-refs", "raise-gate",
                                     "rtk-rewrite", "chain", "zulu-time", "permission-request", "unexplained-words"))
+    s.add_argument("--refuse-coauthor", action="store_true", help="no-session-links also refuses a Claude co-author line")
     s.set_defaults(func=cmd_hook)
 
     s = sub.add_parser("unwrap-github", help="join the broken paragraphs in what you posted on GitHub")
@@ -693,6 +710,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 #: commands whose module parses its own arguments: name -> (module, one line for --help)
 TOOLS = {"union": ("union", "settle a rebase conflict where both sides only added lines"),
+         "share-files": ("share_files", "let a new git worktree share equal files with another checkout (APFS)"),
+         "left-browsers": ("left_browsers", "list test browsers that go on running after the program that started them"),
          "secret-shapes": ("secret_shapes", "refuse commits that add a line of a known secret shape"),
          "secret-lines": ("secret_lines", "which lines of a text show a password or key, never the value"),
          "mutate": ("mutate", "change code on purpose and check the tests catch it"),
@@ -715,6 +734,9 @@ TOOLS = {"union": ("union", "settle a rebase conflict where both sides only adde
          "adb-reach": ("adb", "reach an Android device over adb again after a restart undid tcpip"),
          "adb-log": ("adb_log", "cut the adb server's log when it is over a size, while the server runs"),
          "log-cap": ("log_cap", "cut logs that are over a size, keeping each one's end, while their writers run"),
+         "log-end": ("log_end", "how a command ended, from its log: the failures and the last lines, no secret"),
+         "model-prices": ("model_prices", "what every Claude model costs, read from the public price page and kept as one table"),
+         "pick-worker": ("pick_worker", "which model does a job, chosen by a program from what each one got right lately"),
          "messages": ("messages", "what the person typed into chats, and the conversation around it"),
          "tracebacks": ("tracebacks", "Python tracebacks in log files, new since an offset, grouped"),
          "changelog": ("changelog", "the pull requests merged between two commits, oldest first"),
@@ -722,10 +744,12 @@ TOOLS = {"union": ("union", "settle a rebase conflict where both sides only adde
          "mcp-share": ("mcp_share", "run one copy of a stdio MCP server for every session, started when it is used"),
          "mcp-park": ("mcp_park", "move MCP servers between the configuration and a parked file, or keep only some"),
          "instructions": ("instruction_history", "what changed in the instruction files a chat loaded, from kept copies"),
+         "chain-step": ("chain_step", "take one step out of the hook chain and put it back, with the reason written down"),
          "go-facts": ("go_facts", "the checkable facts of a branch tested at one commit and merged at another"),
          "pr-changes": ("pr_changes", "what the open pull requests change, by file and function, against a text"),
          "pr-list": ("pr_list", "every pull request gh lists, never only the newest page, or a reason"),
          "removed-work": ("removed_work", "recent commits whose lines a change would mostly remove, for a reviewer"),
+         "moved-text": ("moved_text", "the sentences a text lost when it was split into several files"),
          "risky-lines": ("risky_lines", "lines of a change that delete for good, publish or decide who signs in"),
          "read-change": ("read_change", "a fresh Claude reads one change in a closed folder and says whether to hold it"),
          "fork-guard": ("fork_guard", "scheduled workflows that act on the repository without a fork guard"),

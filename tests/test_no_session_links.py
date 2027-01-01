@@ -8,12 +8,14 @@ import io
 import json
 import os
 import subprocess
+import sys
 import threading
+import time
 
 import pytest
 
 from claude_ops import cli
-from claude_ops.hooks import commandline
+from claude_ops.hooks import chain, commandline
 from claude_ops.hooks import no_session_links as nsl
 
 FAKE_ID = "0d0e0f10-1111-4222-8333-444455556666"
@@ -474,7 +476,15 @@ def test_a_link_in_a_file_the_command_names_says_the_file_is_read_before_the_com
     _, note = nsl.review(bash("sed -i '' 's/see/look at/' body.md && gh pr create --title t --body-file body.md",
                               tmp_path))
     assert note.startswith("This command also writes body.md, but the check reads body.md as it is now")
-    assert nsl.review(bash(f"gh pr create --body 'see {FAKE_ID}'", tmp_path))[1] == ""
+    # words of the line itself name the step that holds them. A step that only sends gets no way round
+    assert nsl.review(bash(f"gh pr create --body 'see {FAKE_ID}'", tmp_path))[1] == "It stands in the words of `gh`"
+    why, note = nsl.review(bash(f"unknown-tool {FAKE_ID}; gh pr close 7 --comment done", tmp_path))
+    assert why and note == ("It stands in the words of `unknown-tool`. When that step publishes nothing, run it in "
+                            "a call of its own")
+    assert FAKE_ID not in why + note
+    monkeypatch.setattr(nsl.commandline, "parse", lambda command: 1 / 0)
+    assert nsl.holders(f"unknown-tool {FAKE_ID}") == ""                          # the refusal never rests on this sentence
+    monkeypatch.undo()
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(bash("gh pr create --title t --body-file body.md",
                                                                    tmp_path))))
     assert nsl.main() == 2
@@ -985,8 +995,347 @@ def test_a_named_pipe_is_not_opened(repo, tmp_path):
     asking = threading.Thread(target=lambda: read.append(nsl.check(bash(line, repo))), daemon=True)
     asking.start()
     asking.join(20)
-    assert read == [None]
+    assert len(read) == 1 and "cannot be read" in read[0]
 
 
-def test_a_name_the_line_does_not_show_stops_nothing(repo):
-    assert nsl.check(bash("F=$(mktemp); date > $F; gh pr comment 5 -R o/r -F $F", repo)) is None
+def test_a_text_no_check_can_read_is_not_sent_even_when_only_a_program_knows_its_name(repo):
+    """It went through until a file nobody can read was refused. What the line itself writes there is read."""
+    why, note = nsl.review(bash("F=$(mktemp); date > $F; gh pr comment 5 -R o/r -F $F", repo))
+    assert "cannot be read" in why and "full name" in note
+    assert nsl.check(bash("F=$(mktemp); echo 'a plain text' > $F; gh pr comment 5 -R o/r -F $F", repo)) is None
+
+
+@pytest.mark.parametrize("reads", [
+    "gh pr checks 604 --repo example-owner/thing", "gh pr view 7", "gh --repo example-owner/thing pr list",
+    "gh release view v1", "gh api repos/example-owner/thing/pulls/7",
+])
+def test_an_id_beside_a_gh_call_that_only_reads_goes_through(reads, tmp_path):
+    """The output file of a background job stands in a folder named after the session, and a chat reads it beside the
+    check it waits for, with whatever program."""
+    assert nsl.check(bash(f"{reads}; cat /tmp/x/{FAKE_ID}/tasks/a.output; psql -c 'select 1'", str(tmp_path))) is None
+
+
+@pytest.mark.parametrize("line", [
+    "gh pr view 7; gh pr comment 7 --body {id}",
+    "gh pr view 7; bash -c 'gh pr comment 7 --body {id}'",
+    "gh pr view 7; ./gh-helper gh issue create --body {id}",
+    "gh api repos/a/b/issues -f body={id}",
+    "gh pr view 7; echo 'gh pr comment 7 --body {id}' | sh",
+    "gh pr checks 7; git commit --allow-empty -m {id}",
+    "gh pr view 7; X={id}; gh -R a/b pr comment 7 --body \"$X\"",
+    "X={id}; gh -R a/b pr comment 7 --body \"$X\"",
+    "gh pr view 7; echo {id} | gh -R a/b pr comment 7 -F -",
+    "echo {id} | gh --repo a/b pr comment 7 -F -",
+    "gh pr view 7; gh gist create -d {id} f",
+    "gh pr view 7; gh workflow run x -f a={id}",
+])
+def test_an_id_a_writing_call_can_send_is_still_refused(line, tmp_path):
+    assert nsl.check(bash(line.format(id=FAKE_ID), str(tmp_path)))
+
+
+@pytest.mark.parametrize("line, reads", [
+    ("gh pr view 7; gh api repos/a/b/pulls/7", True),
+    ("gh api repos/a/b/issues -f body=x", False),            # a field makes the call a write
+    ("gh api -X DELETE repos/a/b/issues/7", False),
+    ("gh pr view 7; gh pr comment 7 --body x", False),
+    ("gh pr view 7; echo 'gh pr comment 7' | sh", False),    # one that stands in a text is no command of the line
+    ("gh -R a/b pr view 7; gh run view 5 --log; /opt/bin/gh pr checks 7 --repo a/b", True),
+    ("gh pr view 7; gh -R a/b pr comment 7", False),
+    ("gh pr view 7; gh workflow run x", False),
+    ("gh pr view 7; gh own-extension view 7", False),
+    ("gh pr view 7; ls gh-pages x.gh", True),               # a name that only holds the letters is no gh
+])
+def test_a_line_only_reads_when_each_gh_call_in_it_does(line, reads):
+    assert commandline.gh_only_reads(line, "/") is reads
+
+
+# --- a body nobody can read before the command runs -----------------------------------------------
+
+GH_ISSUE = "gh issue create --repo octo/hello --title t "
+SENDS = [
+    GH_ISSUE + "--body-file {}",
+    GH_ISSUE + "--body-file={}",
+    "gh release create v1 --repo octo/hello --notes-file {}",
+    "gh api repos/octo/hello/issues -F body=@{}",
+    "gh api repos/octo/hello/issues --field body=@{}",
+    "gh api repos/octo/hello/issues --input {}",
+    "curl -X POST https://api.github.com/repos/octo/hello/issues --data-binary @{}",
+    "curl https://api.github.com/repos/octo/hello/issues -d @{}",
+    "curl https://api.github.com/repos/octo/hello/issues -d@{}",
+    "curl --json @{} https://api.github.com/repos/octo/hello/issues",
+    "curl --data-urlencode body@{} https://api.github.com/repos/octo/hello/issues",
+    "curl -F 'body=@{};type=text/plain' https://api.github.com/repos/octo/hello/issues",
+    "curl -T {} 'https://uploads.github.com/repos/octo/hello/releases/1/assets?name=a'",
+]
+
+
+@pytest.mark.parametrize("line", SENDS)
+def test_a_sent_file_is_judged_by_its_text_and_refused_when_it_cannot_be_read(line, tmp_path):
+    (tmp_path / "clean.md").write_text("a plain text")
+    (tmp_path / "leak.md").write_text("see " + FAKE_ID)
+    assert nsl.review(bash(line.format("clean.md"), tmp_path)) == (None, "")
+    assert "the id of a real Claude session" in nsl.check(bash(line.format("leak.md"), tmp_path))
+    why, note = nsl.review(bash("make-notes made.md && " + line.format("made.md"), tmp_path))
+    assert "made.md" in why and "cannot be read" in why and "in one call" in note
+
+
+@pytest.mark.parametrize("line", [
+    "echo 'a plain text' > made.md && " + GH_ISSUE + "--body-file made.md",          # the line shows its text
+    "cat > made.md <<'X'\na plain text\nX\n" + GH_ISSUE + "--body-file made.md",
+    "echo hello | " + GH_ISSUE + "--body-file -",
+    GH_ISSUE + "--body-file cle*.md",                                                # the one file it fits
+    "for f in clean other; do " + GH_ISSUE + "--body-file $f.md; done",
+    "D=. && " + GH_ISSUE + "--body-file $D/clean.md",
+    GH_ISSUE + "--body 'mail me@example.org or @someone about made.md'",             # an @ that names no file
+    "gh api repos/octo/hello/issues -f body=@made.md",                               # -f sends it as it stands
+    "gh api repos/octo/hello/issues -F body=me@example.org",
+    "gh api repos/octo/hello/issues --input /dev/null",
+    "curl https://api.github.com/repos/octo/hello/issues --data-raw @made.md",
+    "curl https://api.github.com/repos/octo/hello/issues -d me@example.org",
+    "curl https://api.github.com/repos/octo/hello -o made.md",
+    "curl https://example.org/upload --data-binary @made.md",                        # not GitHub
+    "gh pr view 5 --repo octo/hello && cat made.md",
+    "git commit --allow-empty -F made.md",                                           # its message is read at the push
+])
+def test_what_can_be_read_or_is_no_file_goes_through(line, tmp_path):
+    for name in ("clean.md", "other.md"):
+        (tmp_path / name).write_text("a plain text")
+    assert nsl.review(bash(line, tmp_path)) == (None, "")
+
+
+def test_a_name_the_line_does_not_show_is_refused_and_a_loop_reads_every_file(tmp_path):
+    (tmp_path / "clean.md").write_text("a plain text")
+    (tmp_path / "leak.md").write_text("see " + FAKE_ID)
+    assert "cannot be read" in nsl.check(bash(GH_ISSUE + "--body-file \"$(newest-file)\"", tmp_path))
+    assert "real Claude session" in nsl.check(bash("for f in clean leak; do " + GH_ISSUE + "--body-file $f.md; done", tmp_path))
+    assert "cannot be read" in nsl.check(bash("for f in gone lost; do " + GH_ISSUE + "--body-file $f.md; done", tmp_path))
+    assert "real Claude session" in nsl.check(bash(GH_ISSUE + "--body-file le*.md", tmp_path))
+
+
+def test_a_file_made_on_the_line_from_files_that_can_be_read_is_judged_by_them(tmp_path):
+    (tmp_path / "clean.md").write_text("a plain text")
+    (tmp_path / "leak.md").write_text("see " + FAKE_ID)
+    for made in ("sed 's/plain/short/' {}.md > made.md", "cat {}.md > made.md", "cat {}.md | sort > made.md"):
+        line = made + " && " + GH_ISSUE + "--body-file made.md"
+        assert nsl.check(bash(line.format("clean"), tmp_path)) is None, line
+        assert nsl.check(bash(line.format("leak"), tmp_path)) is not None, line
+    # a listing is no text of a file, and the names in it may be the ids
+    assert "cannot be read" in nsl.check(bash("ls sessions > made.md && " + GH_ISSUE + "--body-file made.md", tmp_path))
+
+
+def test_a_graphql_document_nobody_can_read_is_not_sent_and_one_that_only_asks_is(tmp_path):
+    (tmp_path / "asks.txt").write_text("query { viewer { login } }")
+    assert nsl.check(bash("gh api graphql -F query=@asks.txt", tmp_path)) is None
+    for line in ("gh api graphql -F query=@made.txt", "gh api graphql --input made.txt"):
+        assert "cannot be read" in nsl.check(bash(line, tmp_path))
+
+
+def test_a_curl_that_types_its_text_is_judged_too(tmp_path):
+    line = "curl https://api.github.com/repos/octo/hello/issues -d '{\"body\": \"see %s\"}'"
+    assert nsl.check(bash(line % FAKE_ID, tmp_path)) is not None
+    assert nsl.check(bash(line % OTHER_ID, tmp_path)) is None
+
+
+def test_a_folder_of_sessions_that_cannot_be_listed_is_an_error_and_a_missing_one_is_not(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_OPS_PROJECTS", str(tmp_path / "none"))
+    monkeypatch.setattr(nsl, "_sessions", None)
+    assert nsl.session_ids() == set()
+    monkeypatch.setattr(nsl, "_sessions", None)
+
+    def denied(_path):
+        raise PermissionError("not allowed")
+    monkeypatch.setattr(nsl.os, "scandir", denied)
+    with pytest.raises(PermissionError):
+        nsl.session_ids()
+
+
+# --- a body the line makes by itself ---------------------------------------------------------------
+
+SEND_MADE = "; " + GH_ISSUE + "--body-file {d}/made.md"
+MAKES = [
+    "python3 - <<'X'\ns = open('{d}/{src}.md').read()\nopen('{d}/made.md', 'w').write(s.replace('plain', 'short'))\nX\n:",
+    "python3 - <<'X'\nfrom pathlib import Path\nD = Path('{d}')\n(D / 'made.md').write_text((D / '{src}.md').read_text())\nX\n:",
+    "D={d}; python3 - $D/{src}.md <<'X' > $D/made.md\nimport sys, json\nprint(json.dumps(open(sys.argv[1]).read()))\nX\n:",
+    "python3 - <<'X'\nS = '{d}'\nopen(f'{S}/made.md', 'w').write(open(f'{S}/{src}.md').read())\nX\n:",
+    "cat > {d}/make.py <<'X'\nopen('{d}/made.md', 'w').write(open('{d}/{src}.md').read())\nX\npython3 {d}/make.py",
+    "python3 -c \"open('{d}/made.md','w').write(open('{d}/{src}.md').read())\"",
+]
+
+
+@pytest.mark.parametrize("make", MAKES)
+def test_a_body_that_code_on_the_line_makes_is_judged_by_the_files_the_code_names(make, tmp_path):
+    (tmp_path / "clean.md").write_text("a plain text about executors, requests and the input")
+    (tmp_path / "leak.md").write_text("see " + FAKE_ID)
+    line = (make + SEND_MADE).replace("{d}", str(tmp_path))
+    assert nsl.review(bash(line.replace("{src}", "clean"), tmp_path)) == (None, "")
+    assert "cannot be read" in nsl.check(bash(line.replace("{src}", "leak"), tmp_path))
+
+
+@pytest.mark.parametrize("code", [
+    "import os\nopen('{d}/made.md', 'w').write(str(os.listdir('/tmp')))",
+    "import subprocess\nopen('{d}/made.md', 'w').write(subprocess.run(['ls'], capture_output=True, text=True).stdout)",
+    "from glob import glob\nopen('{d}/made.md', 'w').write(' '.join(glob('/tmp/*')))",
+])
+def test_code_that_can_get_a_text_the_line_does_not_show_stays_refused(code, tmp_path):
+    line = ("python3 - <<'X'\n" + code + "\nX\n:" + SEND_MADE).replace("{d}", str(tmp_path))
+    assert "cannot be read" in nsl.check(bash(line, tmp_path))
+    # and a second program may not hide behind the first one
+    both = "python3 -c \"open('{d}/made.md','w').write('a plain text')\"; ls /tmp >> {d}/made.md"
+    assert "cannot be read" in nsl.check(bash((both + SEND_MADE).replace("{d}", str(tmp_path)), tmp_path))
+
+
+def test_a_variable_of_the_environment_that_code_writes_is_judged(tmp_path, monkeypatch):
+    line = "python3 -c \"import os; open('made.md','w').write(os.environ['CHAT_NAME'])\"; " + GH_ISSUE + "--body-file made.md"
+    monkeypatch.setenv("CHAT_NAME", "a plain name")
+    assert nsl.check(bash(line, tmp_path)) is None
+    monkeypatch.setenv("CHAT_NAME", FAKE_ID)
+    assert nsl.check(bash(line, tmp_path)) is not None
+
+
+def test_a_function_of_the_line_sends_what_each_call_names(tmp_path):
+    for name in ("one", "two"):
+        (tmp_path / f"{name}.md").write_text("a plain text")
+    mk = "mk() { gh issue create --repo octo/hello --title \"$1\" --body-file \"${2}\" | tail -1; }; "
+    calls = f"D={tmp_path}; " + mk + "A=$(mk 'the first' $D/one.md); mk 'the second' $D/two.md"
+    assert nsl.review(bash(calls, tmp_path)) == (None, "")
+    (tmp_path / "two.md").write_text("see " + FAKE_ID)
+    assert "real Claude session" in nsl.check(bash(calls, tmp_path))
+    # a file the line writes before the call is read there, and one nobody can read is refused by its name
+    wrote = "cat > new.md <<'X'\n{}\nX\n" + mk + "mk 'a title' new.md"
+    assert nsl.check(bash(wrote.replace("{}", "a plain text", 1), tmp_path)) is None
+    assert nsl.check(bash(wrote.replace("{}", "see " + FAKE_ID, 1), tmp_path)) is not None
+    assert "gone.md" in nsl.check(bash(mk + "make-notes gone.md; mk 'a title' gone.md", tmp_path))
+
+
+def test_what_gh_reads_from_github_may_go_back_there(tmp_path):
+    line = "gh pr view 5 --repo octo/hello --json body --jq .body > made.md; sed -i '' 's/a/b/' made.md; " + GH_ISSUE + "--body-file made.md"
+    assert nsl.check(bash(line, tmp_path)) is None
+
+
+@pytest.mark.parametrize("line", [
+    # a function of the line excuses only the words of its own calls
+    "mk() { gh issue view \"$1\"; }; mk 5; " + GH_ISSUE + "--body-file $ELSEWHERE",
+    # code that reads a file of an unknown program, a file that is not there, or a path it puts together
+    "make-notes > {d}/x.md; python3 -c \"open('{d}/made.md','w').write(open('{d}/x.md').read())\"" + SEND_MADE,
+    "python3 -c \"open('{d}/made.md','w').write(open('{d}/gone.md').read())\"" + SEND_MADE,
+    "python3 - <<'X'\nfor n in ('plain', 'other'): open('{d}/made.md','a').write(open(f'{d}/{n}.md').read())\nX\n:" + SEND_MADE,
+    # a module nobody knows here, and what other programs print
+    "python3 -c \"import notes; open('{d}/made.md','w').write(notes.text())\"" + SEND_MADE,
+    "git log -3 > {d}/made.md" + SEND_MADE,
+    "gh auth status > {d}/made.md" + SEND_MADE,
+])
+def test_a_body_with_a_part_nobody_can_see_stays_refused(line, tmp_path):
+    (tmp_path / "plain.md").write_text("a plain text")
+    assert "cannot be read" in nsl.check(bash(line.replace("{d}", str(tmp_path)), tmp_path))
+
+
+def test_an_id_in_the_code_itself_is_seen(tmp_path):
+    line = "python3 -c \"open('made.md','w').write('see " + FAKE_ID + "')\"; " + GH_ISSUE + "--body-file made.md"
+    assert nsl.check(bash(line, tmp_path)) is not None
+    assert nsl.check(bash(line.replace(FAKE_ID, "a plain text"), tmp_path)) is None
+
+
+# --- a co-author trailer that names Claude ------------------------------------------------------
+
+# built from parts, as every text here that the hook refuses
+ADDRESS = "noreply@" + "anthropic.com"
+COAUTHOR = "Co-Authored-" + "By: " + "Claude <" + ADDRESS + ">"
+NAMES_CLAUDE = [
+    COAUTHOR,
+    COAUTHOR.lower(),
+    COAUTHOR.upper(),
+    "  Co-authored-" + "by: Claude Opus 4 <someone@example.org>",
+    "Co-Authored-" + "By=Claude",
+    "Co-Authored-" + "By: Helper <" + ADDRESS + ">",
+    "Co-authored-" + "by: " + ADDRESS,
+    "Signed-off-" + "by: Helper <" + ADDRESS.upper() + ">",
+]
+NAMES_NOBODY_REFUSED = [
+    "Co-Authored-" + "By: Ada Lovelace <ada@example.org>",
+    "Co-Authored-" + "By: Claudia Smith <claudia@example.org>",
+    "Co-Authored-" + "By: Helper <noreply@example.org>",
+    "Co-Authored-" + "By: Helper <" + ADDRESS + ".example.org>",
+    "Claude Code reads the settings file. Ask Claude about it.",
+    "Claude: a model made by Anthropic",
+    "Refuse the `" + COAUTHOR + "` trailer",
+    "> " + COAUTHOR,
+    "Note: mail from " + ADDRESS + " lands in spam",
+]
+
+
+def refused(payload):
+    return nsl.check(payload, refuse_coauthor=True)
+
+
+@pytest.mark.parametrize("line", NAMES_CLAUDE)
+def test_a_trailer_that_names_claude_is_refused_only_with_the_switch(repo, line):
+    call = bash(f"git commit -m 'subject\n\n{line}'", repo)
+    assert refused(call) == "this would put a co-author trailer that names Claude into git, GitHub or a file"
+    assert nsl.check(call) is None
+
+
+@pytest.mark.parametrize("line", NAMES_NOBODY_REFUSED)
+def test_another_co_author_and_talk_about_claude_go_through(repo, line):
+    assert refused(bash(f"git commit -m 'subject\n\n{line}'", repo)) is None
+    (repo / "b.txt").write_text(line + "\n")
+    assert refused(bash("git add b.txt && git commit -m ok", repo)) is None
+
+
+@pytest.mark.parametrize("command", [
+    'git commit -m subject -m "{t}"',
+    'git commit -m ok --trailer "{t}"',
+    'git commit -F - <<EOF\nsubject\n\n{t}\nEOF',
+    'git tag -a v1 -m "{t}"',
+    'gh pr create --title t --body "{t}"',
+    'gh pr create --title t --body-file msg.md',
+    'gh issue create --title t --body "{t}"',
+    'gh issue comment 5 --body "{t}"',
+    'gh release create v1 --notes "{t}"',
+])
+def test_every_message_a_command_sends_is_read_for_the_trailer(repo, command):
+    (repo / "msg.md").write_text("subject\n\n" + COAUTHOR + "\n")
+    call = bash(command.format(t=COAUTHOR), repo)
+    assert "a co-author trailer that names Claude" in refused(call)
+    assert nsl.check(call) is None
+
+
+def test_a_file_a_write_a_github_call_and_a_push_are_judged_as_for_a_session_link(repo, tmp_path):
+    (repo / "test_x.py").write_text('MESSAGE = """subject\n\n' + COAUTHOR + '\n"""\n')
+    assert "test_x.py:3" in refused(bash("git add test_x.py && git commit -m ok", repo))
+    write = {"tool_name": "Write", "tool_input": {"file_path": str(repo / "n.md"), "content": COAUTHOR}}
+    call = {"tool_name": "mcp__github__create_pull_request", "tool_input": {"body": "text\n\n" + COAUTHOR}}
+    for payload in (write, call):
+        assert refused(payload) and nsl.check(payload) is None
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    git(repo, "remote", "add", "origin", str(bare))
+    git(repo, "commit", "-q", "--allow-empty", "-m", "subject\n\n" + COAUTHOR)
+    assert refused(bash("git push origin HEAD", repo)) == \
+        "this push would publish a co-author trailer that names Claude in a commit message"
+    assert nsl.check(bash("git push origin HEAD", repo)) is None
+
+
+def test_the_switch_is_an_argument_of_the_hook_and_lasts_one_call(repo, monkeypatch, capsys):
+    payload = json.dumps(bash(f'git commit -m "{COAUTHOR}"', repo))
+    monkeypatch.setattr("sys.stdin", io.StringIO(payload))
+    assert nsl.main(["--refuse-coauthor"]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("Blocked:") and "names Claude as an author" in err and "session id" not in err
+    monkeypatch.setattr("sys.stdin", io.StringIO(payload))
+    assert nsl.main([]) == 0
+    step = [{"module": "claude_ops.hooks.no_session_links", "args": ["--refuse-coauthor"]}]
+    ran = chain.run_module(step[0]["module"], step[0]["args"], payload)
+    assert ran[0] == 2 and ran[2].startswith("Blocked:")
+
+
+def test_the_hook_command_takes_the_switch():
+    done = subprocess.run([sys.executable, "-c", "import sys; from claude_ops import cli; sys.exit(cli.main())", "hook", "no-session-links", "--refuse-coauthor"],
+                          input="{}", capture_output=True, text=True, timeout=60,
+                          env={**os.environ, "PYTHONPATH": os.path.dirname(os.path.dirname(nsl.__file__)).rsplit(os.sep, 1)[0]})
+    assert done.returncode == 0, done.stderr
+
+
+def test_a_long_run_of_spaces_does_not_slow_the_co_author_pattern():
+    began = time.monotonic()
+    assert nsl.COAUTHOR.search("x:" + " " * 100_000) is None
+    assert time.monotonic() - began < 1

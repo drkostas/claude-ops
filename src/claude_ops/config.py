@@ -67,7 +67,10 @@ KEPT_FROM_START = {"permissions": ("blockReadsOutsideWorkingDirectories",)}
 #: connecting Remote Control. A session already running has nothing to take from a change to them, so a
 #: restart would only repeat what the next start does anyway. They are left out of restart_digest and
 #: fingerprinted on their own by start_only_digest.
-START_ONLY_KEYS = ("remoteControlAtStartup",)
+#: `skillListingMaxDescChars` is one of them too. Claude Code writes the list of skills at a start and again at
+#: each compaction, and a session that runs reads the setting anew there (seen in 2.1.358, where the list of a
+#: running session went from 34,395 to 14,595 characters at its next compaction). Until then it keeps the list it has.
+START_ONLY_KEYS = ("remoteControlAtStartup", "skillListingMaxDescChars")
 
 
 def settings_digest(path: os.PathLike | str = SETTINGS, leave_out: tuple[str, ...] = ()) -> str | None:
@@ -97,8 +100,8 @@ def restart_digest(path: os.PathLike | str = SETTINGS) -> str | None:
 
 
 def start_only_digest(path: os.PathLike | str = SETTINGS) -> str | None:
-    """A fingerprint of the START_ONLY_KEYS of a settings file alone: a change to it takes effect at a
-    session's next start and is no reason to restart one. None when the file is missing or unreadable."""
+    """A fingerprint of the START_ONLY_KEYS of a settings file alone: a change to it takes effect by itself
+    at a session's next start (or compaction) and is no reason to restart one. None when the file is missing or unreadable."""
     try:
         data = json.loads(Path(path).read_text())
     except (OSError, ValueError):
@@ -438,6 +441,30 @@ def unread(table: Mapping[int, dict]) -> bool:
     """Whether a table from `processes` or `processes_asked` could not be read, so that a process it does not hold may
     still run. Ask after the look-ups, because `processes_asked` reads only when it is asked for something."""
     return table.unread if isinstance(table, _Asked) else not table
+
+
+def terminals(pids, *, env: Mapping[str, str] | None = None) -> dict[int, bool] | None:
+    """{pid: whether it has a controlling terminal} for those of `pids` that run, or None when that could not be read.
+
+    A process with none, such as one that a script, a scheduler or a service started, runs in no terminal window and
+    no tmux pane. On macOS the kernel is asked (`proclist.terminals`) and no program is started. Elsewhere one `ps`
+    with `env` is asked."""
+    wanted = sorted(set(pids))
+    if not wanted:
+        return {}
+    known = proclist.terminals(wanted)
+    if known is not None:
+        return known
+    try:
+        r = subprocess.run(["/bin/ps", "-o", "pid=,tty=", "-p", ",".join(map(str, wanted))],
+                           capture_output=True, text=True, timeout=10, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    # ps exits 1 with nothing said when none of them runs
+    if r.returncode != 0 and (r.returncode != 1 or r.stdout.strip() or r.stderr.strip()):
+        return None
+    # "?" is no terminal on Linux, "??" on macOS
+    return {int(w[0]): w[1] not in ("?", "??", "-") for w in map(str.split, r.stdout.splitlines()) if len(w) == 2}
 
 
 #: the conversation a `claude --resume <id>` process was started for: only a session id, never a title

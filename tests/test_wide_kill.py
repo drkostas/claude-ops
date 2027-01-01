@@ -8,6 +8,7 @@ import io
 import json
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -178,6 +179,29 @@ def test_other_tools_are_ignored():
     assert hook.check({"tool_name": "Write", "tool_input": {"command": "kill -1"}}, CFG, fake([])) is None
 
 
+@pytest.mark.parametrize("sub", [
+    "sed 's/a)b//' f", 'grep "a)b" f', "grep a\\)b f", "grep 'a(b' f", "echo \"$(grep 'a)b' f)\"", "printf $'a\\')b' f",
+    "wc -l f # it's a) list\n", "echo 'a)' | grep \"b')\"", "true; (cd /tmp && ls 'a)')", "echo \"a \\\" b)\"",
+])
+@pytest.mark.parametrize("frame", ["X=$({})", 'echo "$({})"', "diff <({}) g"])
+def test_a_bracket_in_quotes_ends_no_substitution(sub, frame, monkeypatch):
+    """The shell reads such a bracket as a letter. Read as the end, the rest of the line had quotes that did not pair, so the
+    whole call went on unjudged."""
+    missed = []
+    monkeypatch.setattr(hook.ending, "fault", missed.append)
+    line = frame.format(sub)
+    text, subs = hook.split_substitutions(line)
+    assert subs == [sub] and "__sub0__" in text
+    assert hook.check_command(line + "; kill 4242", {}, lambda *a: []) is None and missed == []
+    assert "killall" in hook.check_command(line + "; killall node", {}, lambda *a: [])
+    assert "killall" in hook.check_command(frame.format("killall node; " + sub), {}, lambda *a: [])
+    assert missed == []
+
+
+def test_a_substitution_whose_quotes_do_not_pair_is_still_read():
+    assert hook.split_substitutions("X=$(echo it's); ls") == ("X=__sub0__; ls", ["echo it's"])
+
+
 def test_an_unfinished_quote_fails_open():
     assert run("kill 'oops") is None
 
@@ -300,3 +324,179 @@ def test_a_kill_of_a_recorded_detached_group_is_allowed_and_any_other_group_is_n
     assert own == {9001}
     assert hook.check_kill(["-TERM", "-9001"], {}, owns=lambda: own) is None
     assert hook.check_kill(["-TERM", "-9002"], {}, owns=lambda: own)
+
+
+LISTING = "ps -Ao pid,command | grep server | awk '{print $1}'"
+
+
+@pytest.mark.parametrize("command", [
+    f'X=$({LISTING}); echo "$X"; P=$(lsof -ti:4321 | head -1); kill $P',
+    f'X=$({LISTING}); P=$(cat app.pid); Q=$P; kill -TERM "$Q"',
+    f'echo "$({LISTING})"; P=4242; kill $P',
+    f"X=$({LISTING}); P=$(lsof -ti:4321 | awk '{{print $1}}'); kill $P",     # $1 in single quotes is awk's own
+    f'X=$({LISTING}); N=4321; P=$(lsof -ti:$N); kill $P',
+    f'X=$({LISTING}); echo "$X" > all.txt; P=$(cat app.pid 2>/dev/null); kill $P',
+    f'X=$({LISTING}); echo "$X" | sort | head -3; P=$(python3 give.py); kill $P',     # shown, and never kept
+    f'X=$({LISTING}); D=$(date); python3 note.py "$D"; echo "$X"; P=$(cat app.pid); kill $P',   # another value goes to the program
+    f"X=$({LISTING}); P=$(lsof -ti:4321 | grep -v '$X'); kill $P",       # single quotes: no variable
+    f'f() {{ date; }}; f; echo "$({LISTING})"; P=$(cat app.pid); kill $P',      # a function that does not give the target
+    f'X=$({LISTING}); Y=$X; echo "$Y"; P=$(cat app.pid); kill $P',      # a value handed to a variable is not a program
+])
+def test_a_listing_that_only_prints_does_not_count_for_a_kill_of_another_variable(command):
+    assert run(command, lines=list("123456")) is None
+
+
+@pytest.mark.parametrize("command", [
+    f"P=$({LISTING}); kill $P",
+    f"X=$({LISTING}); P=$X; kill $P",                       # through a second variable
+    f"P=4242; P=$({LISTING}); kill $P",                      # one of two values
+    f"P=4242; P+=\" $({LISTING})\"; kill $P",
+    f"P=($({LISTING})); kill ${{P[@]}}",                     # an array
+    f"for p in $({LISTING}); do kill $p; done",
+    f"X=$({LISTING}); for p in $X; do kill $p; done",
+    f"X=$({LISTING}); read P <<< \"$X\"; kill $P",
+    f"X=$({LISTING}); eval P=\\$X; kill $P",
+    f'P=4242; X=$({LISTING}); eval "echo; P=$X"; kill $P',      # a value that only the eval gives
+    f"X=$({LISTING}); kill $P",                             # nothing here says what P holds
+    f"X=$({LISTING}); set -- $X; kill $1",
+    f"X=$({LISTING}); P=$(echo $X); kill $P",               # a variable inside the substitution that gives the target
+    f'X=$({LISTING}); P=$(echo "$X" | head -9); kill $P',
+    f"X=`{LISTING}`; P=`echo $X`; kill $P",
+    f'X=$({LISTING}); P=$(echo "$(echo $X)"); kill $P',
+    f'X=$({LISTING}); Y=$(echo "$X" | head -9); P=$(echo $Y); kill $P',
+    f"X=$({LISTING}); P=$(cat <<E\n$X\nE\n); kill $P",
+    f"X=$({LISTING}); echo $X > a.txt; P=$(cat a.txt); kill $P",    # through a file that the line writes
+    f"X=$({LISTING}); echo $X | tee -a a.txt; P=$(head -1 < a.txt); kill $P",
+    f"X=$({LISTING}); let P=X; kill $P",                    # arithmetic, where a bare word is a variable
+    f"X=$({LISTING}); ((P=X)); kill $P",
+    f"X=$({LISTING}); declare -i P; P=X; kill $P",
+    f"X=$({LISTING}); declare -i P=X; kill $P",
+    f"X=$({LISTING}); typeset -n P=X; kill $P",
+    f"X=$({LISTING}); P=$((X)); kill $P",
+    f'f() {{ echo "$({LISTING})"; }}; P=$(f); kill $P',         # a function gives it, called later
+    f'f() {{\n  echo "$({LISTING})"\n}}\nP=$(f); kill $P',
+    f'function f {{ echo "$({LISTING})"; }}; P=$(f | head -9); kill $P',
+    f'function f {{\n  echo "$({LISTING})"\n}}\nP=$(f); kill $P',
+    f"""X=$({LISTING}); P=$(echo "'$X'"); kill $P""",
+    f'X=$({LISTING}); python3 keep.py "$X"; P=$(python3 give.py); kill $P',      # one program keeps it, another gives it
+    f'X=$({LISTING}); Y="$X"; echo "$Y" | python3 keep.py; P=$(cat app.pid); kill $P',
+    f'X=$({LISTING}); python3 keep.py <<< "$X"; P=$(cat app.pid); kill $P',
+    f'X=$({LISTING}); Y=$(echo "$X"); python3 keep.py "$Y"; P=$(cat app.pid); kill $P',
+    f'python3 keep.py < $({LISTING}); P=$(cat app.pid); kill $P',
+    f'X=$({LISTING}); Y=$(python3 keep.py "$X"); P=$(cat app.pid); kill $P',
+    f'X=$({LISTING}); echo "$X" > all.txt; P=$(python3 give.py); kill $P',       # a file that a program may read unseen
+    f"X=$({LISTING}); P=$(python3 -c \"print('$X')\"); kill $P",    # a single quote between double quotes closes nothing
+])
+def test_a_listing_that_can_reach_the_kill_still_counts(command):
+    assert run(command, lines=list("123456"))
+
+
+@pytest.mark.parametrize("command", [
+    "pgrep server | while read p; do kill $p; done",
+    'pgrep server | while IFS= read -r p; do kill -9 "$p"; done',
+    f"{LISTING} | while read -r p; do kill $p; done",
+    "pgrep server | sort | while read p; do echo $p; kill $p; done",
+    "pgrep server |\n  while read p\n  do\n    kill $p\n  done",
+    "pgrep server | until ! read p; do kill $p; done",
+    "pgrep server | { read p; kill $p; }",
+    "pgrep server | (while read p; do kill $p; done)",
+    "pgrep server | while read; do kill $REPLY; done",
+    "pgrep server | while read p; do q=$p; kill $q; done",
+    "pgrep -l server | while read line; do kill $(echo $line | cut -d' ' -f1); done",
+    "pgrep server | while read p; do echo $p | xargs kill; done",
+    "pgrep server | while read p; do for i in 1 2; do sleep 1; done; kill $p; done",       # the inner done closes the inner loop
+    "pgrep server | while read p; do P=\"$P $p\"; done; kill $P",      # zsh runs the loop in the same shell
+    "pgrep server | while read p; do if [ -n \"$p\" ]; then kill $p; fi; done",
+    "ps ax | while read p rest; do kill $p; done",                     # a bare listing, and nothing chooses among its lines
+    "ls; ps ax -o pid= | while read p\ndo\nkill $p\ndone",
+    "while read p; do kill $p; done < <(pgrep server)",
+    f"while read p; do kill $p; done < <({LISTING})",
+    "mapfile -t P < <(pgrep server); kill ${P[@]}",
+    "while read p; do kill $p; done <<< \"$(pgrep server)\"",
+    "echo <(kill -1)",
+])
+def test_a_listing_that_read_hands_to_the_kill_is_a_pattern_kill(command):
+    assert run(command, lines=list("123456"))
+
+
+@pytest.mark.parametrize("command", [
+    "pgrep server | while read p; do echo $p; done; kill 4242",
+    "pgrep server | while read p; do ps -o command= -p $p; done; P=$(cat app.pid); kill $P",
+    "pgrep server | while read p; do echo $p; done; for p in $(cat app.pid); do kill $p; done",      # the same name, used again
+    "for p in 41 42; do kill $p; done; pgrep server | while read p; do echo $p; done",
+    "pgrep server | while read p; do for i in 1 2; do echo $i; done; done; kill $p",
+    "pgrep server | while read p; do echo $p; kill $!; done",
+    "cat app.pid | while read p; do kill $p; done",
+    "lsof -ti:4321 | while read p; do kill $p; done",
+    "while read p; do kill $p; done < app.pid",
+    "while read p; do kill $p; done < <(lsof -ti:4321)",
+    "ps ax -o pid=,command= | while read p c; do if echo $c | grep -q mine; then kill $p; fi; done",
+    "ps ax -o pid=,command= | while read p c; do case $c in *mine*) kill $p;; esac; done",      # the body chooses
+    'read P < app.pid; echo "a <(pgrep server) b"; kill $P',      # text, since it stands between quotes
+    "pgrep server | while read p; do echo 'kill $p'; done",
+])
+def test_a_loop_that_only_shows_or_reads_something_narrow_is_left_alone(command):
+    assert run(command, lines=list("123456")) is None
+
+
+def test_a_loop_over_few_processes_is_allowed_unless_one_is_protected():
+    line = "pgrep server | while read p; do kill $p; done"
+    assert run(line, lines=["a", "b"]) is None
+    assert "sshd" in run(line, lines=["/usr/sbin/sshd -D"])
+    assert run("pgrep server | head -1 | while read p; do kill $p; done", lines=list("123456")) is None
+
+
+@pytest.mark.parametrize("give,refused", [("echo $A{}", False), ("python3 keep.py $A{}", True)])
+def test_a_very_long_line_is_read_in_time(give, refused):
+    """A hook that runs out of time checks nothing. Following each of 200 variables by itself took seconds here."""
+    chain = "; ".join(f"A{i}=$({give.format(i - 1)})" for i in range(1, 200))
+    begun = time.process_time()
+    why = run(f"A0=$({LISTING}); {chain}; P=$(cat app.pid); kill $P", lines=list("123456"))
+    assert (bool(why), time.process_time() - begun < 2) == (refused, True)
+    assert run(f"A0=$({LISTING}); {chain}; kill $A199", lines=list("123456"))
+
+
+# --- a listing kept in a file ---------------------------------------------------------------------
+
+@pytest.mark.parametrize("command", [
+    "pgrep worker > /tmp/f; kill $(cat /tmp/f)",
+    "pgrep worker > /tmp/f; kill `cat /tmp/f`",
+    "pgrep worker > /tmp/f; kill $(</tmp/f)",
+    "pgrep worker >> '/tmp/f' && for p in $(cat /tmp/f); do kill $p; done",
+    "pgrep worker > /tmp/f && xargs kill < /tmp/f",
+    "pgrep worker > /tmp/f; cat /tmp/f | xargs kill -9",
+    "pgrep worker > /tmp/f; while read p; do kill $p; done < /tmp/f",
+    "pgrep worker | tee /tmp/f; kill $(cat /tmp/f)",
+    "F=/tmp/f; pgrep worker > $F; kill $(cat \"$F\")",
+    "ps ax | grep worker | awk '{print $1}' > /tmp/f; kill $(cat /tmp/f)",
+    "ps ax > /tmp/f; grep worker /tmp/f | awk '{print $1}' | xargs kill",
+    "ps ax > /tmp/f; kill $(grep worker /tmp/f | cut -c1-5)",
+    "bash -c 'pgrep worker > /tmp/f; kill $(cat /tmp/f)'",
+    "xargs kill < <(pgrep worker)",
+    "kill $(cat <(pgrep worker))",
+])
+def test_a_listing_that_reaches_the_kill_through_a_file_is_a_pattern_kill(command):
+    assert run(command, ["worker"] * 9) is not None
+
+
+@pytest.mark.parametrize("command", [
+    "kill $(cat /tmp/server.pid)",                                      # nothing says what it holds
+    "my-server & echo $! > /tmp/f; kill $(cat /tmp/f)",
+    "lsof -ti:4321 > /tmp/f; xargs kill < /tmp/f",
+    "pgrep worker > /tmp/f; kill 4242",
+    "pgrep worker > /tmp/f; grep -c . /tmp/f; kill 4242",
+    "pgrep worker > /tmp/f; wc -l < /tmp/f; kill $(cat /tmp/server.pid)",
+    "pgrep worker > /tmp/f; kill $(cat /tmp/f.pid)",                    # another file whose name only begins the same
+    "kill $(cat /tmp/f); pgrep worker > /tmp/f",                        # written after the kill
+    "ps ax > /tmp/before; kill 4242; ps ax > /tmp/after; diff /tmp/before /tmp/after",
+    "ps -p 4242 > /tmp/f; my-server & P=$!; kill $P",
+])
+def test_a_listing_in_a_file_that_no_kill_takes_goes_through(command):
+    assert run(command, ["worker"] * 9) is None
+
+
+def test_a_long_line_with_many_listings_is_read_in_time():
+    line = "; ".join(f"pgrep worker > /tmp/f{i}; grep a{'b' * 200} /tmp/g{i}" for i in range(400)) + "; kill 4242"
+    before = time.process_time()
+    assert run(line, ["worker"] * 9) is None
+    assert time.process_time() - before < 5

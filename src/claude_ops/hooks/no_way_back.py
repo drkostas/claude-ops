@@ -9,9 +9,15 @@ What is refused:
 
 - **deleting a kept folder** with `rm -r`, `find -delete` or `find -exec rm`: the folder itself, one above it, and
   whatever its entry in the settings keeps. A `~`, a variable the line sets, a loop over names and a `*` are read
-  the way the shell reads them. A path that does not exist and a link are left alone, because nothing is lost;
+  the way the shell reads them. A path that does not exist and a link are left alone, because nothing is lost.
+  Python code on the line that deletes one (`shutil.rmtree`, `os.remove`, `Path.unlink`) is judged the same way, for a
+  path that stands in the code. One that a loop or a function gives is not read;
 - **emptying a named database**: `DROP TABLE`, `DROP SCHEMA`, `DROP DATABASE`, `TRUNCATE` and a `DELETE` without
   `WHERE` handed to `psql` by an option, a here-document, a pipe or a file, and `dropdb` or `pg_restore --clean`.
+  With `"writes": true` on its entry, every statement that changes it is refused: the ones that write rows (`COPY` into
+  a table and `SELECT ... INTO` too), `ALTER`, `CREATE`, `DROP`, `TRUNCATE`, `GRANT`, `REVOKE` and their like, also behind a
+  `WITH`, an `EXPLAIN ANALYZE` or a `DO`. What the text makes as temporary is its own. A text that ends with `ROLLBACK` is
+  refused as well. A function that writes when a `SELECT` calls it is not seen;
   A `\\c name` in the text counts from there on. A service (`PGSERVICE`, `service=`) is not read, so what it names is not known;
 - **changing the main branch directly**: a push to it, its deletion, and the API calls and GitHub tools that write
   there. The first push of a new repository goes through, and so does a remote that is a folder on this disk.
@@ -47,21 +53,23 @@ The file is `--config`, else `CLAUDE_OPS_NO_WAY_BACK_CONFIG`, else `~/.config/cl
 """
 from __future__ import annotations
 
+import ast
 import fnmatch
 import glob
+import itertools
 import json
 import os
 import re
 import sys
 from urllib.parse import unquote
 
-from . import commandline, ending
+from . import commandline, ending, helper_acts
 
 DEFAULT_CONFIG = "~/.config/claude-ops/no-way-back.json"
 CONFIG_ENV = "CLAUDE_OPS_NO_WAY_BACK_CONFIG"
 #: a command without one of these words holds nothing this hook refuses
-WORTH = re.compile(r"\b(?:rm|unlink|find|psql|dropdb|pg_restore|push|gh)\b")
-DELETES = re.compile(r"\b(?:rm|unlink|find)\b")
+WORTH = re.compile(r"\b(?:rm|unlink|find|psql|dropdb|pg_restore|push|gh|rmtree|removedirs|remove)\b")
+DELETES = re.compile(r"\b(?:rm|unlink|find|rmtree|removedirs|remove)\b")
 #: the GitHub tools that write to a branch, and the one that makes a repository
 BRANCH_TOOLS = re.compile(r"^mcp__.*github.*__(?:push_files|create_or_update_file|delete_file)$", re.I)
 CREATE_TOOL = re.compile(r"^mcp__.*github.*__create_repository$", re.I)
@@ -71,6 +79,20 @@ NARROW = re.compile(r"^-(?:i?name|i?path|i?regex|[amc](?:min|time)|newer\w*|empt
 NOT_SQL = re.compile(r"--[^\n]*|/\*.*?\*/|'(?:[^']|'')*'", re.S)
 EMPTIES = re.compile(r"^\s*(?:DROP\s+(TABLE|SCHEMA|DATABASE)|(TRUNCATE)|(DELETE)\s+FROM)\b(?P<rest>.*)", re.I | re.S)
 TEMPORARY = re.compile(r"\bCREATE\s+TEMP(?:ORARY)?\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([\w.\"]+)", re.I)
+#: where the next piece of a text for psql begins that is no plain word or sign
+SQL_PIECE = re.compile(r"""--[^\n]*|/\*|(?P<text>[eE]'(?:[^'\\]|\\.|'')*'|'(?:[^']|'')*')|"(?P<name>(?:[^"]|"")*)"|\$(?P<tag>\w*)\$"""
+                       r"""|\\(?P<psql>;|[^\s;\\]*)|(?P<word>[^\W\d][\w$]*)|(?P<sign>[;(),.])""", re.S)
+#: the line that ends the rows of a `COPY ... FROM STDIN`
+ROWS_END = re.compile(r"^\\\.[ \t]*$", re.M)
+#: psql's commands that run what was typed so far
+RUNS = ("g", "gx", "gset", "gdesc", "crosstabview", ";")
+#: the words of a statement between its verb and the name of the thing
+KINDS = {"TABLE", "VIEW", "MATERIALIZED", "SEQUENCE", "FUNCTION", "PROCEDURE", "AGGREGATE", "INDEX", "TRIGGER", "TYPE", "SCHEMA", "DATABASE", "FOREIGN",
+         "ONLY", "IF", "NOT", "EXISTS", "CONCURRENTLY", "UNIQUE", "OR", "REPLACE", "RECURSIVE", "UNLOGGED", "GLOBAL", "LOCAL", "INTO", "FROM"}
+#: a text that `EXECUTE` runs and that writes
+CHANGES_IN_TEXT = re.compile(r"\s*(?:INSERT|UPDATE|DELETE|MERGE|ALTER|CREATE|DROP|GRANT|REVOKE|TRUNCATE)\b", re.I)
+#: the verbs that always change something, whatever follows
+ALWAYS = {"GRANT", "REVOKE", "COMMENT", "REASSIGN", "REFRESH", "IMPORT"}
 #: the options of each database program that take a value, by letter and by name
 CONNECTS = {"h": "host", "p": "port", "U": "username"}
 VALUED = {
@@ -262,6 +284,102 @@ def deleting(words: list[str], here: str | None, names: dict, given: dict, kept:
     return None
 
 
+PYTHON = re.compile(r"^python[\d.]*$")
+#: what deletes, by its module; `rmdir` is left out, since it only takes an empty folder
+DELETERS = {"shutil": {"rmtree"}, "os": {"remove", "unlink", "removedirs"}}
+
+
+class Code:
+    """A Python program on the line, read for the paths that it deletes."""
+
+    def __init__(self, tree: ast.AST):
+        self.given: dict[str, list[ast.AST]] = {}
+        self.bound: dict[str, int] = {}                           # how often anything gives this name a value
+        self.calls: list[ast.Call] = []
+        self.modules, self.names = {m: m for m in DELETERS}, {}
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                self.bound[n.id] = self.bound.get(n.id, 0) + 1
+            elif isinstance(n, ast.arg):
+                self.bound[n.arg] = self.bound.get(n.arg, 0) + 1
+            elif isinstance(n, ast.Call):
+                self.calls.append(n)
+            elif isinstance(n, ast.Assign):
+                for t in n.targets:
+                    if isinstance(t, ast.Name):
+                        self.given.setdefault(t.id, []).append(n.value)
+            elif isinstance(n, ast.Import):
+                self.modules.update({a.asname or a.name: a.name for a in n.names if a.name in DELETERS})
+            elif isinstance(n, ast.ImportFrom) and n.module in DELETERS:
+                self.names.update({a.asname or a.name: a.name for a in n.names if a.name in DELETERS[n.module]})
+
+    def path(self, node: ast.AST, depth: int = 0) -> str | None:
+        """The path this expression stands for, or None when a part of it cannot be read."""
+        if depth > 8:
+            return None
+        def one(n: ast.AST) -> str | None:
+            return self.path(n, depth + 1)
+        if isinstance(node, ast.Constant):
+            return node.value if isinstance(node.value, str) else None
+        if isinstance(node, ast.Name):
+            values = self.given.get(node.id, [])
+            return one(values[0]) if len(values) == 1 == self.bound.get(node.id) else None
+        if isinstance(node, ast.JoinedStr):
+            parts = [one(v.value if isinstance(v, ast.FormattedValue) else v) for v in node.values]
+            return None if None in parts else "".join(parts)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Div)):
+            left, right = one(node.left), one(node.right)
+            return None if left is None or right is None else left + right if isinstance(node.op, ast.Add) else os.path.join(left, right)
+        if isinstance(node, ast.Attribute) and node.attr == "parent":
+            inside = one(node.value)
+            return os.path.dirname(inside) if inside else None
+        if not isinstance(node, ast.Call):
+            return None
+        f = node.func
+        name = f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else ""
+        if name in ("Path", "PosixPath", "join", "str", "fspath", "expanduser", "abspath", "realpath") and node.args:
+            parts = [one(a) for a in node.args]
+            found = None if None in parts else os.path.join(*parts)
+        elif name in ("expanduser", "resolve", "absolute") and isinstance(f, ast.Attribute):
+            found = one(f.value)
+        else:
+            return os.path.expanduser("~") if name == "home" else None
+        return os.path.expanduser(found) if found and name == "expanduser" else found
+
+    def deleted(self) -> list[str]:
+        out = []
+        for c in self.calls:
+            f = c.func
+            if isinstance(f, ast.Name) and f.id in self.names or isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) \
+                    and f.attr in DELETERS.get(self.modules.get(f.value.id, ""), ()):
+                out.append(next((a for a in [*c.args, *(k.value for k in c.keywords if k.arg == "path")]), None))
+            elif isinstance(f, ast.Attribute) and f.attr == "unlink":
+                out.append(f.value)
+        return [p for n in out if n is not None and (p := self.path(n)) and "\0" not in p]
+
+
+def deleted_by_code(cmd: dict, here: str | None, kept: list[tuple[str, dict]]) -> str | None:
+    """The same question for Python code on the line (`python3 -c`, a here-document), for each path that it names."""
+    words = cmd["words"]
+    for code in [cmd["heredoc"] or "", *(b for a, b in zip(words, words[1:]) if a == "-c")]:
+        if not DELETES.search(code):
+            continue
+        try:
+            tree = helper_acts.parsed(code)
+            paths_ = Code(tree).deleted() if tree else []
+        except RecursionError:                                    # the rest of the line is still judged
+            continue
+        for path in paths_:
+            if not os.path.isabs(path):
+                if here is None:
+                    continue
+                path = os.path.join(here, path)
+            found = lost(path, True, kept)
+            if found:
+                return said(*found)
+    return None
+
+
 # --- a database ---------------------------------------------------------------------------------------------------
 
 def empties(sql: str) -> list[tuple[str, str]]:
@@ -278,6 +396,182 @@ def empties(sql: str) -> list[tuple[str, str]]:
         if name not in own:
             out.append(("a DELETE without WHERE" if m[3] else "TRUNCATE" if m[2] else f"DROP {m[1].upper()}", name))
     return out
+
+
+def comment_end(sql: str, i: int) -> int:
+    """Where the comment that begins at `i` ends. Comments of SQL stand inside each other."""
+    depth = 0
+    for m in re.finditer(r"/\*|\*/", sql[i:]):
+        depth += 1 if m[0] == "/*" else -1
+        if not depth:
+            return i + m.end()
+    return len(sql)
+
+
+def statements(sql: str, inner: bool = False) -> list[list[str]]:
+    """Each statement as its words: a plain one in capitals, a quoted name as `"name`, a text as `'`, the body between
+    dollar signs as `$body`, and a command of psql that acts by itself as `\\copy`. One pass over the text."""
+    out: list[list[str]] = [[]]
+    i, ended = 0, True
+
+    def after_rows(i: int) -> int:                                # the rows for a COPY are no SQL
+        nonlocal ended
+        rows = ROWS_END.search(sql, i) if ended else None
+        ended = bool(rows)
+        return rows.end() if rows else i
+
+    while m := SQL_PIECE.search(sql, i):
+        i = m.end()
+        if m[0] == "/*":
+            i = comment_end(sql, m.start())
+        elif m["text"] is not None:
+            out[-1].append("'" + m["text"].lstrip("eE")[1:-1].replace("''", "'"))
+        elif m["name"] is not None:
+            out[-1].append('"' + m["name"].lower())
+        elif m["tag"] is not None:
+            end = sql.find(m[0], i)
+            if end < 0:                                           # no body, as in the parameter `$1$`
+                continue
+            out[-1].append("$" + sql[i:end])
+            i = end + len(m[0])
+        elif m["psql"] is not None:
+            name = m["psql"].lower()
+            if name == ";":
+                out.append([])
+                continue
+            line = sql.find("\n", i)
+            line = len(sql) if line < 0 else line
+            if name in RUNS:
+                out.append([])
+            elif name == "gexec":
+                out += [["\\GEXEC"], []]
+            elif name == "copy" and not inner:
+                told = [w for part in statements(sql[i:line], True) for w in part]
+                out[-1:-1] = [["\\COPY", *told]]
+                line = after_rows(line) if "STDIN" in told else line
+            i = line
+        elif m["word"]:
+            named = out[-1][-1:] == ["."]                         # `x.update` is a name
+            out[-1].append('"' + m["word"].lower() if named else m["word"].upper())
+        elif m["sign"] == ";":
+            done = out[-1]
+            out.append([])
+            if done[:1] == ["COPY"] and "STDIN" in done:
+                i = after_rows(i)
+        else:
+            out[-1].append(m["sign"])
+    return [w for w in out if w]
+
+
+def things(words: list[str]) -> list[str]:
+    """The names a statement begins with, in small letters, with their schema: `A.B, "c"`, each without its brackets."""
+    names, i = [], 0
+    while i < len(words) and words[i] in KINDS:
+        i += 1
+    while i < len(words) and words[i][0] not in "'$(),.":
+        name = words[i].lstrip('"').lower()
+        while words[i + 1:i + 2] == ["."] and i + 2 < len(words):
+            i += 2
+            name += "." + words[i].lstrip('"').lower()
+        names.append(name)
+        i += 1
+        if words[i:i + 1] == ["("]:
+            depth = 0
+            while i < len(words):
+                depth += (words[i] == "(") - (words[i] == ")")
+                i += 1
+                if not depth:
+                    break
+        if words[i:i + 1] != [","]:
+            break
+        i += 1
+    return names
+
+
+def changing(sql: str, own: set[str] | None = None, depth: int = 0) -> str | None:
+    """The word of the first statement in the text that changes the database it runs in, or None. `own` is what the text
+    made as temporary, which only its own connection sees."""
+    own = set() if own is None else own
+    for words in statements(sql.replace("\\$", "$")):           # in double quotes a shell wants `\$$` for `$$`
+        if verb := change_of(words, own, depth):
+            return verb
+    return None
+
+
+def change_of(words: list[str], own: set[str], depth: int) -> str | None:
+    def kept(names: list[str]) -> bool:
+        return not names or any(n not in own and not n.startswith("pg_temp.") for n in names)
+
+    verb, rest = words[0], words[1:]
+    if depth > MAX_DEPTH:
+        return None
+    if verb == "EXPLAIN":
+        told = rest[:rest.index(")") + 1] if rest[:1] == ["("] and ")" in rest else list(itertools.takewhile({"ANALYZE", "ANALYSE", "VERBOSE"}.__contains__, rest))
+        inner = rest[len(told):]
+        runs = any(a in ("ANALYZE", "ANALYSE") and b not in ("FALSE", "OFF") for a, b in zip(told, [*told[1:], ""]))
+        return change_of(inner, own, depth + 1) if inner and runs else None
+    if verb == "PREPARE":
+        return change_of(rest[rest.index("AS") + 1:], own, depth + 1) if "AS" in rest[:-1] else None
+    if verb == "DO":
+        body = next((w[1:] for w in rest if w[0] in "$'"), "")
+        return verb if depth < MAX_DEPTH and any(written_in(w, own, True) for w in statements(body)) else None
+    if verb in ALWAYS or verb == "\\GEXEC":
+        return verb.lower() if verb[0] == "\\" else verb
+    if verb in ("COPY", "\\COPY"):
+        if rest[:1] == ["("]:
+            return written_in(rest, own)
+        into = "FROM" in rest and "TO" not in rest[:rest.index("FROM")]
+        return verb.lstrip("\\") if into and kept(things(rest)) else None
+    if verb == "ALTER" and "RENAME" in rest and not kept(things(rest)):
+        if rest[rest.index("RENAME") + 1:][:1] == ["TO"]:
+            own.update(w.lstrip('"').lower() for w in rest[-1:])
+        return None
+    if verb in ("UPDATE", "TRUNCATE", "ALTER", "DROP") or verb in ("INSERT", "MERGE") and rest[:1] == ["INTO"] or verb == "DELETE" and rest[:1] == ["FROM"]:
+        return verb if kept(things(rest)) else None
+    if verb == "CREATE":
+        front = list(itertools.takewhile(lambda w: w in KINDS or w in ("TEMP", "TEMPORARY"), rest))
+        if {"TEMP", "TEMPORARY"} & set(front):
+            own.update(n.removeprefix("pg_temp.") for n in things(rest[len(front):])[:1])
+            return None
+        if "INDEX" in front:
+            if "ON" not in rest or kept(things(rest[rest.index("ON") + 1:])[:1]):
+                return verb
+            own.update(things(rest[:rest.index("ON")]))
+            return None
+        return verb if kept(things(rest)[:1]) else None
+    return written_in(words, own) if verb in ("WITH", "SELECT", "(") else None
+
+
+def written_in(words: list[str], own: set[str], block: bool = False) -> str | None:
+    """The same for a statement whose writing part does not stand first: behind a `WITH`, in a block, or a `SELECT ... INTO`.
+    In a `block` an `INTO` fills a variable."""
+    depth, verb = 0, words[0]
+    for i, w in enumerate(words):
+        depth += (w == "(") - (w == ")")
+        before, after = words[i - 1] if i else "", words[i + 1:i + 2]
+        names = None
+        if before == "AS" or before == "COMMIT" and w == "DROP":  # `1 AS update` names a column, `ON COMMIT DROP` a habit
+            continue
+        if block and w == "CREATE" and after and after[0] in ("TEMP", "TEMPORARY"):
+            own.update(things(words[i + 2:])[:1])
+            continue
+        if w in ("INSERT", "MERGE") and after == ["INTO"] or w == "DELETE" and after == ["FROM"]:
+            names = things(words[i + 1:i + 12])[:1]
+        elif w == "UPDATE" and before not in ("FOR", "DO") and "SET" in words[i + 1:i + 9]:
+            names = things(words[i + 1:i + 9])[:1]
+        elif w in ("TRUNCATE", "DROP", "ALTER", "CREATE", "EXECUTE") and verb not in ("WITH", "SELECT", "("):
+            if w == "EXECUTE" and (before == "IN" or "INTO" in words[i:i + 40]) and not any(
+                    x[0] in "'$" and CHANGES_IN_TEXT.match(x[1:]) for x in words[i:i + 40]):
+                continue                                          # it reads a value, or the rows of a loop
+            names = [] if w == "EXECUTE" else things(words[i + 1:])
+        elif w == "INTO" and not block and not depth and verb in ("WITH", "SELECT") and before not in ("INSERT", "MERGE"):
+            if after and after[0] in ("TEMP", "TEMPORARY"):
+                own.update(things([x for x in words[i + 2:i + 6] if x != "TABLE"])[:1])
+                continue
+            names, w = things(words[i + 1:])[:1], "SELECT INTO"
+        if names is not None and (not names or any(n not in own and not n.startswith("pg_temp.") for n in names)):
+            return w
+    return None
 
 
 def text_of(path: str) -> str:
@@ -359,8 +653,8 @@ def emptying(cmd: dict, here: str, given: str, bases: list[dict]) -> str | None:
         said_by = {k: cmd["env"].get(k) or cmd["names"].get(k) or "" for k in ("PGDATABASE", "PGUSER")}
         # with no database named, psql takes the one that is called like the user
         connected = database(last.get("dbname", "")) or said_by["PGDATABASE"] or last.get("username") or said_by["PGUSER"]
-        acts = [(what, name, base) for base, part in by_database(";\n".join([*sql, *(text_of(f) for f in files)]), connected)
-                for what, name in empties(part)]
+        parts = by_database(";\n".join([*sql, *(text_of(f) for f in files)]), connected)
+        acts = [(what, name, base) for base, part in parts for what, name in empties(part)]
     elif program == "dropdb":
         acts = [("dropdb", "", free[0] if free else "")]
     elif {"c", "clean"} & set(last):
@@ -370,6 +664,10 @@ def emptying(cmd: dict, here: str, given: str, bases: list[dict]) -> str | None:
         what = next((w for w, name, at in acts if (name if w == "DROP DATABASE" else at) in names), None)
         if what:
             return said(f"{what} empties a database that is kept", base)
+        if base.get("writes") is True and program == "psql":
+            what = next((w for at, part in parts if at in names and (w := changing(part))), None)
+            if what:
+                return said(f"{what} changes a database that is not written to by hand", base)
     return None
 
 
@@ -572,6 +870,8 @@ def judge(command: str, cwd: str, cfg: dict, depth: int = 0) -> str | None:
         why = None
         if program in ("rm", "unlink", "find") and kept:
             why = deleting(words, None if lost_track else here, cmd["names"], given, kept)
+        elif PYTHON.match(program) and kept:
+            why = deleted_by_code(cmd, None if lost_track else here, kept)
         elif program in ("psql", "dropdb", "pg_restore"):
             why = emptying(cmd, here, piped, bases)
         elif program == "gh":

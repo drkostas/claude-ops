@@ -156,8 +156,15 @@ it waited, 9 it conflicts with its base.
 It also reads whether GitHub can merge the pull request at all. A conflict with the base ends the wait after two
 looks and names the base, because no waiting changes that. Where a rule asks for up-to-date branches, a pull request
 that is only behind is brought up to date with `gh pr update-branch`, and the wait goes on for the checks of the commit
-that made. The last line then names both commits, the one it was asked for and the one it merged. In Python that is `merge_when_green(..., update_behind=True)`, off by default because it writes to the
-pull request's branch.
+that made. The last line then names both commits, the one it was asked for and the one it merged. In Python that is
+`merge_when_green(..., update_behind=True)`, off by default because it writes to the pull request's branch.
+
+Checks say what was true of the base they ran on, so two changes that are green alone can break the base together. When
+the checks began more than two hours ago and the base has gained commits since, the pull request is brought up to date
+once and merged on new checks. `--refresh-checks-after 90m` sets another age, and in Python it is `refresh_after_s`, off
+by default. When the base moves again meanwhile, it merges and the last line says so. A time that cannot be read counts
+as old. An update that alters the pull request's own change ends with exit 8, because whoever approved it approved
+something else.
 
 It reads the pull request and the checks on its head over GitHub's REST API, not through gh's GraphQL
 `statusCheckRollup`. The two APIs have separate hourly allowances, and GraphQL's can run out while
@@ -174,7 +181,8 @@ runs passed, 1 nothing to run again, 2 not done at the timeout, 3 a new run did 
 not read, close or reopen it, 5 a new run could not complete either, 8 not the `--head` given.
 
 `--method auto` uses the first of merge, squash and rebase the repository allows, so one command
-serves repositories with different settings. `--dependency-bump patch` or `minor` merges only a
+serves repositories with different settings. When the branch refuses that way (a straight history, for
+example), it takes the next one. `--dependency-bump patch` or `minor` merges only a
 dependency update a program may take on its own: opened by Dependabot or Renovate (another updater
 by `--bot LOGIN`, never any bot: a GitHub App with pull-request write is a bot too), changing only
 lockfiles and dependency manifests, every bump named in its title or body ("bump X from A to B")
@@ -475,6 +483,20 @@ The reasons are `bot_check`, `sign_in_or_payment`, `not_found`, `not_a_pdf`, `to
 
 No account is needed and nothing about you is sent. OpenAlex gives requests without a key a small daily allowance shared by everybody on the same network, so set `OPENALEX_API_KEY` when you look for many papers. Every address, each redirect included, has to lead to the public internet, and a file over 64 MB is not saved.
 
+## Split a long instruction file without losing a rule
+
+An instruction file that grew too long becomes a short front page with files beside it. The diff of
+that is thousands of moved lines, where one dropped rule is invisible. `moved-text` names each
+sentence of the old text that stands in none of the new files, with the line it had:
+
+```bash
+claude-ops moved-text main:docs/GUIDE.md docs/GUIDE.md docs/guide/ --index docs/GUIDE.md --added
+```
+
+It also names two sentences of one paragraph that no longer follow each other, a list that left its
+sentence with the colon, and with `--index` each new file that the front page does not mention.
+`--added` prints the new sentences, which is what is left to read by eye.
+
 ## Find general code in a private project
 
 A private project built over public packages tends to grow general code of its own, because that is
@@ -681,6 +703,13 @@ signatures when the fake is set and names each argument the fake cannot take, an
 itself. A parameter a caller may pass by name must have the same name in the fake (or the fake takes
 `**kwargs`), and a positional-only one needs a place. `missing(real, fake)` returns the same list
 without raising. It cannot see a function the code under test calls that the test never replaced.
+
+`python3 -m claude_ops.stand_in_scan --base origin/main` looks for the same mistake before any test
+runs. It reads the source, imports nothing, and names each fake in `tests/` that cannot take a keyword
+your branch passes more often than the base does. It matches functions by name and reports only what the
+names support. The test file must import the module of the call, and a fake passed as `run=` is never matched
+with a new keyword of `subprocess.run`. So no finding is no proof, and a finding still deserves a look.
+Exit 0 means no finding, 1 findings, 2 that it could not run. `--tests` gives other test files.
 
 ## Tools for a repository many chats change
 
@@ -893,6 +922,9 @@ release that a chat starts therefore crawls whatever its priority says. `own-sha
 command as an Interactive job, which is a group of its own. With 800 programs in the terminal's group and a
 load of 310, a busy program got 4 percent of a core when a chat started it and 56 to 60 percent this way.
 
+Give work that somebody waits for `--nice 0`. zsh starts every job behind a `&` at nice 5, and the command would keep
+that. A test run of a release did, at a load of 280. It ended 5 tests a minute, and about 150 from the moment it had nice 0.
+
 The command keeps the folder, environment, limits, input and output of the caller, gets the caller's
 SIGTERM, SIGINT and SIGHUP, and is stopped when the caller is killed. Its share is taken from everything else,
 so it is for the one thing somebody waits for. Without launchd (on Linux, say) the command runs in the
@@ -918,6 +950,10 @@ nothing, and is reported as "not proved" (exit 2) and never as closed. A way tha
 
 With `--browser` a Chromium without a window runs in the box too, started with `--no-sandbox`. It opens the pages that
 `--reach` names, and no link in them can reach another address or open another app.
+
+With `--https` the command may look up names and reach port 443 of every other machine, for a program that reads web pages.
+Port 443 of this Mac stays closed. macOS cannot tell the internet from the machines at home, so a router that answers on
+that port can be reached too. Such a command can send out whatever it may read, so name in `--read` only what may leave.
 
 A server that the box may reach stands outside it and acts with its own rights. A database administrator can start
 programs through it, for example. So start a database server in a box of its own, with `--database` for its shared
@@ -1014,6 +1050,23 @@ renamed over it only while it still holds those bytes, and read and rebuilt agai
 program wrote meanwhile. A copy of what it replaced is kept unless `--no-backup` is given. The
 parked file is written with mode 0600, since definitions hold keys.
 
+## Keep rarely used tools out of the start of a session
+
+Claude Code puts the full text of its own tools, and of a server that asks for it, in front of every session, and the model reads it again with every step. A tool you use once a week costs as much there as one you use all day. `waiting-tools` is a small add-on for Claude Code that moves the tools you name behind the tool search. Nothing is taken away. Claude still sees each name in its list and loads the text when it needs the tool, which takes one step more.
+
+Name them in `~/.claude/settings.json`, separated by commas. A name that ends in `*` stands for every tool that begins so.
+
+```json
+{
+  "env": { "CLAUDE_CODE_PLUGIN_DIRS": "/path/to/claude_ops/mods/waiting-tools" },
+  "pluginConfigs": { "waiting-tools@inline": { "options": { "tools": "mcp__docs__*, Workflow, ReportFindings" } } }
+}
+```
+
+`python3 -c "import claude_ops, pathlib; print(pathlib.Path(claude_ops.__file__).parent / 'mods' / 'waiting-tools')"` prints the path. Until you name a tool the add-on changes nothing, and `ToolSearch` never waits. A session takes the change at its next start. The two lines out of the file bring everything back. `/context` shows what stands in front and what waits. In a session with 19 tools in front, naming 12 of them took about 12,000 tokens off the start. The add-on needs Claude Code 2.1.280 or later and about 20 MB of memory in each session.
+
+For one MCP server alone you need no add-on. `"alwaysLoad": false` in its entry does the same.
+
 ## Run one MCP server for every session
 
 ```bash
@@ -1106,6 +1159,7 @@ if __name__ == "__main__":
 - `refused()` says since when new versions are refused (`since`), so a tool can stay quiet about a fault that the next version ends.
 - Nothing changes while git is still writing the checkout.
 - A program that uses this for some sessions only calls `run` when `live_server.begun()` says that it took over or is tried for that, whatever its list says by then.
+- A session may also keep a tool's `outputSchema`, and then rejects an answer without structured content, possibly after the tool has done its work. `live_server.holds_schema()` is True when the session was given a list with one, by this version or an earlier one, so a program that stopped declaring them can go on answering with structured content. It is already right when `start` registers the tools. After a takeover from a claude-ops that did not record this, it is True.
 - `live_server.running()` lists the servers with the commit each one runs, so a tool that restarts sessions for new code can leave these alone.
 
 The change costs the server's start twice for the first server that takes a version and once for every other one, and only when a call comes. It works on the lines of the transport, so it needs no MCP library and works with any. A session may keep the description of a tool it has loaded, so a new version should still accept the arguments of the old one, or say plainly what changed.
@@ -1150,6 +1204,25 @@ A script can run `python3 -m claude_ops.clone_tree SRC DST`, which exits 1 with 
 
 The destination must not exist. Links stay links, and modes and the times of files are kept. Folders get the time of the copy. On a file system that cannot clone, the entries are copied. A failure raises `OSError` and removes the part that was made.
 
+## New worktrees that take no space
+
+Every git worktree holds its own copy of every file, though most are the same in all of them. `share-files` lets a new one share those with a checkout that stays, on APFS. A program that changes a file later gives that folder its own copy, and the others stay as they are.
+
+```bash
+claude-ops share-files ~/work/app-new-idea ~/work/app
+# 2155 files share their place now (54.6 MB), 1 stay their own
+```
+
+Afterwards git reads every shared file and compares it with the commit. One that differs, because somebody changed it in the other checkout meanwhile, is written again by git. Unsaved work in the new folder stays as it is.
+
+Use it before anything works in the new folder. git's `post-checkout` hook is the right place, because `git worktree add` waits for it. With `--hook` the command prints nothing and always exits 0, so a folder that cannot share is a normal folder.
+
+```sh
+#!/bin/sh
+case "$1" in *[!0]*) exit 0 ;; esac    # only a new worktree comes with a first word of zeros
+python3 -m claude_ops.share_files --hook "$HOME/work/app" --under "$HOME/work"; exit 0
+```
+
 ## Write a log line only when its state changes
 
 A job that runs every minute writes the same "still waiting" line every minute. `state_log` reads the log back and writes such a line only when what it says changes.
@@ -1167,8 +1240,11 @@ for line in due(lines, ["/path/to/job.log", "/path/to/job.log.1"]):
 ## See what a Mac does not say about itself
 
 ```python
+import os
+
 from claude_ops import footprint, kernel_memory, proclist, spotlight
 proclist.starts(), proclist.STARTS_LIMIT              # (389012770, 2147483648)
+proclist.terminals([1, os.getpid()])                   # {1: False, 4711: True}
 spotlight.known(["/System/Applications", "~/Documents"])   # {'/System/Applications': 65, '~/Documents': 0}
 spotlight.behind_hours("~/Library/Application Support/me/search-proof")   # 0.0, the hours of new files it does not know
 sizes = footprint.every_gb()                          # {pid: GB} for every user's processes, the largest first
@@ -1177,7 +1253,17 @@ both = footprint.every_size()                         # {pid: Size(footprint=3.9
 footprint.packed_by_nobody_gb(both, kernel_memory.read_compressor().pages)   # 54.8
 ```
 
-Four things that go wrong on a Mac that runs for weeks, each without a message. The kernel numbers processes in a signed 32-bit number that only a restart sets back, and a Mac that runs tests all day can use it up within weeks. `starts()` reads how far it is, in about 2 milliseconds and with no program started. Spotlight can lose a folder and still say that indexing is enabled, so `known()` counts what it finds. It can also keep the old files and learn of no new one, so `behind_hours()`, called once an hour, leaves a small file each time and asks whether the search knows the earlier ones. And a background program of macOS can grow by gigabytes, which `footprint_gb` cannot read because it belongs to another user. `every_gb()` asks `top` once for all of them, and `largest_of_macos()` finds that program behind a browser that is larger still. `every_size()` also says how much of each program macOS has compressed, and `packed_by_nobody_gb()` what is left over, compressed memory that belongs to no program any more and that no list of programs shows. Each answers None when it could not look.
+`terminals()` says which processes have a controlling terminal, so a run that a script or a service started is told from one in a terminal window (`config.terminals()` asks `ps` where there is no such kernel). Four things that go wrong on a Mac that runs for weeks, each without a message. The kernel numbers processes in a signed 32-bit number that only a restart sets back, and a Mac that runs tests all day can use it up within weeks. `starts()` reads how far it is, in about 2 milliseconds and with no program started. Spotlight can lose a folder and still say that indexing is enabled, so `known()` counts what it finds. It can also keep the old files and learn of no new one, so `behind_hours()`, called once an hour, leaves a small file each time and asks whether the search knows the earlier ones. And a background program of macOS can grow by gigabytes, which `footprint_gb` cannot read because it belongs to another user. `every_gb()` asks `top` once for all of them, and `largest_of_macos()` finds that program behind a browser that is larger still. `every_size()` also says how much of each program macOS has compressed, and `packed_by_nobody_gb()` what is left over, compressed memory that belongs to no program any more and that no list of programs shows. Each answers None when it could not look.
+
+## Find the browsers that tests left running
+
+```bash
+claude-ops left-browsers
+# 0.04 GB in 3 process(es) since 2026-01-01 11:52, first pid 4711, /var/folders/.../T/audit-x1
+# 1 browser(s) left behind, 0.04 GB
+```
+
+A test or a page audit that is ended before it closes its browser leaves it running, with no window that shows it. `left_browsers.left()` finds those whose starter is gone, that have no window (`--headless`) or a profile in a temporary folder, and that have run for three hours. A person's own browser never counts. It ends nothing, and the profile folder often names the tool that has to be repaired.
 
 ## Notice a Mac that stands still
 
@@ -1188,7 +1274,7 @@ standstill.held_up("~/Library/Logs/standstill/standstill-20260101T120000Z.txt")
 # [('turnstile waiting for editor [1710], kernel mutex owned by kernel_task [0]', 10), ...]
 ```
 
-When a Mac answers nobody for about a minute and a half, its kernel ends it on purpose, and the report shows only what happened to run at that moment. A standstill that passes says more. `watch()` asks three small things every 10 seconds (a file made safe on the disk, a program started, a user's name looked up), and calls you once when one of them has had no answer for 30 seconds, or when the watcher itself got no turn for that long. `picture()` then lets macOS's `spindump` write down what every program waits for. It needs root, and by default asks `sudo -n`. `held_up()` reads the owners of the locks out of it. A picture holds the paths of running programs, so keep it private.
+When a Mac answers nobody for about a minute and a half, its kernel ends it on purpose, and the report shows only what happened to run at that moment. A standstill that passes says more. `watch()` asks three small things every 10 seconds (a file made safe on the disk, a program started, a user's name looked up), and calls you once when one of them has had no answer for 30 seconds, or when the watcher itself got no turn for that long. `picture()` then lets macOS's `spindump` write down what every program waits for. It needs root, and by default asks `sudo -n`. `held_up()` reads the owners of the locks out of it. `taken_at()` says when it really began, because in a complete standstill `spindump` itself has to wait too. A picture holds the paths of running programs, so keep it private.
 
 ## The adb server's log under a size
 
@@ -1217,6 +1303,21 @@ r = cap("/path/to/app.log", max_bytes=10 * 2**20, keep_bytes=2 * 2**20)   # r.cu
 
 A program that writes at its own offset instead (a file opened without `O_APPEND`) would leave a hole of zero
 bytes at the top after the cut, so use it only on logs opened for appending.
+
+### How a long command ended
+
+A chat that waited for a long command opens its log, searches it for what failed, and reads its last lines. `log-end` gives those lines at once, at most 30 of them, short enough to put into the message that wakes the chat:
+
+```bash
+claude-ops log-end /path/to/run.log
+```
+
+```python
+from claude_ops import log_end
+end = log_end.read("/path/to/run.log", start=size_before_the_run)   # end.lines, end.how ("exit 1"), end.total, end.hidden
+```
+
+It shows the first lines that report a failure and then the last lines, and says how many are left out between them. When there is not room for all of them, the last lines get what the failures and the very last line leave. `end.how` is the exit or the signal that `claude-ops detach` writes at the end of its log. A line that shows a password or a key is left out, as `claude-ops secret-lines` finds it, so one with no name beside it can stay.
 
 ## One heavy job at a time
 
@@ -1277,6 +1378,12 @@ These are Python modules, for a script or a scheduler that looks after many chat
 - `claude_ops.paths.memory_folder(cwd)` gives the folder Claude Code keeps auto memory in for a conversation started in `cwd`. Every worktree and subfolder of a git repository shares the main checkout's (`paths.repository_root`), and a folder in no repository has its own. It reads `.git` and `commondir` rather than running git, so a removed worktree answers from its own path.
 - `claude_ops.move` moves a conversation's files to another project folder so `claude --resume` finds it there. Every copy is checked before an original leaves, and the originals are kept.
 - `chat.claude_command` and `chat.resume_command` build the start and resume lines for a named chat with Remote Control. The permission mode is an argument with no default. `mcp_config` gives the chat only the MCP servers in a file of its own (`--strict-mcp-config --mcp-config <file>`). A restart keeps both flags, and `update.resume_line(..., mcp_config=...)` gives a running chat a file, or with False every server again, at its next restart.
+- `claude_ops.kept_rules` keeps long CLAUDE.md files loaded when a conversation is compacted. Claude Code reads them anew each time and writes them to the prompt cache again. `kept_rules.keep(files, folder)` writes a copy that `claude_command(..., kept=...)` puts into the system prompt, which stays cached and is shared by every session of one model. A small hook, named in the settings file it writes, gives helpers the text too, those of a workflow's script included, and adds after a compaction the lines that changed since the start. Give a running conversation this line only with a compaction right after it, because it has the text from then on (`kept_rules.loaded`). After a change that is too long for the hook, the next start gets a new copy, and `kept_rules.fits` says which sessions need one. A running session then gets the changed lines in one file, or the new text whole when the list of changes would be longer, and the hook refuses calls that change something until the conversation shows that file. Tools and command lines that only read are not refused, nor are the tools named in `ways_out`, with which a session asks for a new start. A missing copy stops the start with an error.
+- `claude_ops.hooks.rule_at_act` is a hook that puts a rule in front of a session right before the act that needs it, so a session can start with few rules and still gets each one in time. A JSON file names the moments, such as a push or a changed file, and the rules each one brings. The call is refused once with the whole text and passes when it is sent again. After a compaction the rules come again. `--whole` names a file with all rules, which a session is told to read when the settings are broken. `python3 -P -m claude_ops.hooks.rule_at_act --config FILE --whole ALL-RULES --check` names rules that no moment brings.
+- `claude_ops.hooks.guide_count` is a hook that counts whether a session was shown a whole guide before an act that needs it. It never refuses a call and prints nothing. The moments are those of `rule_at_act`, each may have an `unless`, and the rules file maps each guide to `{"file": path}`. A guide is whole when every one of its lines was shown since the last compaction, on the branch of the conversation that goes on, for example in one or several reads. A search that shows a few lines is not enough. Each act of a described kind adds a line for each guide to `guide-count.jsonl` beside the log of `rule_at_act`. The line holds the title of the session when it has one, and never the command, a path or any text of the conversation. `python3 -P -m claude_ops.hooks.guide_count --sum` prints the totals for each guide, and `--config FILE --check` says what is wrong in the settings.
+- `claude_ops.hooks.first_edit_flows` holds two flows for the first edit of a file git tracks, run by `claude_ops.hooks.flows`. `history` shows the session the commits that last changed the edited lines, following renames. `claim` holds the edit once, in the repositories you name, until the conversation holds a call of your claim tool for the file. The module's own text has the settings.
+- `claude_ops.hooks.standing_text` is a hook for SessionStart and UserPromptSubmit that keeps the text of one file in front of every session, also after a compaction. It adds the whole text word for word when a session begins and after each compaction, and in a running session at its next turn. It looks into the transcript whether the text arrived, adds it again when it did not, and adds a changed file once. It adds nothing in the middle of a turn, and after two tries that did not arrive it writes a fault and is silent until the next compaction. A text longer than one hook may add goes in parts of whole sections, one command with `--part N --of M` for each, and `--check` says how many it needs. `--quiet S` adds nothing until S seconds after a person's last message, `--sent REGEX` names the messages of a program, and `--kept FOLDER` leaves out a session whose kept rules hold the text. `--arrived TRANSCRIPT` prints what a session has and since when. A fault stops nothing and goes to `faults.log` in its state folder.
+- `claude_ops.touch` keeps a closed conversation in Anthropic's prompt cache, so that opening it later reads it instead of writing it again whole. `touch.touch(resume_command, folder)` starts Claude Code with the line that would open the conversation, as a copy that is not kept, and ends it as soon as the answer begins. It says how much was read and how much was written (`found_nothing` is true when the conversation was not cached any more). The conversation's file does not change, and no hook and no MCP server runs. A caller looks at the time of the last answer first, because a touch after the cache has run out, or on another account, pays for everything.
 
 Every function that starts a process takes `env`, for callers that build their child environment themselves.
 
@@ -1385,6 +1492,23 @@ when = cron.due("0 10 * * sat", last_run, now, zone="Europe/Berlin")   # None, o
 
 The wall time stays the same across a clock change: Saturday 10:00 in Berlin is 09:00 UTC in
 winter and 08:00 UTC in summer. `cron.parse` raises ValueError for a schedule that is not one.
+
+## Move a due date back to a banking day
+
+A payment to another bank is not carried out on a weekend or a bank holiday. An instant payment is not bound
+to this. `claude_ops.bank_days` says on which days such a payment is carried out and moves a date back to the
+last of them, into the month before when it has to. For Greece that leaves out the national holidays and the
+days the European payment system TARGET is closed, such as Good Friday and Easter Monday of the Western Easter.
+
+```python
+import datetime
+from claude_ops import bank_days
+bank_days.last_banking_day(datetime.date(2027, 1, 1), country="GR")   # datetime.date(2026, 12, 31)
+```
+
+Greece (`"GR"`) is the only country so far, with its fixed holidays and the four that follow Orthodox Easter,
+for the years 1900 to 2099. A holiday that is moved or added for a single year is not known to it.
+The functions take a `datetime.date`. A `datetime` is refused, so pass its `.date()` in the time zone you mean.
 
 ## End a block of database reads after a time
 
@@ -1498,6 +1622,29 @@ shortened record gains `shortened_from`, the length of its full text, and a reco
 `shortened_from` keeps its own value, so a record shortened twice still gives its first full length.
 `indent` and `default` are `json.dumps`' own.
 
+## Check that a shorter answer lost nothing
+
+When a tool's answers are made shorter, `claude_ops.answer_diff` compares the old answer with the new one and lists what is gone.
+
+```python
+from claude_ops.answer_diff import missing, unused
+
+dropped = {"meta.took_ms": "nobody reads it"}
+reworded = {"There are {n} files in {dir}.": "{dir}: {n} files"}
+used = set()
+for old, new in situations:  # pairs of strings, as many situations as you have
+    assert missing(old, new, dropped, reworded, used) == []
+assert unused(used, dropped, reworded) == []  # entries that no situation needed
+```
+
+Two JSON objects or lists are compared field by field. Every old value has to be at the same path in the new answer, which may hold more. A path is written `a.b`, an item of the list `a` is `a[]`, and a key that holds a dot or a bracket is `["a.b"]`. A list may be reordered, as long as every old item has a new item of its own that holds all of it.
+
+Anything else is compared as text, as is each string inside JSON. Every old sentence has to be a whole sentence of the new text, in any order. A sentence ends at a line break, or at a `.` or `!` that a blank and a capital letter follow. It goes on after a `?`, a number or a common abbreviation, so `1. Stop the server` is one sentence. An abbreviation it does not know still ends a sentence before a capital letter. When it reports a sentence that is there, a line break in the new answer makes the end clear.
+
+Order is not checked. A line that moved under another heading, a pair `[5, 10]` that became `[10, 5]`, and a repeated line of text that is now there once are not reported.
+
+A dropped path also covers everything under it, and a value there that changed. A reworded template is one sentence. Both sides have the same `{name}` places, with the same values.
+
 ## Know when a session finished or stalled
 
 A background agent or a chat you handed work to can stop moving without saying so. A tool call that never returns and a usage limit both look like work in progress. `claude-ops stall` waits on the session's transcript and exits when something happened.
@@ -1533,6 +1680,65 @@ later, and an interrupted run goes on where it stopped. `spent` adds the quarter
 level or work item, in dollars at list price and in tokens, and counts the youngest time fresh. A quarter that nobody
 counted is named under `uncounted` and never read as zero. In Python, `claude_ops.meter_slots.totals(cuts, by=...)`
 takes any moments to cut at, for example the midnights of a week.
+
+## What every Claude model costs, in one table
+
+Prices written into a script go stale without anybody noticing. `model-prices` reads Anthropic's public price page, with no key, and keeps the numbers in one file that every script can ask:
+
+```bash
+claude-ops model-prices --update   # read the page now. Once a day is enough
+claude-ops model-prices            # the table, how old it is and what changed
+```
+
+```python
+from claude_ops import model_prices
+model_prices.cost("claude-opus-5-6", input=1200, read=90_000, write_1h=3000, output=800)   # one request, in dollars
+model_prices.rates("claude-haiku-5-5", prompt=150_000).output                              # its price for long prompts
+```
+
+It has the five prices of each model the page names (input, loading the cache for 5 minutes or an hour, reading it again, output) and the steps of a model whose price depends on the length of the prompt. When the page cannot be read or looks different, the old table stays as a whole, and the answer says why and how old it is. A model that is not in it raises `UnknownModel`. An effort level has no price of its own, since it only changes how many tokens are written. Fast mode, batches and a fixed region are not in the table.
+
+Some numbers stand on no price page, for example what a dollar of each model takes from a subscription limit. The same file keeps them, and refuses one that does not say how it is known:
+
+```bash
+claude-ops model-prices --keep numbers.json   # {"limit/opus": {"value": 60, "low": 55, "high": 65, "unit": "...", "how": "measured", ...}}
+claude-ops model-prices --efforts             # which effort levels each model has in Claude Code, and where it starts
+```
+
+`how` is measured, published or calculated. Each number names who found it, on what, its source and its unit, and a measured one also its range and the number of cases. When a new value is outside the range of the last one, it is kept and named, because then the range or the limit was not what you thought. A day without a result (`"value": null` with `why`) keeps the last good number with its own date. In Python these are `model_numbers.keep` and `model_numbers.value`.
+
+## Which model does this job
+
+A cheap model does many small jobs as well as a large one, and a test says whether it did. `pick-worker` gives each job to the worker that costs least on average, and to the next one when the check fails. No model decides in it. Every result changes the next choice, so a model that gets worse at one kind of job loses it after a few failures and gets one job in ten to come back.
+
+```bash
+claude-ops pick-worker before card.json --folder copy     # the check has to fail before the work begins, or it proves nothing
+claude-ops pick-worker choose card.json                   # the worker, its model and effort, and why, with the numbers
+claude-ops pick-worker after card.json --folder copy --worker small --price 0.36   # runs the check and keeps the result
+claude-ops pick-worker choose card.json                   # done, or the next worker, who starts in a fresh copy
+claude-ops pick-worker show                               # how each worker does in each kind of job
+```
+
+A card is one JSON object:
+
+```json
+{"id": "job-1", "kind": "small-code", "what": "Round half up in total()", "where": ["shop"], "writes": ["shop/total.py"],
+ "from": "4f1c2d9e", "done_when": "A total of 0.5 is 1", "not_allowed": ["a change of the test"],
+ "check": {"name": "pytest", "args": ["tests/test_total.py"]}, "tests": ["tests/test_total.py"], "waits": false, "tokens": 900}
+```
+
+Your config names the workers, the kinds of jobs and the checks (`python3 -m pydoc claude_ops.pick_worker` has every field). It can keep files and words away from cheap models, ask for a trial with at least half right before a model may write code, and name conditions that you confirm at each call with `--held`. A card can only name a check from your config, never bring a command. Whatever is missing or unknown in a card never goes to a cheap model. A job that only looks something up can be checked as well. The worker writes the exact words and their file as JSON, and `claude-ops pick-worker quotes answer.json docs` says whether they stand there. For code, a changed test or a change outside `writes` is a failed try, even when the check passes. So is a changed file that your config keeps for the strongest worker, whatever the card says. A card that writes a folder in which such a file could lie goes to the strongest worker, and a pattern in `writes` makes the card unclear.
+
+`choose` only answers. It starts nothing, and you start the worker in whatever way you do that. The result of a job counts as right when its check passes, so `pick-worker to-read` lists the ones that somebody should still read, and `read --wrong` turns one around.
+
+## How much of your limit is used, in tenths of a point
+
+```bash
+claude-ops meter limits                      # one reading, kept and printed
+claude-ops meter serve --limits-every 90     # the collector keeps one every 90 seconds as well
+```
+
+A status line shows whole points of the weekly limit, and one point can be hours of work. Claude Code itself knows tenths, and this asks it with its own request for the usage. That uses no model, so it costs nothing of the limit, and takes about a second. The readings stand in the table `limits` of the meter's store, beside the tokens of each minute, with the account and the time. It reads no sign-in, so only the account Claude Code is signed in to has readings. The request is not documented, so a new version of Claude Code may change it. A reading that fails is said in the collector's log with its reason and never kept as a number.
 
 ## What each kind of token costs your weekly limit
 
@@ -1640,18 +1846,20 @@ The installed hooks run as `claude-ops hook <name>`. To run one through the inte
 
 `context-check` and `context-mark` (PostToolUse and PostCompact hooks). In a long chat, the summary Claude Code writes when the context is full can lose details. These hooks count the tokens written since the last compaction with Anthropic's count_tokens API, and at 85% of the context they tell Claude to write its own structured summary first and then run /compact. They need an Anthropic API key in `~/.claude/anthropic-api-key` (or the file in `CLAUDE_OPS_API_KEY_FILE`). A small chat never calls the API. The limit, the threshold and the /compact prompt are settings, listed at the top of `hooks/context_monitor.py`.
 
-`no-session-links` (PreToolUse hook, on Bash, Write, Edit, MultiEdit and the GitHub MCP tools). Claude Code can be told by its own environment to end each commit with a line that names the session, and a session id is a durable pointer into a private conversation. This hook refuses a tool call that would put a link to a Claude Code session (a `claude.ai/code/` address), a `Claude-Session` trailer or the id of a session transcript on this machine into git, GitHub or a file inside a repository. On a `git commit` it also scans what the commit would record: the staged changes, the tracked changes too for `-a` or when the same command runs `git add`, and the files such an add names, which are not staged yet when the hook runs. It follows `git -C <dir>`, the options before the subcommand and a `cd` earlier in the command, and a refusal names the file and line, never the id. A commit made where the hook cannot see it (inside a script, by `cherry-pick` or `am`) is read at `git push`, which is refused when a commit no remote has yet carries one. Transcripts are read from `~/.claude/projects`, or from `CLAUDE_CONFIG_DIR` when it is set. On anything unexpected it lets the call through: a broken hook must never stop work. A step that only reads, and hands nothing on, may name an id beside a command that publishes, so reading a log whose folder is named for a session beside a `gh pr view` goes through. Every other step is read, and a line with a step the hook does not know (another program, a function, a shell fed by a pipe) is judged whole. A path that holds an id goes through where it only says where a file is (`gh pr comment 5 -F /tmp/<id>/note.md`), and is refused where it becomes text a reader sees: the output of `ls` or `find` piped into a comment, a variable or a `$(...)` inside a `--body`, or a listing written into the file that is sent or committed. A program the hook does not know may print each word it is given and the folder it runs in, so both count as text, and an error message that goes the same way as the output names its file. A file that is sent is read also when its name comes from a loop, from the output of a command such as `ls`, from `read` or from a default (`${F:-note.md}`), up to 50 values, and a name the line does not show (`mktemp`) is not followed. So is one whose text reaches the command on its standard input, through `<`, `exec <`, a `<(...)`, a `$(cat FILE)` in a here-document, or a pipe from a group, a loop or a program that prints its files (`cat`, `head`, `sort`, `awk` and their like). Which part such a program prints is not known, so the whole file is judged. A file that only a program's own script names (`sed '1r FILE'`) is not followed, nor is what any other program prints.
+`guide_files` (PreToolUse hook on Skill, and SessionStart hook on compact). Claude Code puts the text of every skill a session opened back after each compaction, for as long as the conversation lives. For a guide to one job that is text the model reads again long after the job. This hook answers the call with the path of the skill's file and asks for the Read tool, because the text of a file does not come back. After a compaction it names those files in one line, so that a job that still goes on can read its guide again. `--keep <skill>` opens a skill as before, which you want for one that holds rules and for a long one that a job needs over many compactions. A skill whose text is made at the call, that runs in a helper, or that brings tools, a model or an effort always opens as before. Run it as `python3 -P -m claude_ops.hooks.guide_files`.
+
+`no-session-links` (PreToolUse hook, on Bash, Write, Edit, MultiEdit and the GitHub MCP tools). Claude Code can be told by its own environment to end each commit with a line that names the session, and a session id is a durable pointer into a private conversation. This hook refuses a tool call that would put a link to a Claude Code session (a `claude.ai/code/` address), a `Claude-Session` trailer or the id of a session transcript on this machine into git, GitHub or a file inside a repository. On a `git commit` it also scans what the commit would record: the staged changes, the tracked changes too for `-a` or when the same command runs `git add`, and the files such an add names, which are not staged yet when the hook runs. It follows `git -C <dir>`, the options before the subcommand and a `cd` earlier in the command, and a refusal names the file and line, never the id. A commit made where the hook cannot see it (inside a script, by `cherry-pick` or `am`) is read at `git push`, which is refused when a commit no remote has yet carries one. Transcripts are read from `~/.claude/projects`, or from `CLAUDE_CONFIG_DIR` when it is set. With `--refuse-coauthor` (off by default, as in `python3 -P -m claude_ops.hooks.no_session_links --refuse-coauthor` or in the `args` of a hook chain step) it also refuses, in the same places as a `Claude-Session` trailer, a line that is a `Co-Authored-By` trailer naming Claude, in any letter case, or any trailer with `noreply@anthropic.com`. A trailer that names another co-author and a sentence that only mentions one go through. On anything unexpected it lets the call through: a broken hook must never stop work. A step that only reads, and hands nothing on, may name an id beside a command that publishes, so reading a log whose folder is named for a session beside a `gh pr view` goes through. Every other step is read, and a line with a step the hook does not know (another program, a function, a shell fed by a pipe) is judged whole. A path that holds an id goes through where it only says where a file is (`gh pr comment 5 -F /tmp/<id>/note.md`), and is refused where it becomes text a reader sees: the output of `ls` or `find` piped into a comment, a variable or a `$(...)` inside a `--body`, or a listing written into the file that is sent or committed. A program the hook does not know may print each word it is given and the folder it runs in, so both count as text, and an error message that goes the same way as the output names its file. A file that is sent is read also when its name comes from a loop, from the output of a command such as `ls`, from `read` or from a default (`${F:-note.md}`), up to 50 values, and a name the line does not show (`mktemp`) is not followed. So is one whose text reaches the command on its standard input, through `<`, `exec <`, a `<(...)`, a `$(cat FILE)` in a here-document, or a pipe from a group, a loop or a program that prints its files (`cat`, `head`, `sort`, `awk` and their like). Which part such a program prints is not known, so the whole file is judged. A file that only a program's own script names (`sed '1r FILE'`) is not followed, nor is what any other program prints.
 
 `public-voice` (PreToolUse hook, on the same tools). Someone who keeps private projects beside public ones has words that must never reach the public side (the names of private projects and machines, internal paths and addresses, personal details). This hook refuses a tool call that would put one into a repository that is public on GitHub. It reads the content of a Write or Edit, a `git commit` or `git tag` message, a `gh pr`, `gh issue`, `gh release`, `gh repo` or `gh api` text, the text a here-document, `echo` or `printf` writes into a file there and the new text a `sed -i` or `perl -i -p` substitution puts in one, what a `git commit` would record and what a `git push` would publish (read the same way `no-session-links` reads them, file names and messages included), and a GitHub MCP call that writes. The words are regular expressions in a JSON file kept outside every repository (`~/.config/claude-ops/public-voice.json`, or the file named in `CLAUDE_OPS_PUBLIC_VOICE_CONFIG`). The module docstring in `hooks/public_voice.py` describes its keys, among them words allowed only in the user's own personal repositories and lists another program keeps in its own file. Without that file nothing is refused. Facts that must not even stand in a refusal, such as a birth date, go into `hidden_terms`. For them the refusal names the place and not the words, and `--terms` leaves them out. `python3 -P -m claude_ops.hooks.public_voice --terms` prints the list for a CI check that reads it from a secret. Visibility is asked with `gh repo view`, only when a term matched, and cached for six hours.
 
-`protected-checkouts` (PreToolUse hook, on Bash, Write, Edit, MultiEdit and NotebookEdit). Some folders are production checkouts that only a deploy step should move: a service runs from them, and the deploy moves them to a new commit only after its tests passed, then restarts what changed. This hook refuses a git command that would change one by hand (checkout, reset, pull, merge, commit and the rest, reached by `cd`, `git -C` or `--work-tree`, with the folder named directly or through a variable the same line assigned), a `git worktree remove` or `move` of one, and a write or edit of a file inside one. Reading stays allowed (log, show, status, diff, fetch, `stash list`), and so does `git worktree add` of a new folder. The folders are regular expressions in `~/.config/claude-ops/protected-checkouts.json` (`{"patterns": ["/worktrees/[^/]+-live(/|$)"]}`, or the file named in `CLAUDE_OPS_PROTECTED_CHECKOUTS_CONFIG`), or `--pattern` when run as `python3 -P -m claude_ops.hooks.protected_checkouts`. Without patterns nothing is refused.
+`protected-checkouts` (PreToolUse hook, on Bash, Write, Edit, MultiEdit and NotebookEdit). Some folders are production checkouts that only a deploy step should move: a service runs from them, and the deploy moves them to a new commit only after its tests passed, then restarts what changed. This hook refuses a git command that would change one by hand (checkout, reset, pull, merge, commit and the rest, reached by `cd`, `git -C` or `--work-tree`, with the folder named directly or through a variable the same line assigned), a `git worktree remove` or `move` of one, and a write or edit of a file inside one. Reading stays allowed (log, show, status, diff, fetch, `stash list`), and so does `git worktree add` of a new folder. The folders are regular expressions in `~/.config/claude-ops/protected-checkouts.json` (`{"patterns": ["/worktrees/[^/]+-live(/|$)"]}`, or the file named in `CLAUDE_OPS_PROTECTED_CHECKOUTS_CONFIG`), or `--pattern` when run as `python3 -P -m claude_ops.hooks.protected_checkouts`. Without patterns nothing is refused. A command that starts a shell script runs what stands in the file, which the hook does not see on the line. With `"scripts": {"mode": "refuse"}` in the file it reads such a script as if its lines had been typed (up to 64 KB, one level deep, also behind `claude-ops detach --`). A Python file and a script that `xargs` starts are not read. `"mode": "count"` tries this out first. It refuses nothing and writes the time and the script's path into a log for each script it would refuse, or could not read.
 
 `merge-gate` (PreToolUse hook, on Bash and the GitHub MCP server's `merge_pull_request`). Some repositories merge only through a ship script, which runs the whole suite on the branch rebased onto the newest main branch, under a lock, before it merges. This hook refuses a session's own merge in one of them: `claude-ops merge`, `gh pr merge` (with `--repo`, or run in a clone of it), `gh api -X PUT repos/<owner>/<name>/pulls/<n>/merge`, and the MCP server's merge. The ship script runs its merge from its own process, not as a session's tool call, so it goes through. The repositories are in `~/.config/claude-ops/merge-gate.json` (`{"repositories": ["example-org/service"], "message": "Ship it with tools/ship.sh."}`, or the file named in `CLAUDE_OPS_MERGE_GATE_CONFIG`), or `--repo` when run as `python3 -P -m claude_ops.hooks.merge_gate`. Without repositories nothing is refused.
 The same file may hold an `approval` list, for repositories whose pull requests merge by hand once someone approved the head being merged (`{"approval": {"repositories": ["example-org/library"], "command": ["approved"], "message": "Ask the reviewer."}}`). For a merge in one of them the hook reads the pull request's head from GitHub when the call is made and runs the command with the repository, the number and that sha. Exit 0 lets the merge through. Anything else refuses it with the command's last line, and so does a command that fails, does not answer within `timeout` seconds (20), a head GitHub does not give, or a merge whose number the hook cannot read. A merge that would take a later head is refused there too (`gh pr merge --auto`, `claude-ops merge --follow-head`, and GraphQL's `enablePullRequestAutoMerge` in any repository while the list is set), and so is a command the hook cannot read that names `merge` and a listed repository.
 
 `guarded-labels` (PreToolUse hook, on Bash and the GitHub MCP tools). Some labels change what a tool does with a pull request, such as one that sends it ahead of a merge queue. Every session on a machine usually signs in to GitHub as the same account, so any of them can add such a label. This hook refuses a session's own addition of a guarded label unless the rule names that session: `gh pr edit` or `gh issue edit` with `--add-label`, `gh pr create` or `gh issue create` with `--label`, a `gh api` write to an issue's labels whose fields or JSON name it, and a GitHub MCP call whose `labels` name it. A program that adds the label from its own process, after its own check of who asks, goes through. Taking a label off is never refused. The rules are in `~/.config/claude-ops/guarded-labels.json` (`{"rules": [{"repositories": ["example-org/service"], "labels": ["queue:first"], "sessions": ["<session id>"], "message": "Ask the release session."}]}`, or the file named in `CLAUDE_OPS_GUARDED_LABELS_CONFIG`, or `--config` when run as `python3 -P -m claude_ops.hooks.guarded_labels`). A rule with no sessions refuses every session, and one with no repositories applies to every repository. Without rules nothing is refused.
 
-`mail-guard` (PreToolUse hook, on the mail tools it is configured for). A session that can send mail can send it anywhere, and a sent message cannot be taken back, while a person reads a draft before it goes. This hook lets a draft through and logs it, and lets a send through only when a rule allows it (the account, the thread and every recipient in To, Cc and Bcc match one rule) or when an unused, unexpired approval record for exactly that message (account, recipients, thread and a hash of the body) is in the approvals folder, which it then marks used. A record that lists `attachments` (`[{"name": ..., "sha256": ...}]`) also approves exactly those files, so the hook reads each file the send attaches and refuses a different number of files, a file whose contents are not an approved one, or a file it cannot read or that is not named by an absolute path. Order and file names do not count, contents do, and a record without the field leaves attachments alone. Whatever the person approves with writes those records. The session runs as the same user, so it could write a record itself. With a `verify` command in the configuration the hook never reads the folder and asks that command about the exact message (the account, the recipients, the thread, the hash of the body and every attached file with its hash, as JSON on its standard input), and only exit 0 with `allow` as the first line lets the send through. A send or a draft with a line break in an address, the subject or another argument that becomes a header is refused before any rule or approval, because a tool that writes it as it is would start a new header there, a hidden recipient included, which nobody sees when they read the draft. Every other control character but a tab is refused with it. A call of a send tool that the hook cannot read is refused too. Anything else is refused with the reason. `"mode": "observe"` logs what it would refuse and refuses nothing, to try a rule set first. The tools, rules, folder and log are in `~/.config/claude-ops/mail-guard.json` (or the file named in `CLAUDE_OPS_MAIL_GUARD_CONFIG`, or `--config` when run as `python3 -P -m claude_ops.hooks.mail_guard`). Without a configuration nothing is checked.
+`mail-guard` (PreToolUse hook, on the mail tools it is configured for). A session that can send mail can send it anywhere, and a sent message cannot be taken back, while a person reads a draft before it goes. This hook lets a draft through and logs it, and lets a send through only when a rule allows it (the account, the thread and every recipient in To, Cc and Bcc match one rule) or when an unused, unexpired approval record for exactly that message (account, recipients, thread and a hash of the body) is in the approvals folder, which it then marks used. A record that lists `attachments` (`[{"name": ..., "sha256": ...}]`) also approves exactly those files, so the hook reads each file the send attaches and refuses a different number of files, a file whose contents are not an approved one, or a file it cannot read or that is not named by an absolute path. Order and file names do not count, contents do, and a record without the field leaves attachments alone. Whatever the person approves with writes those records. The session runs as the same user, so it could write a record itself. With a `verify` command in the configuration the hook never reads the folder and asks that command about the exact message (the account, the recipients, the thread, the hash of the body, every attached file with its hash, and under `arguments` every other argument of the send as the tool gets it, such as the subject or whether the body is HTML, as JSON on its standard input), and only exit 0 with `allow` as the first line lets the send through. A send or a draft with a line break in an address, the subject or another argument that becomes a header is refused before any rule or approval, because a tool that writes it as it is would start a new header there, a hidden recipient included, which nobody sees when they read the draft. Every other control character but a tab is refused with it. A call of a send tool that the hook cannot read is refused too. Anything else is refused with the reason. `"mode": "observe"` logs what it would refuse and refuses nothing, to try a rule set first. The tools, rules, folder and log are in `~/.config/claude-ops/mail-guard.json` (or the file named in `CLAUDE_OPS_MAIL_GUARD_CONFIG`, or `--config` when run as `python3 -P -m claude_ops.hooks.mail_guard`). Without a configuration nothing is checked.
 
 `permission-request` (PermissionRequest hook). Claude Code raises a permission prompt before a tool call it will not run unasked, and the prompt waits in the terminal. A session that runs while nobody sits at that terminal stops there until someone walks over, and this happens for some calls even in bypassPermissions mode. This hook answers every prompt at once. It first asks the configured `verify` command, with the request on its standard input, and the call runs only when `verify` exits 0 with `allow` as its first line. Anything else is declined, and the configured `forward` command is started so it can ask the person wherever they are. The hook waits for it only as long as its own time limit allows, and tells the session what forward did: the call was sent to the person (forward exited 0), it could not be sent (any other exit, with the last line of forward's output as the reason), or it was still being sent when the hook had to answer, in which case forward finishes on its own. In every case the session is told to carry on with other work. When they approve, the session is told to run the call again and `verify` says yes. The approval is never read from a place the session could write, such as a file, because the session runs as the same user and would approve its own prompt, so `verify` should ask something only the person can change. Each prompt is one line in the log, with what forward did. The configuration is a JSON file named by `CLAUDE_OPS_PERMISSION_REQUEST_CONFIG` (`--config` when run as a module) with `log`, `verify`, `forward`, an optional `message` and an optional `timeout`, which should equal the time limit the settings file gives the hook (30 seconds when it is not set). With no readable configuration it says nothing, and Claude Code shows its own prompt.
 
@@ -1661,13 +1869,13 @@ The same file may hold an `approval` list, for repositories whose pull requests 
 
 `kept-out` (PreToolUse hook, on Bash, Write, Edit, MultiEdit and NotebookEdit). Some files are read again by every later session, such as the instructions, the skills and a session's memory notes, so a line written there is a standing instruction. A path into a folder of throwaway scripts named in one makes that folder something every later session runs, and a scan of those files finds the line only after it is saved. This hook refuses the write itself when its new text matches a rule's pattern in a file the rule covers: the content of a Write, the new text of an Edit, each edit of a MultiEdit, the new cell of a NotebookEdit, and text a Bash command writes into the file (a here-document, `echo` or `printf` redirected, or piped into `tee`, and the new text of a `sed -i` or `perl -i -p` substitution). Only the new text is read, so an edit that leaves an old line alone goes through. A rule's `files` are globs on the absolute path (`*` stays inside one folder, `**/` is any number of folders, `~` is the home folder), checked against the path and against the real path with links followed, its `text` is a regular expression whose first group is the name `allow` may let through, and its `message` is added to the refusal. The rules are in `~/.config/claude-ops/kept-out.json` (`{"rules": [{"files": ["~/notes/*.md"], "text": "~/scratch/([A-Za-z0-9_.-]+)", "message": "Name the script by what it does."}]}`, or the file named in `CLAUDE_OPS_KEPT_OUT_CONFIG`, or `--config` when run as `python3 -P -m claude_ops.hooks.kept_out`). Without rules nothing is refused, and on anything unexpected the call goes through.
 
-`raise-gate` (Stop hook). A session that uses tools it did not write is the only witness to their faults, and the cost of reporting one lands on that session while the benefit lands on everyone else. This hook keeps the turn going when a call to a watched tool failed since the user last spoke and the final message has no line that starts with its heading (default `Raised upstream`) and names an item id or says `none` with a reason. With `"openings": ["I raised"]` in its file a sentence counts as well, such as `I raised 5e186818 about it` or `I raised nothing, because the refusal was right`. The watched tools, the programs, the output shapes that count for a command and the shapes that never count are in its JSON file (`--config`, else `CLAUDE_OPS_RAISE_GATE_CONFIG`, else `~/.config/claude-ops/raise-gate.json`), and without one it holds nothing. It fails open and does not loop.
+`raise-gate` (Stop hook). A session that uses tools it did not write is the only witness to their faults, and the cost of reporting one lands on that session while the benefit lands on everyone else. This hook keeps the turn going when a call to a watched tool failed since the user last spoke and the final message has no line that starts with its heading (default `Raised upstream`) and names an item id or says `none` with a reason. With `"openings": ["I raised"]` in its file a sentence counts as well, such as `I raised 5e186818 about it` or `I raised nothing, because the refusal was right`. The watched tools, the programs, the output shapes that count for a command and the shapes that never count are in its JSON file (`--config`, else `CLAUDE_OPS_RAISE_GATE_CONFIG`, else `~/.config/claude-ops/raise-gate.json`), and without one it holds nothing. With `raised_command` it asks a command of yours what the session recorded in this turn, and an item or a note that names the failed tool and says what went wrong counts, with no line in the message. It fails open and does not loop.
 
 `clock-ahead` (PreToolUse hook, on Bash, Write, Edit and MCP tools). A session that reports what it saw often writes the time of a reading from memory, and the guess is nearly always a few minutes late in the day, because the work since the reading feels longer than it was. A reader who compares that time with a log then goes to the wrong minute. This hook refuses text that holds a time of day more than a minute and at most 15 minutes ahead of the local clock, with one line that names the time and the clock, so the session reads the clock and writes it again. It reads the arguments of the MCP tools and the flags of the commands its JSON file names, with `messages` a git commit message and the text of a gh command that writes, and with `files` the lines a Write, an Edit, a Bash here-document or redirect, or a `sed -i` or `perl -i -p` substitution adds to a file that matches one of its patterns (a notes folder, for example). A time with a zone or an offset, a time on another day, code and quotes, a time after a word such as after, until or between (a time still to come), a correction (`not 13:22`) and what an `allow` pattern matches are left alone. Its file is `--config`, else `CLAUDE_OPS_CLOCK_AHEAD_CONFIG`, else `~/.config/claude-ops/clock-ahead.json`, and without one it reads nothing. The name of another weekday beside a time is a date, as `10 Mar` is.
 
 A program that stores such texts can look further ahead with `claude_ops.claimed_times`. A time an hour ahead is usually a plan, so the hook leaves it alone, but "I measured it at 14:40" written at 13:55 is wrong however it is meant. `claimed_times.claims(text, now)` reads the verb and the date beside the time, and returns each time the text says is past and the clock has not reached, up to 90 minutes ahead. It is written to miss a wrong time rather than refuse a good sentence, and it reads English only.
 
-`relative-time` (PreToolUse hook, on Bash, Write, Edit and MCP tools). A note, a ticket or a commit message is read later than it is written, often days later, and words such as today, yesterday, this morning, tonight and an hour ago are true only at the moment of writing. A reader a week later is told the wrong day, and nothing in the text says so. This hook refuses text that holds such a word with no date in the same sentence, with one line that names the word and today's date, so the session writes the date it means. It reads the same texts as `clock-ahead`, from the same keys. A word with a date beside it (`today, 9 Mar`, `yesterday (2026-03-08)`), code and quotes, a placeholder in braces (`{today}`) that a tool fills in, a string listed in `placeholders` in the same sentence, a word inside a longer name and what an `allow` pattern matches are left alone. `words` replaces the list of words judged, `ago` (on unless set false) also judges an amount of time followed by ago, and `remedy` adds a sentence to the refusal. Its file is `--config`, else `CLAUDE_OPS_RELATIVE_TIME_CONFIG`, else `~/.config/claude-ops/relative-time.json`, and without one it reads nothing.
+`relative-time` (PreToolUse hook, on Bash, Write, Edit and MCP tools). A note, a ticket or a commit message is read later than it is written, often days later, and words such as today, yesterday, this morning, tonight and an hour ago are true only at the moment of writing. A reader a week later is told the wrong day, and nothing in the text says so. This hook refuses text that holds such a word with no date in the same sentence, with one line that names the word and today's date, so the session writes the date it means. It reads the same texts as `clock-ahead`, from the same keys. A word with a date beside it (`today, 9 Mar`, `yesterday (2026-03-08)`), code and quotes, a placeholder in braces (`{today}`) that a tool fills in, a string listed in `placeholders` in the same sentence, a word inside a longer name and what an `allow` pattern matches are left alone. `words` replaces the list of words judged, `ago` (on unless set false) also judges an amount of time followed by ago, and `remedy` adds a sentence to the refusal. Its file is `--config`, else `CLAUDE_OPS_RELATIVE_TIME_CONFIG`, else `~/.config/claude-ops/relative-time.json`, and without one it reads nothing. With `--stamp` a call whose words all stand in a field that `stamp_fields` names for that tool goes through instead, with one line added at the end of that text that says on which day it was written (`(Written on 9 Mar 2026.)`), and the session is told. That is never done in a shell command or a file.
 
 `unexplained-words` (PreToolUse hook, on MCP tools and Bash). A project builds up words of its own, and a session that works in it uses them in messages to a person who never learned them. This hook reads the arguments of the MCP tools and the flags of the commands its JSON file names (a `program` may name a subcommand, such as `send.sh tell`), and refuses a message that uses a word of the `glossary` and nowhere says what it is. The refusal gives the word's plain meaning, so the sender writes the plain thing or explains the word and sends again. A word is explained by brackets, an article or "which" right after it (`the relay (the program that passes calls on)`), by "is" or "means" (`a relay is a program that passes calls on`), by standing in brackets after the plain words, or by a phrase of its `explained_by`. All texts of one call are read as one message. A word in code, in a path or in a longer name (`relay.py`) is left alone, and so is what an `allow` pattern matches. With `"mode": "count"` nothing is refused, and each message that would have been is one line in `log` with the time, the tool and the glossary words, never the text, so the rate is known before anything is refused. Its file is `--config`, else `CLAUDE_OPS_UNEXPLAINED_WORDS_CONFIG`, else `~/.config/claude-ops/unexplained-words.json`, and without one it reads nothing.
 
@@ -1683,7 +1891,15 @@ The same hook refuses a Bash call run in the background (`run_in_background`) th
 
 `ignores-stdin` (PreToolUse hook, on Bash). Some programs are wrappers that take what they run as arguments and never look at their standard input. Put one on the far side of a pipe and the shell is happy, the exit status is 0, and nothing comes out, so an empty result is indistinguishable from a search that found nothing and the silence becomes a stated fact. `rtk proxy` is the default case: `lister | rtk proxy grep x` prints nothing at all, while the same search over a written-out file prints its matches. This hook refuses a simple command that a pipe feeds whose program and leading words are one of the configured commands (with assignments and wrappers in front of it ignored, and the program matched by its file name, so an absolute path counts), and a here-document given to one of them. It does not refuse a pipe such a command writes into (`rtk proxy git log | head` is fine), nor `&&` or `||` before one, nor a pipe inside a quoted argument, which is the shape that works and the one the refusal suggests (`rtk proxy bash -c 'cmd | grep x'`). A here-document body is data rather than shell words, so a command that merely quotes the bad shape in one passes. The commands are words in `~/.config/claude-ops/ignores-stdin.json` (`{"commands": ["rtk proxy"], "message": "..."}`, or the file named in `CLAUDE_OPS_IGNORES_STDIN_CONFIG`), or `--command` when run as `python3 -P -m claude_ops.hooks.ignores_stdin`, and with neither the default `rtk proxy` is used.
 
-`chain` (any hook event) runs several of these hooks in one interpreter, in the order of a config file, so a tool call starts one Python and not one for each hook. The first step that refuses ends it. A step that cannot run is skipped, and the chain leaves a line about it in a folder of that config file's own under `~/.local/state/claude-ops/hook-chain`, which `python3 -P -m claude_ops.hooks.chain --config FILE --broken` prints as JSON. Each call a step refused leaves a line there too, with the time, the step, the tool, the session and the call's id, which `--refusals` prints, so you can see which refusals happened and how often a session meets the same one. The line never holds the call. With `when_broken` a step names the calls that are refused while it cannot run, a push or a sent mail for example, and all others go on. A step whose own `--config` file is missing or is no JSON counts as one that cannot run. So does a hook that says it could not judge the call. Every judging hook here ends through `claude_ops.hooks.ending`, which says so for an error nobody expected, settings, a term list or a pattern that cannot be read, a git or GitHub that did not answer in time, and a command line whose quotes the parser cannot pair. A refusal always comes first. A new hook takes the same ending, and a test fails until it does. The chain also keeps its own time, because Claude Code lets a call go on when a hook runs past its timeout. After `limit_s` seconds (24, for a hook timeout of 30) it stops, refuses the calls a step without an answer guards, and asks to run them again. The module's own text has the config file.
+`chain` (any hook event) runs several of these hooks in one interpreter, in the order of a config file, so a tool call starts one Python and not one for each hook. The first step that refuses ends it. A step that cannot run is skipped, and the chain leaves a line about it in a folder of that config file's own under `~/.local/state/claude-ops/hook-chain`, which `python3 -P -m claude_ops.hooks.chain --config FILE --broken` prints as JSON. Each call a step refused leaves a line there too, with the time, the step, the tool, the session and the call's id, which `--refusals` prints, so you can see which refusals happened and how often a session meets the same one. The line never holds the call. With `when_broken` a step names the calls that are refused while it cannot run, a push or a sent mail for example, and all others go on. A step whose own `--config` file is missing or is no JSON counts as one that cannot run. So does a hook that says it could not judge the call. Every judging hook here ends through `claude_ops.hooks.ending`, which says so for an error nobody expected, settings, a term list or a pattern that cannot be read, a git or GitHub that did not answer in time, and a command line whose quotes the parser cannot pair. A refusal always comes first. A new hook takes the same ending, and a test fails until it does. The chain also keeps its own time, because Claude Code lets a call go on when a hook runs past its timeout. After `limit_s` seconds (24, for a hook timeout of 30) it stops, refuses the calls a step without an answer guards, and asks to run them again. When a check refuses what it should let through, `claude-ops chain-step off STEP --why "..."` takes that one step out from the next call on, `claude-ops chain-step on STEP` puts it back in its place, and `claude-ops chain-step list` shows each step and why one is out. `--broken` names such a step too, so a check that was forgotten can be found. A step whose settings hold `keep`, a sentence that says who may take it out, is refused by `off` with that sentence. The module's own text has the config file.
+
+`flows` (PreToolUse, PostToolUse and Stop hook). One frame for many small checks. Each check is one small function, or a pattern with a sentence, and is set to off, counts or holds. While it counts it only writes a line with its name, the tool, the result and the milliseconds, never a word of the call. A call whose fields mark it as an alarm is never held, and a shell command with the comment `# meant so: <why>` passes. `flows cases` runs calls written as data, and `flows past` shows what a check would have done to earlier calls. The settings are described at the top of `claude_ops/hooks/flows.py`.
+
+`outgoing` (functions for `flows`). Three checks of a text before it goes to a person or to another session. `form` looks for bare web addresses, ids in place of an explanation and sentences that are too long, `doubt` for a hedge word with no check named beside it, and `order` for work that forbids something without a line `Not allowed:`. Each one names all its faults in one answer. The settings are described at the top of `claude_ops/hooks/outgoing.py`.
+
+`outgoing_turn` (functions for `flows`). Five checks that compare what goes out with the conversation just before it. `pictures` asks for a look at each picture after its last change, `sourced` for a reading behind a sentence that says how something stands, `counted` for the place where a number was read, `passed_on` for the line `Not allowed:` of an order that is handed on, and `helper` for the kind, the type and the model of a helper. The settings are described at the top of `claude_ops/hooks/outgoing_turn.py`.
+
+`steps-before` (functions for `flows`). Four checks of what has to stand before an act. `runs` holds a program that needs somebody's word first, such as the making of a repository, `read_first` holds a mail or a reply to a person whose conversation this session never read, `asked_well` a question whose recommended choice has no words under it or a second question that decides nothing, and `layer_named` a pull request that adds a file of code and does not say where general code went. The settings are described at the top of `claude_ops/hooks/steps_before.py`.
 
 `rtk-rewrite` (PreToolUse hook, on Bash). rtk is a command-line proxy that runs a common development command and prints a shorter form of its output, which costs a session fewer tokens to read. This hook puts `rtk` in front of the commands it knows (`git status` becomes `rtk git status`, `cat f` becomes `rtk read f`, and the same for gh reads, grep, ls, cargo, pytest, pip, ruff, the JavaScript and Go tools and a few more), so a session gets the short output without having to remember the proxy. Only the first line of a command is judged and changed, and later lines run as written. One leading `cd <folder> &&` is kept as it is and the rest of the line is judged as if it began the command (`cd repo && git status` becomes `cd repo && rtk git status`), when the folder is one plain word. A quoted folder, one with a variable, `cd -` and a second `cd` run as written, and a plain grep's relative path is read against that folder. A grep or rg is rewritten only in the plain `grep PATTERN [PATH]` form, because `rtk grep` has its own short options with other meanings, and a plain grep on a folder gets `-r` when rtk is version 1 or later, which reads a folder path as a file without it. Only gh reads are rewritten (`pr`, `issue` and `run` with `view`, `list`, `checks`, `status` or `diff`), and not with `--json`, `--jq` or `--template`, whose exact output a script needs. A `git commit` with a message file, a command that already runs rtk and a command with a here-document run as written. The answer is an `updatedInput` with the changed command and no permission of its own, unless `--allow` is passed, which also answers "allow" as rtk's own hook does. With no `rtk` on PATH (or the binary `--rtk BIN` names) it gives no answer. Run it as `python3 -P -m claude_ops.hooks.rtk_rewrite [--allow] [--rtk BIN]`, or as the last step of a hook chain, so the checks before it judge the command as written.
 
@@ -1743,6 +1959,12 @@ python -m venv .venv && .venv/bin/pip install -e '.[test]'
 ```
 
 The tests use temporary chat folders, fake senders and fake lock links, so they need no running chats.
+
+## Related projects
+
+- [claude-human](https://github.com/drkostas/claude-human) shows a Mac window on a phone, sends phone notifications and asks a person to do a step an agent cannot do.
+- [margin](https://github.com/drkostas/margin) publishes a repository's markdown to an Outline wiki and brings the comments back to an agent.
+- [ditto-code](https://github.com/drkostas/ditto-code) runs Claude Code on a local model.
 
 ## License
 

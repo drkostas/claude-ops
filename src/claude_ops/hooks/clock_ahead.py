@@ -41,7 +41,8 @@ What it reads, from a JSON file:
       "forward_words": ["after", "until", "by", "between"],
       "allow": ["\\\\bthe \\\\d{1,2}:\\\\d{2} run\\\\b"],
       "min_minutes": 1,
-      "max_minutes": 15
+      "max_minutes": 15,
+      "remedy": "Or write {now}, which the notes tool fills in from the clock."
     }
 
 `tools` maps a tool's name to the arguments of it that hold text a person reads (never one that holds
@@ -57,7 +58,8 @@ what a Bash line writes into one (a here-document given to `cat` or `tee`, `echo
 sent to it with `>` or `>>`, and the new text of each substitution a `sed -i` or a `perl -i -p`
 makes in it, and the strings of a program's inline code that names the file as a literal path, such
 as a here-document to `python3 -` or `python3 -c`, since that program writes the file itself). Only the lines the file does not hold yet are judged, so rewriting a
-note does not judge the times already in it. Without `forward_words`, `zones` or the window, the
+note does not judge the times already in it. `remedy` is a sentence added to the refusal, for a shorter way
+your own tools offer. Without `forward_words`, `zones` or the window, the
 defaults here are used.
 
 The file is `--config`, else `CLAUDE_OPS_CLOCK_AHEAD_CONFIG`, else `~/.config/claude-ops/clock-ahead.json`.
@@ -175,6 +177,7 @@ class Config:
         self.forward_back = max([FORWARD_WORDS_BACK] + [len(w.split()) for w in self.forward])
         zones = "|".join(re.escape(z) for z in self.zones)
         self.zone_re = re.compile(rf"\s?\(?(?:{zones})\b") if zones else None
+        self.remedy = str(d.get("remedy") or "").strip()
 
     @property
     def empty(self) -> bool:
@@ -414,19 +417,25 @@ def check(payload: dict, cfg: Config, now: dt.datetime | None = None) -> str | N
     if cfg.empty:
         return None
     now = now or dt.datetime.now()
+    hits, sources = [], []
     for text, source in sourced_texts(payload, cfg):
-        hits = ahead(text, now, cfg)
-        if hits:
-            written, minutes = hits[0]
-            more = f" (and {len(hits) - 1} more)" if len(hits) > 1 else ""
-            why = (f"{written} is {minutes:.0f} minutes ahead of the clock, which reads {now:%H:%M}{more}. "
-                   f"Read the clock and write the time it gives, or put a word such as after or until "
-                   f"before a time still to come.")
-            if source:
-                command = str((payload.get("tool_input") or {}).get("command", ""))
-                why += " " + commandline.read_note(source, command, payload.get("cwd") or os.getcwd()) + "."
-            return why
-    return None
+        got = ahead(text, now, cfg)
+        hits += got
+        sources += [source] if got else []
+    if not hits:
+        return None
+    least = {}
+    for written, minutes in hits:
+        least.setdefault(written, minutes)
+    if len(least) == 1:
+        what = f"{hits[0][0]} is {hits[0][1]:.0f} minutes ahead of the clock"
+    else:
+        what = commandline.named([f"{w} ({m:.0f} minutes)" for w, m in least.items()]) + " are ahead of the clock"
+    why = (f"{what}, which reads {now:%H:%M}. Read the clock and write the time it gives, or put a word such as "
+           f"after or until before a time still to come.")
+    if cfg.remedy:
+        why += " " + cfg.remedy
+    return why + commandline.read_notes(sources, payload)
 
 
 @ending.ends

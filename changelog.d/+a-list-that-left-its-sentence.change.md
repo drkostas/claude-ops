@@ -1,0 +1,1 @@
+A list, a table or a code block that no longer follows its sentence with the colon is named as parted by `claude-ops moved-text`, and so is a point that left such a list. A new file that is given in two ways, such as `front.md` and `./front.md`, is read once. It was counted twice, which could hide a lost sentence.

@@ -1,0 +1,1 @@
+- `claude_ops.hooks.flows` runs many small checks as one hook. Each check can first only count what it would hold.

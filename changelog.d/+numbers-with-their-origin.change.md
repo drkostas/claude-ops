@@ -1,0 +1,1 @@
+`claude-ops model-prices --keep` keeps numbers that no price page has, such as what a dollar of each model takes from a limit, beside the prices. Each must say whether it is measured, published or calculated, by whom and on what, and a new value outside the old range is named. `--efforts` reads which effort levels Claude Code offers for each model and says when that changes.

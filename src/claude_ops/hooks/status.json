@@ -7,6 +7,10 @@
     "undecided": "Nobody has recorded why it is not wired. This list may only shrink."
   },
   "hooks": {
+    "flows": {
+      "status": "conditional",
+      "reason": "Wired where somebody wrote settings with flows. Without the file it does nothing."
+    },
     "ask_what_you_need": {
       "status": "in_use"
     },
@@ -23,12 +27,36 @@
       "status": "undecided",
       "reason": "No recorded intent. Its only commit is a bulk import of many files at once, so no message states what it is for or whether it was ever meant to be wired."
     },
+    "detach_wrap": {
+      "status": "conditional",
+      "reason": "it changes nothing until its settings name the programs and the wrapper"
+    },
+    "end_turn": {
+      "status": "conditional",
+      "reason": "it is for a setup whose sessions record their work with a tool call, and it is told which call may end the turn"
+    },
+    "busy_logs": {
+      "status": "conditional",
+      "reason": "it refuses nothing until its wake check names a waiting wake"
+    },
     "gone_folders": {
       "status": "conditional",
       "reason": "it speaks only where a program that removes folders keeps the list it reads"
     },
     "guarded_labels": {
       "status": "in_use"
+    },
+    "guide_count": {
+      "status": "conditional",
+      "reason": "it counts nothing until its settings name the moments and the guides that belong to them"
+    },
+    "guide_files": {
+      "status": "conditional",
+      "reason": "it changes how a session opens a skill, so each setup decides whether it wants that"
+    },
+    "helper_acts": {
+      "status": "conditional",
+      "reason": "it refuses nothing until its settings name the acts that belong to the session"
     },
     "held_devices": {
       "status": "conditional",
@@ -43,6 +71,10 @@
     },
     "kept_out": {
       "status": "in_use"
+    },
+    "kept_rules": {
+      "status": "conditional",
+      "reason": "the settings file that kept_rules.keep writes names it, for the sessions started with that file"
     },
     "mail_guard": {
       "status": "conditional",
@@ -88,8 +120,20 @@
     "relative_time": {
       "status": "in_use"
     },
+    "reply_gate": {
+      "status": "conditional",
+      "reason": "ask_what_you_need runs it, and it holds nothing until its config file names the limits"
+    },
     "rtk_rewrite": {
       "status": "in_use"
+    },
+    "rule_at_act": {
+      "status": "conditional",
+      "reason": "it brings nothing until its settings name the moments and the rules that belong to them"
+    },
+    "standing_text": {
+      "status": "conditional",
+      "reason": "it does nothing until a setup names the file whose text every session keeps"
     },
     "stale_status": {
       "status": "in_use"

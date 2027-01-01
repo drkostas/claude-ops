@@ -32,6 +32,35 @@ def test_a_line_with_no_heredoc_is_unchanged():
         assert commandline.without_heredoc_bodies(line) == line
 
 
+@pytest.mark.parametrize("line", [
+    "echo 'git push'",
+    'echo "git push"',
+    "echo $'git push'",
+    "cat <<EOF\ngit push\nEOF",
+    "echo hi # git push",
+    'echo "it\'s git push"',
+    "echo 'git push",
+])
+def test_text_in_quotes_comments_and_heredocs_is_not_a_command(line):
+    assert "git push" not in commandline.without_quoted(line)
+
+
+@pytest.mark.parametrize("line", [
+    "git push",
+    "echo 'a' && git push",
+    "git push 'a'",
+    'echo "$(git push)"',
+    "cat <<EOF\nx\nEOF\ngit push",
+])
+def test_a_real_command_next_to_quotes_or_heredocs_is_found(line):
+    assert "git push" in commandline.without_quoted(line)
+
+
+def test_a_line_with_no_quotes_comments_or_heredocs_is_unchanged():
+    line = "git push origin main && open -a Safari"
+    assert commandline.without_quoted(line) == line
+
+
 def test_written_paths_names_every_file_the_line_writes_or_edits(tmp_path):
     def got(line):
         return {os.path.relpath(p, tmp_path) for p in commandline.written_paths(line, str(tmp_path))}
@@ -145,3 +174,81 @@ def test_text_a_group_does_not_write_is_not_said_to_be_written(line, wanted):
 
 def test_the_file_a_group_writes_is_one_the_line_writes():
     assert commandline.written_paths("{ date; } > a.md", "/w") == {"/w/a.md"}
+
+
+def _words(line):
+    return [" ".join(s["words"]) for s in commandline.parse(line)]
+
+
+@pytest.mark.parametrize("line,words", [
+    ("case $c in a) one 1;; esac; two", ["case $c in a", "one 1", "esac", "two"]),
+    ("case $c in a|b) one; two;; (c) three;; *) four\n;; esac", ["case $c in a b", "one", "two", "three", "four", "esac"]),
+    ("case $c in\n  a)\n    one\n    ;;\n  b) two ;;\nesac\nthree", ["case $c in a", "one", "two", "esac", "three"]),
+    ("case a in x) case b in y) one;; esac;; z) two;; esac; three",
+     ["case a in x", "case b in y", "one", "esac", "two", "esac", "three"]),
+    ("case x in a) (cd /t && one);; b) two;; esac", ["case x in a", "cd /t", "one", "two", "esac"]),
+    ("case x in a);; b) one | two;; esac", ["case x in a", "one", "two", "esac"]),
+    ("case x in a) one;& b) two;;& c) three; esac; four", ["case x in a", "one", "two", "three", "esac", "four"]),
+    ("if t; then case x in a) one;; esac; fi", ["if t", "then case x in a", "one", "esac", "fi"]),
+    ("(case x in a) one;; esac); two", ["case x in a", "one", "esac", "two"]),
+    ("case x in $(p | q)) one;; esac", ["case x in $ p", "q", "one", "esac"]),
+    ("case x in a) echo esac; one;; b|c) two;; esac", ["case x in a", "echo esac", "one", "two", "esac"]),
+    ("case a in x) (case b in y) one;; esac);; z|w) two;; esac",
+     ["case a in x", "case b in y", "one", "esac", "two", "esac"]),
+    ("case $(for i in 1 2; do p; done) in a|b) one;; esac", ["case $ for i in 1 2", "do p", "done in a b", "one", "esac"]),
+    ("case $(for i in 1 2; do p; done) in (a) one;; esac", ["case $ for i in 1 2", "do p", "done in a", "one", "esac"]),
+    ("case x in a) for i in 1 2; do one; done | two;; esac", ["case x in a", "for i in 1 2", "do one", "done", "two", "esac"]),
+    ("case $x { a) one;; b) two;; }; three", ["case $x { a", "one", "two", "}", "three"]),
+    ("case a in x) (case b { y) one;; });; z|w) two;; esac", ["case a in x", "case b { y", "one", "}", "two", "esac"]),
+    ("case a in x) (case b in in) one;; esac);; z|w) two;; esac", ["case a in x", "case b in in", "one", "esac", "two", "esac"]),
+    ("case $x\nin a) one;; esac", ["case $x", "in a", "one", "esac"]),
+    # a `case` with no `in` leaves the one of a later loop alone
+    ("case $x { a) one;; }\nfor i in 1\ndo\ntwo | three\ndone", ["case $x { a", "one", "}", "for i in 1", "do", "two", "three", "done"]),
+    ("case $x; for i in 1\ndo\ntwo\ndone", ["case $x", "for i in 1", "do", "two", "done"]),
+    # a function's name is no word of its first command
+    ("f() { one 1; two; }; f", ["{ one 1", "two", "}", "f"]),
+    ("function f { one; }", ["{ one", "}"]),
+    ("function f() { case $1 in a) one;; esac; }", ["{ case $1 in a", "one", "esac", "}"]),
+    ("f() (one; two)", ["one", "two"]),
+    ("f()\n{\n  one\n}", ["f", "{", "one", "}"]),
+    ("echo a { b", ["echo a { b"]),
+    ("X=$(one) { two; }", ["X=$ one { two", "}"]),
+    # none of these is a `case`
+    ("echo case x in a; one | two", ["echo case x in a", "one", "two"]),
+    ("echo case x in a; (one); two", ["echo case x in a", "one", "two"]),
+    ("for case in 1 2; do one $case; done; (two)", ["for case in 1 2", "do one $case", "done", "two"]),
+    ("grep esac f; case x in a) one;; esac", ["grep esac f", "case x in a", "one", "esac"]),
+])
+def test_a_command_of_a_case_branch_is_one_of_its_own(line, words):
+    assert _words(line) == words
+
+
+def test_a_pattern_of_a_case_pipes_nothing_and_a_pipe_in_its_branch_does():
+    piped = [s["piped"] for s in commandline.parse("case x in a|b) one | two;; c|d) three;; esac")]
+    assert piped == [False, False, True, False, False]
+
+
+def test_the_case_and_its_first_branch_are_two_steps_of_the_line():
+    assert [s["after"] for s in commandline.parse("case x in a) one && two;; b) three;; esac")] == [";", "&&", ";;", ";;", ""]
+
+
+def test_what_a_branch_sets_is_known_in_it_and_not_after_the_case():
+    line = "K=k; case x in a) D=/a; one $D;; b) D=/b; two $D;; esac; three $D $K"
+    known = {s["words"][0]: s["names"] for s, _here in commandline.steps(line, "/w")}
+    assert (known["one"]["D"], known["two"]["D"]) == ("/a", "/b")
+    assert "D" not in known["three"] and known["three"]["K"] == "k"
+
+
+def test_a_case_branch_is_checked_like_any_other_command():
+    from claude_ops.hooks import wide_kill
+    for line in ("f() { killall node; }", "function f { case $1 in a) killall node;; esac; }", "f() { kill -1; }; f",
+                 "case $x { a) killall node;; }", "case $x { a) echo;; }\nfor i in 1\ndo\nkill -1\ndone",
+                 "case $c in *mine*) kill -1;; esac", "case $c in a) echo;; *) killall node;; esac"):
+        assert wide_kill.check_command(line, {}, lambda args: [], owns=set)
+    assert wide_kill.check_command("case $c in kill) echo;; -1) echo;; esac", {}, lambda args: [], owns=set) is None
+
+
+def test_named_says_each_finding_once_and_counts_the_rest():
+    assert commandline.named(["a"]) == "a" and commandline.named(["a", "b", "a"]) == "a and b"
+    assert commandline.named(["a", "b", "c"]) == "a, b and c"
+    assert commandline.named(list("abcdefgh")) == "a, b, c, d, e, f and 2 more"

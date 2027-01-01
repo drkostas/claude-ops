@@ -46,6 +46,13 @@ def conflict_markers(tmp, w):
     return bash(f"git add {w}.txt", r), None
 
 
+def guide_files(tmp, w):
+    guide = tmp / ".claude" / "skills" / w / "SKILL.md"
+    guide.parent.mkdir(parents=True)
+    guide.write_text(f"# {w}\n\nUse one axis.\n")
+    return {"tool_name": "Skill", "tool_input": {"skill": w}, "cwd": str(tmp)}, None
+
+
 def held_worktrees(tmp, w):
     r = repo(tmp)
     git(r, "checkout", "-q", "-b", w)
@@ -80,12 +87,23 @@ def stale(tmp, w):
 MAIL = {"subject": "s", "body": "b"}
 SOON = (dt.datetime.now() + dt.timedelta(minutes=5)).strftime("%H:%M")
 NOTES = {"tools": {"mcp__notes__add": ["text"]}}
+def flows(tmp, w):
+    rule = {"moment": {"command": w}, "say": "Use the other command.", "mode": "holds"}
+    return bash(f"sometool {w}"), {"log": str(tmp / "flows.jsonl"), "flows": {"a": rule}}
+
+
 CASES = {
+    "flows": flows,
     "clock_ahead": lambda tmp, w: (tool(f"{w} read at {SOON} {w}"), NOTES),
+    "rule_at_act": lambda tmp, w: ((tmp / "rules.json").write_text(json.dumps({"a": "Read it once more."})),
+                                   ({**bash(f"notify {w}"), "session_id": "s-1"},
+                                    {"rules": "rules.json", "moments": [{"name": "message", "bare": "^notify", "rules": ["a"]}]}))[1],
     "conflict_markers": conflict_markers,
     "guarded_labels": lambda tmp, w: (bash(f"gh pr edit 12 -R example-org/{w} --add-label {w}"),
                                       {"rules": [{"labels": [w], "message": "Ask."}]}),
+    "guide_files": guide_files,
     "held_worktrees": held_worktrees,
+    "helper_acts": lambda tmp, w: ({**bash(f"notify {w}"), "agent_id": "a1", "agent_type": w}, {"acts": [{"what": "sends a message", "commands": ["^notify"]}]}),
     "ignores_stdin": lambda tmp, w: (bash(f"echo {w} | rtk proxy grep {w}"), None),
     "held_devices": lambda tmp, w: (bash(f"adb -s 192.0.2.10:5555 shell am start -d {w}"),
                                     {"devices": [{"name": "the phone", "serials": ["192.0.2.10:5555"]}]}),

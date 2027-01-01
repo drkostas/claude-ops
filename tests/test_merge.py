@@ -2,6 +2,8 @@
 import json
 import subprocess
 
+import pytest
+
 from claude_ops import merge
 
 
@@ -172,6 +174,44 @@ def test_auto_picks_the_first_method_the_repository_allows():
     assert code == 4 and "no merge method" in said
 
 
+class StraightHistory(FakeGh):
+    """A repository whose settings allow every way, and whose branch refuses the ways in `refused` in GitHub's words."""
+
+    def __init__(self, *a, refused=("Merge commits",), **kw):
+        super().__init__(*a, **kw)
+        self.refused = {{"Merge commits": "--merge", "Squash merges": "--squash", "Rebase merges": "--rebase"}[w]: w for w in refused}
+
+    def __call__(self, args):
+        if args[:2] == ["pr", "merge"] and args[3] in self.refused:
+            self.calls.append(args)
+            return run(1, err=f"GraphQL: {self.refused[args[3]]} are not allowed on this repository. (mergePullRequest)")
+        return super().__call__(args)
+
+
+def asked(gh):
+    return [c[3] for c in gh.calls if c[:2] == ["pr", "merge"]]
+
+
+def test_auto_takes_the_next_way_when_the_branch_refuses_one():
+    gh = StraightHistory([[check_run("tests")]])
+    code, said = go(gh, method="auto")
+    assert code == 0 and "(squash)" in said and asked(gh) == ["--merge", "--squash"]
+    assert all(c[c.index("--match-head-commit") + 1] == HEAD for c in gh.calls if c[:2] == ["pr", "merge"])
+    # a way the repository's settings do not allow is not tried
+    gh = StraightHistory([[check_run("tests")]], allowed=("merge", "rebase"))
+    assert go(gh, method="auto")[0] == 0 and asked(gh) == ["--merge", "--rebase"]
+
+
+def test_a_refusal_for_another_reason_or_of_every_way_ends_it():
+    gh = StraightHistory([[check_run("tests")]], refused=("Merge commits", "Squash merges", "Rebase merges"))
+    code, said = go(gh, method="auto")
+    assert code == 4 and "Rebase merges are not allowed" in said and asked(gh) == ["--merge", "--squash", "--rebase"]
+    gh = FakeGh([[check_run("tests")]], merge_code=1)
+    assert go(gh, method="auto")[0] == 4 and asked(gh) == ["--merge"], "a head that moved is no reason to try another way"
+    gh = StraightHistory([[check_run("tests")]])
+    assert go(gh, method="merge")[0] == 4 and asked(gh) == ["--merge"], "a way the caller named is the only one"
+
+
 def test_dependency_bump_merges_only_a_bots_update_within_the_level():
     gh = FakeGh([[check_run("tests")]])
     code, said = go(gh, dependency_bump="minor")
@@ -235,6 +275,9 @@ class FakeRepo:
         self.prs = {p.n: p for p in prs}
         self.strict, self.checks, self.deployment, self.runs = strict, checks, deployment, []
         self.calls = []
+        self.began = {}                        # when the checks of a head began, by head
+        self.gained = []                       # (time, sha, message) of the base's commits, the newest first
+        self.diffs = {}                        # what a head changes, by head, where it is not the usual change
 
     def __call__(self, args):
         self.calls.append(args)
@@ -273,6 +316,10 @@ class FakeRepo:
                                    "mergeable": "CONFLICTING" if p.status == "DIRTY" else "MERGEABLE",
                                    "mergeStateStatus": p.status}))
 
+    @staticmethod
+    def _commit(c):
+        return {"sha": c[1], "commit": {"message": c[2]}}
+
     def _merge(self, args):
         p = self.prs[args[2]]
         if p.status != "CLEAN":
@@ -287,6 +334,14 @@ class FakeRepo:
         return run(0)
 
     def _api(self, path):
+        if "/compare/" in path:
+            left, right = path.split("/compare/")[1].split("?")[0].split("...")
+            if left == "main":
+                return run(out=self.diffs.get(right, "diff --git a/x b/x\nindex 1..2\n@@ -1 +1 @@ def f\n-a\n+b\n"))
+            return run(out=json.dumps({"commits": [self._commit(c) for c in reversed(self.gained)]}))
+        if "/commits?sha=main" in path:
+            since = path.split("since=")[1].split("&")[0]
+            return run(out=json.dumps([self._commit(c) for c in self.gained if c[0] >= since]))
         if "/pulls/" in path:                  # the single merge reads the pull request over REST
             p = self.prs[path.rsplit("/", 1)[-1]]
             return run(out=json.dumps(rest_pr(head=p.oid, merged=p.merged, merge_sha=p.merge_oid, state=p.status)))
@@ -302,7 +357,8 @@ class FakeRepo:
                 done = head_of[0].status == "CLEAN"
                 return run(out=json.dumps({"check_runs": [
                     {"id": None, "name": "ci", "status": "completed" if done else "in_progress",
-                     "conclusion": "success" if done else None}]}))
+                     "started_at": self.began.get(sha),
+                     "conclusion": self.checks if done and sha in self.began else "success" if done else None}]}))
             if self.checks is None:            # the repository runs nothing on a merge commit
                 return run(out=json.dumps({"check_runs": []}))
             return run(out=json.dumps({"check_runs": [{"name": "ci", "status": "completed",
@@ -549,6 +605,142 @@ def test_an_update_github_refuses_is_said():
             return run(1, err="no write access") if args[:2] == ["pr", "update-branch"] else super().__call__(args)
     code, said_, _ = one(Refused([PR(1, status="BEHIND")]))
     assert code == 4 and "no write access" in said_, said_
+
+
+NOON = "2030-05-01T12:00:00Z"
+GAINED = [("2030-05-01T12:30:00Z", "feedfacefeedface", "Cap the retries\n\nThe text."), ("2030-05-01T11:00:00Z", "0ld0ld0ld0ld", "Before")]
+
+
+class Aged(FakeRepo):
+    """One green pull request whose checks began at noon, over a base that gained a commit at half past. An update puts
+    it on the newest base, where its checks begin at `again` and end as `fresh` says."""
+
+    def __init__(self, *, began=NOON, gained=GAINED, fresh="success", again="2030-05-01T14:02:00Z"):
+        super().__init__([PR(1)])
+        self.began, self.gained, self.fresh, self.again = {"oid1": began}, list(gained), fresh, again
+
+    def __call__(self, args):
+        if args[:2] == ["pr", "update-branch"]:
+            self.calls.append(args)
+            self.prs["1"].oid += "u"
+            self.began[self.prs["1"].oid], self.checks = self.again, self.fresh
+            return run(0)
+        return super().__call__(args)
+
+
+def aged(gh, at, **kw):
+    """`one` at a time of day, with the two hours."""
+    now = merge.dt.datetime.fromisoformat(f"2030-05-01T{at}+00:00").timestamp()
+    return one(gh, refresh_after_s=kw.pop("after", 7200), now=lambda: now, **kw)
+
+
+def test_checks_just_under_two_hours_old_are_merged_and_their_age_is_said():
+    gh = Aged()
+    code, said_, _ = aged(gh, "13:59:00")
+    assert code == 0 and gh.prs["1"].merged and not updates(gh), said_
+    assert said_.endswith("its checks began 1 hour 59 minutes earlier, and main gained 1 commit since, "
+                          "the newest feedfacefeed (Cap the retries)"), said_
+
+
+def test_checks_just_over_two_hours_old_are_refreshed_once_and_then_merged():
+    gh = Aged()
+    code, said_, _ = aged(gh, "14:01:00")
+    assert code == 0 and len(updates(gh)) == 1 and "merged oid1u as" in said_, said_
+    assert "because its checks began 2 hours 1 minute earlier" in said_ and "After that" not in said_, said_
+
+
+def test_old_checks_are_enough_while_the_base_has_not_moved():
+    gh = Aged(gained=GAINED[1:])
+    code, said_, _ = aged(gh, "22:00:00")
+    assert code == 0 and not updates(gh) and "gained" not in said_, said_
+
+
+def test_a_change_that_is_red_on_the_newer_base_is_not_merged():
+    """The case the rule is for: green for hours on the base of that morning, and the base gained a commit that breaks it."""
+    gh = Aged(fresh="failure")
+    code, said_, _ = aged(gh, "17:00:00")
+    assert code == 3 and not gh.prs["1"].merged, said_
+    assert "ci" in said_ and "feedfacefeed (Cap the retries)" in said_, said_
+    gh = Aged(fresh="failure")                 # without the rule it goes in, and the base is red
+    assert one(gh)[0] == 0 and gh.prs["1"].merged
+
+
+def test_a_base_that_moves_again_during_the_new_checks_is_said_and_does_not_start_a_circle():
+    gh = Aged(gained=[("2030-05-01T14:05:00Z", "cafebabecafebabe", "Another one"), *GAINED])
+    code, said_, _ = aged(gh, "18:30:00")      # the new checks are older than two hours too by then
+    assert code == 0 and len(updates(gh)) == 1, said_
+    assert "After that, its checks began 4 hours 28 minutes earlier" in said_ and "cafebabecafe (Another one)" in said_, said_
+
+
+@pytest.mark.parametrize("began", [None, "", "yesterday", "2030-05-01T13:59:59"])
+def test_a_time_that_cannot_be_read_counts_as_old(began):
+    gh = Aged(began=began)
+    code, said_, _ = aged(gh, "14:00:00")
+    assert code == 0 and len(updates(gh)) == 1 and "nobody can say when its checks began" in said_, said_
+    gh = Aged(began=began, gained=[])          # and with nothing new on the base there is nothing to test again
+    assert aged(gh, "14:00:00")[0] == 0 and not updates(gh)
+
+
+def test_an_update_that_alters_the_change_needs_a_new_approval():
+    gh = Aged()
+    gh.diffs["oid1u"] = "diff --git a/x b/x\nindex 1..3\n@@ -9 +9 @@ def f\n-a\n+c\n"
+    code, said_, _ = aged(gh, "15:00:00")
+    assert code == 8 and not gh.prs["1"].merged and "needs a new approval" in said_, said_
+    gh = Aged()                                # other line numbers and blob ids are the same change
+    gh.diffs["oid1u"] = "diff --git a/x b/x\nindex 7..8\n@@ -90 +90 @@ def g\n-a\n+b\n"
+    assert aged(gh, "15:00:00")[0] == 0
+
+
+def test_an_update_that_cannot_be_made_merges_nothing_and_says_why():
+    class Conflict(Aged):
+        def __call__(self, args):
+            return run(1, err="merge conflict between base and head") if args[:2] == ["pr", "update-branch"] else super().__call__(args)
+    code, said_, _ = aged(Conflict(), "15:00:00")
+    assert code == 4 and "merge conflict" in said_ and "not merged on its old checks" in said_, said_
+
+    class NoDiff(Aged):
+        def _api(self, path):
+            return run(1, err="too large (HTTP 406)") if "/compare/main" in path else super()._api(path)
+    gh = NoDiff()
+    code, said_, _ = aged(gh, "15:00:00")
+    assert code == 4 and not updates(gh) and not gh.prs["1"].merged, said_
+    assert "--refresh-checks-after" in said_, "a diff GitHub never gives must not close the way for good"
+    assert aged(NoDiff(), "15:00:00", after=36000)[0] == 0
+
+    class NoCommits(Aged):
+        def _api(self, path):
+            return run(1, err="Server Error (HTTP 502)") if "/commits?" in path else super()._api(path)
+    gh = NoCommits()
+    code, said_, _ = aged(gh, "13:00:00")
+    assert code == 4 and not gh.prs["1"].merged and "whether the base moved" in said_, said_
+    assert len([c for c in gh.calls if "/commits?" in c[1]]) == 2, "it is asked twice, and no more"
+
+
+@pytest.mark.parametrize("err, asked, merged", [("Server Error (HTTP 502)", 2, True), ("Not Found (HTTP 404)", 1, False)])
+def test_one_failed_read_of_the_base_is_tried_again_and_a_refusal_is_not(err, asked, merged):
+    class Once(Aged):
+        def _api(self, path):
+            first = len([c for c in self.calls if "/commits?" in c[1]]) == 1
+            return run(1, err=err) if "/commits?" in path and first else super()._api(path)
+    gh = Once()
+    code, said_, _ = aged(gh, "13:00:00")
+    assert (code == 0) is merged is gh.prs["1"].merged, said_
+    assert len([c for c in gh.calls if "/commits?" in c[1]]) == asked
+
+
+def test_the_age_is_a_setting():
+    assert aged(gh := Aged(), "13:00:00", after=1800)[0] == 0 and len(updates(gh)) == 1
+    assert aged(gh := Aged(), "17:00:00", after=36000)[0] == 0 and not updates(gh)
+
+
+def test_the_command_passes_the_age_for_one_pull_request_and_for_several(monkeypatch):
+    seen = []
+    monkeypatch.setattr(merge, "merge_when_green", lambda *a, **kw: seen.append(kw["refresh_after_s"]) or (0, "merged"))
+    monkeypatch.setattr(merge, "cascade", lambda *a, **kw: (kw["merge_one"]("1"), (0, "merged"))[1])
+    from claude_ops import cli
+    for argv in (["1"], ["1", "2"], ["1", "--refresh-checks-after", "90m"]):
+        assert cli.main(["merge", *argv, "--repo", "owner/repo"]) == 0
+    assert seen == [7200, 7200, 5400]
 
 
 def confirm(gh, timeout_s=600):

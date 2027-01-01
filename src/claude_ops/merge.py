@@ -18,7 +18,8 @@ the command looked at. `--follow-head` merges whatever head is green at the end 
     claude-ops merge 12 34 56 --repo owner/name --confirm-prod       # then wait for the deploy
 
 `--method auto` uses the first of merge, squash and rebase the repository allows, so one command
-serves repositories with different settings. `--dependency-bump patch|minor` refuses anything but a
+serves repositories with different settings. When the branch refuses that way (a straight history, for
+example), it takes the next one. `--dependency-bump patch|minor` refuses anything but a
 bot's update of lockfiles and manifests within that level (dependency_bump.py), before any waiting.
 `pull_request_commits` and `security_alerts` read what two more of that module's readings need, for
 a caller that merges updates by itself: whose the commits are, and which open alerts an update closes.
@@ -39,6 +40,10 @@ The same reading says whether GitHub can merge the pull request at all. One that
 wait with exit 9, since no waiting changes that. One that is only behind a base that asks for up-to-date branches is
 brought up to date, and the wait goes on for the checks of the commit that made.
 
+Checks say what was true of the base they ran on. With `refresh_after_s` (two hours for the command), a pull request
+whose checks began longer ago than that, and whose base has gained commits since, is brought up to date once and waits
+for new checks. Otherwise the last line says how old the checks were and how many commits the base gained.
+
 Exit codes: 0 merged, 2 checks still running at the timeout (or none reported), 3 a check did not
 pass, 4 gh refused the merge or GitHub could not be read, 5 the pull request is not open, 6 not the
 dependency update asked for, 8 its head moved while it waited, 9 it conflicts with its base. The cascade uses 0 all merged, 2 some
@@ -47,11 +52,13 @@ confirmation did not pass.
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import re
 import subprocess
 import time
 from dataclasses import dataclass
+from urllib.parse import quote
 
 from . import dependency_bump
 from . import dependency_bump as dependency_bump_mod
@@ -63,6 +70,11 @@ WAITING = {"", "PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "REQUE
 #: a workflow run that has not finished
 RUNNING = {"queued", "in_progress", "requested", "waiting", "pending", "action_required"}
 METHODS = ("merge", "squash", "rebase", "auto")
+#: GitHub's words when a branch refuses one way of merging that the repository's settings allow, because it wants a straight
+#: history for example. Nothing was merged then, so `auto` goes on with the next way
+NOT_THIS_WAY = {"merge": re.compile(r"\bmerge commits are not allowed\b", re.I),
+                "squash": re.compile(r"\bsquash merges are not allowed\b", re.I),
+                "rebase": re.compile(r"\brebase merges are not allowed\b", re.I)}
 #: the fields of a pull request as gh prints them, which `read_pull_request` gives in the same shape;
 #: the dependency gate reads the rest through gh
 FIELDS = "headRefOid,state,statusCheckRollup,mergeCommit,baseRefName"
@@ -257,6 +269,7 @@ def rollup_of(runs: list[dict], statuses: list[dict]) -> list[dict]:
            for r in runs]
     out += [{"__typename": "StatusContext", "context": s.get("context") or "",
              "state": (s.get("state") or "").upper(), "targetUrl": s.get("target_url") or "",
+             "createdAt": s.get("created_at") or "",
              "description": s.get("description") or ""}
             for s in statuses]
     return out
@@ -479,6 +492,7 @@ def merge_when_green(number: str, repo: str | None = None, *, method: str = "mer
                      allow_no_checks: bool = False, dependency_bump: str | None = None,
                      dependency_bots=None, dependency_follow: bool = False,
                      expect_head: str | None = None, follow_head: bool = False, update_behind: bool = False,
+                     refresh_after_s: float | None = None, now=time.time,
                      gh=None, env: dict | None = None, sleep=time.sleep,
                      clock=time.monotonic) -> tuple[int, str]:
     """Wait for every check on the pull request's head, then merge it if all passed.
@@ -503,6 +517,11 @@ def merge_when_green(number: str, repo: str | None = None, *, method: str = "mer
     may merge. It writes to the pull request's branch, so a caller asks for it. `timeout_s` covers all of it. The line it
     returns then names both commits, the one it was asked for and the one it merged.
 
+    `refresh_after_s` does the same, once, for a green pull request whose checks began longer ago than that when its
+    base has gained commits since (see `_base_moved`). A time that cannot be read counts as old. When the base moves
+    again during the new checks it merges and says so. An update of either kind is merged only when it left the pull
+    request's own change as it was (`change_of`), and ends with 8 otherwise. `now` is the time of day in seconds.
+
     The wait is `wait_until_green`, which reads over REST and waits out a rate limit."""
     if method not in METHODS:
         return 2, f"method is one of {', '.join(METHODS)}"
@@ -518,6 +537,7 @@ def merge_when_green(number: str, repo: str | None = None, *, method: str = "mer
                                       dependency_bots or dependency_bump_mod.UPDATERS, follow=dependency_follow)
         if not gate.ok:
             return 6, "not merged on its own: " + gate.reason
+    others: list[str] = []                 # the ways that are left when the branch refuses the first one
     if method == "auto":
         try:
             allowed = allowed_methods(repo, gh)
@@ -525,26 +545,48 @@ def merge_when_green(number: str, repo: str | None = None, *, method: str = "mer
             return 4, f"could not read the repository's merge methods: {e}"
         if not allowed:
             return 4, "the repository allows no merge method gh knows"
-        method = allowed[0]
+        method, *others = allowed
     end = clock() + timeout_s
     asked = ""                             # the head it was asked to merge, once an update put another one on top
+    why = ""                               # why old checks were refreshed, which it does only once
+    aged = ""                              # what the last line says of the checks it merged on
     while True:
         code, said, pr = wait_until_green(number, repo, timeout_s=max(0.0, end - clock()), poll_s=poll_s,
                                           settle_s=settle_s, allow_no_checks=allow_no_checks,
                                           expect_head=expect_head, follow_head=follow_head,
                                           stop_behind=update_behind, gh=gh, sleep=sleep, clock=clock)
-        if code != BEHIND:
+        if code not in (0, BEHIND):
             break
+        if code == 0 and refresh_after_s is None:
+            break
+        if code == 0:
+            moved = _base_moved(repo, pr, gh, now())
+            if isinstance(moved, Unreadable) and moved.retry:
+                sleep(poll_s)                  # one failed read must not throw away the wait for the checks
+                moved = _base_moved(repo, pr, gh, now())
+            if isinstance(moved, Unreadable):
+                return 4, f"not merged: it could not be read whether the base moved since the checks: {moved.reason}"
+            aged = moved.said if moved.commits else ""
+            if not moved.commits or why or (moved.age_s is not None and moved.age_s <= refresh_after_s):
+                break
+            why = moved.said
         asked = asked or pr["headRefOid"]
-        code, said, expect_head = _bring_up_to_date(number, repo, pr["headRefOid"], end=end, poll_s=poll_s,
-                                                    gh=gh, sleep=sleep, clock=clock)
+        code, said, expect_head = _bring_up_to_date(number, repo, pr["headRefOid"], pr["baseRefName"], end=end,
+                                                    poll_s=poll_s, gh=gh, sleep=sleep, clock=clock)
         if code != 0:
-            return code, said
+            if code == 4 and why:
+                said += (". When a person has looked at it, a longer --refresh-checks-after (refresh_after_s) merges it on "
+                         "the checks it has")
+            break
     if code != 0:
-        return code, said
+        return code, f"{said}. It was not merged on its old checks: {why}" if why else said
     head = pr["headRefOid"]
-    r = gh(["pr", "merge", str(number), f"--{method}", "--match-head-commit", head]
-           + (["--repo", repo] if repo else []))
+    while True:
+        r = gh(["pr", "merge", str(number), f"--{method}", "--match-head-commit", head]
+               + (["--repo", repo] if repo else []))
+        if r.returncode == 0 or not others or not NOT_THIS_WAY[method].search(r.stderr or r.stdout or ""):
+            break
+        method = others.pop(0)
     if r.returncode != 0:
         return 4, f"gh refused the merge: {(r.stderr or r.stdout).strip()[:300]}"
     after = read_pull_request(number, repo, gh, checks=False)
@@ -556,13 +598,88 @@ def merge_when_green(number: str, repo: str | None = None, *, method: str = "mer
     said = f"merged {head[:12]} as {oid[:12]} ({method}), every check on it passed"
     if asked and asked != head:
         said += f". It was asked for {asked[:12]}, and {head[:12]} is that commit brought up to date with its base"
+    if why:
+        said += f", because {why}"
+    if aged:
+        said += f". {'After that, ' if why else ''}{aged}"
     return 0, said
 
 
-def _bring_up_to_date(number: str, repo: str | None, head: str, *, end: float, poll_s: float, gh,
+@dataclass(frozen=True)
+class Moved:
+    """How old the checks of a pull request are (None when a time could not be read), how many commits its base gained
+    after they began, and both in words."""
+    age_s: float | None
+    commits: int
+    said: str
+
+
+def _began(rollup: list[dict]) -> float | None:
+    """Pure. When the first of these checks began, in seconds, or None when the time of one cannot be read."""
+    out = []
+    for c in rollup:
+        try:
+            at = dt.datetime.fromisoformat((c.get("startedAt") or c.get("createdAt") or "").replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if at.tzinfo is None:
+            return None
+        out.append(at.timestamp())
+    return min(out, default=None)
+
+
+def _base_moved(repo: str | None, pr: dict, gh, now: float) -> Moved | Unreadable:
+    """What the pull request's base gained since its checks began. Without a readable time it is every commit that the
+    base has and the head lacks. A pull request without checks has none that could be old."""
+    rollup, base, where = pr.get("statusCheckRollup") or [], pr.get("baseRefName") or "", _rest_where(repo)
+    if not rollup:
+        return Moved(0.0, 0, "")
+    began = _began(rollup)
+    if began is None:
+        r = gh(["api", f"repos/{where}/compare/{pr['headRefOid']}...{quote(base, safe='/')}?per_page=100"])
+        read = lambda got: list(reversed(got["commits"]))   # noqa: E731 - the comparison lists the oldest first
+    else:
+        since = dt.datetime.fromtimestamp(began, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        r = gh(["api", f"repos/{where}/commits?sha={quote(base, safe='')}&since={since}&per_page=100"])
+        read = list
+    if r.returncode != 0:
+        return _refused(r, f"the commits on {base}")
+    try:
+        gained = read(json.loads(r.stdout))
+        newest = f"{gained[0]['sha'][:12]} ({gained[0]['commit']['message'].splitlines()[0][:80]})" if gained else ""
+    except (ValueError, KeyError, TypeError, IndexError):
+        return Unreadable(f"GitHub's answer for the commits on {base} was not a list of commits", True)
+    age = None if began is None else max(0.0, now - began)
+    old = "nobody can say when its checks began" if age is None else f"its checks began {_ago(age)} earlier"
+    n = f"{len(gained)}{' or more' if len(gained) >= 100 else ''} commit{'s' if len(gained) != 1 else ''}"
+    return Moved(age, len(gained), f"{old}, and {base} gained {n} {'it lacks' if age is None else 'since'}, the newest {newest}")
+
+
+def _ago(seconds: float) -> str:
+    hours, minutes = divmod(int(seconds // 60), 60)
+    words = [f"{n} {what}{'s' if n != 1 else ''}" for n, what in ((hours, "hour"), (minutes, "minute")) if n]
+    return " ".join(words) or "less than a minute"
+
+
+def change_of(diff: str) -> str:
+    """Pure. A diff without its line numbers and blob ids, so the same change on a newer base reads the same."""
+    return "\n".join("@@" if line.startswith("@@ ") else line for line in diff.splitlines() if not line.startswith("index "))
+
+
+def _change_at(repo: str | None, base: str, head: str, gh) -> str | None:
+    """What `head` changes against `base`, as `change_of` reads it, or None when GitHub does not give the diff."""
+    r = gh(["api", f"repos/{_rest_where(repo)}/compare/{quote(base, safe='/')}...{head}",
+            "-H", "Accept: application/vnd.github.diff"])
+    return change_of(r.stdout) if r.returncode == 0 else None
+
+
+def _bring_up_to_date(number: str, repo: str | None, head: str, base: str, *, end: float, poll_s: float, gh,
                       sleep, clock) -> tuple[int, str, str]:
     """Merge the base into the pull request's branch, and wait until GitHub names the new head. Returns (0, "", the new
-    head) when its first parent is `head`, else (4 or 8 or 2, why, "")."""
+    head) when its first parent is `head` and it changes the same as `head` did, else (4 or 8 or 2, why, "")."""
+    before = _change_at(repo, base, head, gh)
+    if before is None:
+        return 4, "it has to be brought up to date, and GitHub did not give its diff to compare, so nothing was changed", ""
     r = gh(["pr", "update-branch", str(number)] + (["--repo", repo] if repo else []))
     if r.returncode != 0:
         return 4, f"it is behind its base and could not be brought up to date ({(r.stderr or r.stdout).strip()[:200]})", ""
@@ -571,7 +688,10 @@ def _bring_up_to_date(number: str, repo: str | None, head: str, *, end: float, p
         now = "" if isinstance(pr, Unreadable) else pr.get("headRefOid") or ""
         if now and now != head:
             if first_parent(repo, now, gh) == head:
-                return 0, "", now
+                if _change_at(repo, base, now, gh) == before:
+                    return 0, "", now
+                return 8, (f"bringing it up to date altered the change itself ({now[:12]} is not what {head[:12]} was), "
+                           "so it needs a new approval and nothing was merged"), ""
             return 8, (f"its head moved from {head[:12]} to {now[:12]} while it was brought up to date, so nothing was "
                        "merged. Run it again to merge the new head"), ""
         if clock() >= end:

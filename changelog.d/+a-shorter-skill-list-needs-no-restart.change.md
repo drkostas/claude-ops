@@ -1,0 +1,1 @@
+- `config.restart_digest()` no longer counts `skillListingMaxDescChars`, because a running session takes that setting up by itself at its next compaction. A supervisor that restarts sessions on this fingerprint now leaves them alone.

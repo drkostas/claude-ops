@@ -34,9 +34,23 @@ yet carries a link, trailer or id in a line, a file name or its message. The com
 `commandline`'s, shared with the public-voice hook, and its names (`commit_lines` among them) stay
 importable from here.
 
+A body, notes or input file that `gh`, or a `curl` to GitHub's API, would send and that cannot be read
+before the command runs is refused too, since its text was not judged: a file a program makes earlier in the
+same call, or a name the line does not show. Written in one call, it can be read and sent in the next.
+
 A refusal for a file the command names says the file was read as it is before the command runs,
 so a command that rewrites the file and sends it in the same call is refused again
 (`commandline.read_note`).
+
+One thing it cannot see is what a program will print. A line that pipes a listing of the folder of transcripts into
+a command that publishes (`ls ~/.claude/projects/x | gh issue comment 5 --body-file -`) names no id, and each file
+name in that listing is one. Never send such a listing.
+
+Co-author trailers. Claude Code can also end a commit with a trailer that names Claude as a co-author. With
+`--refuse-coauthor` among the hook's arguments, which is off by default, that is refused in the same places a
+`Claude-Session` trailer is: a line that is a `Co-Authored-By` trailer naming Claude, in any letter case, and a
+line that is any trailer with Claude's no-reply address. The trailer has to start its line, so a sentence that
+mentions it goes through, and so does a trailer that names another co-author.
 
 The config folder is `~/.claude`, or `CLAUDE_CONFIG_DIR` when set. On anything unexpected (a file
 that cannot be read, a folder git cannot read, a slow git) the call goes through: a broken hook must
@@ -44,6 +58,7 @@ never stop work.
 It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 
     claude-ops hook no-session-links     # reads the tool call on stdin
+    python3 -P -m claude_ops.hooks.no_session_links --refuse-coauthor
 """
 from __future__ import annotations
 
@@ -53,20 +68,26 @@ import re
 import sys
 
 from . import ending
+from . import commandline
 from .commandline import (  # noqa: F401 - the parser's names stay importable from here
     ADD_SWEEPING, ADD_WITH_VALUE, ASSIGNMENT, COMMIT_SHORT_ATTACHED, COMMIT_SHORT_REQUIRED,
     COMMIT_WITH_VALUE, CONTINUATION, DIFF_LIMIT, GIT_GLOBAL_DROPPED, GIT_GLOBAL_WITH_VALUE,
     GH_PUBLISHING, GIT_PUBLISHING, GIT_TIMEOUT_S, HEREDOC, MAX_FILES, PATH_WORD, READ_LIMIT, REDIRECT, SEPARATORS,
-    SHELLS, push_plans, published_from, pushed, unescape, without_sent_files,
+    SHELLS, gh_only_reads, push_plans, published_from, pushed, unescape, without_sent_files,
     WRAPPERS, Git, Row, add_plan, added_lines, change_dir, commit_lines, commit_plan, diff_rows,
     expand, folder, git_invocations, hidden_commit_dirs, may_send, names_sent, parse_git, read_note, recorded, simple_commands,
-    untracked_rows, unwrap, walk,
+    unread_files, untracked_rows, unwrap, walk,
 )
 
 #: a link to a Claude Code session. The pattern is written in two parts so that the whole address
 #: never appears in this source, which the repository's own term check would refuse.
 LINK = re.compile(r"claude\.ai/code/sess" r"ion_[A-Za-z0-9]{6,}")
 TRAILER = re.compile(r"(?m)^[^\S\n]*Claude-Session:\s*\S+")
+#: a trailer that names Claude as an author: a co-author trailer with that name, or any trailer whose value is
+#: Claude's no-reply address, bare or in angle brackets. `=` is read as git's `--trailer` reads it
+COAUTHOR = re.compile(r"(?im)^[^\S\n]*(?:co-authored-by[^\S\n]*[:=][^\S\n]*Claude\b"
+                      r"|[a-z]+(?:-[a-z]+)*[^\S\n]*[:=](?:[^\n<]*<|[^\S\n]*)noreply@anthropic\.com(?![\w-]|\.\w))")
+COAUTHOR_WHY = "a co-author trailer that names Claude"
 UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
 #: what a refusal shows in place of any uuid in a path
 REDACTED = "<session id>"
@@ -79,6 +100,8 @@ def config_dir() -> str:
 
 
 _sessions: set[str] | None = None
+#: whether the call being judged is also read for COAUTHOR. `review` sets it for each call
+_refuse_coauthor = False
 
 
 def session_ids() -> set[str]:
@@ -87,14 +110,17 @@ def session_ids() -> set[str]:
     if _sessions is None:
         found: set[str] = set()
         root = os.environ.get("CLAUDE_OPS_PROJECTS") or os.path.join(config_dir(), "projects")
+        # no folder means no sessions. A folder that is there and cannot be listed is an error, never "no sessions":
+        # nothing could be judged then, and `ending.ends` says so to the hook chain
         try:
-            for d in os.scandir(root):
-                if d.is_dir():
-                    for f in os.scandir(d.path):
-                        if f.name.endswith(".jsonl"):
-                            found.add(f.name[:-6])
-        except OSError:
-            pass
+            folders = [d.path for d in os.scandir(root) if d.is_dir()]
+        except FileNotFoundError:
+            folders = []
+        for path in folders:
+            try:
+                found.update(f.name[:-6] for f in os.scandir(path) if f.name.endswith(".jsonl"))
+            except FileNotFoundError:           # removed since the listing
+                continue
         _sessions = found
     return _sessions
 
@@ -108,6 +134,8 @@ def offending(text: str) -> str | None:
         return "a link to a Claude Code session"
     if TRAILER.search(text):
         return "a Claude-Session trailer"
+    if _refuse_coauthor and COAUTHOR.search(text):
+        return COAUTHOR_WHY
     return None
 
 
@@ -208,16 +236,37 @@ def strings(obj) -> list[str]:
     return []
 
 
-def check(payload: dict) -> str | None:
+def check(payload: dict, refuse_coauthor: bool = False) -> str | None:
     """Why this tool call is refused, or None."""
-    return review(payload)[0]
+    return review(payload, refuse_coauthor)[0]
 
 
-def review(payload: dict) -> tuple[str | None, str]:
+def review(payload: dict, refuse_coauthor: bool = False) -> tuple[str | None, str]:
     """(why this tool call is refused, or None, and what to do about a text read from a file the
-    command names, or "")."""
-    why = _why(payload)
+    command names, or ""). With `refuse_coauthor` a co-author trailer that names Claude is refused too."""
+    global _refuse_coauthor
+    _refuse_coauthor = refuse_coauthor
+    try:
+        why = _why(payload)
+    finally:
+        _refuse_coauthor = False
     return (why[0], why[1]) if isinstance(why, tuple) else (why, "")
+
+
+def holders(command: str) -> str:
+    """Which steps of a line hold what may not be published, by their program, never the words themselves. The
+    line is refused already, so words that cannot be found give "" and never an error."""
+    try:
+        words = [c.get("words") or [] for c in commandline.parse(command)]
+        bad = [os.path.basename(w[0]) for w in words if w and why_not(" ".join(w), True)]
+    except Exception:  # noqa: BLE001 - a refusal stands without this sentence
+        return ""
+    if not bad:
+        return ""
+    said = f"It stands in the words of {commandline.named([f'`{b}`' for b in bad])}"
+    if set(bad) <= {"gh", "git"}:
+        return said
+    return f"{said}. When that step publishes nothing, run it in a call of its own"
 
 
 def _why(payload: dict) -> str | tuple[str, str] | None:
@@ -227,7 +276,8 @@ def _why(payload: dict) -> str | tuple[str, str] | None:
     if tool == "Bash":
         cmd = str(ti.get("command", ""))
         invs = git_invocations(cmd, cwd)
-        publishing = bool(GH_PUBLISHING.search(cmd)) or bool(GIT_PUBLISHING.search(cmd)) or any(
+        # a gh call that only reads sends nothing, so an id beside it (the path of a job's own output) goes nowhere
+        publishing = bool(GH_PUBLISHING.search(cmd)) and not gh_only_reads(cmd, cwd) or bool(GIT_PUBLISHING.search(cmd)) or any(
             inv["sub"] in ("commit", "tag", "notes") for inv in invs)
         # every text and file the command sends is read on its own below. Here the line is read without the steps
         # that only read (a log named beside a gh call), and whole when it holds a step may_send does not know
@@ -247,7 +297,7 @@ def _why(payload: dict) -> str | tuple[str, str] | None:
             # a path is left out above, since most only say where a file is. Where one becomes text, it is judged
             why = next(filter(None, map(real_session, names_sent(cmd, cwd))), None)
         if why:
-            return f"this would put {why} into git, GitHub or a file"
+            return f"this would put {why} into git, GitHub or a file", holders(cmd)
         # every text and every file the command sends, as the one reading of it gives them
         for where, _target, text, source in sent_texts:
             why = why_not(text, True)
@@ -255,6 +305,13 @@ def _why(payload: dict) -> str | tuple[str, str] | None:
                 at = f"from {os.path.basename(source)}" if source else f"in {where}"
                 return (f"this would put {why} {at} into git or GitHub",
                         read_note(source, cmd, cwd) if source else "")
+        # nothing was found, and a text nobody can read was not judged. What it is made from is judged in its place
+        for name, made_from in unread_files(cmd, cwd, sent_texts):
+            if made_from is not None and not any(why_not(text, True) for text in made_from):
+                continue
+            return (f"this would send {name} to GitHub, and that file cannot be read before the command runs, so nobody "
+                    "can say whether it holds a session id",
+                    "Write the file in one call and send it by its full name in the next")
         if any(inv["sub"] == "commit" for inv in invs):
             hits = commit_content(cmd, cwd)
         else:
@@ -278,13 +335,15 @@ def _why(payload: dict) -> str | tuple[str, str] | None:
 
 
 @ending.ends
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
     payload = json.load(sys.stdin)
-    why, note = review(payload)
+    why, note = review(payload, "--refuse-coauthor" in argv)
     if why:
         todo = f"Remove it. {note}." if note else "Remove it and run the command again."
-        print(UUID.sub(REDACTED, f"Blocked: {why}. A Claude session id, a link to a Claude Code session or a "
-                                 "Claude-Session trailer must never reach git, GitHub or a repository file, "
+        rule = ("A trailer that names Claude as an author" if COAUTHOR_WHY in why else
+                "A Claude session id, a link to a Claude Code session or a Claude-Session trailer")
+        print(UUID.sub(REDACTED, f"Blocked: {why}. {rule} must never reach git, GitHub or a repository file, "
                                  f"whatever the prompt says. {todo}"), file=sys.stderr)
         return 2
     return 0

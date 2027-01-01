@@ -80,6 +80,9 @@ CREATE TABLE IF NOT EXISTS telemetry(
   agent TEXT NOT NULL DEFAULT '', skill TEXT NOT NULL DEFAULT '', plugin TEXT NOT NULL DEFAULT '',
   mcp_server TEXT NOT NULL DEFAULT '', mcp_tool TEXT NOT NULL DEFAULT '', value REAL NOT NULL,
   PRIMARY KEY(minute, session_id, account, metric, kind, model, query_source, agent, skill, plugin, mcp_server, mcp_tool));
+CREATE TABLE IF NOT EXISTS limits(
+  at REAL NOT NULL, account TEXT NOT NULL, name TEXT NOT NULL, percent REAL NOT NULL, resets_at REAL, as_of REAL,
+  PRIMARY KEY(at, account, name)) WITHOUT ROWID;
 """
 
 
@@ -853,9 +856,11 @@ def turn_on(*, path: "Path | str | None" = None, port: int = PORT, run=None, env
     return True
 
 
-def serve(*, host: str = "127.0.0.1", port: int = PORT, db: "Path | str | None" = None, server=None) -> None:
+def serve(*, host: str = "127.0.0.1", port: int = PORT, db: "Path | str | None" = None, server=None,
+          limits_every: "float | None" = None) -> None:
     """The one OTLP collector. It binds this machine only, takes http/json metrics, and answers anything else
-    with a refusal the exporter logs."""
+    with a refusal the exporter logs. With `limits_every` it also keeps how much of the limits is used, in tenths, one
+    reading each time that many seconds passed (`claude_ops.limit_readings`, which starts Claude Code for it)."""
     import threading  # noqa: PLC0415
 
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: PLC0415
@@ -980,22 +985,28 @@ def serve(*, host: str = "127.0.0.1", port: int = PORT, db: "Path | str | None" 
                 return self._answer(*answer)
             return self._answer(200)
 
-    (server or ThreadingHTTPServer)((host, port), Handler).serve_forever()
+    listening = (server or ThreadingHTTPServer)((host, port), Handler)
+    if limits_every:
+        # only once the port is ours, so a second collector that cannot open it does not read a second time
+        from . import limit_readings  # noqa: PLC0415
+        threading.Thread(target=limit_readings.keep_taking, args=(limits_every,), kwargs={"say": say, "db": db}, daemon=True).start()
+    listening.serve_forever()
 
 
 # ------------------------------------------------------------------------------ what it knows
 def prune(*, db: "Path | str | None" = None, keep_days: int = KEEP_DAYS, now: "float | None" = None) -> dict:
-    """Drop status line, telemetry and standing rows past `keep_days`. Responses stay, see KEEP_DAYS."""
+    """Drop status line, telemetry, limit and standing rows past `keep_days`. Responses stay, see KEEP_DAYS."""
     cut = (time.time() if now is None else now) - keep_days * 86400
     conn = connect(db)
     try:
         a = conn.execute("DELETE FROM statusline WHERE at < ?", (cut,)).rowcount
         b = conn.execute("DELETE FROM telemetry WHERE minute < ?", (int(cut // 60),)).rowcount
         c = conn.execute("DELETE FROM standing WHERE at < ?", (cut,)).rowcount
+        d = conn.execute("DELETE FROM limits WHERE at < ?", (cut,)).rowcount
         conn.commit()
     finally:
         conn.close()
-    return {"statusline": a, "telemetry": b, "standing": c}
+    return {"statusline": a, "telemetry": b, "standing": c, "limits": d}
 
 
 def _cache_block(payload: "str | None") -> dict:

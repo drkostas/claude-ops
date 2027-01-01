@@ -1,0 +1,1 @@
+A new hook, `claude_ops.hooks.guide_count`, counts for each act of a described kind whether the session was shown the whole guide for it since the last compaction. It never refuses a call. `--sum` prints the totals. A moment can now say with `unless` when it does not match.
