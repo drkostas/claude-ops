@@ -8,6 +8,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import threading
 
 import pytest
@@ -1324,3 +1325,10 @@ def test_the_switch_is_an_argument_of_the_hook_and_lasts_one_call(repo, monkeypa
     step = [{"module": "claude_ops.hooks.no_session_links", "args": ["--refuse-coauthor"]}]
     ran = chain.run_module(step[0]["module"], step[0]["args"], payload)
     assert ran[0] == 2 and ran[2].startswith("Blocked:")
+
+
+def test_the_hook_command_takes_the_switch():
+    done = subprocess.run([sys.executable, "-c", "import sys; from claude_ops import cli; sys.exit(cli.main())", "hook", "no-session-links", "--refuse-coauthor"],
+                          input="{}", capture_output=True, text=True, timeout=60,
+                          env={**os.environ, "PYTHONPATH": os.path.dirname(os.path.dirname(nsl.__file__)).rsplit(os.sep, 1)[0]})
+    assert done.returncode == 0, done.stderr

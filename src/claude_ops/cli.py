@@ -170,7 +170,7 @@ def cmd_restore(a) -> int:
 def cmd_hook(a) -> int:
     if a.name == "no-session-links":
         from .hooks import no_session_links
-        return no_session_links.main()
+        return no_session_links.main(["--refuse-coauthor"] if a.refuse_coauthor else [])
     if a.name == "permission-request":
         from .hooks import permission_request
         return permission_request.main([])
@@ -683,6 +683,7 @@ def build_parser() -> argparse.ArgumentParser:
                                     "merge-gate", "held-worktrees", "conflict-markers", "guarded-labels", "kept-out", "no-restore", "mail-guard", "wide-kill",
                                     "clock-ahead", "relative-time", "stale-status", "stray-refs", "raise-gate",
                                     "rtk-rewrite", "chain", "zulu-time", "permission-request", "unexplained-words"))
+    s.add_argument("--refuse-coauthor", action="store_true", help="no-session-links also refuses a Claude co-author line")
     s.set_defaults(func=cmd_hook)
 
     s = sub.add_parser("unwrap-github", help="join the broken paragraphs in what you posted on GitHub")
