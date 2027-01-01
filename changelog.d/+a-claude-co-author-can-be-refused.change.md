@@ -1,0 +1,1 @@
+`no-session-links` takes `--refuse-coauthor`. With it, a commit, tag, pull request, issue, release or repository file that holds a co-author trailer naming Claude, or a trailer with Claude's no-reply address, is refused. It is off by default.

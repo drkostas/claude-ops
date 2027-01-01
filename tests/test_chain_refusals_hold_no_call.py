@@ -87,7 +87,13 @@ def stale(tmp, w):
 MAIL = {"subject": "s", "body": "b"}
 SOON = (dt.datetime.now() + dt.timedelta(minutes=5)).strftime("%H:%M")
 NOTES = {"tools": {"mcp__notes__add": ["text"]}}
+def flows(tmp, w):
+    rule = {"moment": {"command": w}, "say": "Use the other command.", "mode": "holds"}
+    return bash(f"sometool {w}"), {"log": str(tmp / "flows.jsonl"), "flows": {"a": rule}}
+
+
 CASES = {
+    "flows": flows,
     "clock_ahead": lambda tmp, w: (tool(f"{w} read at {SOON} {w}"), NOTES),
     "rule_at_act": lambda tmp, w: ((tmp / "rules.json").write_text(json.dumps({"a": "Read it once more."})),
                                    ({**bash(f"notify {w}"), "session_id": "s-1"},

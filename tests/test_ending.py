@@ -15,7 +15,7 @@ from claude_ops.hooks import chain, ending
 FAKE_ID = "0d0e0f10-1111-4222-8333-444455556666"
 HALF = "\ud83d"                              # half of a character of two parts, which no file name can hold
 #: the hooks that judge no call before it runs, so `ending` is not for them
-OTHERS = {"ask_what_you_need": "a Stop hook", "raise_gate": "a Stop hook", "context_monitor": "warns after a tool ran",
+OTHERS = {"ask_what_you_need": "a Stop hook", "raise_gate": "a Stop hook", "reply_gate": "a Stop hook", "context_monitor": "warns after a tool ran",
           "zulu_time": "adds the time after a tool ran", "open_question": "keeps a question's text",
           "permission_request": "answers a permission prompt", "gone_folders": "adds what it knows, refuses nothing", "chain": "runs the others",
           "standing_text": "adds a text when a session or a turn begins, judges no call",
@@ -30,6 +30,7 @@ def bash(text):
 #: hook -> (its settings, or None, a call it refuses). A new judging hook needs its line here
 CASES = {
     "busy_logs": (None, None),
+    "flows": ({"flows": {"a": {"moment": {"command": "^quuxcorp"}, "say": "Not that.", "mode": "holds"}}}, bash("quuxcorp")),
     "no_session_links": (None, bash(f'gh pr comment 5 -R o/r --body "see {FAKE_ID}"')),
     "refused_tools": ({"refuse": [{"tools": "Bash", "message": "Not here."}]}, bash("ls")),
     "public_voice": ({"terms": ["quuxcorp"]}, bash('gh pr comment 5 -R example-org/service --body "see quuxcorp"')),
