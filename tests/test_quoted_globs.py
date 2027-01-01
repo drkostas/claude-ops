@@ -196,6 +196,18 @@ def test_a_bare_pattern_beside_a_quoted_flag_that_begins_like_it_is_seen():
 REPAIRS = [
     ("grep -rn x --include=*.py src", "grep -rn x --include='*.py' src"),
     ("find . -name *.md", "find . -name '*.md'"),
+    ("grep -r x --exclude *.log . ; tar --exclude=*.log -czf a.tgz .",
+     "grep -r x --exclude '*.log' . ; tar --exclude=*.log -czf a.tgz ."),
+    ("grep -rl x --include *.py . | rsync -a --include=*.py --files-from=- . dst",
+     "grep -rl x --include '*.py' . | rsync -a --include=*.py --files-from=- . dst"),
+    ("grep -r x --include  *.py . # was --include *.py", "grep -r x --include  '*.py' . # was --include *.py"),
+    ("find . -name  *.py; echo -name *.py", "find . -name  '*.py'; echo -name *.py"),
+    ("find . -name\t*.py; echo -name *.py", "find . -name\t'*.py'; echo -name *.py"),
+    ("find . -name \\\n*.py; echo -name *.py", "find . -name \\\n'*.py'; echo -name *.py"),
+    ('find . -name  *.py > "a -name *.py b"', 'find . -name  \'*.py\' > "a -name *.py b"'),
+    ('echo "a -name *.py "; find . -name  *.py', 'echo "a -name *.py "; find . -name  \'*.py\''),
+    ("find . -name *.py; echo -name *.py", "find . -name '*.py'; echo -name *.py"),
+    ("grep -rn -A3 --include=*.py x .", "grep -rn -A3 --include='*.py' x ."),
     ("find . -name *.py; grep -rn x --include=*.md .", "find . -name '*.py'; grep -rn x --include='*.md' ."),
     ("grep -r a --include=*.py . && grep -r b --include=*.py .", "grep -r a --include='*.py' . && grep -r b --include='*.py' ."),
     ("ls *.py; grep -r x --include=*.py .", "ls *.py; grep -r x --include='*.py' ."),
@@ -212,9 +224,15 @@ NOT_REPAIRED = [
     "find . -name *.{js,ts}",                                # and the brace list
     "find ~ -path ~/*.py",
     "find . -name *(a|b)",                                   # or in brackets
-    "find . -name  *.py",                                    # not written the way it is found
-    "find . -name *.py; echo -name *.py",                    # which one is find's?
-    'echo "a -name *.py "; find . -name  *.py',              # the only plain place is another program's text
+    "grep -n -- --include *.py",                             # after `--` it is no flag
+    "grep -n -e --include *.py",                             # it is the value of -e
+    "rg -F -- -g *.md",
+    "grep -rn x -f --include=*.py .",
+    "find . -exec echo -name *.py +",                        # echo's words
+    "grep TODO $(pick --include src/*.py)",                  # pick's flag
+    "grep TODO <(pick --include src/*.py)",
+    "grep TODO `pick --include src/*.py`",
+    "n=$(grep TODO x) rm --include *.py",                    # rm's flag
     "bash -c 'grep -r x --include=*.py .'",
     'bash -c "grep -r x --include=*.py ."',
     "find . -name *.py; bash -c 'grep -r x --include=*.py .'",
@@ -248,7 +266,7 @@ def test_main_with_repair_answers_with_the_changed_input(monkeypatch, capsys):
     spec = json.loads(got.out)["hookSpecificOutput"]
     assert got.err == "" and set(spec) == {"hookEventName", "updatedInput", "additionalContext"}
     assert spec["updatedInput"] == {**tool_input, "command": "grep -rn x --include='*.py' src"}
-    assert spec["additionalContext"] == "The hook quoted --include='*.py', which the shell would have expanded."
+    assert spec["additionalContext"] == "The hook put single quotes around *.py, which the shell would have expanded."
 
 
 def test_repair_says_nothing_about_a_quoted_command(monkeypatch, capsys):
@@ -281,3 +299,14 @@ def test_a_repaired_command_finds_the_same_with_and_without_matching_files(shell
     assert run() == ["./sub/deep.md"]
     (tmp_path / "top.md").write_text("")
     assert sorted(run()) == ["./sub/deep.md", "./top.md"]
+
+
+def test_a_repair_that_fails_leaves_the_refusal(monkeypatch, capsys):
+    def broken(command, table):
+        raise RuntimeError("planted")
+    monkeypatch.setattr(qg, "repaired", broken)
+    command = "find . -name *.py"
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})))
+    rc = qg.main(["--repair"])
+    assert rc == 2 and not hasattr(rc, "why")
+    assert capsys.readouterr() == ("", f"Blocked: {why(command)}\n")
