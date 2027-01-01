@@ -199,6 +199,8 @@ def _shown(line: str, here: str, files: list[re.Pattern], depth: int = 0) -> str
                 if number.isdigit() and int(number) < len(inside) and (where := _shown(inside[int(number)], folder, files, depth + 1)):
                     return where
             inner = commandline.inner_line(cmd) if depth < DEPTH else None
+            if inner and inside:                                  # a line in quotes gets its own `<(...)` back
+                inner = re.sub(re.escape(MADE_FILE) + r"(\d+)", lambda m: f"<({inside[int(m[1])]})" if int(m[1]) < len(inside) else m[0], inner)
             if inner and (where := _shown(_on_one_line(inner), folder, files, depth + 1)):
                 return where
             if os.path.basename(words[0]) in SAYS:                # `echo $(program)`, `echo "it is $(program)"`

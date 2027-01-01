@@ -60,7 +60,7 @@ def test_a_name_with_a_value_counts_only_when_the_settings_say_so():
     "cat .env", "cd app && cat .env.local", "head -3 /srv/vault/secrets.json", "bash -c 'gh auth token'", "echo a; printenv",
     "grep API_KEY .env", "sed -n '1,20p' .env", "cat .env | grep KEY | sort", "printenv GITHUB_TOKEN", "env | sort", "env | grep TOKEN",
     "echo $(gh auth token)", 'echo "it is $(gh auth token)"', "gcloud secrets versions access latest --secret=x",
-    "jq . /srv/vault/secrets.json", "if true; then gh auth token; fi", "{ gh auth token; }", "cat \\\n .env", "gh auth token | tee /tmp/x", "(cd x && gh auth token)", "bash -c env", "sort .env", "diff <(sort .env) <(sort .env.local)", "cat <(cat .env)", "cat < <(gh auth token)", "diff .env.old .env", "xxd .env", "od -c .env", "strings .env", "base64 .env", "gh auth token | base64", "echo TOKEN=$(gh auth token)", 'echo "export TOKEN=$(gh auth token)" | cat', "cat < .env",
+    "jq . /srv/vault/secrets.json", "if true; then gh auth token; fi", "{ gh auth token; }", "cat \\\n .env", "gh auth token | tee /tmp/x", "(cd x && gh auth token)", "bash -c env", 'bash -c "cat <(gh auth token)"', "bash -c 'diff <(sort .env) b'", "sort .env", "diff <(sort .env) <(sort .env.local)", "cat <(cat .env)", "cat < <(gh auth token)", "diff .env.old .env", "xxd .env", "od -c .env", "strings .env", "base64 .env", "gh auth token | base64", "echo TOKEN=$(gh auth token)", 'echo "export TOKEN=$(gh auth token)" | cat', "cat < .env",
     "gh auth token | tr -d '\\n'",
 ])
 def test_a_secret_on_the_screen_is_held(command):
@@ -116,7 +116,7 @@ def test_the_log_holds_no_letter_of_the_key(tmp_path):
     "env | grep LANG", "env | cut -d= -f1", "printenv HOME", "jq keys /srv/vault/secrets.json", "sed 's/=.*//' .env", "cat .env | wc -l",
     "echo 'run $(gh auth token)'", "gcloud secrets versions access latest --secret=x > /tmp/y", "cat .env | grep KEY > /tmp/y",
     "gh auth token | docker login -u me --password-stdin", "echo env", "diff <(cut -d= -f1 .env) <(cut -d= -f1 .env.example)", "diff <(sed 's/=.*//' .env) b", "cat <(grep -c KEY .env)",
-    "wc -l <(cat .env)", "while read -r l; do :; done < <(cat .env)", "diff <(git show a:x) <(git show b:x)", "diff -q .env.old .env", "diff a.py b.py", "base64 < /tmp/p.png", "gh auth token | base64 | pbcopy", "xxd .env.example", "echo hi\nT=$(gh auth token)\necho ok", 'env | grep -i -E "playwright|chrom"; ls', "cat > v.py <<'E'\nx = 1\nenv\nE\npython3 v.py",
+    "wc -l <(cat .env)", "bash -c 'diff <(cut -d= -f1 .env) b'", "while read -r l; do :; done < <(cat .env)", "diff <(git show a:x) <(git show b:x)", "diff -q .env.old .env", "diff a.py b.py", "base64 < /tmp/p.png", "gh auth token | base64 | pbcopy", "xxd .env.example", "echo hi\nT=$(gh auth token)\necho ok", 'env | grep -i -E "playwright|chrom"; ls', "cat > v.py <<'E'\nx = 1\nenv\nE\npython3 v.py",
     "norm(){ grep '^ *FAIL' $1 | sed 's#a#b#'; }", "python3 - <<'E'\ns = 1\nenv | sort\nE", "env | sort > /tmp/y", 'echo "hello $(date)"',
 ])
 def test_what_shows_no_value_passes(command):
