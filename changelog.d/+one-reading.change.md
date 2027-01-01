@@ -1,0 +1,1 @@
+- The checks with a `moment` now share one reading of a command line, so a long line is read once for all of them.
