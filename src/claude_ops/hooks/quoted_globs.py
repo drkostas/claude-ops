@@ -22,6 +22,19 @@ it prevents. A bare `ls *.py` is left alone: there the expansion is the point. O
 to a pattern-taking flag of a program that owns that flag is read at all, and a value that appears
 quoted or backslash-escaped anywhere on the line goes through untouched.
 
+With `--repair` the hook puts the quotes in itself where it is certain, so the command does not have
+to be sent a second time: it exits 0 and answers with an `updatedInput` whose command has each
+refused value in single quotes, and a sentence that names them. It gives no permission decision.
+Each place it quotes is proven by reading the line again with another word there, which has to turn
+up as the value of that program's pattern flag and nowhere else. `flag=value` is repaired for every
+program. `flag value` is repaired for `find` and `rg` alone, and not after `--`, after `find -exec`,
+behind an option that may take the flag as its value, or where brackets or backticks before it may
+make it another command's. It also refuses as without the flag when a refused pattern has no proven
+place, as in a string or a here-document given to a shell; when the value holds a character whose
+meaning single quotes would change; when quoting would change anything else that is read from the
+line; when the same pattern stands in more than 50 places; and when the repair itself fails or part
+of its settings cannot be read.
+
 The flags are in a JSON file, so a program this package has never heard of can be covered without a
 release:
 
@@ -32,6 +45,7 @@ built-in table is used alone.
 """
 from __future__ import annotations
 
+import collections
 import json
 import os
 import re
@@ -103,18 +117,18 @@ def program(words: list[str]) -> str:
     return os.path.basename((run(words) or [""])[0])
 
 
+def bound(words: list[str], known: tuple[str, ...]):
+    """(where the flag stands, where its value stands, flag, value) for every pattern-taking flag of this program."""
+    for i, word in enumerate(words):
+        if "=" in word and word.split("=", 1)[0] in known:
+            yield (i, i, *word.split("=", 1))
+        elif word in known and i + 1 < len(words):
+            yield i, i + 1, word, words[i + 1]
+
+
 def patterns(words: list[str], known: tuple[str, ...]) -> list[tuple[str, str]]:
     """(flag, value) for every pattern-taking flag of this program that carries a glob character."""
-    out: list[tuple[str, str]] = []
-    for i, word in enumerate(words):
-        flag, value = "", ""
-        if "=" in word and word.split("=", 1)[0] in known:
-            flag, value = word.split("=", 1)
-        elif word in known and i + 1 < len(words):
-            flag, value = word, words[i + 1]
-        if flag and value and GLOB.search(value):
-            out.append((flag, value))
-    return out
+    return [(flag, value) for _, _, flag, value in bound(words, known) if GLOB.search(value)]
 
 
 def quoted(command: str, value: str) -> bool:
@@ -173,11 +187,127 @@ def check(payload: dict, argv: list[str] | None = None) -> str | None:
             f"answer, and under bash it silently searches the wrong set. Write {commandline.named(fixes)}")
 
 
+#: a value with one of these means something else inside single quotes
+UNSAFE = re.compile(r"""[$`{~'"\\]""")
+
+#: the programs whose `flag value` form is repaired, and their options that take no value, as short letters and as
+#: whole words. A flag right behind any other option can be that option's value (`rg -e -g`), so it is refused.
+#: Every other program is repaired only in the form `flag=value`, which no shell is ever meant to expand
+SWITCHES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "rg": ("nNilcoqsvwxFPHIuSLpUz", ("--hidden", "--no-ignore", "--files", "--ignore-case", "--smart-case", "--line-number",
+                                     "--no-heading", "--files-with-matches", "--fixed-strings", "--count", "--no-messages")),
+    "find": ("", ("-o", "-a", "-and", "-or", "-not", "-L", "-H", "-P", "-depth", "-prune", "-print", "-xdev", "-mount",
+                  "-empty", "-delete", "-follow")),
+}
+#: a line with more places than this is refused, because each one is proven by reading the whole line again
+PLACES_MAX = 50
+
+
+def _takes_none(program: str, word: str) -> bool:
+    """Whether the word after this one is surely not its value."""
+    if not word.startswith("-") or "=" in word or re.fullmatch(r"-[ABCm]?\d+", word):
+        return True
+    letters, words = SWITCHES[program]
+    return word in words or (len(word) > 1 and set(word[1:]) <= set(letters))
+
+
+def _in_substitution(command: str, start: int) -> bool:
+    """Whether brackets or backticks can make the text at `start` belong to another command than `parse` reads it in.
+    One that closed before it is enough, and an open one may only begin a command or an assignment."""
+    text = commandline.without_heredoc_bodies(command)[:start]
+    return bool(re.search(r"[`)]", text)) or any(
+        not re.search(r"(?:^|(?<!\\)[;&|\n(])[ \t]*(?:[A-Za-z_]\w*=)?[$<>=]?$", text[:m.start()]) for m in re.finditer(r"\(", text))
+
+
+def _flag_of(command: str, before: list[dict], start: int, end: int, table: dict[str, tuple[str, ...]]) -> str | None:
+    """The pattern flag whose value is the text from `start` to `end`, proven by putting a word of our own there
+    and reading the line again, or None."""
+    marker = "qgmark0"
+    while marker in command:
+        marker += "0"
+    after = commandline.parse(command[:start] + marker + command[end:])
+    changed = [(a, b) for a, b in zip(before, after) if a != b]
+    if len(after) != len(before) or len(changed) != 1:
+        return None
+    old, new = changed[0]
+    at = [i for i, (a, b) in enumerate(zip(old["words"], new["words"])) if a != b]
+    if {**old, "words": 0} != {**new, "words": 0} or len(old["words"]) != len(new["words"]) or len(at) != 1:
+        return None
+    word = new["words"][at[0]]
+    if old["words"][at[0]] != word.replace(marker, command[start:end]) or not (word == marker or word.endswith("=" + marker)):
+        return None
+    words = run(new["words"])  # always the end of the command's words
+    at_run = at[0] - (len(new["words"]) - len(words))
+    program = os.path.basename(words[0]) if words else ""
+    for i, j, flag, value in bound(words, table.get(program, ())):
+        if j == at_run and value == marker:
+            front = words[1:i]
+            if "--" in front or {"-exec", "-execdir", "-ok", "-okdir"} & set(front):
+                return None
+            if i != j and (program not in SWITCHES or _in_substitution(command, start) or front and not _takes_none(program, front[-1])):
+                return None
+            return flag
+    return None
+
+
+def _findings(command: str, table: dict[str, tuple[str, ...]]) -> list[tuple[str, str]]:
+    """(flag, value) of every bare pattern that `found` names."""
+    _, fixes, wants = found(command, table)
+    return [(flag, fix[len(flag) + 2:-1]) for flag, fix in zip(wants, fixes)]
+
+
+def repaired(command: str, table: dict[str, tuple[str, ...]]) -> str | None:
+    """The command with every refused pattern in single quotes, or None when that is not certain."""
+    wanted = collections.Counter(_findings(command, table))
+    before = commandline.parse(command)
+    proven, places = collections.Counter(), []
+    for value in {value for _, value in wanted}:
+        if UNSAFE.search(value):
+            return None
+        # a whole word as written; `(` or a quote right after it would belong to the same word
+        found_at = list(re.finditer(rf"(?<=[= \t\n]){re.escape(value)}(?=$|[ \t\n;&|)])", command))
+        if len(found_at) > PLACES_MAX:
+            return None
+        for m in found_at:
+            flag = _flag_of(command, before, m.start(), m.end(), table)
+            if flag:
+                proven[flag, value] += 1
+                places.append(m.span())
+    if not places or proven != wanted:
+        return None
+    new = command
+    for start, end in sorted(places, reverse=True):
+        new = f"{new[:start]}'{new[start:end]}'{new[end:]}"
+    if found(new, table)[0] or commandline.parse(new) != before:
+        return None
+    return new
+
+
+def _answer(tool_input: dict, table: dict[str, tuple[str, ...]]) -> str | None:
+    """The hook's JSON answer with the repaired command, or None."""
+    command = str(tool_input["command"])
+    new = repaired(command, table)
+    if new is None:
+        return None
+    values = commandline.named(list(dict.fromkeys(value for _, value in _findings(command, table))))
+    spec = {"hookEventName": "PreToolUse", "updatedInput": {**tool_input, "command": new},
+            "additionalContext": f"The hook put single quotes around {values}, which the shell would have expanded."}
+    return json.dumps({"hookSpecificOutput": spec})
+
+
 @ending.ends
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     payload = json.load(sys.stdin)
     why = check(payload, args)
+    if why and "--repair" in args:
+        try:
+            answer = _answer(payload["tool_input"], flags(args))
+        except Exception:  # noqa: BLE001 - a repair that breaks leaves the refusal as it was
+            answer = None
+        if answer and not ending.faulted():  # an answer beside a fault would be dropped, and the bare command would run
+            print(answer)
+            return 0
     if why:
         print(f"Blocked: {why}", file=sys.stderr)
         return 2
