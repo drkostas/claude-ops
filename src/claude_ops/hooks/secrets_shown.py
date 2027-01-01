@@ -52,16 +52,19 @@ NO_VALUES = re.compile(r"\b(?:keys|length|has|type|paths)\b|\bto_entries\[\]\.ke
 #: an `echo` in front, in the same command: what it says is shown
 SAID = re.compile(r"\b(?:echo|printf)\b[^;&|\n]*\Z")
 VARIABLE = re.compile(r"(?:^|(?<=[\s;&|(]))\w{1,80}=\"?\$\(")
+#: what may follow a host that is let through. The address ends there, so no list of hosts, no second `@`, no `host=` in
+#: the query and no text that the shell joins to it can name another place.
+ADDRESS_END = (r"(?=$|[/:?#\s;)\]}>|]|[\"'](?=[\s,)}\];]|$)|`(?!\.?[a-z]|\$\())"
+               r"(?![^/?#\s\"'`]*[,@])(?!\S{0,500}[?&]host(?:addr)?=)")
 #: a password in the address of a program on this machine, as a test database has it
-LOCAL = re.compile(r"\b[a-z][a-z0-9+.-]{0,20}://[^/\s:@\"'<>{}$*]{1,100}:[^/\s@\"'<>{}$*]{1,200}@(?:localhost|127\.0\.0\.1|\[::1\])(?![\w.-])")
-#: `env` with nothing after it, which the reading of a line takes for a wrapper and drops, so it is read as `printenv`
+LOCAL = re.compile(r"(?i)\b[a-z][a-z0-9+.-]{0,20}://[^/\s:@\"'<>{}$*]{1,100}:[^/\s@\"'<>{}$*]{1,200}@(?:localhost|127\.0\.0\.1|\[::1\])"
+                   + ADDRESS_END)
 #: a password in an address whose host is reserved for examples (RFC 2606). The host is what stands after the last `@`
 #: and ends the address there, so neither a user part nor `example.com.elsewhere` passes for it. A list of hosts, a
 #: `host=` in the query and a text that the shell joins to the host name another place, so none of these passes.
 EXAMPLE_HOST = re.compile(r"(?i)\b[a-z][a-z0-9+.-]{0,30}://[^/\s:@\"'<>{}$*]{1,200}:[^/\s@\"'<>{}$*]{1,200}@"
                           r"(?:(?:[a-z0-9-]{1,63}\.){0,8}example\.(?:com|org|net)|(?:[a-z0-9-]{1,63}\.){1,8}(?:example|invalid|test))"
-                          r"(?=$|[/:?#\s;)\]}>|]|[\"'](?=[\s,)}\];]|$)|`(?!\.?[a-z]|\$\())"
-                          r"(?![^/?#\s\"'`]*[,@])(?!\S{0,500}[?&]host(?:addr)?=)")
+                          + ADDRESS_END)
 
 
 def _spared(address: re.Match) -> str:
@@ -69,6 +72,7 @@ def _spared(address: re.Match) -> str:
     return address[0] if FORMS.search(address[0].split("://", 1)[1]) else " "
 
 
+#: `env` with nothing after it, which the reading of a line takes for a wrapper and drops, so it is read as `printenv`
 ENV_ALONE = re.compile(r"((?:^|[;&|(\n])[ \t]*)env(?=[ \t]*(?:$|[;|)\n>]|&&))")
 #: a command without one of these words prints nothing that is known here
 WORTH = re.compile(r"\b(?:security|bw|rbw|gh|env|printenv|gcloud)\b|\.env\b")
