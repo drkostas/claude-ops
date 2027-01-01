@@ -1,0 +1,49 @@
+"""The flows that point a session to the right way."""
+import json
+
+import pytest
+
+from claude_ops.hooks import flows, route_flows
+
+
+def outcome(name, tool, tool_input=None, settings=None, **payload):
+    specs = {"flows": {"a": {"function": f"claude_ops.hooks.route_flows:{name}", "settings": settings or {},
+                             "events": ["PreToolUse", "PostToolUse"]}}}
+    payload = {"tool_name": tool, "tool_input": tool_input or {}, **payload}
+    return flows.outcome(specs, "a", payload)[0]
+
+
+@pytest.mark.parametrize("query, want", [
+    ("select:mcp__mail__search", "held"), ("select:mcp__mail__search,mcp__notes__add", "held"),
+    ("select:mcp__notes__add", "passed"), ("send a mail", "none"), ("select:Read", "none")])
+def test_a_search_for_a_parked_server_is_named(tmp_path, query, want):
+    parked = tmp_path / "parked.json"
+    parked.write_text(json.dumps({"mcpServers": {"mail": {}}}))
+    assert outcome("parked_server", "ToolSearch", {"query": query}, {"file": str(parked)}) == want
+
+
+@pytest.mark.parametrize("answer, want", [
+    ({"same_file": {"open": 3}}, "held"), ([{"type": "text", "text": '{"same_file": {"open": 2}}'}], "held"),
+    ('{"same_file": {"open": 1}}', "passed"), ({"ok": True}, "none"), ("no json", "none"), (None, "none")])
+def test_a_repeated_raise_is_counted(answer, want):
+    got = outcome("repeated", "mcp__notes__add", settings={"key": "same_file.open"},
+                  hook_event_name="PostToolUse", tool_response=answer)
+    assert got == want
+
+
+def test_the_record_is_asked_before_the_first_look_for_a_fault(tmp_path):
+    talk = tmp_path / "talk.jsonl"
+    talk.write_text('{"name":"Bash"}\n')
+    settings = {"commands": r"\blaunchctl list\b", "tool": "mcp__record__whats_wrong"}
+    look = lambda command: outcome("ask_first", "Bash", {"command": command}, settings, transcript_path=str(talk))
+    assert look("launchctl list | grep x") == "held"
+    assert look("echo 'launchctl list'") == "none"
+    talk.write_text("x" * ((1 << 20) - 5) + '"name":"mcp__record__whats_wrong"\n')
+    assert look("launchctl list") == "passed"
+
+
+def test_a_conversation_that_cannot_be_read_holds_nothing(tmp_path):
+    settings = {"commands": "look", "tool": "t"}
+    got = outcome("ask_first", "Bash", {"command": "look"}, settings, transcript_path=str(tmp_path / "none"))
+    assert got == "broken"
+    assert route_flows.ask_first
