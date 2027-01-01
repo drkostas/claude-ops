@@ -308,6 +308,7 @@ def test_a_text_for_an_inner_shells_command_is_no_command(line):
 
 
 def test_a_shell_inside_a_shell_runs_its_text():
+    assert ["hit", "now", "--force"] in _all_steps('bash -c "$(cat <<E\nhit now\nE\n) --force"')     # the shell takes the last line break away
     assert ["hit"] in _all_steps("bash -c '# a 5\" disk\n$(cat <<E\nhit\nE\n)'")
     said = _all_steps("bash -c '# don" + "'\\''" + "t stop\ngit commit -m \"$(cat <<E\nRead \"cd x && hit -f y\"\nE\n)\"'")
     assert any(w[:2] == ["git", "commit"] for w in said) and not any(w[0] == "hit" for w in said)

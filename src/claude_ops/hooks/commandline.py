@@ -1840,7 +1840,7 @@ def _with_bodies(line: str, bodies: list[str]) -> str:
         while end in body:
             end += "_"
         done += [line[at:m.start()], f"$(cat <<'{end}'\n{body}" + ("" if body.endswith("\n") or not body else "\n") + f"{end}\n)"
-                 if quote == '"' else body]
+                 if quote == '"' else body.rstrip("\n")]
         at = m.end()
     return "".join(done) + line[at:]
 
