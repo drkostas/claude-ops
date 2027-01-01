@@ -1,0 +1,144 @@
+"""The frame that runs many small checks: modes, one answer, alarms, the override, broken and slow flows."""
+import io
+import json
+import signal
+import time
+
+import pytest
+
+from claude_ops.hooks import ending, flows
+
+
+def wrong_word(call):
+    if "deploy" not in call.command:
+        return None
+    if "--dry" in call.command:
+        return flows.Pass()
+    return flows.Hold("add --dry")
+
+
+def rewrite(call):
+    return flows.Hold("added -n", {**call.input, "command": call.command + " -n"}) if "sync" in call.command else None
+
+
+def breaks(call):
+    raise RuntimeError("x")
+
+
+def sleeps(call):
+    time.sleep(2)
+
+
+def config(tmp_path, **specs):
+    return {"log": str(tmp_path / "log.jsonl"), "alarm": [{"field": "urgent", "values": [True]}], "flows": specs}
+
+
+def spec(name, mode="holds", **more):
+    return {"function": f"{__name__}:{name}", "mode": mode, **more}
+
+
+def bash(command, **more):
+    return {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}, **more}
+
+
+def results(tmp_path):
+    path = tmp_path / "log.jsonl"
+    return [(x["flow"], x["result"]) for x in map(json.loads, path.read_text().splitlines())] if path.exists() else []
+
+
+def test_counting_lets_the_call_pass_and_writes_no_word_of_it(tmp_path, capsys):
+    assert flows.hook(config(tmp_path, a=spec("wrong_word", "counts")), bash("deploy secretword")) == 0
+    assert capsys.readouterr().out == ""
+    assert results(tmp_path) == [("a", "would_hold")]
+    assert "secretword" not in (tmp_path / "log.jsonl").read_text()
+
+
+def test_all_faults_of_a_call_come_in_one_refusal(tmp_path, capsys):
+    assert flows.hook(config(tmp_path, a=spec("wrong_word"), b=spec("wrong_word")), bash("deploy")) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("Blocked: ") and "a: add --dry" in err and "b: add --dry" in err
+
+
+def test_a_call_that_is_no_moment_leaves_no_line(tmp_path):
+    assert flows.hook(config(tmp_path, a=spec("wrong_word")), bash("ls")) == 0
+    assert results(tmp_path) == []
+    flows.hook(config(tmp_path, a=spec("wrong_word")), bash("deploy --dry"))
+    assert results(tmp_path) == [("a", "passed")]
+
+
+def test_two_rewrites_build_on_each_other(tmp_path, capsys):
+    assert flows.hook(config(tmp_path, a=spec("rewrite"), b=spec("rewrite")), bash("sync")) == 0
+    assert json.loads(capsys.readouterr().out)["hookSpecificOutput"]["updatedInput"]["command"] == "sync -n -n"
+
+
+def test_an_alarm_is_never_held(tmp_path):
+    call = bash("deploy")
+    call["tool_input"]["urgent"] = True
+    assert flows.hook(config(tmp_path, a=spec("wrong_word")), call) == 0
+    assert results(tmp_path) == [("a", "alarm")]
+
+
+@pytest.mark.parametrize("command, code", [("deploy  # meant so: the test server", 0), ("deploy '# meant so: x'", 2),
+                                           ("deploy # meant so:", 2)])
+def test_the_override_is_a_real_comment_with_a_reason(tmp_path, command, code):
+    assert flows.hook(config(tmp_path, a=spec("wrong_word")), bash(command)) == code
+
+
+@pytest.mark.parametrize("broken, code", [("passes", 0), ("holds", 2)])
+def test_a_broken_flow_passes_or_holds_as_its_settings_say(tmp_path, broken, code):
+    assert flows.hook(config(tmp_path, a=spec("breaks", broken=broken), b=spec("wrong_word")), bash("ls")) == code
+    assert ("a", "broken") in results(tmp_path)
+
+
+def test_a_slow_flow_is_ended_and_an_outer_timer_stays(tmp_path):
+    old = signal.signal(signal.SIGALRM, lambda *a: None)
+    signal.setitimer(signal.ITIMER_REAL, 30)
+    try:
+        flows.hook(config(tmp_path, a=spec("sleeps", seconds=0.1)), bash("ls"))
+        assert 28 < signal.getitimer(signal.ITIMER_REAL)[0] <= 30
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+    assert results(tmp_path) == [("a", "broken")]
+
+
+def test_a_stop_is_held_once(tmp_path, capsys):
+    specs = config(tmp_path, a={"function": f"{__name__}:always", "mode": "holds", "events": ["Stop"]})
+    assert flows.hook(specs, {"hook_event_name": "Stop"}) == 2
+    assert flows.hook(specs, {"hook_event_name": "Stop", "stop_hook_active": True}) == 0
+    assert [r for _, r in results(tmp_path)] == ["held", "gave_up"]
+
+
+def always(call):
+    return flows.Hold("not yet")
+
+
+def test_a_moment_needs_no_function(tmp_path):
+    specs = config(tmp_path, w={"moment": {"command": r"\bsetnetwork\b"}, "say": "use the script", "mode": "holds"})
+    assert flows.hook(specs, bash("setnetwork en0 x")) == 2
+    assert flows.hook(specs, bash("echo hello")) == 0
+
+
+def test_set_cases_and_past(tmp_path, capsys):
+    path = tmp_path / "flows.json"
+    path.write_text(json.dumps(config(tmp_path, a=spec("wrong_word"))))
+    assert flows.main(["set", "a", "off", "--config", str(path)]) == 0
+    assert flows.load(str(path))["flows"]["a"]["mode"] == "off"
+    cases = tmp_path / "cases.jsonl"
+    cases.write_text("".join(json.dumps({"flow": "a", "input": {"command": c}, "want": w}) + "\n"
+                             for c, w in [("deploy", "held"), ("deploy --dry", "passed"), ("ls", "none")]))
+    assert flows.main(["cases", str(cases), "--config", str(path)]) == 0
+    block = {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "deploy now"}}
+    line = json.dumps({"timestamp": "2026-05-02T10:00:00Z", "message": {"content": [block]}})
+    (tmp_path / "talk.jsonl").write_text(line + "\n" + line + "\n")
+    capsys.readouterr()
+    assert flows.main(["past", "--config", str(path), "--root", str(tmp_path), "--since", "2026-05-01"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["calls"] == 1 and out["flows"]["a"]["held"] == 1 and out["flows"]["a"]["sample"][0]["old"] == "deploy now"
+
+
+def test_unreadable_settings_count_as_not_judged(tmp_path, monkeypatch):
+    path = tmp_path / "flows.json"
+    path.write_text("[")
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(bash("ls"))))
+    assert isinstance(flows.main(["--config", str(path)]), ending.Unjudged)
