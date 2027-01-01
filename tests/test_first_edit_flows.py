@@ -71,8 +71,9 @@ def run(place, call, monkeypatch, capsys, history="holds", claim="holds", sessio
 
 
 def log(place):
-    path = place / "log.jsonl"
-    return [(r["flow"], r["result"]) for r in map(json.loads, path.read_text().splitlines())] if path.exists() else []
+    # the frame writes one file for each day
+    return [(r["flow"], r["result"]) for p in sorted(place.glob("log-????-??-??.jsonl"))
+            for r in map(json.loads, p.read_text().splitlines())]
 
 
 #: calls whose first edit the history check answers: (the call, what is shown, what is not)
@@ -176,7 +177,7 @@ def test_a_repository_that_is_not_named_is_left_alone(place, monkeypatch, capsys
 def test_counting_changes_nothing_and_logs_no_text(place, monkeypatch, capsys):
     assert run(place, edit(), monkeypatch, capsys, history="counts", claim="counts") == (0, "", "")
     assert log(place) == [("claim", "would_hold"), ("history", "would_hold")]
-    assert "new.py" not in (place / "log.jsonl").read_text()
+    assert "new.py" not in "".join(p.read_text() for p in place.glob("log-*.jsonl"))
 
 
 BROKEN = {"no time left": {"seconds": 0.000001}, "no conversation file": {}}
