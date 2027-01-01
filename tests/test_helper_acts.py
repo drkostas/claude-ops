@@ -445,7 +445,7 @@ def test_a_long_line_of_many_commands_is_judged_soon():
     assert time.process_time() - began < 1.5                       # it took 3 s when each command searched the whole line
 
 
-@pytest.mark.parametrize("patterns", [[r"^git push\b"], [r"(git) push \1?", r"^x"], [r"(?i)^GIT PUSH"], [r"(", r"^git push\b"], r"^git push\b"])
+@pytest.mark.parametrize("patterns", [[r"^git push\b"], [r"(git) push \1?", r"^x"], [r"(?i)^GIT PUSH"], [r"(", r"^git push\b"], [r"^git push\b", "a{99999999999999999999}"], r"^git push\b"])
 def test_each_way_to_write_a_pattern_is_asked(patterns):
     acts = [{"what": "pushes", "commands": patterns}, {"what": "never", "commands": [r"^never$"]}]
     said = hook.check({"tool_name": "Bash", "tool_input": {"command": "ls; git push origin"}, "cwd": "/tmp", "agent_id": "a"}, {"acts": acts})

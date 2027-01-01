@@ -179,7 +179,7 @@ class Acts(list):
                 for p in patterns:                                # one that does not compile alone may compile joined
                     re.compile(p)
                 self.any = re.compile("|".join(f"(?:{p})" for p in patterns) or r"(?!)")
-            except re.error:
+            except (re.error, OverflowError, RecursionError):
                 pass
 
     def for_line(self, line: str) -> list[dict]:
