@@ -210,3 +210,9 @@ def test_the_log_says_which_flow_a_line_is_of(tmp_path):
     cfg = rg.Config({"moments": _moments(tmp_path, json.dumps({"flow": "J1", "key": "/a/b:1", "text": "x", "count": True}))})
     run([user(), says("ok")], tmp_path, cfg)
     assert json.loads((tmp_path / "holds.jsonl").read_text())["flow"] == "J1"
+
+
+def test_a_moment_marked_hold_holds_while_the_rest_is_only_counted(tmp_path):
+    lines = json.dumps({"key": "a:1", "text": "Only counted."}) + "\n" + json.dumps({"key": "b:1", "text": "Held.", "hold": True})
+    cfg = rg.Config({"moments": _moments(tmp_path, lines), "count_only": True})
+    assert run([user(), says("ok")], tmp_path, cfg) == "Held."
