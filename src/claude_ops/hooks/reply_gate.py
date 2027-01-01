@@ -197,7 +197,7 @@ def long_text(records: list[dict], cfg: Config) -> str | None:
 
 def missing(cfg: Config, deadline: float, session: str, since: str,
             transcript: str = "") -> list[tuple[str, str, str, str]] | None:
-    """(key, text, "" or "count" or "ride", flow) for each moment the setup's command says was not written down, or None when it
+    """(key, text, "" or "count" or "ride" or "hold", flow) for each moment the setup's command says was not written down, or None when it
     could not say."""
     if not cfg.moments:
         return []
@@ -208,7 +208,7 @@ def missing(cfg: Config, deadline: float, session: str, since: str,
     for line in done.stdout.splitlines():
         try:
             one = json.loads(line)
-            kind = "count" if one.get("count") is True else "ride" if one.get("ride") is True else ""
+            kind = next((k for k in ("count", "ride", "hold") if one.get(k) is True), "")
             found.append((str(one["key"]), str(one["text"]), kind, str(one.get("flow") or "")))
         except (ValueError, KeyError, TypeError):
             continue
@@ -281,7 +281,8 @@ def check(event: dict, cfg: Config, folder: Path | None = None, records: list[di
         if kind == "ride" and not cfg.count_only:
             riders.append(why)
             continue
-        silent = cfg.count_only or kind == "count"
+        # "hold" is a moment its setup already trusts, so it holds while the rest is still only counted
+        silent = kind == "count" or (cfg.count_only and kind != "hold")
         # what was only counted has a count of its own, so that switching a thing on starts it at zero
         slot = f"counted:{key}" if silent else key
         times = counts.get(slot, [0, now])[0]
