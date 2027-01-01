@@ -34,6 +34,10 @@ QUERY_TOOL = re.compile(r"mcp__.*(?:execute_sql|run_sql|__query)")
 TAKE_TOOL = re.compile(r"mcp__.*(?:screenshot|__computer|browser_batch)")
 TAKE_COMMAND = re.compile(r"screenshot|screencap")
 RUNNERS = {"pytest", "py.test", "jest", "vitest", "tox", "nox", "phpunit", "rspec"}
+#: programs that run another command in a container, on another machine or under a measurement
+CARRIERS = {"docker", "podman", "docker-compose", "kubectl", "ssh", "coverage"}
+#: a target or a script of a project that may run its tests
+CHECKS = re.compile(r"(?:check|verify|ci|tests?)(?:$|[:_-])")
 SCRIPT = re.compile(r"(?:^|[\w-])(?:run_tests?|_test)\.(?:sh|py)$|^test_[\w-]+\.(?:sh|py)$")
 FAILED = re.compile(r"\b[1-9]\d* (?:failed|errors?)\b|^FAILED\b|^--- FAIL\b|^FAIL\b|test result: FAILED", re.M)
 COUNTED = re.compile(r"\b\d+ (?:passed|passing)\b|^Ran \d+ tests?\b|^Tests:\s+\d+|^ok\s+\S+|test result: ok", re.M)
@@ -42,7 +46,19 @@ SUMMARY = re.compile(r"^(?:=+ )?\d+ (?:passed|failed|errors?)\b[^\n]*\bin [\d.]+
 NOT_RUN = re.compile(r"hook error|^Blocked:|doesn't want to proceed|Permission to use")
 
 
+def _may_test(words: list[str]) -> bool:
+    """Whether a command that `_is_test` does not know can be a run of tests all the same: one in a container or on
+    another machine, or a target that checks the whole project."""
+    name = os.path.basename(words[0])
+    if name in CARRIERS or (commandline.module_run(words) or ("",))[0] == "coverage":
+        return any(os.path.basename(w) in RUNNERS | {"unittest"} or SCRIPT.search(os.path.basename(w))
+                   for text in words[1:] for w in text.split())
+    return name in ("make", "just", "task", "npm", "yarn", "pnpm", "bun") and any(CHECKS.match(w) for w in words[1:])
+
+
 def _is_test(words: list[str]) -> bool:
+    if {"--version", "--collect-only", "--co"} & set(words):
+        return False
     module = commandline.module_run(words)
     if module:
         return module[0] in ("pytest", "unittest")
@@ -50,7 +66,7 @@ def _is_test(words: list[str]) -> bool:
         return False
     name = os.path.basename(words[0])
     if commandline.PYTHON.match(name):
-        script = next((w for w in words[1:] if not w.startswith("-")), "")
+        script = next((w for before, w in zip(words, words[1:]) if not w.startswith("-") and before not in ("-W", "-X")), "")
         return "-c" not in words and bool(SCRIPT.search(os.path.basename(script)))
     if name in ("bash", "sh", "zsh", "npx", "bunx"):
         return _is_test(words[1:])
@@ -63,18 +79,24 @@ def _is_test(words: list[str]) -> bool:
     return name in RUNNERS or bool(SCRIPT.search(name))
 
 
+def _closings(output: str) -> list[bool]:
+    """For each closing line of a run in the output, whether it tells of a failure."""
+    found = list(SUMMARY.finditer(output))
+    failed = []
+    for at, match in enumerate(found):
+        text = output[match.start():found[at + 1].start() if at + 1 < len(found) else len(output)]
+        # unittest gives its verdict below this line
+        failed.append(bool(FAILED.search(text if text.startswith("Ran ") else text.split("\n", 1)[0])))
+    return failed
+
+
 def _verdict(output: str) -> tuple[bool, bool]:
-    """(whether the output tells of a failure, whether it counts the tests). The closing line of a run, when there is
-    one, is judged alone: other programs on the line write of errors too."""
-    closing = list(SUMMARY.finditer(output))
-    if not closing:
-        return bool(FAILED.search(output)), bool(COUNTED.search(output))
-    start = closing[-1].start()
-    end = output.find("\n", start)
-    line = output[start:end if end >= 0 else len(output)]
-    if line.startswith("Ran "):  # unittest gives its verdict below this line
-        return bool(FAILED.search(output[start:])), True
-    return bool(FAILED.search(line)), True
+    """(whether the output tells of a failure, whether it counts the tests). The closing lines of the runs, when there
+    are any, are judged alone: other programs on the line write of errors too."""
+    closings = _closings(output)
+    if closings:
+        return any(closings), True
+    return bool(FAILED.search(output)), bool(COUNTED.search(output))
 
 
 def _written(cmd: dict, here: str) -> list[str]:
@@ -96,21 +118,34 @@ def _written(cmd: dict, here: str) -> list[str]:
 
 
 def _bash(command: str, cwd: str, output: str, error: bool):
-    """The events of one shell call that ran, in the order of its steps."""
-    found, judged = [], False
+    """The events of one shell call that ran, in the order of its steps. The value of a `test` is (whether it passed, or
+    None when nobody can tell, its folder or None, whether it counted its tests)."""
+    found = []
     failed, counted = _verdict(output)
-    for cmd, here in commandline.steps(command, cwd):
-        found += [("edit", p) for p in _written(cmd, here)]
+    closings = _closings(output)
+    steps = [(cmd, here, [("edit", p) for p in _written(cmd, here)]) for cmd, here in commandline.steps(command, cwd)]
+    runs = [at for at, (cmd, _here, _edits) in enumerate(steps) if _is_test(cmd["words"])]
+    # with a count of passed tests and no failure, the error is that of another command on the line
+    passed = (not failed and (not error or counted)) if error or failed or counted else None
+    each = [passed] * len(runs)
+    if len(runs) > 1 and len(closings) == len(runs):
+        each = [not c for c in closings]
+    elif len({steps[at][1] for at in runs}) > 1 or runs and any(_counts(p) for s in steps[runs[0]:runs[-1]] for _, p in s[2]):
+        each = [None] * len(runs)                # one answer for runs of different files or folders tells of none of them
+    told = bool(runs)
+    for at, (cmd, here, edits) in enumerate(steps):
+        found += edits
         name = os.path.basename(cmd["words"][0])
-        if not judged and _is_test(cmd["words"]) and (error or failed or counted):
-            # with a count of passed tests and no failure, the error is that of another command on the line
-            found.append(("test", (not failed and (not error or counted), here, counted or failed)))
-            judged = True
+        if at in runs:
+            found.append(("test", (each[runs.index(at)], here, counted or failed)))
+        elif not told and _may_test(cmd["words"]):
+            found.append(("test", (False, None, True) if failed else (True if closings else None, here, bool(closings))))
+            told = True
         if not error and name in ("curl", "wget", "http", "https", "xh"):
             found.append(("request", None))
         if not error and name in ("psql", "mysql", "sqlite3"):
             found.append(("query", None))
-    if not judged and SUMMARY.search(output):
+    if not told and closings:
         found.append(("test", (not failed, None, True)))
     if not error and TAKE_COMMAND.search(command):
         found.append(("take", None))
@@ -244,17 +279,29 @@ def tests_before_commit(call: flows.Call):
     for cmd, _here in call.steps():
         if _is_test(cmd["words"]) and cmd["after"] == "&&":
             return flows.Pass()  # the line runs the tests itself and commits only when they pass
-    for kind, _at, value, _id in history(path, call.payload.get("transcript_lines")):
-        if kind == "edit" and _counts(value) and _inside(value, root):
+    green, elsewhere = None, False               # the call whose run passed, and a red run from nobody knows where
+    for kind, _at, value, ident in history(path, call.payload.get("transcript_lines")):
+        if green is not None and ident != green:
             return flows.Pass()
-        if kind == "test" and value[1] is None and not value[0]:
-            continue  # a red result from nobody knows where, a log of something else for one, decides nothing
-        if kind == "test" and (value[1] is None or _inside(value[1], root)):
-            if value[0]:
-                return flows.Pass()
+        if kind == "edit" and _counts(value) and _inside(value, root):
+            return None if elsewhere else flows.Pass()
+        if kind != "test":
+            continue
+        passed, folder, _counted = value
+        if folder is not None and not _inside(folder, root):
+            continue
+        if passed is None:
+            return None
+        if passed and elsewhere:
+            return None
+        if passed:
+            green = ident                        # another run of the same call may have failed
+        elif folder is None:
+            elsewhere = True
+        else:
             return flows.Hold("The last run of tests after the last edit failed. Repair it and run the tests again, "
                               "then commit.")
-    return None
+    return flows.Pass() if green is not None else None
 
 
 def _seen(at: float, opened: list[str], taken: bool, shown: bool) -> bool:

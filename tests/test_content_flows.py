@@ -76,6 +76,12 @@ CASES = [
     ("repo_files", "public", {"docs/CLAUDE.md": "x"}, "git add * && git commit -m x", "held"),
     ("repo_files", "public", {"src/docs/CLAUDE.md": "x"}, "git add src/* && git commit -m x", "held"),
     ("repo_files", "public", {"README.md": "x", "docs/CLAUDE.md": "x"}, "git add *.md && git commit -m x", "passed"),
+    ("repo_files", "public", {".claude/a.md": "x", "b.py": "x"}, "git add ** && git commit -m x", "passed"),
+    ("repo_files", "public", {"docs/CLAUDE.md": "x"}, "git add ** && git commit -m x", "held"),
+    ("repo_files", "public", {"docs/CLAUDE.md": "x"}, "git add -A && git reset -q '*.md' && git commit -m x", "passed"),
+    ("repo_files", "public", {"docs/CLAUDE.md": "x"}, "git add -A && git restore --staged '*.md' && git commit -m x", "passed"),
+    ("repo_files", "public", {"docs/CLAUDE.md": "x"}, "git add -A && git rm --cached '*.md' && git commit -m x", "passed"),
+    ("repo_files", "public", {"docs/CLAUDE.md": "x", "b.md": "x"}, "git add -A && git reset -q *.md && git commit -m x", "held"),
     ("repo_files", "public", {"docs/CLAUDE.md": "x"}, "git add '*.md' && git commit -m x", "held"),
     ("repo_files", "public", {"CLAUDE.md": "x"}, 'git add -A && git reset -q "$F" && git commit -m x', "passed"),
     ("repo_files", "public", {"CLAUDE.md": "x"}, "git add -A && git reset -q ~/no-such-file.md && git commit -m x", "passed"),
@@ -233,7 +239,8 @@ def test_a_big_binary_hides_no_line_and_output_that_is_cut_is_said(judge, tmp_pa
 
 
 def test_an_unknown_visibility_holds_when_the_settings_say_so(judge, tmp_path):
-    got, said = judge("repo_files", make(tmp_path, "unknown", {"CLAUDE.md": "x"}), COMMIT, broken="holds")
+    got, said = judge("repo_files", make(tmp_path, "unknown", {"CLAUDE.md": "x"}), COMMIT, broken="holds",
+                      when_broken={"tools": "Bash", "input": r"\bgit commit\b"})
     assert got in ("broken", "held") and "GitHubDidNotAnswer" in said[0]
 
 
