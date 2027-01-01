@@ -190,6 +190,16 @@ def test_an_order_in_form_passes(tool, given):
     assert order(tool, given) == flows.Pass()
 
 
+def test_the_search_for_forbidding_words_can_be_left_out():
+    settings = {"texts": {"message": ["text"]}, "signed": ["message"], "forbids": False}
+
+    def said(text, **more):
+        return outgoing.order(flows.Call({"tool_name": "message", "tool_input": {**WORK, "text": text, **more}, "facts": {"chat": "garden"}}, settings))
+    assert said("From garden: cut the hedge. Do not touch the roses.") == flows.Pass()
+    assert holds(said("Cut the hedge. Do not touch the roses."), "begins with")
+    assert holds(said("From garden: cut it.\nNot allowed: touching the roses."), "who can lift it")
+
+
 @pytest.mark.parametrize("chat, given", [
     ("garden", {**WORK, "chat": "garden"}), ("garden", {**WORK, "chat": "session-garden"}),  # a reminder to itself
     ("garden", {**WORK, "chat": ""}), ("garden", {"kind": "work", "subject": "The gate"}),   # a report without a receiver
