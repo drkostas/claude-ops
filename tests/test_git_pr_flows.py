@@ -17,9 +17,11 @@ def git(folder, *args):
 @pytest.fixture(scope="module")
 def place(tmp_path_factory):
     """main: clean on main. dirty: an edit no commit holds. work: a linked worktree on feat/a that changes hooks/a.py.
-    proof: on plant/a. own: a trial whose remote is a folder. new: a repository the server does not have yet."""
+    proof: on plant/a. own: a trial whose remote is a folder. new: a repository the server does not have yet.
+    page: edits in a.txt and in app/[id].tsx."""
     tmp = tmp_path_factory.mktemp("w")
-    for name, url in (("main", GITHUB), ("dirty", GITHUB), ("proof", GITHUB), ("own", "/tmp/else.git"), ("new", GITHUB)):
+    for name, url in (("main", GITHUB), ("dirty", GITHUB), ("proof", GITHUB), ("own", "/tmp/else.git"), ("new", GITHUB),
+                      ("page", GITHUB)):
         (tmp / name).mkdir()
         git(tmp / name, "init", "-q", "-b", "main")
         git(tmp / name, "remote", "add", "origin", url)
@@ -29,6 +31,12 @@ def place(tmp_path_factory):
         if name != "new":
             git(tmp / name, "update-ref", "refs/remotes/origin/main", "HEAD")
     (tmp / "dirty" / "a.txt").write_text("b\n")
+    (tmp / "page" / "app").mkdir()
+    (tmp / "page" / "app" / "[id].tsx").write_text("a\n")
+    git(tmp / "page", "add", "app")
+    git(tmp / "page", "commit", "-q", "-m", "b")
+    for name in ("a.txt", "app/[id].tsx"):
+        (tmp / "page" / name).write_text("b\n")
     for name in ("main", "dirty"):
         (tmp / name / "sub").mkdir()
     git(tmp / "proof", "checkout", "-q", "-b", "plant/a")
@@ -177,6 +185,13 @@ CASES += [
     (git_flows.lose_edits, "dirty", "cp /tmp/a.txt /tmp/b.txt && git checkout -- a.txt", "held"),
     (git_flows.lose_edits, "dirty", "cp *.txt /tmp/ && git checkout -- a.txt", "passed"),
     (git_flows.lose_edits, "dirty", "cp -t /tmp a.txt && git checkout -- a.txt", "passed"),
+    (git_flows.lose_edits, "page", "git add {a.txt,app} && git commit -m x && git reset --hard", "passed"),
+    (git_flows.lose_edits, "page", "git add app && git commit -m x && git reset --hard", "held"),
+    (git_flows.lose_edits, "page", "cp 'app/[id].tsx' /tmp/ && git checkout -- 'app/[id].tsx'", "passed"),
+    (git_flows.lose_edits, "page", "cp 'app/[id].tsx' /tmp/ && git checkout -- a.txt", "held"),
+    (git_flows.lose_edits, "dirty", 'R=$(git rev-parse --show-toplevel); cp "$R/a.txt" /tmp/ && git checkout -- a.txt', "passed"),
+    (git_flows.lose_edits, "dirty", 'cp "`git rev-parse --show-toplevel`/a.txt" /tmp/ && git checkout -- a.txt', "passed"),
+    (git_flows.lose_edits, "dirty", 'R=$(git rev-parse --show-toplevel); cp "$R/b.txt" /tmp/ && git checkout -- a.txt', "held"),
     (git_flows.commit_on_main, "main", "gh pr checkout 7 && git commit -m x", "passed"),
     (git_flows.commit_on_main, "main", "gh pr view 7 && git commit -m x", "held"),
     (git_flows.commit_on_main, "main", "git checkout -qb feat/z origin/main && git commit -m x", "passed"),

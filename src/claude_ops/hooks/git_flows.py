@@ -349,7 +349,7 @@ def _would_lose(inv: dict) -> str | None:
 
 def _edited(at: str, paths: list[str]) -> set[str]:
     """The files with edits that these pathspecs name: all of them without one, or with one that the line does not tell."""
-    unknown = not paths or any(re.search(r"[$`]", p) for p in paths)
+    unknown = not paths or any(re.search(r"[$`{]", p) for p in paths)
     return set(ask(at, "diff", "--name-only", "HEAD", "--", *([":/"] if unknown else paths)).splitlines())
 
 
@@ -388,6 +388,13 @@ class _Saved:
                 self.stashed |= _edited(at, plain[1:] if args[0:1] == ["push"] else plain)
 
 
+def _names(source: str, file: str) -> bool:
+    """Whether the source of a copy names this file. Where the line does not tell its folder, the base name decides."""
+    if file == source or file.startswith(source + os.sep) or fnmatch.fnmatch(file, source):
+        return True
+    return bool(re.search(r"[$`]", source)) and fnmatch.fnmatch(os.path.basename(file), os.path.basename(source))
+
+
 def _copied(call: flows.Call, inv: dict, root: str, lost: set[str]) -> bool:
     """Whether an earlier step copied or moved every one of these files to another place."""
     sources = []
@@ -399,7 +406,7 @@ def _copied(call: flows.Call, inv: dict, root: str, lost: set[str]) -> bool:
         sources += [os.path.realpath(os.path.join(here, commandline.expand(w, cmd["names"])))
                     for w in (plain if into else plain[:-1])]
     files = [os.path.realpath(os.path.join(root, f)) for f in lost]
-    return all(any(f.startswith(s + os.sep) or fnmatch.fnmatch(f, s) for s in sources) for f in files)
+    return all(any(_names(s, f) for s in sources) for f in files)
 
 
 def lose_edits(call: flows.Call):

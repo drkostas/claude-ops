@@ -78,6 +78,13 @@ TESTS = [
     ("held", [edit(CODE), GREEN, sh("python3 -W ignore tests/a_test.py", "1 failed, 3 passed", True)]),
     ("held", [edit(CODE), RED, sh("docker exec app pytest", "1 failed in 0.2s", True)]),
     ("held", [edit(CODE), RED, sh("docker ps"), sh("make build"), sh("pytest --version", "pytest 8")]),
+    # only the name of the target or the script tells of tests
+    *[("held", [edit(CODE), RED, sh(c, "ok")]) for c in (
+        "yarn add test-utils", "npm install ci-info", "npm view tests", "make test-data", "npm ci", "make -C tests build",
+        "npm run build -- check")],
+    *[("none", [edit(CODE), RED, sh(c, "ok")]) for c in (
+        "make test-unit", "make -C app check", "npm run check:all", "npm --prefix web run verify", "yarn ci",
+        "yarn workspace web check", "pnpm --filter web check")],
 ]
 SEEN = [
     ("held", [edit(PAGE)]),
@@ -92,6 +99,19 @@ SEEN = [
 @pytest.mark.parametrize("want,calls", TESTS)
 def test_tests_before_commit(tmp_path, want, calls):
     assert ask(proof_flows.tests_before_commit, write(tmp_path, calls)) == want
+
+
+@pytest.mark.parametrize("want, command, out", [
+    ("held", "cd {app} && pytest -q a && cd sub && pytest -q", "1 failed in 0.2s"),
+    ("none", "cd {app} && pytest -q a && cd ../other && pytest -q", "1 failed in 0.2s"),
+    ("none", "cd {app} && pytest -q a | tail -1; cd sub && pytest -q | wc -l", "4 passed in 0.2s\n3"),
+])
+def test_one_answer_for_runs_in_two_folders(tmp_path, want, command, out):
+    """A failure counts when every folder is in the repository of the commit."""
+    app = tmp_path / "app"
+    (app / ".git").mkdir(parents=True)
+    path = write(tmp_path, [GREEN, sh(command.format(app=app), out, "failed" in out)])
+    assert ask(proof_flows.tests_before_commit, path, f"cd {app} && git commit -m x") == want
 
 
 @pytest.mark.parametrize("want,calls", SEEN)
