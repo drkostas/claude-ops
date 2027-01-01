@@ -70,7 +70,7 @@ _NO_COUNT = re.compile(
 _NUMBER = re.compile(r"(?<!\d)(?:\d{1,3}(?:,\d{3}){1,4}(?:\.\d{1,9})?|\d{1,15}(?:\.\d{1,9})?)(?!\d)")
 _THREES = r"\d{1,3}(?:\.\d{3}){1,4}"
 #: 1.250,00 and 45,20, and beside a currency also 1.250, are amounts as much of Europe writes them
-_AMOUNT = re.compile(rf"(?P<whole>(?<![\d.,])(?:{_THREES}|\d{{1,9}})),(?P<cents>\d{{1,2}})(?![\d,])(?!\.\d)"
+_AMOUNT = re.compile(rf"(?P<whole>(?<![\d.,])(?:{_THREES}|\d{{1,3}}(?:[ \u00a0\u202f]\d{{3}}){{1,4}}|\d{{1,9}})),(?P<cents>\d{{1,2}})(?![\d,])(?!\.\d)"
                      rf"|(?:€|£|\bEUR)\s{{0,2}}(?P<after>{_THREES})(?![\d]|[.,]\d)"
                      rf"|(?<![\d.,])(?P<before>{_THREES})(?:,-)?(?=(?:\s?(?:to|and|or|-|–)\s?{_THREES})?\**\s{{0,2}}(?:€|£|euros?\b|EUR\b))", re.I)
 #: every number of a long text in one quick pass, read by _numbers
@@ -357,7 +357,10 @@ def _amounts(text: str) -> tuple[str, list[tuple[str, int, list[float], list[str
         if kept and kept[-1][0] <= m.start(group):
             return m[0]
         digits, cents = m[group], m["cents"]
-        values = [float(digits.replace(".", "") + (f".{cents}" if cents else ""))]
+        groups = re.split(r"[.\s]", digits)
+        values = [float("".join(groups) + (f".{cents}" if cents else ""))]
+        if cents and len(groups) > 1 and "." not in digits:
+            values.append(float(f"{groups[-1]}.{cents}"))   # "room 12 250,00" are two numbers
         if not cents and digits.count(".") == 1:
             values = [float(digits)] if digits.startswith("0") else [*values, float(digits)]   # 1.085 € is a price too
         found.append((f"{digits},{cents}" if cents else digits, m.start(group), values, [digits, cents] if cents else []))
@@ -368,6 +371,12 @@ def _amounts(text: str) -> tuple[str, list[tuple[str, int, list[float], list[str
 
 def _money(text: str, at: int) -> bool:
     return re.search(r"€|£|\b(?:EUR|euros?)\b", text[max(0, at - 6):at + 24], re.I) is not None
+
+
+def _price(text: str, start: int, end: int) -> bool:
+    """Whether a currency stands directly beside the number, so that a small one is no count made by eye."""
+    return re.match(r"(?:,-)?\**\s{0,2}(?:€|£|euros?\b|EUR\b)", text[end:end + 12], re.I) is not None \
+        or re.search(r"(?:€|£|\bEUR)\s{0,2}\**$", text[max(0, start - 8):start], re.I) is not None
 
 
 def counted(call: flows.Call):
@@ -395,7 +404,8 @@ def counted(call: flows.Call):
                 continue
             thousands = [values[0] * 1000] if re.match(r"[kK]\b", after) else []
             stated.update(values[:1])
-            if max([values[0], *(float(x) for x in pieces if x.count(".") < 2)] if pieces and "." not in pieces[0] and not _money(whole, start) else values[:1]) <= SMALL:
+            if max([values[0], *(float(x) for x in pieces if x.count(".") < 2)] if pieces and "." not in pieces[0] and not _money(whole, start) else values[:1]) <= SMALL \
+                    and not (values[0] and _price(whole, start, start + len(form))):
                 continue
             moment = True
             if known is None:
