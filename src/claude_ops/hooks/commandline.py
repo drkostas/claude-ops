@@ -46,7 +46,10 @@ HEREDOC = re.compile(r"((?<!<)<<-?[ \t]*\\?(['\"]?)([^\s'\"<>|&;()]+)\2[^\n]*\n)
 #: a here-document in parts: the operator, the delimiter, the rest of the line it starts on, the body
 HEREDOC_PARTS = re.compile(r"((?<!<)<<-?)[ \t]*\\?(['\"]?)([^\s'\"<>|&;()]+)\2([^\n]*\n)(.*?\n)?\t*\3(?=\n|$)", re.S)
 #: the word that stands for a set-aside here-document body while the line is split
-HEREDOC_MARK = re.compile(r"__heredoc_(\d+)__")
+#: stands in the line where a here-document was set aside. Its character is taken out of every line first, so no text
+#: of a command can look like one
+MARKS = "\ue000"
+HEREDOC_MARK = re.compile(MARKS + r"([0-9]+)" + MARKS)
 #: redirections whose target is a file the command writes (a duplication such as `2>&1` is not)
 WRITE_REDIRECTS = {">", ">>", ">|", "&>", "&>>"}
 #: targets that are not files in a folder
@@ -126,12 +129,12 @@ class _Runs:
 def _tokens(command: str) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
     """(the tokens of the line, the bodies of its here-documents), or None for an unfinished quote. Kept, because
     several hooks in one process read the same line, and one of them many times."""
-    command = CONTINUATION.sub(r"\1", command)
+    command = CONTINUATION.sub(r"\1", command.replace(MARKS, "\ufffd"))
     bodies: list[str] = []
 
     def set_aside(m: re.Match) -> str:
         bodies.append(m.group(5) or "")
-        return f"<< __heredoc_{len(bodies) - 1}__{m.group(4)}"
+        return f"<< {MARKS}{len(bodies) - 1}{MARKS}{m.group(4)}"
 
     command = _walked(HEREDOC_PARTS.sub(set_aside, command), flat=True)
     lex = shlex.shlex(command, posix=True, punctuation_chars=PUNCTUATION)
@@ -251,7 +254,7 @@ def parse(command: str) -> list[dict]:
             # a command belongs to the deepest subshell any of its words is in: `X=$(cd a` is the cd's
             if len(opened) >= len(out[-1]["frames"]):
                 out[-1]["frames"] = tuple(opened)
-            if "__heredoc_" in t:                # a here-document inside a word: "$(cat <<EOF ...)"
+            if MARKS in t:                # a here-document inside a word: "$(cat <<EOF ...)"
                 t = HEREDOC_MARK.sub(lambda m: bodies[int(m.group(1))], t)
             words = out[-1]["words"]
             if asked == len(opened) and not words and t != "in":
@@ -340,7 +343,10 @@ def bracket_after(text: str, i: int) -> int | None:
 def end_of_substitution(text: str, i: int) -> int | None:
     """Where the substitution ends whose text begins at `i`. When the quotes in it do not pair, the brackets alone are
     counted, so that it is still read."""
-    end = bracket_after(text, i)
+    try:
+        end = bracket_after(text, i)
+    except RecursionError:                         # a thousand `"$(` in each other
+        end = None
     if end is not None:
         return end
     depth = 0
@@ -375,6 +381,7 @@ def _walked(command: str, flat: bool = False, bare: bool = False) -> str:
     inside `"$(...)"` or backquotes stays readable."""
     out: list[str] = []
     opened: list[str] = []                         # what is open here, outermost first: `"`, `(` or a backquote
+    quotes = 0                                     # how many of them are a `"`, counted, since a search for each piece takes long in a deep line
     i, n = 0, len(command)
 
     def put(text: str) -> None:
@@ -384,7 +391,7 @@ def _walked(command: str, flat: bool = False, bare: bool = False) -> str:
             closed = len(text) > 1 and text.endswith("'")
             body = text[1:-1] if closed else text[1:]
             text = "'" + re.sub(r"[^\n]", " ", body) + ("'" if closed else "")
-        inner = flat and '"' in opened[:-1]        # a quote is open around the one that is open now
+        inner = flat and quotes > (opened[-1:] == ['"'])  # a quote is open around the one that is open now
         out.append(text.replace("\\", "\\\\").replace('"', '\\"') if inner else text)
 
     while i < n:
@@ -411,10 +418,12 @@ def _walked(command: str, flat: bool = False, bare: bool = False) -> str:
         elif c == '"':
             if top == '"':
                 opened.pop()                       # and then its end is written as the level outside it reads it
+                quotes -= 1
                 put(c)
             else:
                 put(c)
                 opened.append(c)
+                quotes += 1
             i += 1
         elif top == '"':
             put(c)
@@ -423,7 +432,7 @@ def _walked(command: str, flat: bool = False, bare: bool = False) -> str:
             ansi = command.startswith("$", i - 1) if i else False         # $'...', where a backslash keeps a quote
             end = _ANSI_END.match(command, i + 1).end() if ansi else command.find("'", i + 1)
             text = command[i:] if end < 0 else command[i:end + 1]
-            if ansi and flat and '"' not in opened:
+            if ansi and flat and not quotes:
                 text = _ANSI_QUOTE.sub(lambda m: "'\\''" if m.group(1) == "'" else m.group(), text)
             put(text)
             i = n if end < 0 else end + 1

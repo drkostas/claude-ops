@@ -1,0 +1,1 @@
+- A command that holds the text `__heredoc_9__` is read like any other. Before, no hook could judge it.
