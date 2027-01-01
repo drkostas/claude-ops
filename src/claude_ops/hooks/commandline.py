@@ -288,7 +288,10 @@ def parse(command: str) -> list[dict]:
                     cases.append(asked)
                     asked, pattern = None, len(words) + 1
             words.append(t)
-            test = t == "[[" or test and t != "]]"
+            if t == "[[":                         # a command of its own, and no text that only looks like it
+                test = test or all(w in WRAPPERS or ASSIGNMENT.match(w) for w in words[:-1])
+            elif t == "]]":
+                test = False
     for c in out:
         if "output_at" in c:
             begin, end, _ = c["output_at"]
@@ -616,8 +619,9 @@ def folder(here: str, target: str, names: dict | None = None) -> str:
     return cand if os.path.isdir(cand) else here
 
 
-#: how many letters other variables may bring into the value of one
-LONGEST_GROWTH = 50_000
+#: how many letters other variables may bring into the value of one, beside the longest of them, and how many all may hold
+LONGEST_GROWTH = 10_000
+LONGEST_IN_ALL = 100_000
 
 
 def assignments(words: list[str], names: dict) -> dict | None:
@@ -631,7 +635,9 @@ def assignments(words: list[str], names: dict) -> dict | None:
     for w in rest:
         key, value = w.split("=", 1)
         full = expand(value, out)
-        if len(full) - len(value) > LONGEST_GROWTH:                            # values that each hold all before them double every time
+        most = max((len(out.get(m.group(1) or m.group(2), "")) for m in VARIABLE.finditer(value)), default=0)
+        if len(full) - len(value) - most > LONGEST_GROWTH or full != value and sum(map(len, out.values())) + len(full) - most > LONGEST_IN_ALL:
+            # values that each hold all before them double every time
             ending.fault("a variable of the command line grows too long to read")
             full = value
         out[key] = full
@@ -791,7 +797,7 @@ def _said(words: list[str], heredoc: str | None) -> str | None:
     return " ".join(words[1:]) if prog in ("echo", "printf") else None
 
 
-_PLACE = re.compile(r"%(?:%|([-0-9.+ #]*)(?:l|ll|h|q|j|z|t)?([a-zA-Z]))")
+_PLACE = re.compile(r"%(?:%|([-+ #0]*\d*(?:\.\d*)?)(?:l|ll|h|q|j|z|t)?([a-zA-Z]))")
 
 
 def _printed(words: list[str], heredoc: str | None = None) -> str | None:
@@ -814,11 +820,15 @@ def _printed(words: list[str], heredoc: str | None = None) -> str | None:
         if m.group() == "%%":
             return "%"
         value = values.pop(0) if values else ""
-        return f"%{m.group(1)}s" % value if m.group(2) in "sb" and len(m.group(1)) < 6 else value
+        # a great width brings nothing but blanks
+        return f"%{m.group(1)}s" % value if m.group(2) in "sb" and not re.search(r"\d{3}", m.group(1)) else value
 
     while True:
         left = len(values)
         out += _PLACE.sub(place, form)
+        if len(out) > LONGEST_GROWTH:
+            ending.fault("the text of a printf grows too long to read")
+            return out
         if not values or len(values) == left:
             return out
 
@@ -1927,7 +1937,7 @@ def _reads_its_input(words: list[str]) -> bool:
         if "s" in flags:
             return True
         at += 2 if w in _SHELL_WITH_VALUE else 1
-    return True
+    return at == len(words)                                       # else an option waits for its value
 
 
 _VARIABLE_ALONE = re.compile(r"\$(?:(\w+)|\{(\w+)\})")

@@ -405,3 +405,24 @@ def test_where_a_bracket_stands_holds_for_the_words_as_parsed_too():
         [cmd] = commandline.parse(front + "sh <(echo one two) a")
         words = commandline.unwrap(cmd["words"])
         assert commandline.inner_line({"names": {}, **cmd, "words": words}) == "one two", front
+
+
+@pytest.mark.parametrize("line", ["printf 'x 50%. so it is'; one two", "printf 'x 100% 5 s'; one two", "printf '%.-3s' a; one two", "printf '%5' a | sh; one two",
+                                  "printf '%*d %1$s' 3 a | sh; one two", "sh --rcfile <(echo x) -c 'one two'", "sh --init-file <(echo x) -c 'one two'",
+                                  "X='one two'; grep '[[' f; $X", "X='one two'; echo [[ ; $X", "X='one two'; if [[ -n $A && -n $B ]]; then $X; fi"])
+def test_an_odd_text_hides_no_command(line):
+    assert "one two" in _all_lines(line)
+
+
+@pytest.mark.parametrize("line", [
+    "printf '%99999s' " + "a " * 900 + "| sh; echo done", "printf '%99s' " + "a " * 3000 + "| sh; echo done",
+    "; ".join(f"X{i}='" + "; ".join(f"$X{j} a" for j in range(14) if j != i) + "'" for i in range(14)) + "; sh -c '" + "; ".join(f"$X{i}" for i in range(14)) + "'; echo done",
+    "Y='" + "a b; " * 9000 + "'; " + "; ".join(f"X{i}=$Y" for i in range(300)) + "; echo done"], ids=["width", "many", "all of them", "copies"])
+def test_a_short_line_that_grows_is_read_soon(line):
+    began = time.process_time()
+    assert "echo done" in _all_lines(line)
+    assert time.process_time() - began < 4
+
+
+def test_a_copy_of_a_long_value_is_no_growth():
+    assert not _faulted("X='" + "a" * 60_000 + "'; Y=\"$X\"; true")
