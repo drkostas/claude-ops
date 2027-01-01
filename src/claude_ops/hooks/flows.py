@@ -24,7 +24,7 @@ The settings are a JSON file:
        "sed-boundary": {"function": "my_checks:sed_boundary", "mode": "counts", "tools": "Bash"},
        "wifi-join": {"moment": {"command": "\\\\bsetnetwork\\\\b"}, "say": "use the join script", "mode": "holds"}}}
 
-Each flow has either `function` ("module:name") or `moment` with `say`. A `moment` takes the conditions of
+`path` lists folders with the modules of the functions. Each flow has either `function` ("module:name") or `moment` with `say`. A `moment` takes the conditions of
 `claude_ops.hooks.rule_moments` (`tool`, `bare`, `command`, `files`, `folder`, `input`, `prompt`, `unless`). Its other
 keys:
 
@@ -116,6 +116,10 @@ def load(path: str | None) -> dict:
         config = json.load(f)
     if not isinstance(config, dict) or not isinstance(config.get("flows"), dict):
         raise ValueError("the settings have no object `flows`")
+    for folder in config.get("path", []):
+        folder = os.path.expanduser(folder)
+        if folder not in sys.path:
+            sys.path.append(folder)  # where the modules of the functions live, when they are not installed
     return config
 
 
