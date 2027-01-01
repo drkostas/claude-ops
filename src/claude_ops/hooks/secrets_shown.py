@@ -55,6 +55,20 @@ VARIABLE = re.compile(r"(?:^|(?<=[\s;&|(]))\w{1,80}=\"?\$\(")
 #: a password in the address of a program on this machine, as a test database has it
 LOCAL = re.compile(r"\b[a-z][a-z0-9+.-]{0,20}://[^/\s:@\"'<>{}$*]{1,100}:[^/\s@\"'<>{}$*]{1,200}@(?:localhost|127\.0\.0\.1|\[::1\])(?![\w.-])")
 #: `env` with nothing after it, which the reading of a line takes for a wrapper and drops, so it is read as `printenv`
+#: a password in an address whose host is reserved for examples (RFC 2606). The host is what stands after the last `@`
+#: and ends the address there, so neither a user part nor `example.com.elsewhere` passes for it. A list of hosts, a
+#: `host=` in the query and a text that the shell joins to the host name another place, so none of these passes.
+EXAMPLE_HOST = re.compile(r"(?i)\b[a-z][a-z0-9+.-]{0,30}://[^/\s:@\"'<>{}$*]{1,200}:[^/\s@\"'<>{}$*]{1,200}@"
+                          r"(?:(?:[a-z0-9-]{1,63}\.){0,8}example\.(?:com|org|net)|(?:[a-z0-9-]{1,63}\.){1,8}(?:example|invalid|test))"
+                          r"(?=$|[/:?#\s;)\]}>|]|[\"'](?=[\s,)}\];]|$)|`(?!\.?[a-z]|\$\())"
+                          r"(?![^/?#\s\"'`]*[,@])(?!\S{0,500}[?&]host(?:addr)?=)")
+
+
+def _spared(address: re.Match) -> str:
+    """What stands for an address of no real place: nothing, unless a key of a known form is any part of it."""
+    return address[0] if FORMS.search(address[0].split("://", 1)[1]) else " "
+
+
 ENV_ALONE = re.compile(r"((?:^|[;&|(\n])[ \t]*)env(?=[ \t]*(?:$|[;|)\n>]|&&))")
 #: a command without one of these words prints nothing that is known here
 WORTH = re.compile(r"\b(?:security|bw|rbw|gh|env|printenv|gcloud)\b|\.env\b")
@@ -84,7 +98,8 @@ def key_in_text(call: Call):
     for field, text in _texts(call.input):
         if not named and not FORMS.search(text):
             continue
-        for line, kind in secret_lines.secret_lines(LOCAL.sub(" ", text)):
+        judged = EXAMPLE_HOST.sub(_spared, LOCAL.sub(_spared, text))
+        for line, kind in secret_lines.secret_lines(judged):
             if kind == NAMED and not named:
                 continue
             # a field's name comes from the caller, so an unusual one is not repeated

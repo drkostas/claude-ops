@@ -158,7 +158,12 @@ def _function(spec: dict):
     say = str(spec["say"])
 
     def by_moment(call: Call):
-        return Hold(say) if rule_moments._matches(moment, rule_moments._Call(call.payload)) else None
+        # the readings of a call are worked out once and shared by the flows with a moment, which only read them. Each is
+        # kept only once it is whole, and the key holds the whole input, which another flow can have changed
+        key = ("moment", call.tool, call.cwd, json.dumps(call.input, sort_keys=True, default=str))
+        if key not in call._read:
+            call._read[key] = rule_moments._Call(call.payload)
+        return Hold(say) if rule_moments._matches(moment, call._read[key]) else None
 
     return by_moment
 

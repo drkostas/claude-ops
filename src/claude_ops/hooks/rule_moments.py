@@ -201,6 +201,7 @@ class _Call:
         self.command = _text(ti.get("command"))
         self.path = _text(ti.get("file_path")) or _text(ti.get("notebook_path"))
         self._lines: list | None = None
+        self._bare: list[str] | None = None
         self._paths: list[str] | None = None
 
     def lines(self) -> list:
@@ -208,6 +209,12 @@ class _Call:
         if self._lines is None:
             self._lines = _readings(self.command, self.cwd) if self.tool == "Bash" else []
         return self._lines
+
+    def bare(self) -> list[str]:
+        """Each of the lines without its quoted parts."""
+        if self._bare is None:
+            self._bare = [commandline.without_quoted(line) for line, _, _ in self.lines()]
+        return self._bare
 
     def given(self) -> str:
         """What the call hands to its tool, as `name: value` lines, so that a pattern can ask for a filled option."""
@@ -311,7 +318,7 @@ def _holds(key: str, value: object, call: _Call) -> bool:
     if key == "command":
         return _found(patterns, call.command)
     # bare: a shell that a line starts really runs its text, so the text of each reading counts
-    return any(_found(patterns, commandline.without_quoted(line)) for line, _, _ in call.lines())
+    return any(_found(patterns, text) for text in call.bare())
 
 
 def _readings(command: str, cwd: str) -> list:
