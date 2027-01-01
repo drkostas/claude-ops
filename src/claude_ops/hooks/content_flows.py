@@ -265,7 +265,13 @@ def _matched(pattern: str, here: str) -> list[str]:
     if os.path.isabs(pattern):
         return glob.glob(pattern, recursive=True)
     base = os.path.join(here, "")
-    return [p[len(base):] for p in glob.glob(glob.escape(base) + pattern, recursive=True)]
+    # `**` also gives the folder itself, as an empty name, which git would read as the whole folder
+    return [p[len(base):] for p in glob.glob(glob.escape(base) + pattern, recursive=True) if p != base]
+
+
+def _for_git(word: str, here: str, command: str) -> bool:
+    """Whether git gets this word as a pattern: one in quotes, or one that names nothing for the shell."""
+    return bool(re.search(r"[*?\[]", word)) and (f"'{word}'" in command or f'"{word}"' in command or not _matched(word, here))
 
 
 def _specs(words: list[str], names: dict, here: str, command: str) -> list[str]:
@@ -344,6 +350,9 @@ class Line:
         """One git command that changes what the next commit takes."""
         sub, args = inv["sub"], inv["args"]
         plain = [cl.expand(a, names) for a in args if not a.startswith("-")]
+        if sub in ("rm", "restore", "reset"):                 # the shell's own patterns, as the names it gives git
+            plain = [p for a in plain for p in ([a] if not re.search(r"[*?\[]", a) or _for_git(a, inv["dir"], command)
+                                                else _matched(a, inv["dir"]))]
         full = [_real(os.path.join(inv["dir"], a)) for a in plain]
         if sub in ("add", "stage"):
             plan = cl.add_plan({**inv, "sub": "add"})
@@ -363,6 +372,8 @@ class Line:
                 tree.lost = tree.lost or not start or now is None or self.commit_of(g, start[0]) != now
         elif sub in ("rm", "restore", "reset"):
             tree.unclear = tree.unclear or any("$" in a or "`" in a or a.startswith(":") for a in plain)
+            # a pattern of git's own crosses folders, so which files it names is not known here
+            tree.unclear = tree.unclear or any(_for_git(a, inv["dir"], command) for a in plain)
             if sub == "rm":
                 tree.drop(full)
                 tree.removed += full

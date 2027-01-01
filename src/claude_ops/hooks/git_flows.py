@@ -76,10 +76,18 @@ def _made_by(init: dict) -> str:
     return init["dir"]
 
 
+def _makes(init: dict) -> bool:
+    """Whether a `git init` makes a repository. In one that exists already it changes nothing."""
+    git = os.path.join(_made_by(init), ".git")
+    return not os.path.exists(git) or any(git == g or git.startswith(g + os.sep) for g in init["gone"])
+
+
 def stage_all(call: flows.Call):
     """`git add -A`, `--all` or `.`, which also stages files nobody meant to commit."""
     found = _git(call, "init", "add", "stage")   # `stage` is git's other name for `add`
     fresh = {_made_by(i) for i in found if i["sub"] == "init"}
+    if fresh:
+        fresh -= {_made_by(i) for i in _placed(call) if i["sub"] == "init" and not _makes(i)}
     found = [i for i in found if i["sub"] != "init"]
     if not found:
         return None
@@ -135,17 +143,27 @@ def ask(folder: str, *args: str) -> str:
 
 
 def _placed(call: flows.Call) -> list[dict]:
-    """The git commands of the line in order, each with `dir` as the line names it, also when it is not there yet, and
-    `step`, its command. One whose folder nobody can read from the line is left out."""
+    """The git commands of the line in order, each with `dir` as the line names it, also when it is not there yet,
+    `step`, its command, and `gone`, what an `rm` before it deleted. One whose folder nobody can read from the line is
+    left out. `gh repo clone` is given as a clone, and `gh pr checkout` as `pr-checkout`."""
     if "git" not in call.command:
         return []
     # `cd $(...)` is read as a command of the subshell in it, so that one is taken off again
     moves = [(at, c["frames"][:-1] if any(x.endswith("$") for x in w) else c["frames"], w)
              for at, c in enumerate(commandline.parse(call.command))
              if (w := commandline.unwrap(c["words"])) and w[0] in ("cd", "pushd", "popd")]
-    found = []
+    found, gone = [], []
     for cmd, here in call.steps():
         words, names = cmd["words"], cmd["names"]
+        program = os.path.basename(words[0])
+        if program == "rm":
+            gone += [os.path.normpath(os.path.join(here, commandline.expand(w, names))) for w in words[1:] if not w.startswith("-")]
+        if program == "gh":
+            words = commandline._gh_words(words)[0]
+            if words[1:3] == ["repo", "clone"]:
+                words = ["git", "clone", *words[3:]]
+            elif words[1:3] in (["pr", "checkout"], ["pr", "co"]):
+                words = ["git", "pr-checkout", *words[3:]]
         if os.path.basename(words[0]) != "git":
             continue
         # a `cd` in a subshell that has ended moved nothing here
@@ -156,7 +174,7 @@ def _placed(call: flows.Call) -> list[dict]:
         if not inv:
             continue
         before = words[1:len(words) - len(inv["args"]) - 1]
-        if "--git-dir" in before:
+        if any(a.split("=")[0] == "--git-dir" for a in before):
             continue
         for a, b in zip(before, before[1:]):
             if a == "-C":
@@ -164,19 +182,25 @@ def _placed(call: flows.Call) -> list[dict]:
         if "$" in here or "`" in here:
             continue
         found.append(dict(inv, dir=os.path.normpath(here), args=[commandline.expand(a, names) for a in inv["args"]],
-                          names=names, step=cmd))
+                          names=names, step=cmd, gone=list(gone)))
     return found
 
 
+#: short options of `checkout`, `switch` and `restore` that take no value, so others may stand behind them in one word
+_NO_VALUE = "qftldmpSW"
+
+
 def _values(args: list[str], *names: str) -> list[str]:
-    """The values of these options, joined (`-bx`, `--create=x`) or as the next word."""
+    """The values of these options, joined (`-bx`, `--create=x`), as the next word, or behind other letters (`-qb x`)."""
     found = []
     for at, a in enumerate(args):
         for n in names:
             if a == n:
                 found += args[at + 1:at + 2]
-            elif a.startswith(n + "=") or (len(n) == 2 and a.startswith(n)):
-                found.append(a[len(n):].removeprefix("="))
+            elif a.startswith(n + "="):
+                found.append(a[len(n) + 1:])
+            elif len(n) == 2 and (bundle := re.match(rf"-[{_NO_VALUE}]*{n[1]}", a)):
+                found += [a[bundle.end():]] if a[bundle.end():] else args[at + 1:at + 2]
     return found
 
 
@@ -190,7 +214,7 @@ def _plain(args: list[str], valued: set[str]) -> list[str]:
 NO_BRANCH = "(none)"
 _NEW_BRANCH = {"checkout": ("-b", "-B", "--orphan"), "switch": ("-c", "-C", "--create", "--force-create", "--orphan")}
 _CLONE_VALUES = {"-b", "--branch", "-o", "--origin", "--depth", "--reference", "-c", "--config", "-j", "--jobs", "--filter",
-                 "--template"}
+                 "--template", "-u", "--upload-pack", "--upstream-remote-name"}
 
 
 class _Line:
@@ -225,7 +249,10 @@ class _Line:
     def see(self, inv: dict) -> None:
         sub, args, root = inv["sub"], inv["args"], self.root(inv["dir"])
         if sub == "init":
-            self.made.add(_made_by(inv))
+            if _makes(inv):
+                self.made.add(_made_by(inv))
+        elif sub == "pr-checkout":
+            self._goes(root, NO_BRANCH)              # the branch of the pull request, whose name is not on the line
         elif sub == "clone":
             plain = _plain(args, _CLONE_VALUES)
             if plain:
@@ -320,41 +347,85 @@ def _would_lose(inv: dict) -> str | None:
     return ask(at, *(changed if tree else ("diff", "--name-only", "--")), *paths)
 
 
-def _puts_away(inv: dict, added: bool) -> bool:
-    """Whether this command leaves the repository without edits that no commit or stash holds."""
-    if inv["sub"] == "stash":
-        return not inv["args"] or inv["args"][0].startswith("-") or inv["args"][0] in ("push", "save")
-    plan = commandline.commit_plan(inv)
-    return bool(plan) and (plan["all"] or bool(plan["paths"]) or added or not ask(inv["dir"], "diff", "--name-only"))
+def _edited(at: str, paths: list[str]) -> set[str]:
+    """The files with edits that these pathspecs name: all of them without one, or with one that the line does not tell."""
+    unknown = not paths or any(re.search(r"[$`{]", p) for p in paths)
+    return set(ask(at, "diff", "--name-only", "HEAD", "--", *([":/"] if unknown else paths)).splitlines())
 
 
-def _copied(call: flows.Call, inv: dict, lost: str) -> bool:
+class _Saved:
+    """The edited files of one repository that the earlier commands of a line put in a commit or a stash."""
+
+    def __init__(self):
+        self.staged: set[str] = set()
+        self.committed: set[str] = set()
+        self.stashed: set[str] = set()
+
+    def see(self, inv: dict) -> None:
+        sub, at, args = inv["sub"], inv["dir"], inv["args"]
+        if sub in ("add", "stage"):
+            plan = commandline.add_plan({**inv, "sub": "add"})
+            if plan:
+                self.staged |= _edited(at, plan["paths"])
+        elif sub == "commit":
+            plan = commandline.commit_plan(inv)
+            if not plan:
+                return
+            if plan["all"] or plan["paths"]:
+                self.committed |= _edited(at, [] if plan["all"] else plan["paths"])
+            if plan["include"] or not plan["paths"]:
+                index = set(ask(at, "diff", "--cached", "--name-only").splitlines())
+                self.committed |= self.staged | (index - set(ask(at, "diff", "--name-only").splitlines()))
+        elif sub == "stash":
+            if args[:1] in (["pop"], ["apply"]):
+                self.stashed = set()
+            elif args[:1] == ["save"]:
+                self.stashed |= _edited(at, [])
+            elif not args or args[0] == "push" or args[0].startswith("-"):
+                # the word after -m, also after -um, is the message
+                plain = [w for before, w in zip(["", *args], args) if not w.startswith("-")
+                         and not re.fullmatch(r"-[a-zA-Z]*m|--message", before)]
+                self.stashed |= _edited(at, plain[1:] if args[0:1] == ["push"] else plain)
+
+
+def _names(source: str, file: str) -> bool:
+    """Whether the source of a copy names this file. Where the line does not tell its folder, the base name decides."""
+    if file == source or file.startswith(source + os.sep) or fnmatch.fnmatch(file, source):
+        return True
+    return bool(re.search(r"[$`]", source)) and fnmatch.fnmatch(os.path.basename(file), os.path.basename(source))
+
+
+def _copied(call: flows.Call, inv: dict, root: str, lost: set[str]) -> bool:
     """Whether an earlier step copied or moved every one of these files to another place."""
-    copied = {os.path.basename(w) for cmd, _ in call.steps() if cmd["at"] < inv["step"]["at"]
-              and os.path.basename(cmd["words"][0]) in ("cp", "mv") for w in cmd["words"][1:]}
-    return all(os.path.basename(f) in copied for f in lost.splitlines())
+    sources = []
+    for cmd, here in call.steps():
+        if cmd["at"] >= inv["step"]["at"] or os.path.basename(cmd["words"][0]) not in ("cp", "mv"):
+            continue
+        plain = [w for w in cmd["words"][1:] if not w.startswith("-")]
+        into = any(re.match(r"-[a-zA-Z]*t|--target-directory", w) for w in cmd["words"][1:])
+        sources += [os.path.realpath(os.path.join(here, commandline.expand(w, cmd["names"])))
+                    for w in (plain if into else plain[:-1])]
+    files = [os.path.realpath(os.path.join(root, f)) for f in lost]
+    return all(any(_names(s, f) for s in sources) for f in files)
 
 
 def lose_edits(call: flows.Call):
     """A reset, a checkout or a restore over edits that no commit holds."""
     if not re.search(r"\b(?:reset|checkout|switch|restore)\b", call.command):
         return None
-    moment, line, kept, added = False, _Line(), set(), set()
+    moment, line = False, _Line()
+    saved: dict[str, _Saved] = {}
     for inv in _placed(call):
         at = line.root(inv["dir"])
-        if inv["sub"] == "add":
-            added.add(at)
-        elif inv["sub"] in ("commit", "stash"):
-            if _puts_away(inv, at in added):
-                kept.add(at)
-            elif inv["args"][:1] in (["pop"], ["apply"]):
-                kept.discard(at)
+        kept = saved.setdefault(at, _Saved())
+        kept.see(inv)
         line.see(inv)
         lost = None if line.fresh(inv["dir"]) else _would_lose(inv)
         if lost is None:
             continue
         moment = True
-        if lost and at not in kept and not _copied(call, inv, lost):
+        left = set(lost.splitlines()) - kept.committed - kept.stashed
+        if left and not _copied(call, inv, at, left):
             return flows.Hold("There are edits here that no commit holds, and this deletes them for good. Commit them on a "
                               "branch first. To come level with the server, use git pull --ff-only.")
     return flows.Pass() if moment else None
@@ -406,8 +477,11 @@ def push_local(call: flows.Call):
             continue
         moment = True
         plain = _plain(args, commandline.PUSH_WITH_VALUE - {"--signed"})
-        every = bool(options & {"--all", "--branches", "--mirror"}) or any("*" in s for s in plain[1:])
-        sent = ask(at, "for-each-ref", "--format=%(refname:short)", "refs/heads").split() if every else []
+        every = bool(options & {"--all", "--branches", "--mirror"})
+        patterns = [s.lstrip("+").partition(":")[0] for s in plain[1:] if "*" in s]
+        sent = ask(at, "for-each-ref", "--format=%(refname:short)", "refs/heads").split() if every or patterns else []
+        if not every:
+            sent = [b for b in sent if any(fnmatch.fnmatch(f"refs/heads/{b}", p) or fnmatch.fnmatch(b, p) for p in patterns)]
         for spec in plain[1:] or ([] if every or "--tags" in options else ["HEAD"]):
             source, colon, target = spec.lstrip("+").partition(":")
             if source or not colon:                  # `:name` deletes

@@ -93,7 +93,23 @@ def _document(text: str, command: str) -> str | None:
     return None if LEFT.search(text) and _FILLED_IN.search(command) else text
 
 
-def _filled(text: str, call: flows.Call, names: dict) -> str | None:
+#: commands that give the variables they name a value which the line does not tell
+SETTERS = {"read", "mapfile", "readarray", "for", "select", "printf", "getopts", "unset", "let"}
+
+
+def _changed(text: str, call: flows.Call, cmd: dict) -> bool:
+    """Whether the text holds a variable that an earlier command changed in a way the line does not tell."""
+    used = {m.group(1) or m.group(2) for m in commandline.VARIABLE.finditer(text)}
+    for step in commandline.parse(call.command)[:cmd["at"]] if used else []:
+        words = step["words"]
+        setter = next((at for at, w in enumerate(words) if w in SETTERS), len(words))
+        if used & set(words[setter + 1:]) or any(w.startswith(f"{n}+=") or w.startswith(f"{n}=") and w.endswith("$")
+                                                 for w in words for n in used):
+            return True
+    return False
+
+
+def _filled(text: str, call: flows.Call, cmd: dict) -> str | None:
     """A body typed on the line as the shell sends it, or None when the line does not tell it."""
     inside = re.fullmatch(r"\$\(\s*cat << (.*?)\s*\)\s*", text, re.S)
     if inside:
@@ -102,7 +118,9 @@ def _filled(text: str, call: flows.Call, names: dict) -> str | None:
         return None
     if f"'{text}'" in call.command:
         return text
-    text = commandline.VARIABLE.sub(lambda m: names.get(m.group(1) or m.group(2), m.group(0)), text)
+    if text.endswith("$") or _changed(text, call, cmd):
+        return None                                  # `$(...)` without quotes leaves its `$` at the end of the word
+    text = commandline.VARIABLE.sub(lambda m: cmd["names"].get(m.group(1) or m.group(2), m.group(0)), text)
     return None if LEFT.search(text) else text
 
 
@@ -110,6 +128,8 @@ def _held_by(name: str, cmd: dict, here: str, call: flows.Call) -> str | None:
     """The text of a body file at the moment the command reads it, or None when that is not known."""
     if name in commandline.STDIN_NAMES:
         return None if cmd["heredoc"] is None or cmd["piped"] else _document(cmd["heredoc"], call.command)
+    if _changed(name, call, cmd):
+        return None
     name = commandline.expand(name, cmd["names"])
     if name.startswith("-") or re.search(r"[$`]", name) or "<(" in commandline.without_heredoc_bodies(call.command):
         return None
@@ -167,7 +187,7 @@ def _by_pr(words: list[str], cmd: dict, here: str, call: flows.Call) -> dict | N
     text, name = merge_gate.option(words, "-b", "--body"), merge_gate.option(words, "-F", "--body-file")
     if words[2] == "edit" and text is None and name is None:
         return None
-    body = _filled(text, call, cmd["names"]) if text is not None else _held_by(name, cmd, here, call) if name else None
+    body = _filled(text, call, cmd) if text is not None else _held_by(name, cmd, here, call) if name else None
     return {"new": words[2] != "edit", "body": body, "base": merge_gate.option(words, "-B", "--base"),
             "head": merge_gate.option(words, "-H", "--head")}
 
@@ -185,7 +205,7 @@ def _by_api(words: list[str], cmd: dict, call: flows.Call) -> dict | None:
     flag, text = fields.get("body", ("", ""))
     of_file = flag in ("-F", "--field") and text.startswith("@")
     slug = f"{path.group(1)}/{path.group(2)}".lower()
-    return {"new": new, "body": None if of_file or "--input" in words else _filled(text, call, cmd["names"]),
+    return {"new": new, "body": None if of_file or "--input" in words else _filled(text, call, cmd),
             "base": fields.get("base", ("", None))[1], "head": fields.get("head", ("", None))[1],
             **({} if "{" in slug or ":" in slug else {"slug": "" if "$" in slug else slug})}
 
