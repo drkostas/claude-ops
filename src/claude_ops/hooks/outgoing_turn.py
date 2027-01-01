@@ -7,7 +7,7 @@ conversation (`transcript_path` of the payload), 4 million bytes unless the sett
   `Read` of the file, or a tool whose answer showed a picture and whose call names the file.
 - `page_seen`: a page that the session stored and now sends, when it saw no picture at all since the page last changed.
 - `sourced`: a sentence that says what state a named thing is in ("#12 is merged", "app.py is fixed") while no result,
-  call or message of the conversation names that thing, an address that stands nowhere in it, and a sentence that only
+  call or message of the conversation names that thing, an address that stands nowhere in its newest 40 million bytes, and a sentence that only
   announces a check.
   With `turn` in its settings a state needs a reading since the newest message to the session.
 - `counted`: a number that stands nowhere in the conversation, and a percentage that does not say of what.
@@ -26,6 +26,7 @@ conversation (`transcript_path` of the payload), 4 million bytes unless the sett
     "kinds": {"look": {"type": "reader", "model": "haiku"}, "other": {}}     a kind stands before a colon in `description`,
                                                        and the model "*" means that one has to be named.
                                                        `type` may be a list
+    "built": ["https://maps.example.org/search?"]          starts of addresses that are made from words, and read nowhere
     "own_model": ["web-reader"]                            types of helpers that bring their model with them
     "asked": {"Workflow": "\\\\brun a workflow\\\\b"}          what the user must have written before this tool starts
 
@@ -371,6 +372,12 @@ def _opened(read: str, address: str) -> bool:
     return False
 
 
+def _page(address: str) -> str:
+    """An address without the place on its page. What begins with a slash or "!" there names a page of its own."""
+    page, _, place = address.partition("#")
+    return address if place[:1] in ("/", "!") else page.rstrip("/")
+
+
 def _claims(s: str, state: re.Match) -> bool:
     """Whether the sentence says that it is so. A question does not, and neither does a condition in front of it."""
     clause = re.split(r"[,;:]", s[:state.start()])[-1]
@@ -388,7 +395,8 @@ def sourced(call: flows.Call):
     lately, source = ("lately", found) if turn is None else ("in this turn", turn)
     worked = any(transcript.is_tool_result(x) for x in source)
     told = " ".join(_told(_said_to_it(x)) for x in source)
-    read, before, faults = None, None, []
+    read, faults, linked, unread = None, [], {}, []
+    built = tuple(x for x in call.settings.get("built", []) if isinstance(x, str) and x)
     for _name, where, text in parts:
         for s in outgoing.sentences(outgoing.own(text)):
             if m := _ANNOUNCES.search(s):
@@ -408,10 +416,17 @@ def sourced(call: flows.Call):
                     faults.append(f"{where} says what state {t} is in, and nothing you read {lately} names {t}. Read it now and write what it says.")
         for m in outgoing._URL.finditer(text):
             address = m.group(0).rstrip(".,;:!?*_")
-            before = read_before(found, call) if before is None else before
-            if len(faults) < MOST_NAMED and not _opened(before, address):
-                faults.append(f"{where} has the address {outgoing._shown(address, 90)}, which stands in nothing you read lately. Open it, or "
-                              "take the one that a tool gave you.")
+            if len(linked) < MOST_LOOKED and not address.startswith(built):
+                linked.setdefault(address, where)
+    if linked:
+        before = read_before(found, call)
+        unread = [(where, a) for a, where in linked.items() if not _opened(before, _page(a))]
+    if unread:
+        # only now the long way back: a page that was read hours ago is still one that was read
+        pages = [_page(a) for _where, a in unread]
+        far = read_before(records(call, FAR, lambda line: any(p in line for p in pages)) or [], call)
+        faults += [f"{where} has the address {outgoing._shown(a, 90)}, which stands in nothing you read. Open it, or take the one that a tool gave you."
+                   for where, a in unread if not _opened(far, _page(a))]
     return _answer(faults[:MOST_NAMED])
 
 

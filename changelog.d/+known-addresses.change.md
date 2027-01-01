@@ -1,0 +1,1 @@
+- `outgoing_turn.sourced` finds an address that was read long ago or that only adds a place on a read page, and `built` names addresses that are made from words.
