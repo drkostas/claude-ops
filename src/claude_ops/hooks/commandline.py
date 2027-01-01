@@ -636,7 +636,8 @@ def assignments(words: list[str], names: dict) -> dict | None:
         key, value = w.split("=", 1)
         full = expand(value, out)
         most = max((len(out.get(m.group(1) or m.group(2), "")) for m in VARIABLE.finditer(value)), default=0)
-        if len(full) - len(value) - most > LONGEST_GROWTH or full != value and sum(map(len, out.values())) + len(full) - most > LONGEST_IN_ALL:
+        if len(full) - len(value) - most > LONGEST_GROWTH or full != value and (
+                sum(map(len, out.values())) + len(full) - max(map(len, out.values()), default=0)) > LONGEST_IN_ALL:
             # values that each hold all before them double every time
             ending.fault("a variable of the command line grows too long to read")
             full = value
@@ -797,7 +798,7 @@ def _said(words: list[str], heredoc: str | None) -> str | None:
     return " ".join(words[1:]) if prog in ("echo", "printf") else None
 
 
-_PLACE = re.compile(r"%(?:%|([-+ #0]*\d*(?:\.\d*)?)(?:l|ll|h|q|j|z|t)?([a-zA-Z]))")
+_PLACE = re.compile(r"%(?:%|([-+ #0]*[0-9]*(?:\.[0-9]*)?)(?:l|ll|h|q|j|z|t)?([a-zA-Z]))")
 
 
 def _printed(words: list[str], heredoc: str | None = None) -> str | None:
@@ -815,6 +816,7 @@ def _printed(words: list[str], heredoc: str | None = None) -> str | None:
         return None
     rest = rest[1:] if rest[0] == "--" else rest
     form, values, out = unescape(rest[0]) if rest else "", rest[1:], ""
+    most = LONGEST_GROWTH + sum(map(len, rest))                   # only what the format adds is growth
 
     def place(m: re.Match) -> str:
         if m.group() == "%%":
@@ -826,7 +828,7 @@ def _printed(words: list[str], heredoc: str | None = None) -> str | None:
     while True:
         left = len(values)
         out += _PLACE.sub(place, form)
-        if len(out) > LONGEST_GROWTH:
+        if len(out) > most:
             ending.fault("the text of a printf grows too long to read")
             return out
         if not values or len(values) == left:

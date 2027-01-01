@@ -407,7 +407,7 @@ def test_where_a_bracket_stands_holds_for_the_words_as_parsed_too():
         assert commandline.inner_line({"names": {}, **cmd, "words": words}) == "one two", front
 
 
-@pytest.mark.parametrize("line", ["printf 'x 50%. so it is'; one two", "printf 'x 100% 5 s'; one two", "printf '%.-3s' a; one two", "printf '%5' a | sh; one two",
+@pytest.mark.parametrize("line", ["printf 'x 50%. so it is'; one two", "printf 'x 100% 5 s'; one two", "printf '%.-3s' a; one two", "printf '%\u0663s' a; one two", "printf '%5' a | sh; one two",
                                   "printf '%*d %1$s' 3 a | sh; one two", "sh --rcfile <(echo x) -c 'one two'", "sh --init-file <(echo x) -c 'one two'",
                                   "X='one two'; grep '[[' f; $X", "X='one two'; echo [[ ; $X", "X='one two'; if [[ -n $A && -n $B ]]; then $X; fi"])
 def test_an_odd_text_hides_no_command(line):
@@ -426,3 +426,13 @@ def test_a_short_line_that_grows_is_read_soon(line):
 
 def test_a_copy_of_a_long_value_is_no_growth():
     assert not _faulted("X='" + "a" * 60_000 + "'; Y=\"$X\"; true")
+    assert not _faulted("printf '%s\\n' '" + "a b " * 30_000 + "' > notes.md")
+
+
+def test_a_long_value_leaves_the_short_ones_filled():
+    [cmd] = [c for c, _ in commandline.steps("D=/x; X='" + "a" * 120_000 + "'; E=$D/r; git -C $E log", "/tmp")]
+    assert cmd["names"]["E"] == "/x/r"
+
+
+def test_a_variable_of_the_environment_is_filled_without_any_of_the_line():
+    assert commandline.assignments(["A=$HOME/x"], {}) == {"A": os.path.expanduser("~/x")}
