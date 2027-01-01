@@ -1,0 +1,1 @@
+A session with an older copy of its kept instructions reads the new text whole when the list of changed lines would be longer than that text. After a rewrite the list held every old line and every new one.

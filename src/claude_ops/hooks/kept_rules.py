@@ -7,7 +7,7 @@
                     At a resume it adds them for the copy that the conversation has. Lines too long to add go to one
                     file, which the session is told to read
     PreToolUse      while such a file is owed, refuses a call that changes something until the conversation shows every
-                    line of it since the last compaction. The tools and command lines that only read are not refused, and after WAVES tries the call goes
+                    line of it since the last compaction. The tools and command lines that only read are not refused, nor is a tool named as a way out, and after WAVES tries the call goes
                     on and the person is told
     PreToolUse      on Agent, puts the files before the helper's task, unless the helper's kind never had them. On Workflow
                     it does the same for every helper that the script starts (see `_workflow`)
@@ -30,6 +30,7 @@ import json
 import re
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 from .. import kept_rules as kr
@@ -201,13 +202,13 @@ def _waves(times: list[float]) -> int:
     return count
 
 
-def gate(payload: dict, folder: Path, sleep=None) -> tuple[str | None, str | None]:
+def gate(payload: dict, folder: Path, sleep=None, ways_out: Sequence[str] = ()) -> tuple[str | None, str | None]:
     """(why this call is refused, what the person is told), each None for nothing."""
     session = str(payload.get("session_id") or "")
     if payload.get("agent_id") or not re.fullmatch(r"[\w-]+", session):
         return None, None
     debt = kr.owed(folder, session)
-    if debt is None or not changes(payload):
+    if debt is None or str(payload.get("tool_name") or "") in ways_out or not changes(payload):
         return None, None
     file, since, times = debt
     want = {ln.strip() for ln in Path(file).read_text(encoding="utf-8").splitlines() if ln.strip()}
@@ -223,7 +224,7 @@ def gate(payload: dict, folder: Path, sleep=None) -> tuple[str | None, str | Non
         kr.settle(folder, session)
         return None, f"This session goes on without having shown {file}, the lines of your instructions that changed."
     kr.refused(folder, session, at)
-    return (f"Not yet. Your instructions changed, and {len(missing)} of the changed lines in {file} do not stand in this "
+    return (f"Not yet. Your instructions changed, and {len(missing)} of the lines in {file} do not stand in this "
             "conversation. Read that file whole with the Read tool (allow_large true), follow it, and then make this call "
             "again. Reading that file is not refused."), None
 
@@ -244,7 +245,7 @@ def _before_helpers(payload: dict, copy: str, sources: list[str], without: set[s
     return {"permissionDecision": "allow", "updatedInput": {**given, "prompt": before + given["prompt"]}}
 
 
-def answer(payload: dict, copy: str, sources: list[str], skip: list[str]) -> dict | None:
+def answer(payload: dict, copy: str, sources: list[str], skip: list[str], ways_out: Sequence[str] = ()) -> dict | None:
     """What the hook prints for this event, or None for nothing."""
     event = payload.get("hook_event_name")
     without = {*kr.WITHOUT, *skip}
@@ -262,8 +263,7 @@ def answer(payload: dict, copy: str, sources: list[str], skip: list[str]) -> dic
         try:
             said = kr._lines_since(has, sources)
             if len(said) > kr.MOST:
-                file = kr.change_file(has, said)
-                said = kr.read_first(file)
+                file, said = kr.to_read(has, sources, said)
                 # the compaction is not in the transcript yet when this runs, so only what comes from now on counts
                 kr.owe(folder, session, file, time.time() if built else 0)
         except (OSError, ValueError) as e:
@@ -279,7 +279,7 @@ def answer(payload: dict, copy: str, sources: list[str], skip: list[str]) -> dic
     if event == "PreToolUse":
         tool = str(payload.get("tool_name") or "")
         try:
-            why, note = gate(payload, Path(copy).parent)
+            why, note = gate(payload, Path(copy).parent, ways_out=ways_out)
         except Exception as e:              # a fault of the check never locks a session out of its tools
             why, note = None, f"The check for changed instructions could not run, so the call goes on ({type(e).__name__}: {e})."
         if why:
@@ -312,9 +312,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--copy", required=True)
     ap.add_argument("--source", action="append", required=True)
     ap.add_argument("--skip", action="append", default=[])
+    ap.add_argument("--way-out", action="append", default=[])
     a = ap.parse_args(argv)
     payload = json.load(sys.stdin)
-    if out := answer(payload, a.copy, a.source, a.skip):
+    if out := answer(payload, a.copy, a.source, a.skip, a.way_out):
         if payload["hook_event_name"] == "SubagentStop":             # its answer stands at the top level
             print(json.dumps(out))
         else:

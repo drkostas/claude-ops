@@ -416,6 +416,7 @@ def test_no_more_gives_the_settings_as_before(tmp_path, rules):
 # ---------------------------------------------------------------- a change too long to add: the file, and the wait for it
 
 def big(tmp_path, rules, monkeypatch, capsys, source="compact", extra="- Rule number {}.\n"):
+    rules.write_text(rules.read_text() + "".join(f"- An old habit, number {i}.\n" for i in range(100)))    # so the whole text is longer than the list
     k = kept(tmp_path, rules)
     rules.write_text(rules.read_text() + "".join(extra.format(i) for i in range(600)))
     said = says(k, rules, monkeypatch, capsys, hook_event_name="SessionStart", source=source, session_id="s-1")
@@ -452,6 +453,48 @@ def test_a_change_too_long_to_add_goes_to_one_file_with_only_the_changed_lines(t
     k, file, said, _ = big(tmp_path, rules, monkeypatch, capsys)
     assert str(file) in said and str(rules) not in said and len(said) < 1000
     assert "Rule number 599" in file.read_text() and "Answer in whole sentences" not in file.read_text()
+
+
+@pytest.mark.parametrize("more, whole", [(-1, False), (0, False), (1, True)])
+def test_a_list_longer_than_the_new_text_gives_the_new_text_whole(tmp_path, rules, monkeypatch, capsys, more, whole):
+    same = "# Rules\n\n" + "- Keep this one.\n" * 40
+    new = same + ("- A new rule" + "n" * 400 + ".\n") * 30
+    def old(n): return same + "- " + "o" * n + "\n"
+    def over(n):                                       # by how many letters the list is longer than the new text
+        k = kr.keep([write(rules, old(n))], tmp_path / f"try-{n}", today=DAY)
+        write(rules, new)
+        return len(kr._lines_since(k.file, [rules])) - len(kr.text_of([rules]))
+    n = 1 - over(1)
+    assert n > 0 and over(n + more) == more
+    k = kept(tmp_path, write(rules, old(n + more)))
+    write(rules, new)
+    said = says(k, rules, monkeypatch, capsys, hook_event_name="SessionStart", source="compact", session_id="s-1")["additionalContext"]
+    file = Path(kr.owed(tmp_path / "kept", "s-1")[0])
+    assert str(file) in said and ("in place of the older one" in said) is whole and "every call that changes something is refused" in said
+    assert ("- Keep this one." in file.read_text()) is whole and ("o" * 50 not in file.read_text()) is whole and "A new rule" in file.read_text()
+    assert file.stat().st_size <= len(kr.text_of([rules])) + len(file.read_text().splitlines())
+    t = tmp_path / "t.jsonl"
+    t.write_text(record(boundary=True))
+    assert denied(acts(k, rules, monkeypatch, capsys, t))
+    t.write_text(record(numbered(file.read_text()), boundary=True))
+    assert acts(k, rules, monkeypatch, capsys, t) is None and kr.owed(tmp_path / "kept", "s-1") is None
+
+
+def test_a_way_out_is_not_refused_while_a_file_is_owed_and_pays_nothing(tmp_path, rules, monkeypatch, capsys):
+    k, file, _, t = big(tmp_path, rules, monkeypatch, capsys)
+    t.write_text(record(boundary=True))
+    out = {"session_id": "s-1", "tool_use_id": "now", "transcript_path": str(t), "cwd": str(tmp_path), "hook_event_name": "PreToolUse",
+           "tool_input": {}}
+    monkeypatch.setattr(hook.time, "sleep", lambda _s: None)
+    def ask(tool): return hook.answer({**out, "tool_name": tool}, k.file, [str(rules)], [], ["mcp__ops__ask_restart"])
+    assert ask("mcp__ops__ask_restart") is None
+    assert kr.owed(tmp_path / "kept", "s-1")[0] == str(file) and kr.owed(tmp_path / "kept", "s-1")[2] == []
+    assert denied(ask("mcp__ops__ask_restart_all")) and denied(ask("Edit"))
+
+
+def test_the_ways_out_stand_in_the_hook_of_the_settings(tmp_path, rules):
+    line = json.loads(Path(kept(tmp_path, rules, ways_out=["mcp__ops__ask_restart"]).settings).read_text())["hooks"]["PreToolUse"][1]["hooks"][0]["command"]
+    assert line.endswith("--way-out mcp__ops__ask_restart") and "--way-out" not in Path(kept(tmp_path, rules).settings).read_text()
 
 
 def test_a_change_of_exactly_the_limit_is_added_and_nothing_is_owed(tmp_path, rules, monkeypatch, capsys):

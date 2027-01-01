@@ -12,7 +12,8 @@ So a session can take the same text as part of its system prompt:
 text stands in the session once. Both names are in the start line and nowhere else. A session started any other way reads
 the files as before, and a copy that is missing stops the start with an error. No session runs without its instructions.
 
-A change that is too long for the hook is written to one small file that holds only the changed lines. The session is
+A change that is too long for the hook is written to one file that holds only the changed lines, or the new text whole
+when that is shorter than the list of changes. The session is
 told to read it, and the hook refuses calls that change something until the conversation shows the whole file.
 
 Three things would be lost without the hooks that the settings file names (`claude_ops.hooks.kept_rules`):
@@ -154,8 +155,8 @@ def _write(path: Path, text: str) -> None:
 _RUN = "import sys; sys.path[:] = [p for p in sys.path if p]; from claude_ops.hooks.kept_rules import main; sys.exit(main())"
 
 
-def settings_of(copy: Path, sources: Sequence[Path | str], *, skip: Sequence[str] = (), python: str = sys.executable,
-                pythonpath: str | None = None, leave_out: Sequence[Path | str] = (), more: Mapping | None = None) -> dict:
+def settings_of(copy: Path, sources: Sequence[Path | str], *, skip: Sequence[str] = (), ways_out: Sequence[str] = (),
+                python: str = sys.executable, pythonpath: str | None = None, leave_out: Sequence[Path | str] = (), more: Mapping | None = None) -> dict:
     """The settings of a session that has `copy`: its files left out, and the four hooks. `more` adds settings of the
     session: a key extends a list that is already there, `hooks` are appended after the built-in ones, and any other key
     is set as given."""
@@ -164,6 +165,8 @@ def settings_of(copy: Path, sources: Sequence[Path | str], *, skip: Sequence[str
         words += ["--source", str(s)]
     for s in skip:
         words += ["--skip", s]
+    for tool in ways_out:
+        words += ["--way-out", tool]
     line = (f"PYTHONPATH={shlex.quote(pythonpath)} " if pythonpath else "") + shlex.join(words)
     hook = {"hooks": [{"type": "command", "command": line, "timeout": 20}]}
     out = {"claudeMdExcludes": [str(s) for s in [*sources, *leave_out]],
@@ -180,12 +183,14 @@ def settings_of(copy: Path, sources: Sequence[Path | str], *, skip: Sequence[str
     return out
 
 
-def keep(sources: Sequence[Path | str], folder: Path | str, *, skip: Sequence[str] = (), today: dt.date | None = None,
-         python: str = sys.executable, pythonpath: str | None = None, leave_out: Sequence[Path | str] = (),
+def keep(sources: Sequence[Path | str], folder: Path | str, *, skip: Sequence[str] = (), ways_out: Sequence[str] = (),
+         today: dt.date | None = None, python: str = sys.executable, pythonpath: str | None = None, leave_out: Sequence[Path | str] = (),
          more: Mapping | None = None) -> Kept:
     """The copy that a start of today takes, written when today has none yet, or none whose changes since fit in the hook.
 
-    `skip` names more kinds of helper that never read these files. `leave_out` names files that the session does not
+    `skip` names more kinds of helper that never read these files. `ways_out` names the tools with which a session asks
+    for a new start on the newest copy. They are not refused while a file is owed, because such a start brings the whole
+    new text. `leave_out` names files that the session does not
     read any more and that are not in the copy. A file that a source includes with `@path` has to be in one of the two,
     or this raises. A copy is never changed or deleted, because running sessions name it, so `folder` is one that no
     clean-up empties, and its path holds no space (`update.resume_line` reads a command line word by word)."""
@@ -199,7 +204,7 @@ def keep(sources: Sequence[Path | str], folder: Path | str, *, skip: Sequence[st
     if copy is None:
         copy = folder / f"{first}-{_sha(now, 12)}.md"
         _write(copy, now)
-    made = settings_of(copy, sources, skip=skip, python=python, pythonpath=pythonpath, leave_out=leave_out, more=more)
+    made = settings_of(copy, sources, skip=skip, ways_out=ways_out, python=python, pythonpath=pythonpath, leave_out=leave_out, more=more)
     out = []
     for word, flag in (("settings", {}), ("ultracode", {"ultracode": True})):
         text = json.dumps({**made, **flag}, indent=1) + "\n"
@@ -245,13 +250,25 @@ def fits(copy: Path | str, sources: Sequence[Path | str]) -> bool:
 def changed(copy: Path | str, sources: Sequence[Path | str]) -> str:
     """What a session that has `copy` must know of the files now, or "" when they are the same."""
     said = _lines_since(copy, sources)
-    if len(said) <= MOST:
-        return said
-    return read_first(change_file(copy, said))
+    return said if len(said) <= MOST else to_read(copy, sources, said)[1]
+
+
+def to_read(copy: Path | str, sources: Sequence[Path | str], said: str) -> tuple[Path, str]:
+    """(the file that the session reads, what it is told) for a change that is too long for the hook. `said` is what
+    `_lines_since` gives. After a rewrite that list holds every old line and every new one and is longer than the new
+    text, so the session then gets the new text whole instead."""
+    now = text_of(sources)
+    if len(said) > len(now):
+        path = change_file(copy, now)
+        return path, (
+            "Your instructions were written anew since this session was started. The new text stands whole in "
+            f"{path}, and it holds in place of the older one that you have. {_READ_IT}")
+    path = change_file(copy, said)
+    return path, read_first(path)
 
 
 def change_file(copy: Path | str, said: str) -> Path:
-    """The changed lines in a file of their own beside the copies, named by what it holds. It is never changed, so the
+    """The changed lines, or the whole new text, in a file beside the copies, named by what it holds. It is never changed, so the
     session that was told to read it reads what it was told, even when the instruction files change again."""
     folder = Path(copy).parent / "changed"
     folder.mkdir(parents=True, exist_ok=True)
@@ -261,10 +278,12 @@ def change_file(copy: Path | str, said: str) -> Path:
     return path
 
 
+_READ_IT = "Read that file whole with the Read tool (allow_large true) now. Until then every call that changes something is refused."
+
+
 def read_first(path: Path | str) -> str:
     return ("Your instructions changed since this session was started, by more than fits here. The changed lines, and only "
-            f"those, are in {path}. Read that file whole with the Read tool (allow_large true) now. Until then every call "
-            "that changes something is refused.")
+            f"those, are in {path}. {_READ_IT}")
 
 
 def _debt(folder: Path | str, session: str) -> Path:
