@@ -349,11 +349,12 @@ def give_up(note: Path | None, ids: list[str], text: Callable[[str], str], paylo
     k = _know(_read(note))
     if not k.lost and not k.hidden:
         return [], {}
-    # a second send within the message of the first is thrown away or read together with it, so it does not count
-    held = _held(payload, {call: at for call, at in k.context.values() if call})
     with _lock(note) as fd:
         data = _content(fd)
         k = _know(data)
+        # a second send within the message of the first is thrown away or read together with it, so it does not count.
+        # Asked under the lock, since another call of the message can send while this one waits for it
+        held = _held(payload, {call: at for call, at in k.context.values() if call})
         out = [Slice(i, text(i), 0, len(text(i))) for i in _due(k, ids, text) if k.worn(i)]
         first = [s.id for s in out if s.id not in k.context]
         given = {s.id: _mark(s.text) for s in out if s.id in k.context and k.context[s.id][0] not in held}

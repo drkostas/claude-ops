@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from claude_ops.hooks import chain, ending, rule_at_act
+from claude_ops.hooks import chain, ending, rule_at_act, rule_given
 
 RULES = {"a": "Use the sandbox."}
 MOMENTS = [{"name": "push", "bare": r"\bgit push\b", "rules": ["a"]}]
@@ -1211,6 +1211,40 @@ def test_two_sends_within_one_message_count_as_one(world, say):
     rc, out, _ = act(say, cfg, path, "d3")
     assert rc == 0 and "Use the sandbox." in context(out)
     assert act(say, cfg, path, "d4") == (0, "", "")
+
+
+def test_two_sends_of_one_message_at_the_same_moment_count_as_one(world, say, monkeypatch):
+    cfg = setup(world)
+    path = world / "c.jsonl"
+    lose(say, cfg, path, 5)
+    for ident in ("d1", "d2"):
+        add(path, {"type": "assistant", "message": {"id": "m-same", "content": [
+            {"type": "tool_use", "id": ident, "name": "Bash", "input": {}}]}})
+    real, seen = rule_given._know, []
+
+    def other_call_first(data):
+        # the other call of the message sends after this one has read the record and before it has the lock
+        known = real(data)
+        if known.lost and not known.context and not seen:
+            seen.append(True)
+            assert "Use the sandbox." in context(say(cfg, push(tool_use_id="d1", transcript_path=str(path)))[1])
+        return known
+
+    give_up = rule_given.give_up
+
+    def watched(*args):
+        monkeypatch.setattr(rule_given, "_know", other_call_first)
+        try:
+            return give_up(*args)
+        finally:
+            monkeypatch.setattr(rule_given, "_know", real)
+
+    monkeypatch.setattr(rule_given, "give_up", watched)
+    assert "Use the sandbox." in context(say(cfg, push(tool_use_id="d2", transcript_path=str(path)))[1])
+    monkeypatch.setattr(rule_given, "give_up", give_up)
+    for ident in ("d1", "d2"):
+        reply(path, ident, OTHER)
+    assert seen and "Use the sandbox." in context(act(say, cfg, path, "d3")[1])
 
 
 def test_a_worn_out_rule_with_new_words_goes_out_twice_again(world, say):
