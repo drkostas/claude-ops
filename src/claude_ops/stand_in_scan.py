@@ -6,15 +6,18 @@ Functions are matched by name, and a wrong finding costs more than a missed one.
 import the module of the call (or name it in quotes). A fake passed to a function of a known module meets only
 a call by its bare name in that module. A call into another package (``subprocess.run``) or on an unknown
 object (``box.run``) never meets a fake passed as ``run=``.
+Only a test file whose text can hold a finding is parsed, so only such a file is reported as one that does not parse.
 """
 from __future__ import annotations
 
 import argparse
 import ast
 import builtins
+import functools
 import re
 import subprocess
 import sys
+import unicodedata
 import warnings
 from collections import Counter, namedtuple
 from pathlib import Path, PurePosixPath
@@ -25,6 +28,12 @@ _STDLIB = getattr(sys, "stdlib_module_names", {*sys.builtin_module_names, "os", 
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _IMPORTED = re.compile(r"""^\s*(?:from|import)\s[^(\n]*(?:\([^)]*\))?|["'][\w./-]+["']""", re.M)
 _SCOPES = (*_FUNCTIONS, ast.Lambda)
+_GAP = r"(?:[\s\\]|#[^\n]*\n)*"  # what may stand between two words of one statement
+# a name where a stand-in can be set: `F=` after a dot, a bracket or a comma, x.F in a tuple, and a quoted argument
+_SET = re.compile(rf"""[.(,](?={_GAP}(\w+)\b{_GAP}=(?!=))|\.(?={_GAP}(\w+)\b{_GAP}[,)])"""
+                  rf"""|[(,](?={_GAP}[rRuU]?["'](\w+)["'])""")
+# a quoted argument that its text does not show whole, as in "bu" "ild" or "\x62uild", which setattr would still take
+_SPLIT = re.compile(rf"""[(,]{_GAP}[rRuU]?["']\w*(?:\\[xuUN0-7\n]|["']{_GAP}[rRuU]?["'])""")
 # modules is empty when they cannot be told, and outside is true for a function of another package
 Added = namedtuple("Added", "function modules outside keyword path line")
 StandIn = namedtuple("StandIn", "line name function module passed fn")  # module is None when it cannot be told
@@ -51,6 +60,7 @@ def _parse(text: bytes) -> ast.Module | None:
         return None
 
 
+@functools.lru_cache(maxsize=None)
 def _own(path: str) -> str:
     file = PurePosixPath(path)
     return file.parent.name if file.stem == "__init__" else file.stem
@@ -90,7 +100,7 @@ def _calls(tree, path: str, ours: set):
     imports, own, out = _imports(tree), _own(path), []
     top = {n.name for n in tree.body if isinstance(n, (*_FUNCTIONS, ast.ClassDef))}
     for node, _, scopes in _walk(tree):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, (ast.Name, ast.Attribute))):
+        if not (isinstance(node, ast.Call) and node.keywords and isinstance(node.func, (ast.Name, ast.Attribute))):
             continue
         first = ast.unparse(node.func).split(".")[0]
         given = any(a.arg == first for s in scopes[1:] for a in ast.walk(s.args) if isinstance(a, ast.arg))
@@ -193,6 +203,19 @@ def _meets(s: StandIn, a: Added) -> bool:
     return s.module in a.modules or s.module is None and not a.outside
 
 
+def _wanted(text: str, added: list) -> list:
+    """The added keywords that a test file with this text can have a finding for, told without parsing it."""
+    modules = set(re.findall(r"\w+", " ".join(_IMPORTED.findall(text))))
+    plain = text if text.isascii() else unicodedata.normalize("NFKC", text)  # Python reads names in this form
+    quoted = "setattr" in plain
+    if "\ufffd" in plain or quoted and _SPLIT.search(plain):  # a name can be there that the text does not show
+        return [a for a in added if _own(a.path) in modules]
+    names = {bare or in_tuple or quoted and text for bare, in_tuple, text in _SET.findall(plain)}
+    # \w does not know every letter that a name can have, so a name beyond ASCII only has to be somewhere in the text
+    shown = {n for n in {a.function for a in added} if n in names or not n.isascii() and n in plain}
+    return [a for a in added if a.function in shown and _own(a.path) in modules]
+
+
 def scan(root, base: str, tests: str = TESTS, skipped: list | None = None) -> list[Finding]:
     """One finding for each stand-in and keyword it cannot take, over every test file the globs match."""
     root, skipped, found = Path(root), [] if skipped is None else skipped, {}
@@ -201,13 +224,13 @@ def scan(root, base: str, tests: str = TESTS, skipped: list | None = None) -> li
     if not files:
         raise RuntimeError(f"no test file matches {tests}")
     for test, file in sorted(files.items()):
+        if not (wanted := _wanted(file.read_text(encoding="utf-8", errors="replace"), added)):
+            continue
         if (stands := stand_ins(file)) is None:
             skipped.append(test)
-        text = file.read_text(encoding="utf-8", errors="replace")
-        modules = set(re.findall(r"\w+", " ".join(_IMPORTED.findall(text))))
-        for s, a in ((s, a) for s in stands or [] for a in added if s.function == a.function):
+        for s, a in ((s, a) for s in stands or [] for a in wanted if s.function == a.function):
             takes = s.fn.args.kwarg or a.keyword in {p.arg for p in (*s.fn.args.args, *s.fn.args.kwonlyargs)}
-            if _own(a.path) in modules and _meets(s, a) and not takes:
+            if _meets(s, a) and not takes:
                 found.setdefault((test, s.line, s.function, a.keyword),
                                  Finding(test, s.line, s.name, s.function, a.keyword, a.path, a.line))
     return list(found.values())

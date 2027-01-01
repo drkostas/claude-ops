@@ -177,6 +177,36 @@ def test_a_function_inside_a_function_is_never_replaced(tmp_path):
     assert found(tmp_path) == []
 
 
+def test_a_test_file_that_sets_no_stand_in_of_the_name_is_not_parsed(tmp_path):
+    repo(tmp_path, "from pkg import a\ndef (\n")
+    write(tmp_path, {f"tests/x{n}_test.py": f"from pkg import a\n{use}\ndef (\n" for n, use in enumerate(
+        ["a.build(1)", "assert a.build == 'build'", "build = 1", "x = f('build')", "x = f(a.b, 'build' 'er')"])})
+    skipped = []
+    assert (scan(tmp_path, "main", skipped=skipped), skipped) == ([], [])
+
+
+def test_each_way_to_set_a_stand_in_is_found_however_it_is_written(tmp_path):
+    fakes = [
+        "other.build = lambda c: 0", "other . build \\\n = lambda c: 0",
+        "(other.  # why\n build  # why\n ) = lambda c: 0",
+        "other.build, a.b = lambda c: 0, 1", "a.b, other.build = 1, lambda c: 0", "(a.b, other.build) = 1, lambda c: 0",
+        "a.run(  # why\n build  # why\n = lambda c: 0)", "a.run(1, build=lambda c: 0)",
+        "other.\uff42uild = lambda c: 0",
+        "setattr(other, 'build', lambda c: 0)", "setattr(other,  # why\n (u'build'), lambda c: 0)",
+        "setattr(other, \"\"\"build\"\"\", lambda c: 0)", "setattr(other, 'bu' 'ild', lambda c: 0)",
+        "setattr(other, '' 'bu'  # why\n r'ild', lambda c: 0)", "setattr(other, '\\x62uild', lambda c: 0)",
+        "setattr(other, 'bu\\\nild', lambda c: 0)", "other.l\u00b7l = lambda c: 0", "other.\u00e9 = lambda c: 0"]
+    calls = ("from pkg import m\nm.build(1{0})\nbuild(1{0})\nm.l\u00b7l(1{0})\nm.\u00e9(1{0})\n"
+             "def build(c, runtime=1): pass\n")
+    repo(tmp_path, "", old=calls.format(""), new=calls.format(", runtime=3"))
+    for n, fake in enumerate(fakes):
+        code = "latin-1" if "\u00e9" in fake else "utf-8"
+        text = f"# coding: {code}\nfrom pkg import a, m as other\n{fake}\n"
+        (tmp_path / f"tests/x{n}_test.py").write_text(text, encoding=code)
+    hit = {f.test for f in scan(tmp_path, "main")}
+    assert [fake for n, fake in enumerate(fakes) if f"tests/x{n}_test.py" not in hit] == []
+
+
 def command(root, base, *more):
     return subprocess.run([sys.executable, "-m", "claude_ops.stand_in_scan", "--base", base, "--root", root, *more],
                           env={**os.environ, "PYTHONPATH": SRC}, capture_output=True, text=True,
@@ -186,7 +216,7 @@ def command(root, base, *more):
 def test_exit_codes(tmp_path):
     (tmp_path / "r").mkdir()
     root = repo(tmp_path / "r", TEST)
-    write(root, {"tests/y_test.py": "def (\n", "pkg/c.py": "def (\n"})
+    write(root, {"tests/y_test.py": "from pkg import a\na.build = (\n", "pkg/c.py": "def (\n"})
     out = command(root, "main")
     assert out.returncode == 1 and 'takes no "runtime"' in out.stdout
     assert "skipped 2 file(s) that do not parse: pkg/c.py, tests/y_test.py" in out.stderr

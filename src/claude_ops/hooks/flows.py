@@ -38,7 +38,8 @@ with `say`. A `moment` takes the conditions of `claude_ops.hooks.rule_moments` (
   at all.
 - `seconds`: its time limit, 0.5 by default. Loading its module falls under the shared limit only.
   All flows of one call share `total_seconds`, 3 by default. The flows that hold run first, each group in the file's
-  order, and the ones that only count get the time that is left. A flow that got no time is logged with `skipped`.
+  order, and the ones that only count get what is left of it, together at most 1 second. A flow that got no time is logged
+  with `skipped`.
 - `broken`: what happens while it cannot run, `passes` (the default) or `holds`. With `holds` it refuses only the
   calls that `when_broken` names, as in a hook chain: `{"tools": "Bash", "input": "\\\\bgit push\\\\b"}`. Every entry
   needs an `input` pattern. Without one the flow passes while broken and is listed as broken.
@@ -97,6 +98,7 @@ MODES = ("off", "counts", "holds")
 SECONDS = 0.5
 LOG_DAYS = 14
 TOTAL_SECONDS = 3.0
+COUNTING_SECONDS = 1.0  # all flows that only count, together, so that a hanging one costs a call this much
 BEFORE = "PreToolUse"
 _MEANT = re.compile(r"(?:^|[\s;&|()])#[ \t]*meant so:[ \t]*\S")
 
@@ -407,6 +409,7 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
     # anew stands before one that reads it). The ones that only count get the time that is left.
     ordered = sorted(config["flows"].items(),
                      key=lambda x: not (isinstance(x[1], dict) and x[1].get("mode") == "holds"))
+    counting_began = None
     for name, spec in ordered:
         began = time.monotonic()
         answer = None
@@ -421,14 +424,21 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
             overridden = commented and exit_by_comment
             if mode not in MODES:
                 raise ValueError("unknown mode")
-            seconds = min(float(spec.get("seconds", SECONDS)), total - (time.monotonic() - started))
+            if not holds and counting_began is None:
+                counting_began = began
+
+            def left() -> float:
+                spare = total - (time.monotonic() - started)
+                return spare if holds else min(spare, COUNTING_SECONDS - (time.monotonic() - counting_began))
+
+            seconds = min(float(spec.get("seconds", SECONDS)), left())
             seconds = _room(seconds)
             if not seconds:
                 skipped = True
                 raise TimeoutError("no time left")
             if "word" in spec and said is None:
                 said = _said(call)
-            answer = _run(spec, payload, seconds, read, said, total - (time.monotonic() - started))
+            answer = _run(spec, payload, seconds, read, said, left())
             if answer is None:
                 continue
             if isinstance(answer, Pass):
