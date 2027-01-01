@@ -1,9 +1,11 @@
 """The flows that ask git about the repository, and those for pull requests: calls they hold, and near misses that pass."""
+import shlex
 import subprocess
+import time
 
 import pytest
 
-from claude_ops.hooks import flows, git_flows, pr_flows
+from claude_ops.hooks import commandline, flows, git_flows, pr_flows
 
 GITHUB = "https://github.com/example-org/service.git"
 
@@ -27,6 +29,8 @@ def place(tmp_path_factory):
         if name != "new":
             git(tmp / name, "update-ref", "refs/remotes/origin/main", "HEAD")
     (tmp / "dirty" / "a.txt").write_text("b\n")
+    for name in ("main", "dirty"):
+        (tmp / name / "sub").mkdir()
     git(tmp / "proof", "checkout", "-q", "-b", "plant/a")
     git(tmp / "main", "worktree", "add", "-q", "-b", "feat/a", str(tmp / "work"))
     (tmp / "work" / "hooks").mkdir()
@@ -48,7 +52,7 @@ CASES = [
     (git_flows.commit_on_main, "own", "git commit -m x", "passed"),
     (git_flows.commit_on_main, "new", "git commit -m x", "passed"),
     (git_flows.commit_on_main, "main", "cd $(mktemp -d) && git init -q && git commit -m x", "none"),
-    (git_flows.commit_on_main, "main", "git worktree add -b b ../later && git -C ../later commit -m x", "none"),
+    (git_flows.commit_on_main, "main", "git worktree add -b b ../later && git -C ../later commit -m x", "passed"),
     (git_flows.commit_on_main, "main", "git log main", "none"),
     (git_flows.lose_edits, "dirty", "git reset --hard origin/main", "held"),
     (git_flows.lose_edits, "dirty", "git checkout -- a.txt", "held"),
@@ -57,7 +61,7 @@ CASES = [
     (git_flows.lose_edits, "dirty", "git checkout -- other.txt", "passed"),
     (git_flows.lose_edits, "dirty", "git commit -am x && git reset --hard origin/main", "passed"),
     (git_flows.lose_edits, "dirty", "git reset --soft HEAD~1", "none"),
-    (git_flows.lose_edits, "dirty", "git -C ../nowhere reset --hard", "none"),
+    (git_flows.lose_edits, "dirty", "git -C ../nowhere reset --hard", "passed"),
     (git_flows.shared_identity, "work", "git config user.email a@example.org", "held"),
     (git_flows.shared_identity, "main", "git -C ../work config --local user.name A", "held"),
     (git_flows.shared_identity, "main", "git worktree add --detach ../t && cd ../t && git config user.name A", "held"),
@@ -94,6 +98,67 @@ CASES = [
     (pr_flows.body, "work", "gh pr edit 7 --title x", "none"),
     (pr_flows.body, "work", "gh pr comment 7 --body x", "none"),
 ]
+#: what a first reading of these flows found: held although right, or passed although wrong
+CASES += [
+    (git_flows.shared_identity, "work", "cd $(mktemp -d) && git init -q && git config user.email t@example.org", "none"),
+    (git_flows.shared_identity, "work", "git init r && git -C r config user.email t@example.org", "passed"),
+    (git_flows.shared_identity, "work", "git clone https://example.org/y ../cc && git -C ../cc config user.email t@example.org", "passed"),
+    (git_flows.shared_identity, "work", "mkdir tt && cd tt && git init && git config user.email t@example.org", "passed"),
+    (git_flows.shared_identity, "work", "git config set user.email t@example.org", "held"),
+    (git_flows.commit_on_main, "main", "git switch -c feat/b && cd sub && git commit -m x", "passed"),
+    (git_flows.commit_on_main, "main", "cd sub && git switch -c feat/b && cd .. && git commit -m x", "passed"),
+    (git_flows.commit_on_main, "main", "cd sub && git commit -m x", "held"),
+    (git_flows.commit_on_main, "work", "git checkout main a.txt && git commit -m x", "passed"),
+    (git_flows.commit_on_main, "main", "git checkout a.txt && git commit -m x", "held"),
+    (git_flows.commit_on_main, "work", "git checkout --detach main && git commit -m x", "passed"),
+    (git_flows.commit_on_main, "work", "git checkout main && git pull && git checkout - && git commit -m x", "passed"),
+    (git_flows.commit_on_main, "main", "git checkout feat/a && git checkout - && git commit -m x", "held"),
+    (git_flows.commit_on_main, "main", "git checkout -bfeat/b && git commit -m x", "passed"),
+    (git_flows.commit_on_main, "main", "git switch --create=feat/b && git commit -m x", "passed"),
+    (git_flows.commit_on_main, "main", "git branch -m z && git commit -m x", "passed"),
+    (git_flows.commit_on_main, "main", "cd $(mktemp -d) && git commit -m x", "none"),
+    (git_flows.commit_on_main, "main", "(cd $(mktemp -d) && git status); git commit -m x", "held"),
+    (git_flows.lose_edits, "dirty", "git checkout .", "held"),
+    (git_flows.lose_edits, "dirty", "git checkout a.txt", "held"),
+    (git_flows.lose_edits, "dirty", "git checkout HEAD a.txt", "held"),
+    (git_flows.lose_edits, "dirty", "git checkout -f main", "held"),
+    (git_flows.lose_edits, "dirty", "git restore a.txt", "held"),
+    (git_flows.lose_edits, "dirty", "git switch --discard-changes main", "held"),
+    (git_flows.lose_edits, "dirty", "git stash list; git reset --hard", "held"),
+    (git_flows.lose_edits, "dirty", "git stash && git stash pop; git reset --hard", "held"),
+    (git_flows.lose_edits, "dirty", "git commit -m x; git reset --hard HEAD~1", "held"),
+    (git_flows.lose_edits, "dirty", "git stash && cd sub && git reset --hard", "passed"),
+    (git_flows.lose_edits, "dirty", "cp a.txt /tmp/a.txt && git checkout -- a.txt", "passed"),
+    (git_flows.lose_edits, "dirty", "git restore --staged a.txt", "none"),
+    (git_flows.lose_edits, "dirty", "git checkout -b feat/b", "none"),
+    (git_flows.push_local, "proof", "git push --all origin", "held"),
+    (git_flows.push_local, "own", "git push origin plant/a", "passed"),
+    (pr_flows.squash, "work", "gh pr merge 7 --squash=true", "held"),
+    (pr_flows.squash, "work", "gh pr merge 7 -sR example-org/service", "held"),
+    (pr_flows.squash, "work", "gh pr merge 7 -st title", "held"),
+    (pr_flows.squash, "work", "gh pr merge 7 --squash=false --merge", "passed"),
+    (pr_flows.squash, "work", "gh pr merge 7 -mt squash", "passed"),
+    (pr_flows.squash, "work", "gh api -X PUT 'repos/{owner}/{repo}/pulls/7/merge?merge_method=squash'", "held"),
+    (pr_flows.squash, "work", "gh api graphql -f query='mutation{mergePullRequest(input:{pullRequestId:\"x\",mergeMethod:SQUASH}){x}}'", "held"),
+    (pr_flows.squash, "work", "gh pr comment 7 --body 'merge with --squash'", "none"),
+    (pr_flows.body, "work", "gh pr new -t x -b y", "held"),
+    (pr_flows.body, "work", "gh pr create -t x -b y && gh pr create -t z -b 'Part of #7'", "held"),
+    (pr_flows.body, "work", "gh pr create -t x --body \"$(cat <<'E'\nno `issue`\nE\n)\"", "held"),
+    (pr_flows.body, "work", "gh pr create -t x --body \"$(cat <<E\nno $ISSUE\nE\n)\"", "passed"),
+    (pr_flows.body, "work", "gh pr create -t x --body-file - <<'E'\nno\nE", "held"),
+    (pr_flows.body, "work", "gh pr create -t x --body $'a\\nPart of #7'", "passed"),
+    (pr_flows.body, "work", "gh pr create -t x --body \"Summary. $FOOTER\"", "passed"),
+    (pr_flows.body, "work", "F='Part of #7'; gh pr create -t x --body \"Summary. $F\"", "passed"),
+    (pr_flows.body, "work", "gh pr create -t x --body-file <(echo 'Part of #7')", "passed"),
+    (pr_flows.body, "work", "gh pr create -t x --body-file nofile.md", "passed"),
+    (pr_flows.body, "work", "echo 'Part of #7' >> bad.md; gh pr create -t x --body-file bad.md", "passed"),
+    (pr_flows.body, "work", "sed -i '' 's/Some/Part of #7/' bad.md && gh pr create -t x --body-file bad.md", "passed"),
+    (pr_flows.body, "work", "python3 mk.py && gh pr create -t x --body-file bad.md", "passed"),
+    (pr_flows.body, "work", "git push && gh pr create -t x --body-file bad.md", "held"),
+    (pr_flows.body, "work", "gh api repos/example-org/service/pulls -f title=x -f body=y", "held"),
+    (pr_flows.body, "work", "gh api repos/example-org/service/pulls -f title=x -f body='Part of #7'", "passed"),
+    (pr_flows.body, "work", "gh api repos/example-org/service/pulls", "none"),
+]
 WORDS = {"repositories": ["example-org/service"], "words": [r"\bpart of #\d+"]}
 COST = {"paths": ["hooks/*.py"], "words": ["before", "after", "memory"], "say": "Measure one run."}
 
@@ -129,6 +194,31 @@ def test_the_tools_of_a_github_server(place):
     assert answer(pr_flows.body, "mcp__github__update_pull_request", {**pr, "body": None}, place / "work", WORDS) == "none"
     assert answer(pr_flows.squash, "mcp__github__merge_pull_request", {"merge_method": "squash"}, place / "work") == "held"
     assert answer(pr_flows.squash, "mcp__github__merge_pull_request", {"merge_method": "merge"}, place / "work") == "passed"
+
+
+@pytest.mark.parametrize("tool", ["create_pull_request_review", "create_pull_request_with_copilot", "update_pull_request_branch"])
+def test_a_tool_whose_name_only_begins_like_these(tool, place):
+    assert answer(pr_flows.body, f"mcp__github__{tool}", {"owner": "example-org", "repo": "service", "body": "ok"}, place / "work", WORDS) == "none"
+
+
+def test_a_long_commit_message_fits_the_time_limit(place):
+    command = "git commit -m '" + "some words (of a message) here\n" * 3300 + "'"
+    began = time.process_time()
+    assert answer(git_flows.commit_on_main, "Bash", {"command": command}, place / "work") == "passed"
+    assert time.process_time() - began < flows.SECONDS
+
+
+@pytest.mark.parametrize("text", [
+    "a 'b c'\"d $(e 'f')\" g", 'x "a\\"b\\\\" y', "x 'a\\' y", "'' \"\" z", "a'b'\"c\"d", "'a\nb' ; c", 'x "it\'s" \'say "no"\'', "'open", '"open\\'])
+def test_quotes_are_read_as_shlex_reads_them(text):
+    lex = shlex.shlex(text, posix=True, punctuation_chars=commandline.PUNCTUATION)
+    lex.whitespace, lex.whitespace_split, lex.commenters = " \t\r", True, ""
+    try:
+        want = list(lex)
+    except ValueError:
+        want = None
+    got = commandline._tokens(text)
+    assert (got and list(got[0])) == (want and [p for t in want for p in commandline.split_punctuation(t)])
 
 
 def test_without_words_no_body_is_held(place):
