@@ -316,3 +316,74 @@ def test_an_order_with_its_own_headings_keeps_its_line():
     given = {"chat": "garden", "kind": "work", "text": "Do 1a2b3c4d."}
     assert holds(outgoing_turn.passed_on(call("message", given, PASS_ON, [result(got)], facts={"chat": "me"})), "the roses")
     outgoing_turn.passed_on(call("message", given, PASS_ON, [result(got)], facts="me"))
+
+
+PAGE = {"stored": {"tool": "publish", "name": "title", "file": "path", "address": "book://page/"}, "named": {"ask": ["page"]},
+        "drafts": {"publish": {"show": False}}}
+
+
+def at(minute):
+    return f"2026-01-02T10:{minute:02}:00.000Z"
+
+
+def test_a_page_goes_out_after_it_was_seen(tmp_path):
+    path = tmp_path / "plan.md"
+    path.write_text("# Plan")
+    minute = lambda n: outgoing_turn._when({"timestamp": at(n)})   # noqa: E731
+    store = [use("publish", {"title": "plan", "path": str(path), "show": False}, at(5), "a"), result("ok", at(5), "a")]
+    look = lambda n: [use("screenshot", {}, at(n), "b"), result([{"type": "image"}], at(n), "b")]   # noqa: E731
+    for tool, given in [("send", {"body": "See [the plan](book://page/plan)."}), ("ask", {"page": "plan"}), ("publish", {"title": "plan", "path": str(path)})]:
+        seen = lambda records: outgoing_turn.page_seen(call(tool, given, PAGE, records))   # noqa: B023, E731
+        os.utime(path, (minute(2), minute(2)))
+        assert holds(seen(store), "the page plan") and holds(seen(look(1) + store), "since it last changed")
+        assert seen(look(3) + store) == seen(store + look(7)) == flows.Pass(), "a look before the page was stored counts too"
+    os.utime(path, (minute(4), minute(4)))
+    assert holds(outgoing_turn.page_seen(call("ask", {"page": "plan"}, PAGE, look(3) + store)), "plan")
+    small = tmp_path / "cat.png"
+    small.write_text("x")
+    os.utime(small, (minute(1), minute(1)))
+    cat = [use("Read", {"file_path": str(small)}, at(7), "b"), result([{"type": "image"}], at(7), "b")]
+    assert holds(outgoing_turn.page_seen(call("ask", {"page": "plan"}, PAGE, store + cat))), "a picture from before the page shows something else"
+    os.utime(small, (minute(6), minute(6)))
+    assert outgoing_turn.page_seen(call("ask", {"page": "plan"}, PAGE, store + cat)) == flows.Pass()
+    path.unlink()
+    again = [use("publish", {"title": "plan", "path": str(path), "show": False}, at(10), "c"), result(json.dumps({"ok": False}), at(10), "c")]
+    assert outgoing_turn.page_seen(call("ask", {"page": "plan"}, PAGE, again)) is None, "a store that was refused stored nothing"
+    assert outgoing_turn.page_seen(call("ask", {"page": "plan"}, PAGE, look(3) + store)) == flows.Pass(), "without the file nobody can say"
+    assert holds(outgoing_turn.page_seen(call("ask", {"page": "plan"}, PAGE, store)), "plan"), "but no look at all is still none"
+    untimed = [use("screenshot", {}, "", "b"), result([{"type": "image"}], "", "b")]
+    assert outgoing_turn.page_seen(call("ask", {"page": "plan"}, PAGE, store + untimed)) == flows.Pass()
+    several = {**PAGE, "stored": {**PAGE["stored"], "address": ["book://page/", "/go/page/"]}}
+    for body in ("See https://example.org/go/page/plan", "See _book://page/plan_.", "See book://page/plan#part"):
+        assert holds(outgoing_turn.page_seen(call("send", {"body": body}, several, store)), "plan")
+    blind = [use("screenshot", {}, at(7), "b"), result([{"type": "image"}], at(7), "b", is_error=True)]
+    assert holds(outgoing_turn.page_seen(call("ask", {"page": "plan"}, PAGE, store + blind)))
+
+
+def test_a_page_that_was_not_stored_again_is_still_the_one_that_was_seen(tmp_path):
+    talk, path = tmp_path / "talk.jsonl", tmp_path / "gone.md"
+    store = lambda n, number: [use("publish", {"title": " plan ", "path": str(path), "show": False}, at(n), number)]   # noqa: E731
+    look = [use("screenshot", {}, at(7), "b"), result([{"type": "image"}], at(7), "b")]
+    path.write_text("# Plan")
+    late = outgoing_turn._when({"timestamp": at(8)})
+    os.utime(path, (late, late))
+
+    def seen(records):
+        talk.write_text("\n".join(json.dumps(r) for r in records) + "\n")
+        return outgoing_turn.page_seen(flows.Call({"tool_name": "ask", "tool_input": {"page": "plan"}, "transcript_path": str(talk)}, PAGE))
+    good = store(5, "a") + [result('{"ok": true, "pictures": {"ok": false}}', at(5), "a")] + look
+    assert seen(good) == flows.Pass()
+    assert holds(seen(good + store(10, "c") + [result("ok", at(10), "c")]), "plan")
+    for no in (result('{"ok": false, "refused": true}', at(10), "c"), result([{"type": "text", "text": '{"result": "{\\"ok\\": false}"}'}], at(10), "c"),
+               result("no", at(10), "c", is_error=True)):
+        assert seen(good + store(10, "c") + [no]) == flows.Pass()
+        assert seen(store(10, "c") + [no]) is None
+
+
+def test_what_is_no_page_of_this_session_is_no_moment():
+    store = [use("publish", {"title": "plan", "path": "/x/plan.md"}, at(1), "a")]
+    for tool, given in [("send", {"body": "See book://page/other."}), ("send", {"body": "The plan is there."}), ("ask", {"page": None}), ("ask", {"page": ["plan"]}),
+                        ("publish", {"title": "plan", "path": "/x/plan.md", "show": False})]:
+        assert outgoing_turn.page_seen(call(tool, given, PAGE, store)) is None
+    assert holds(outgoing_turn.page_seen(call("publish", {"title": "new", "path": "/x/new.md"}, PAGE, store)), "new")
+    assert outgoing_turn.page_seen(flows.Call({"tool_name": "ask", "tool_input": {"page": "plan"}}, PAGE)) is None
