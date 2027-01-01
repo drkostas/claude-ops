@@ -260,3 +260,13 @@ def test_a_line_with_thousands_of_open_brackets_is_read_soon(bracket):
     began = time.process_time()
     list(commandline.steps("env " + bracket * 20_000, "/tmp"))
     assert time.process_time() - began < 3
+
+
+@pytest.mark.parametrize("text", ["__heredoc_9__", "__heredoc_0__", '__here""doc_0__', "\ue0009\ue000", "\ue0000\ue000"])
+def test_no_text_of_a_command_is_taken_for_a_here_document(text):
+    for line in (f"grep {text} a.py; git push", f"cat <<E\nbody\nE\necho {text}; git push"):
+        said = commandline.parse(line)
+        assert said[-1]["words"] == ["git", "push"]
+        assert not any("body" in w for c in said for w in c["words"])
+    said = commandline.parse(f"cat <<E && echo {text}\nbody\nE\ngit push")
+    assert [c["heredoc"] for c in said] == ["body\n", None, None]

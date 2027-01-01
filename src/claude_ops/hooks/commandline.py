@@ -46,7 +46,10 @@ HEREDOC = re.compile(r"((?<!<)<<-?[ \t]*\\?(['\"]?)([^\s'\"<>|&;()]+)\2[^\n]*\n)
 #: a here-document in parts: the operator, the delimiter, the rest of the line it starts on, the body
 HEREDOC_PARTS = re.compile(r"((?<!<)<<-?)[ \t]*\\?(['\"]?)([^\s'\"<>|&;()]+)\2([^\n]*\n)(.*?\n)?\t*\3(?=\n|$)", re.S)
 #: the word that stands for a set-aside here-document body while the line is split
-HEREDOC_MARK = re.compile(r"__heredoc_(\d+)__")
+#: stands in the line where a here-document was set aside. Its character is taken out of every line first, so no text
+#: of a command can look like one
+MARKS = "\ue000"
+HEREDOC_MARK = re.compile(MARKS + r"([0-9]+)" + MARKS)
 #: redirections whose target is a file the command writes (a duplication such as `2>&1` is not)
 WRITE_REDIRECTS = {">", ">>", ">|", "&>", "&>>"}
 #: targets that are not files in a folder
@@ -126,12 +129,12 @@ class _Runs:
 def _tokens(command: str) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
     """(the tokens of the line, the bodies of its here-documents), or None for an unfinished quote. Kept, because
     several hooks in one process read the same line, and one of them many times."""
-    command = CONTINUATION.sub(r"\1", command)
+    command = CONTINUATION.sub(r"\1", command.replace(MARKS, "\ufffd"))
     bodies: list[str] = []
 
     def set_aside(m: re.Match) -> str:
         bodies.append(m.group(5) or "")
-        return f"<< __heredoc_{len(bodies) - 1}__{m.group(4)}"
+        return f"<< {MARKS}{len(bodies) - 1}{MARKS}{m.group(4)}"
 
     command = _walked(HEREDOC_PARTS.sub(set_aside, command), flat=True)
     lex = shlex.shlex(command, posix=True, punctuation_chars=PUNCTUATION)
@@ -251,7 +254,7 @@ def parse(command: str) -> list[dict]:
             # a command belongs to the deepest subshell any of its words is in: `X=$(cd a` is the cd's
             if len(opened) >= len(out[-1]["frames"]):
                 out[-1]["frames"] = tuple(opened)
-            if "__heredoc_" in t:                # a here-document inside a word: "$(cat <<EOF ...)"
+            if MARKS in t:                # a here-document inside a word: "$(cat <<EOF ...)"
                 t = HEREDOC_MARK.sub(lambda m: bodies[int(m.group(1))], t)
             words = out[-1]["words"]
             if asked == len(opened) and not words and t != "in":
