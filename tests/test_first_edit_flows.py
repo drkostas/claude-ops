@@ -6,7 +6,7 @@ import subprocess
 
 import pytest
 
-from claude_ops.hooks import flows
+from claude_ops.hooks import first_edit_flows, flows
 
 REPO = "example-org/service"
 CLAIM = "mcp__tracker__claim"
@@ -187,3 +187,41 @@ def test_a_broken_flow_lets_the_edit_go_on(case, place, monkeypatch, capsys):
     os.remove(place / "talk.jsonl")
     assert run(place, edit(), monkeypatch, capsys, history="off", **BROKEN[case])[0] == 0
     assert log(place) == [("claim", "broken")]
+
+
+def test_a_text_that_stands_twice_gives_the_history_of_the_file(place, monkeypatch, capsys):
+    new = place / "repo" / "new.py"
+    new.write_text(new.read_text() + "line_3 = 33\n")
+    git(place / "repo", "commit", "-qam", "say the third limit twice")
+    _, context, _ = run(place, edit(), monkeypatch, capsys, claim="off")
+    assert "this file" in context and "rename" in context
+    tool, given = edit()
+    _, context, _ = run(place, (tool, {**given, "replace_all": True}), monkeypatch, capsys, claim="off", session="s2")
+    assert "the lines this edit changed" in context
+
+
+def test_a_workflow_helper_has_its_own_claim(place, monkeypatch, capsys):
+    folder = place / "talk" / "subagents" / "workflows" / "run-1"
+    folder.mkdir(parents=True)
+    (folder / "agent-a1.jsonl").write_text(said(CLAIM, f"file://{REPO}/new.py"))
+    assert run(place, edit(), monkeypatch, capsys, history="off", agent="a1")[0] == 0
+    assert log(place) == [("claim", "passed")]
+
+
+def test_a_history_git_did_not_give_is_asked_for_twice(place, monkeypatch, capsys):
+    real, asked = first_edit_flows._git, []
+
+    def slow(folder, *args):
+        asked.append(args)
+        raise flows.Slow
+
+    monkeypatch.setattr(first_edit_flows, "_git", slow)
+    for _ in range(3):
+        run(place, edit(), monkeypatch, capsys, claim="off")
+    assert len(asked) == 2
+    monkeypatch.setattr(first_edit_flows, "_git", real)
+    assert run(place, edit(), monkeypatch, capsys, claim="off", session="s2")[1]
+    monkeypatch.setattr(first_edit_flows, "_git", slow)
+    run(place, edit(), monkeypatch, capsys, claim="off", session="s3")
+    monkeypatch.setattr(first_edit_flows, "_git", real)
+    assert run(place, edit(), monkeypatch, capsys, claim="off", session="s3")[1]
