@@ -484,3 +484,11 @@ def test_loading_a_module_is_not_counted_against_the_flows_own_limit(tmp_path):
     specs = {**config(tmp_path, a={"function": "slowload:held", "mode": "holds", "seconds": 0.2}), "path": [str(tmp_path)]}
     (tmp_path / "f.json").write_text(json.dumps(specs))
     assert flows.hook(flows.load(str(tmp_path / "f.json")), bash("ls")) == 2
+
+
+@pytest.mark.parametrize("extra", [{}, {"word": "nowhere"}])
+def test_a_slow_import_of_a_counting_flow_leaves_time_for_a_holding_one(tmp_path, extra):
+    (tmp_path / "verylate.py").write_text("import time\ntime.sleep(9)\n")
+    specs = config(tmp_path, a={"function": "verylate:held", "mode": "counts", **extra}, h=spec("wrong_word"))
+    (tmp_path / "f.json").write_text(json.dumps({**specs, "path": [str(tmp_path)], "total_seconds": 2}))
+    assert flows.hook(flows.load(str(tmp_path / "f.json")), bash("deploy")) == 2

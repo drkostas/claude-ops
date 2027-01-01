@@ -213,16 +213,17 @@ def _no_room(seconds: float) -> bool:
 def _run(spec: dict, payload: dict, seconds: float, read: dict | None = None, said: list[str] | None = None,
          loading: float = TOTAL_SECONDS):
     """One flow's answer. The function gets its own copy of the payload, and nothing it prints or warns reaches the
-    hook's answer. The limit covers loading its module too."""
+    hook's answer. `seconds` limits the word search and the function, and `loading` the import of its module."""
     function = None
 
     def load(_):
         return _function(spec)
 
+    def wanted(call: Call):
+        # searched under a limit too, since a bad pattern can take for ever
+        return _has_word(spec, said if said is not None else _said(call))
+
     def whole(call: Call):
-        # the word is searched inside the limit too, since a bad pattern can take for ever
-        if "word" in spec and not _has_word(spec, said if said is not None else _said(call)):
-            return None  # a cheap look before the flow reads anything
         return function(call)
 
     # the streams belong to the whole process, so a worker thread must not move them
@@ -230,6 +231,8 @@ def _run(spec: dict, payload: dict, seconds: float, read: dict | None = None, sa
     out = contextlib.redirect_stdout(io.StringIO()) if main_thread else contextlib.nullcontext()
     err = contextlib.redirect_stderr(io.StringIO()) if main_thread else contextlib.nullcontext()
     with out, err:
+        if "word" in spec and not _limited(wanted, Call(payload), seconds):
+            return None  # a cheap look before anything is loaded or read
         # loading a module is not the flow's own work, and on a busy machine it alone can pass a flow's limit
         function = _limited(load, None, loading)
         answer = _limited(whole, Call(copy.deepcopy(payload), spec.get("settings"), read), seconds)
@@ -417,7 +420,10 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
                 raise TimeoutError("no time left")
             if "word" in spec and said is None:
                 said = _said(call)
-            answer = _run(spec, payload, seconds, read, said, total - (time.monotonic() - started))
+            loading = total - (time.monotonic() - started)
+            if not holds:
+                loading = min(loading, total / 2 - counted)  # a slow import must not starve a flow that holds
+            answer = _run(spec, payload, seconds, read, said, loading)
             if answer is None:
                 counted += 0 if holds else time.monotonic() - began  # a slow look that finds nothing costs too
                 continue
