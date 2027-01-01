@@ -7,6 +7,10 @@
     "undecided": "Nobody has recorded why it is not wired. This list may only shrink."
   },
   "hooks": {
+    "flows": {
+      "status": "conditional",
+      "reason": "Wired where somebody wrote settings with flows. Without the file it does nothing."
+    },
     "ask_what_you_need": {
       "status": "in_use"
     },
