@@ -1481,9 +1481,10 @@ winter and 08:00 UTC in summer. `cron.parse` raises ValueError for a schedule th
 
 ## Move a due date back to a banking day
 
-A payment that goes through a bank cannot arrive on a weekend or a bank holiday. `claude_ops.bank_days`
-says which days banks work and moves a date back to the last one that does, into the month before when it
-has to.
+A payment to another bank is not carried out on a weekend or a bank holiday. An instant payment is not bound
+to this. `claude_ops.bank_days` says on which days such a payment is carried out and moves a date back to the
+last of them, into the month before when it has to. For Greece that leaves out the national holidays and the
+days the European payment system TARGET is closed, such as Good Friday and Easter Monday of the Western Easter.
 
 ```python
 import datetime

@@ -38,6 +38,21 @@ def test_the_holidays_that_follow_easter():
         assert bank_days.is_banking_day(day, country="GR"), day
 
 
+def test_western_easter_of_known_years():
+    assert [bank_days.western_easter(y) for y in (2024, 2025, 2026, 2027)] == [
+        D(2024, 3, 31), D(2025, 4, 20), D(2026, 4, 5), D(2027, 3, 28)]
+
+
+def test_the_days_the_european_payment_system_is_closed():
+    # Good Friday, the holiday before it and Easter Monday of the Western Easter of 2027
+    for day in (D(2027, 3, 26), D(2027, 3, 29)):
+        assert bank_days.last_banking_day(day, country="GR") == D(2027, 3, 24)
+    for day in (D(2027, 3, 24), D(2027, 3, 30)):
+        assert bank_days.last_banking_day(day, country="GR") == day
+    for day in (D(2026, 4, 3), D(2026, 4, 6)):
+        assert not bank_days.is_banking_day(day, country="GR"), day
+
+
 def test_a_banking_day_stays_where_it_is():
     assert bank_days.last_banking_day(D(2027, 6, 4), country="GR") == D(2027, 6, 4)
 
