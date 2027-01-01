@@ -320,3 +320,43 @@ def test_many_here_documents_in_an_inner_shell_are_read_in_a_moment():
     began = time.process_time()
     assert ["ls", "499"] in _all_steps(line, 1)
     assert time.process_time() - began < 3
+
+
+def _all_lines(line, cwd="/tmp", depth=0):
+    """Each step of a line and of the lines its shells get, as words."""
+    out = []
+    for cmd, here in commandline.steps(line, cwd):
+        out.append(" ".join(cmd["words"]))
+        inner = commandline.inner_line(cmd) if depth < 4 else None
+        out += _all_lines(inner, here, depth + 1) if inner else []
+    return out
+
+
+@pytest.mark.parametrize("line", [
+    "echo 'one two' | sh", "echo -n 'one two' | sh -s", "printf '%s\\n' 'one two' | sh", "printf 'one %s' two | sh", "echo 'one two' | tee log | sh",
+    "cat <<'E' | sh\none two\nE", "{ echo a; echo one two; } | sh", "echo 'one two' | cat - | sh",
+    "X='one two'; sh -c \"$X\"", "X='one two'; eval \"$X\"", "X='one two'; $X", "X='one two'; ${X}", "X=two; echo \"one $X\" | sh",
+    "X='one two'; sh <<< $X", "X='one two'; sh <<< \"$X\"", "sh <<< 'one two'", "sh <<< $(echo one two)",
+    "sh <(echo 'one two')", "sh -x <(printf '%s' 'one two')", "source <(echo 'one two')", ". <(echo one two)", "env A=b sh <(echo one two)",
+    "sh -c \"$(echo 'one two')\"", "sh -c \"$(printf '%s' 'one two')\"", "eval \"$(echo one two)\"", "$(echo one two)",
+    "echo 'one two' > f | sh",                            # zsh gives it to both
+])
+def test_a_line_that_a_shell_gets_in_a_roundabout_way_is_read(line):
+    assert "one two" in _all_lines(line) or "one $X" in _all_lines(line)
+
+
+@pytest.mark.parametrize("line", [
+    "echo 'one two' | grep x", "echo 'one two' | sh x.sh", "echo 'one two'; sh", "git commit -m \"$(echo one two)\"",
+    "X='one two'; git commit -m \"$X\"", "cat <(echo one two)", "sh x.sh <(echo one two)", "echo one two | cat f | sh", "X=one; $X",
+])
+def test_a_text_that_no_shell_gets_is_no_line(line):
+    assert "one two" not in _all_lines(line)
+
+
+@pytest.mark.parametrize("line", ["X='$X b'; $X", "X='$Y a'; Y='$X a'; $X", "X=\"X='\\$X c'; \\$X c\"; $X", "printf '%s' | sh", "printf | sh", "echo | sh", "$()", "sh <()",
+                                  "printf '%d' a b | sh", "printf 'x%%' | sh"])
+def test_an_odd_line_ends(line):
+    def count(text, n=0):
+        assert n < 20
+        return 1 + sum(count(inner, n + 1) for cmd, _ in commandline.steps(text, "/tmp") if (inner := commandline.inner_line(cmd)))
+    assert count(line) < 20
