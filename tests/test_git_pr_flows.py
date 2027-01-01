@@ -17,9 +17,11 @@ def git(folder, *args):
 @pytest.fixture(scope="module")
 def place(tmp_path_factory):
     """main: clean on main. dirty: an edit no commit holds. work: a linked worktree on feat/a that changes hooks/a.py.
-    proof: on plant/a. own: a trial whose remote is a folder. new: a repository the server does not have yet."""
+    proof: on plant/a. own: a trial whose remote is a folder. new: a repository the server does not have yet.
+    page: edits in a.txt and in app/[id].tsx."""
     tmp = tmp_path_factory.mktemp("w")
-    for name, url in (("main", GITHUB), ("dirty", GITHUB), ("proof", GITHUB), ("own", "/tmp/else.git"), ("new", GITHUB)):
+    for name, url in (("main", GITHUB), ("dirty", GITHUB), ("proof", GITHUB), ("own", "/tmp/else.git"), ("new", GITHUB),
+                      ("page", GITHUB)):
         (tmp / name).mkdir()
         git(tmp / name, "init", "-q", "-b", "main")
         git(tmp / name, "remote", "add", "origin", url)
@@ -29,6 +31,12 @@ def place(tmp_path_factory):
         if name != "new":
             git(tmp / name, "update-ref", "refs/remotes/origin/main", "HEAD")
     (tmp / "dirty" / "a.txt").write_text("b\n")
+    (tmp / "page" / "app").mkdir()
+    (tmp / "page" / "app" / "[id].tsx").write_text("a\n")
+    git(tmp / "page", "add", "app")
+    git(tmp / "page", "commit", "-q", "-m", "b")
+    for name in ("a.txt", "app/[id].tsx"):
+        (tmp / "page" / name).write_text("b\n")
     for name in ("main", "dirty"):
         (tmp / name / "sub").mkdir()
     git(tmp / "proof", "checkout", "-q", "-b", "plant/a")
@@ -158,6 +166,53 @@ CASES += [
     (pr_flows.body, "work", "gh api repos/example-org/service/pulls -f title=x -f body=y", "held"),
     (pr_flows.body, "work", "gh api repos/example-org/service/pulls -f title=x -f body='Part of #7'", "passed"),
     (pr_flows.body, "work", "gh api repos/example-org/service/pulls", "none"),
+]
+#: what a later reading found
+OTHER = "echo b > b.txt && git add b.txt"
+CASES += [
+    (git_flows.lose_edits, "dirty", f"{OTHER} && git commit -m x && git reset --hard", "held"),
+    (git_flows.lose_edits, "dirty", f"{OTHER} && git commit -m x b.txt && git reset --hard", "held"),
+    (git_flows.lose_edits, "dirty", "git stash push -m x b.txt && git reset --hard", "held"),
+    (git_flows.lose_edits, "dirty", "git commit -am x --dry-run && git reset --hard", "held"),
+    (git_flows.lose_edits, "dirty", "git add a.txt && git commit -m x && git reset --hard", "passed"),
+    (git_flows.lose_edits, "dirty", "git add -A && git commit -m x && git reset --hard", "passed"),
+    (git_flows.lose_edits, "dirty", "cd sub && git add ../a.txt && git commit -m x && git reset --hard", "passed"),
+    (git_flows.lose_edits, "dirty", 'git add "$F" && git commit -m x && git reset --hard', "passed"),
+    (git_flows.lose_edits, "dirty", "git commit -m x a.txt && git reset --hard", "passed"),
+    (git_flows.lose_edits, "dirty", "git stash push -um 'some words' && git reset --hard", "passed"),
+    (git_flows.lose_edits, "dirty", "git stash push -m x -- a.txt && git reset --hard", "passed"),
+    (git_flows.lose_edits, "dirty", "cp /tmp/a.txt a.txt && git checkout -- a.txt", "held"),
+    (git_flows.lose_edits, "dirty", "cp /tmp/a.txt /tmp/b.txt && git checkout -- a.txt", "held"),
+    (git_flows.lose_edits, "dirty", "cp *.txt /tmp/ && git checkout -- a.txt", "passed"),
+    (git_flows.lose_edits, "dirty", "cp -t /tmp a.txt && git checkout -- a.txt", "passed"),
+    (git_flows.lose_edits, "page", "git add {a.txt,app} && git commit -m x && git reset --hard", "passed"),
+    (git_flows.lose_edits, "page", "git add app && git commit -m x && git reset --hard", "held"),
+    (git_flows.lose_edits, "page", "cp 'app/[id].tsx' /tmp/ && git checkout -- 'app/[id].tsx'", "passed"),
+    (git_flows.lose_edits, "page", "cp 'app/[id].tsx' /tmp/ && git checkout -- a.txt", "held"),
+    (git_flows.lose_edits, "dirty", 'R=$(git rev-parse --show-toplevel); cp "$R/a.txt" /tmp/ && git checkout -- a.txt', "passed"),
+    (git_flows.lose_edits, "dirty", 'cp "`git rev-parse --show-toplevel`/a.txt" /tmp/ && git checkout -- a.txt', "passed"),
+    (git_flows.lose_edits, "dirty", 'R=$(git rev-parse --show-toplevel); cp "$R/b.txt" /tmp/ && git checkout -- a.txt', "held"),
+    (git_flows.commit_on_main, "main", "gh pr checkout 7 && git commit -m x", "passed"),
+    (git_flows.commit_on_main, "main", "gh pr view 7 && git commit -m x", "held"),
+    (git_flows.commit_on_main, "main", "git checkout -qb feat/z origin/main && git commit -m x", "passed"),
+    (git_flows.commit_on_main, "main", "git switch -qc feat/z && git commit -m x", "passed"),
+    (git_flows.commit_on_main, "work", "git checkout -q main && git commit -m x", "held"),
+    (git_flows.commit_on_main, "main", "git --git-dir=/x/.git commit -m x", "none"),
+    (git_flows.commit_on_main, "main", "git init -q && git commit -m x", "held"),
+    (git_flows.commit_on_main, "main", "rm -rf .git && git init -q && git commit -m x", "passed"),
+    (git_flows.stage_all, "main", "git init -q && git add -A", "held"),
+    (git_flows.stage_all, "main", "cd $(mktemp -d) && git init -q && git add -A", "passed"),
+    (git_flows.push_local, "proof", "git push origin 'refs/tags/*'", "passed"),
+    (git_flows.push_local, "proof", "git push origin 'refs/heads/*'", "held"),
+    (git_flows.shared_identity, "work", "gh repo clone a/b && cd b && git config user.email t@example.org", "passed"),
+    (git_flows.shared_identity, "work", "gh repo view a/b && git config user.email t@example.org", "held"),
+    (pr_flows.body, "work", "gh pr create -t x --body $(cat good.md)", "passed"),
+    (pr_flows.body, "work", "gh api repos/example-org/service/pulls -f title=x -f body=$(cat good.md)", "passed"),
+    (pr_flows.body, "work", "F=a; F+=' Part of #7'; gh pr create -t x --body \"$F\"", "passed"),
+    (pr_flows.body, "work", "F=a; F=$(cat good.md); gh pr create -t x --body \"$F\"", "passed"),
+    (pr_flows.body, "work", "F=a; read -r F < good.md; gh pr create -t x --body \"$F\"", "passed"),
+    (pr_flows.body, "work", "F=a; for F in b c; do gh pr create -t x --body \"$F\"; done", "passed"),
+    (pr_flows.body, "work", "F=a; read -r G < good.md; gh pr create -t x --body \"$F\"", "held"),
 ]
 WORDS = {"repositories": ["example-org/service"], "words": [r"\bpart of #\d+"]}
 COST = {"paths": ["hooks/*.py"], "words": ["before", "after", "memory"], "say": "Measure one run."}

@@ -56,13 +56,35 @@ TESTS = [
     ("held", [edit(CODE), sh("python3 tests/a_test.py", "1 failed, 3 passed", True)]),
     ("passed", [edit(CODE), RED, sh("python3 tests/a_test.py", "12 passed")]),
     ("passed", [edit(CODE), sh("ruff check --fix . ; pytest -q", "Found 3 errors (3 fixed, 0 remaining).\n4 passed in 0.2s")]),
-    ("passed", [edit(CODE), GREEN, sh("cat /other/log", "=== 1 failed, 3 passed in 0.2s ===")]),
+    ("none", [edit(CODE), GREEN, sh("cat /other/log", "=== 1 failed, 3 passed in 0.2s ===")]),
     ("passed", [RED, edit(CODE)]),
     ("passed", [edit(CODE), sh("pytest -q; grep x y", "4 passed in 0.2s", True)]),
     ("passed", [RED, sh("python3 - <<'E'\nopen('/work/app/a.py','w').write('x')\nE")]),
     ("passed", [edit(CODE), sh("grep -c '1 failed' notes", "1 failed")]),
     ("none", [sh("grep -c '1 failed' notes", "1 failed")]),
     ("held", [edit(CODE), RED, edit("/work/app/notes.md")]),
+    # every closing line counts, each for its own run
+    ("held", [edit(CODE), sh("pytest -q a; pytest -q b", "1 failed in 0.2s\n4 passed in 0.2s")]),
+    ("held", [edit(CODE), sh("cd a; pytest -q; cd ../b; pytest -q", "1 failed in 0.2s\n4 passed in 0.2s")]),
+    ("passed", [edit(CODE), sh("pytest -q a; pytest -q b", "3 passed in 0.2s\n4 passed in 0.2s")]),
+    ("passed", [edit(CODE), sh("pytest -q; sed -i '' s/a/b/ a.py; pytest -q", "1 failed in 0.2s\n4 passed in 0.2s")]),
+    ("held", [edit(CODE), sh("pytest -q; sed -i '' s/a/b/ a.py; pytest -q", "4 passed in 0.2s\n1 failed in 0.2s")]),
+    ("none", [edit(CODE), sh("pytest -q; sed -i '' s/a/b/ a.py; pytest -q | wc -l", "1 failed in 0.2s\n3")]),
+    # a newer run that nobody can read decides nothing, and neither does the older one
+    ("none", [edit(CODE), GREEN, sh("docker exec app pytest", "1 failed in 0.2s", True)]),
+    ("none", [edit(CODE), GREEN, sh("make check", "make: *** [check] Error 1", True)]),
+    ("none", [edit(CODE), RED, sh("make check", "ok")]),
+    ("none", [edit(CODE), GREEN, sh("pytest -q > /tmp/log")]),
+    ("held", [edit(CODE), GREEN, sh("python3 -W ignore tests/a_test.py", "1 failed, 3 passed", True)]),
+    ("held", [edit(CODE), RED, sh("docker exec app pytest", "1 failed in 0.2s", True)]),
+    ("held", [edit(CODE), RED, sh("docker ps"), sh("make build"), sh("pytest --version", "pytest 8")]),
+    # only the name of the target or the script tells of tests
+    *[("held", [edit(CODE), RED, sh(c, "ok")]) for c in (
+        "yarn add test-utils", "npm install ci-info", "npm view tests", "make test-data", "npm ci", "make -C tests build",
+        "npm run build -- check")],
+    *[("none", [edit(CODE), RED, sh(c, "ok")]) for c in (
+        "make test-unit", "make -C app check", "npm run check:all", "npm --prefix web run verify", "yarn ci",
+        "yarn workspace web check", "pnpm --filter web check")],
 ]
 SEEN = [
     ("held", [edit(PAGE)]),
@@ -77,6 +99,19 @@ SEEN = [
 @pytest.mark.parametrize("want,calls", TESTS)
 def test_tests_before_commit(tmp_path, want, calls):
     assert ask(proof_flows.tests_before_commit, write(tmp_path, calls)) == want
+
+
+@pytest.mark.parametrize("want, command, out", [
+    ("held", "cd {app} && pytest -q a && cd sub && pytest -q", "1 failed in 0.2s"),
+    ("none", "cd {app} && pytest -q a && cd ../other && pytest -q", "1 failed in 0.2s"),
+    ("none", "cd {app} && pytest -q a | tail -1; cd sub && pytest -q | wc -l", "4 passed in 0.2s\n3"),
+])
+def test_one_answer_for_runs_in_two_folders(tmp_path, want, command, out):
+    """A failure counts when every folder is in the repository of the commit."""
+    app = tmp_path / "app"
+    (app / ".git").mkdir(parents=True)
+    path = write(tmp_path, [GREEN, sh(command.format(app=app), out, "failed" in out)])
+    assert ask(proof_flows.tests_before_commit, path, f"cd {app} && git commit -m x") == want
 
 
 @pytest.mark.parametrize("want,calls", SEEN)
@@ -121,3 +156,8 @@ def test_done_without_proof(tmp_path, held, calls, said):
     found = proof_flows.moments(None, "s", None, write(tmp_path, calls, said))
     assert bool(found) is held
     assert all(m["flow"] == "F3" and m["key"] and m["count"] is True for m in found)
+
+
+@pytest.mark.parametrize("command", ["pnpm turbo run test", "yarn nx affected --target test", "pnpm -w check", "make -w check"])
+def test_a_rerun_through_another_runner_is_seen_as_a_possible_test(command):
+    assert proof_flows._may_test(command.split())
