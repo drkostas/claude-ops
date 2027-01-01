@@ -155,3 +155,16 @@ def test_arrived_reads_the_transcript_alone(run, capsys):
     run.talk.write_text(added(got) + '{"half a line')
     assert st.main(["--file", str(run.rules), "--arrived", str(run.talk)]) == 0
     assert "part 1 of 1: arrived" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("wrong", [["--newer-flag"], ["--quiet", "1h"], ["--part", "one"], ["--sent", "("]])
+def test_a_wrong_word_in_the_settings_never_blocks_a_prompt(run, wrong):
+    """Claude Code reads the exit code 2 of a prompt hook as "erase this prompt", and argparse ends with 2."""
+    run.talk.write_text(line("assistant", 60))
+    assert run("UserPromptSubmit", *wrong, prompt="hello") is None
+    assert run.faults.read_text().count("\n") == 1
+
+
+def test_a_person_still_sees_what_is_wrong_with_the_line(run):
+    with pytest.raises(SystemExit):
+        st.main(["--file", str(run.rules), "--check", "--quiet", "1h"])

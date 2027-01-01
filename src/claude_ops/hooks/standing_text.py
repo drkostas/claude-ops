@@ -27,7 +27,7 @@ last answered more than S seconds ago. `--sent REGEX` names the prompts that a p
 `--kept FOLDER` is the folder of `claude_ops.kept_rules`. A session whose loaded copy holds the text does not get it twice.
 
 A subagent and a session without a person (`claude -p`, the Agent SDK) get nothing. The hook never refuses anything and
-always exits 0. When it cannot do its work it writes one line to `faults.log` in its state folder, which is
+always exits 0, also for a command line it cannot read. When it cannot do its work it writes one line to `faults.log` in its state folder, which is
 `CLAUDE_OPS_STANDING_TEXT`, else `~/.local/state/claude-ops/standing-text`.
 
 `--arrived TRANSCRIPT` prints what a session has, read from its transcript alone: each part, and when it arrived.
@@ -228,7 +228,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--kept", metavar="FOLDER")
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--arrived", type=Path, metavar="TRANSCRIPT")
-    args = ap.parse_args(argv)
+    given = sys.argv[1:] if argv is None else argv
+    try:
+        args = ap.parse_args(given)
+    except SystemExit as e:
+        # ⛔ argparse ends with 2, and Claude Code reads a 2 of a prompt hook as "erase this prompt". So one wrong word in the
+        # settings, or a flag that an older package does not know, would stop every session.
+        if not e.code or {"--check", "--arrived"} & {a.split("=")[0] for a in given}:
+            raise
+        _fault(f"its command line cannot be read: {' '.join(given)}"[:300])
+        return 0
     if args.check or args.arrived:
         whole = args.file.read_text(encoding="utf-8")
         need = len(pieces(whole))
