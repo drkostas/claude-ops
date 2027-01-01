@@ -1,0 +1,1 @@
+- `claude_ops.hooks.route_flows` has checks that point to the right way. They name a tool server that is not loaded, count a problem that is raised again, and ask for a known fault before the first look for it.

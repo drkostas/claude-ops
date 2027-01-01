@@ -36,8 +36,9 @@ with `say`. A `moment` takes the conditions of `claude_ops.hooks.rule_moments` (
 - `tools`: a pattern that must match the whole tool name. `events`: hook events, `["PreToolUse"]` by default.
 - `word`: a pattern that must be found in the tool's name, the prompt or a text of the input before the flow runs
   at all.
-- `seconds`: its time limit, 0.5 by default. All flows of one call share `total_seconds`, 3 by default,
-  of which the flows that only count use at most half.
+- `seconds`: its time limit, 0.5 by default. Loading its module falls under the shared limit only.
+  All flows of one call share `total_seconds`, 3 by default. The flows that hold run first, each group in the file's
+  order, and the ones that only count get the time that is left. A flow that got no time is logged with `skipped`.
 - `broken`: what happens while it cannot run, `passes` (the default) or `holds`. With `holds` it refuses only the
   calls that `when_broken` names, as in a hook chain: `{"tools": "Bash", "input": "\\\\bgit push\\\\b"}`. Every entry
   needs an `input` pattern. Without one the flow passes while broken and is listed as broken.
@@ -132,7 +133,7 @@ class Call:
         key = (self.command, self.cwd)
         if key not in self._read:
             self._read[key] = list(commandline.steps(*key)) if self.command else []
-        return [({**cmd, "words": list(cmd["words"])}, here) for cmd, here in self._read[key]]
+        return copy.deepcopy(self._read[key])
 
 
 def load(path: str | None) -> dict:
@@ -202,26 +203,43 @@ def _limited(function, call: Call, seconds: float):
     return answer
 
 
-def _no_room(seconds: float) -> bool:
-    """Whether an outer timer would ring while a flow of this limit runs, which would lose every answer so far."""
-    if threading.current_thread() is not threading.main_thread():
-        return False
-    left = signal.getitimer(signal.ITIMER_REAL)[0]
-    return 0 < left <= seconds + 0.2
+def _room(seconds: float) -> float:
+    """The limit a flow can have: `seconds`, or less when an outer timer rings sooner, which would lose every answer
+    so far. 0 when almost nothing is left."""
+    if threading.current_thread() is threading.main_thread():
+        left = signal.getitimer(signal.ITIMER_REAL)[0]
+        if left > 0:
+            seconds = min(seconds, left - 0.2)
+    return seconds if seconds > 0.02 else 0
 
 
-def _run(spec: dict, payload: dict, seconds: float, read: dict | None = None):
+def _run(spec: dict, payload: dict, seconds: float, read: dict | None = None, said: list[str] | None = None,
+         loading: float = TOTAL_SECONDS):
     """One flow's answer. The function gets its own copy of the payload, and nothing it prints or warns reaches the
-    hook's answer. The limit covers loading its module too."""
+    hook's answer. `seconds` limits the word search and the function, and `loading` the import of its module."""
+    function = None
+
+    def load(_):
+        return _function(spec)
+
+    def wanted(call: Call):
+        # searched under a limit too, since a bad pattern can take for ever
+        return _has_word(spec, said if said is not None else _said(call))
+
     def whole(call: Call):
-        return _function(spec)(call)
+        return function(call)
 
     # the streams belong to the whole process, so a worker thread must not move them
     main_thread = threading.current_thread() is threading.main_thread()
     out = contextlib.redirect_stdout(io.StringIO()) if main_thread else contextlib.nullcontext()
     err = contextlib.redirect_stderr(io.StringIO()) if main_thread else contextlib.nullcontext()
     with out, err:
-        answer = _limited(whole, Call(copy.deepcopy(payload), spec.get("settings"), read), seconds)
+        if "word" in spec and not _limited(wanted, Call(payload), _room(seconds) or 0.001):
+            return None  # a cheap look before anything is loaded or read
+        # loading a module is not the flow's own work, and on a busy machine it alone can pass a flow's limit
+        function = _limited(load, None, _room(loading) or 0.001)
+        # the import has used some of the outer timer, so what is left for the function is read anew
+        answer = _limited(whole, Call(copy.deepcopy(payload), spec.get("settings"), read), _room(seconds) or 0.001)
     if answer is None or isinstance(answer, Pass):
         return answer
     if not isinstance(answer, Hold) or not isinstance(answer.say, str) \
@@ -382,13 +400,17 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
         total = float(config.get("total_seconds") or TOTAL_SECONDS)
     except (TypeError, ValueError):
         total = TOTAL_SECONDS
-    counted = 0.0  # what the flows that only count have used, at most half, so they cannot starve one that holds
     session = str(payload.get("session_id") or "")
     read: dict = {}
     said: list[str] | None = None  # the texts of the call, gathered when a flow first asks for them
-    for name, spec in config["flows"].items():
+    # the flows that hold run first, whatever their place, each group in the file's order (a flow that writes a call
+    # anew stands before one that reads it). The ones that only count get the time that is left.
+    ordered = sorted(config["flows"].items(),
+                     key=lambda x: not (isinstance(x[1], dict) and x[1].get("mode") == "holds"))
+    for name, spec in ordered:
         began = time.monotonic()
         answer = None
+        skipped = False
         holds = exit_by_comment = False
         try:
             mode = spec.get("mode", "counts")
@@ -396,20 +418,17 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
                 continue
             holds = mode == "holds"
             exit_by_comment = _exit_by_comment(spec)
-            if "word" in spec:  # a cheap look before the flow reads anything
-                if said is None:
-                    said = _said(call)
-                if not _has_word(spec, said):
-                    continue
             overridden = commented and exit_by_comment
             if mode not in MODES:
                 raise ValueError("unknown mode")
             seconds = min(float(spec.get("seconds", SECONDS)), total - (time.monotonic() - started))
-            if not holds:
-                seconds = min(seconds, total / 2 - counted)
-            if seconds <= 0 or _no_room(seconds):
+            seconds = _room(seconds)
+            if not seconds:
+                skipped = True
                 raise TimeoutError("no time left")
-            answer = _run(spec, payload, seconds, read)
+            if "word" in spec and said is None:
+                said = _said(call)
+            answer = _run(spec, payload, seconds, read, said, total - (time.monotonic() - started))
             if answer is None:
                 continue
             if isinstance(answer, Pass):
@@ -439,11 +458,11 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
                     and not (alarm or (commented and exit_by_comment)) and _guards(spec, call):
                 refusals.append(f"{name}: the check cannot run ({type(e).__name__})")
                 exits.append(exit_by_comment)
-        if not holds:
-            counted += time.monotonic() - began
         lines.append({"at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "session": session,
                       "flow": name,
                       "tool": call.tool, "result": result, "ms": round((time.monotonic() - began) * 1000, 1)})
+        if skipped:  # never run, which is not the same fault as a flow that failed
+            lines[-1]["skipped"] = "holds" if holds else "counts"
     _write(config.get("log") or LOG, lines)
     # the sentence about the comment is for a call that the comment would let pass whole
     if refusals and all(exits) and call.event == BEFORE and call.tool == "Bash":
@@ -527,8 +546,6 @@ def outcome(config: dict, name: str, payload: dict) -> tuple[str, Hold | None]:
     try:
         spec = config["flows"][name]
         if not _wants(spec, str(payload.get("hook_event_name") or BEFORE), str(payload.get("tool_name") or "")):
-            return "none", None
-        if "word" in spec and not _has_word(spec, _said(Call(payload))):
             return "none", None
         before = ending._fault
         try:

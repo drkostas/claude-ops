@@ -263,16 +263,29 @@ def test_the_chains_timer_is_back_when_a_flow_swallows_the_frames(tmp_path):
     assert results(tmp_path) == [("a", "broken")]
 
 
-def test_no_flow_starts_that_an_outer_limit_would_cut(tmp_path):
+@pytest.mark.parametrize("outer, want", [(0.9, "held"), (0.21, "skipped")])
+def test_a_flow_gets_what_an_outer_limit_leaves_and_is_skipped_when_nothing_is(tmp_path, outer, want):
     old = signal.signal(signal.SIGALRM, lambda *a: None)
-    signal.setitimer(signal.ITIMER_REAL, 0.5)
+    signal.setitimer(signal.ITIMER_REAL, outer)
     try:
-        refusals, _, _ = flows.judge(config(tmp_path, h=spec("wrong_word", seconds=0.1), s=spec("sleeps", seconds=1)),
-                                     bash("deploy"))
+        refusals, _, _ = flows.judge(config(tmp_path, h=spec("wrong_word", seconds=3)), bash("deploy"))
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, old)
-    assert refusals[0] == "h: add --dry"
+    assert bool(refusals) == (want == "held")
+    assert ("h", "broken" if want == "skipped" else "held") in results(tmp_path)
+
+
+def test_a_slow_flow_ends_before_an_outer_limit(tmp_path):
+    rang = []
+    old = signal.signal(signal.SIGALRM, lambda *a: rang.append(1))
+    signal.setitimer(signal.ITIMER_REAL, 1.0)
+    try:
+        flows.judge(config(tmp_path, s=spec("sleeps", seconds=3)), bash("deploy"))
+        assert not rang
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
     assert ("s", "broken") in results(tmp_path)
 
 
@@ -445,3 +458,58 @@ def test_a_word_is_searched_in_the_text_as_it_is(tmp_path, command):
     assert flows.hook(specs, bash(command)) == 2
     assert flows.outcome(specs, "a", bash(command))[0] == "held"
     assert flows.outcome(specs, "a", bash("ls"))[0] == "none"
+
+
+def takes_the_rest(call):
+    call.steps()[0][0]["env"]["A"] = "changed"
+
+
+def sees_the_env(call):
+    return flows.Hold("not so") if call.steps()[0][0]["env"].get("A") == "1" else None
+
+
+def test_a_flow_cannot_change_any_part_of_a_read_line(tmp_path):
+    specs = config(tmp_path, a=spec("takes_the_rest", "counts"), h=spec("sees_the_env"))
+    assert flows.hook(specs, bash("A=1 deploy")) == 2
+
+
+def test_the_search_for_a_word_has_the_flows_limit(tmp_path):
+    specs = config(tmp_path, a=spec("wrong_word", word="(a+)+$", seconds=0.2))
+    began = time.monotonic()
+    flows.judge(specs, bash("a" * 60 + "!"))
+    assert time.monotonic() - began < 5  # without the limit this search takes for ever
+    assert results(tmp_path) == [("a", "broken")]
+
+
+def slow_and_silent(call):
+    time.sleep(0.25)
+
+
+def test_counting_flows_that_find_nothing_use_up_their_half_only(tmp_path):
+    counting = {f"c{i}": spec("slow_and_silent", "counts", seconds=0.4) for i in range(6)}
+    specs = {**config(tmp_path, **counting, h=spec("wrong_word")), "total_seconds": 1.2}
+    assert flows.judge(specs, bash("deploy"))[0][0] == "h: add --dry"
+
+
+def test_loading_a_module_is_not_counted_against_the_flows_own_limit(tmp_path):
+    (tmp_path / "slowload.py").write_text("import time\ntime.sleep(0.4)\nfrom claude_ops.hooks import flows\n\n"
+                                          "def held(call):\n    return flows.Hold('not so')\n")
+    specs = {**config(tmp_path, a={"function": "slowload:held", "mode": "holds", "seconds": 0.2}), "path": [str(tmp_path)]}
+    (tmp_path / "f.json").write_text(json.dumps(specs))
+    assert flows.hook(flows.load(str(tmp_path / "f.json")), bash("ls")) == 2
+
+
+@pytest.mark.parametrize("extra", [{}, {"word": "nowhere"}])
+def test_a_slow_import_of_a_counting_flow_leaves_time_for_a_holding_one(tmp_path, extra):
+    (tmp_path / "verylate.py").write_text("import time\ntime.sleep(9)\n")
+    specs = config(tmp_path, a={"function": "verylate:held", "mode": "counts", **extra}, h=spec("wrong_word"))
+    (tmp_path / "f.json").write_text(json.dumps({**specs, "path": [str(tmp_path)], "total_seconds": 2}))
+    assert flows.hook(flows.load(str(tmp_path / "f.json")), bash("deploy")) == 2
+
+
+def test_the_flows_that_hold_run_first_and_a_skipped_one_is_logged(tmp_path):
+    specs = config(tmp_path, c=spec("slow_and_silent", "counts", seconds=1), h=spec("wrong_word"))
+    assert flows.judge({**specs, "total_seconds": 0.3}, bash("deploy"))[0][0] == "h: add --dry"
+    flows.judge({**config(tmp_path, h=spec("wrong_word")), "total_seconds": -1}, bash("deploy"))
+    rows = [json.loads(x) for f in tmp_path.glob("*.jsonl") for x in f.read_text().splitlines()]
+    assert [(x["flow"], x.get("skipped")) for x in rows if "skipped" in x] == [("h", "holds")]

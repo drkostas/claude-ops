@@ -36,7 +36,9 @@ def _anew(call: Call, command: str, say: str) -> Hold:
 def _programs(call: Call, *names: str):
     for cmd, here in call.steps():
         words = cmd["words"]
-        if words and words[0] in names:
+        # a program of the system by either name, never one of the same name from elsewhere (GNU sed knows \\b)
+        if words and (words[0] in names or os.path.dirname(words[0]) in ("/bin", "/usr/bin", "/usr/sbin")
+                      and os.path.basename(words[0]) in names):
             yield words, here
 
 
@@ -186,7 +188,7 @@ def port_test(call: Call):
     asked = False
     for cmd, _ in call.steps():
         words = cmd["words"]
-        if not words or words[0] != "lsof":
+        if not words or words[0] not in ("lsof", "/usr/sbin/lsof"):
             continue
         # -i and -s take the rest of their word, so a t after them is part of the value
         if any(re.match(r"-[^is]*t", a) for a in words[1:]) and any(re.match(r"-[^is]*i", a) for a in words[1:]) \
