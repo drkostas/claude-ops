@@ -1,0 +1,1 @@
+`claude_ops.live_server.holds_schema()` says whether the session may still hold a tool's `outputSchema` from an earlier list, so a new version that declares none can still answer with structured content.

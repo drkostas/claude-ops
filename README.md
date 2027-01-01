@@ -1152,6 +1152,7 @@ if __name__ == "__main__":
 - `refused()` says since when new versions are refused (`since`), so a tool can stay quiet about a fault that the next version ends.
 - Nothing changes while git is still writing the checkout.
 - A program that uses this for some sessions only calls `run` when `live_server.begun()` says that it took over or is tried for that, whatever its list says by then.
+- A session may also keep a tool's `outputSchema`, and then rejects an answer without structured content, possibly after the tool has done its work. `live_server.holds_schema()` is True when the session was given a list with one, by this version or an earlier one, so a program that stopped declaring them can go on answering with structured content. It is already right when `start` registers the tools. After a takeover from a claude-ops that did not record this, it is True.
 - `live_server.running()` lists the servers with the commit each one runs, so a tool that restarts sessions for new code can leave these alone.
 
 The change costs the server's start twice for the first server that takes a version and once for every other one, and only when a call comes. It works on the lines of the transport, so it needs no MCP library and works with any. A session may keep the description of a tool it has loaded, so a new version should still accept the arguments of the old one, or say plainly what changed.
