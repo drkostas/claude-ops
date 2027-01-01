@@ -108,6 +108,7 @@ def test_every_row_and_phrase_is_named_up_to_a_limit():
 def test_a_very_long_text_is_cut_between_words():
     filler = "word " * ((outgoing.MOST_READ - 60) // 5)
     assert "bare web address" not in getattr(form(f"{filler}[a page](https://example.org/{'a' * 200})."), "say", "")
+    assert holds(form("Hello.\nSee https://example.org " + "word " * outgoing.MOST_READ), "bare web address")
     assert "example.net" not in form(f"{filler * 2} https://example.net").say
 
 
@@ -176,6 +177,7 @@ def test_order_names_what_is_missing(tool, given, words):
 @pytest.mark.parametrize("tool, given", [
     ("message", {**WORK, "text": "From garden: cut the hedge.\nNot allowed: touching the roses. Only the owner can lift that."}),
     ("message", {**WORK, "text": "From garden: cut it.\nNot allowed: touching the roses. The owner lifts it."}),
+    ("message", {**WORK, "text": "From garden: cut it.\nNot allowed: touching the roses. Only the owner can lift the ban."}),
     ("message", {**WORK, "text": "From garden: cut it.\nNot allowed: touching the roses. This can be lifted only by the owner."}),
     ("message", {**WORK, "text": "From garden: cut the hedge. The sign says \"do not touch\"."}),
     ("message", {**WORK, "reply_to": "1a2b3c4d", "text": "From garden, about item 1a2b3c4d: do not wait for me."}),

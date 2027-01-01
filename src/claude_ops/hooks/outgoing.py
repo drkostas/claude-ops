@@ -75,7 +75,7 @@ _FORBIDS = re.compile(
     r"(?:^|[.:;!?]\s{1,5}|,\s(?:but |and )?|\n[ \t]*(?:[-*]|\d+[.)])?[ \t]*)(?:please )?"
     r"(?:(?:do not|don't|never)\b(?! (?:worry|mind|hesitate|know|see|have|need)\b)|you (?:may|must) not\b|must not\b|only [^.\n]{1,40}? may\b)", re.I)
 _LINE = re.compile(r"^[ \t>*-]*not allowed\b[^\n]*", re.I | re.M)
-_LIFTS = re.compile(r"\b(?:can|may) lift (?:it|that|this|these|them|any|one)\b|\blifts (?:it|that|this|them)\b|\blifted (?:only )?by\b", re.I)
+_LIFTS = re.compile(r"\b(?:can|may) lift (?!\d)|\blifts (?:it|that|this|them)\b|\blifted (?:only )?by\b", re.I)
 _ABOUT = re.compile(r"\A[^\n]{0,80}?\babout (?:your )?item ([0-9a-f]{8})\b", re.I)
 
 
@@ -90,10 +90,10 @@ def _strings(value, inside) -> list[str]:
 
 
 def _cut(text: str) -> str:
-    """The part of a very long text that is read. It ends at a line or a word, so no address is cut in two."""
+    """The part of a very long text that is read. It ends at a word, so no address is cut in two."""
     if len(text) <= MOST_READ:
         return text
-    return re.split(r"\s(?=\S*\Z)", text[:MOST_READ].rsplit("\n", 1)[0])[0]
+    return re.split(r"\s(?=\S*\Z)", text[:MOST_READ])[0]
 
 
 def texts(call: flows.Call) -> list[tuple[str, str, str]]:
