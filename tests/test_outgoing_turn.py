@@ -112,6 +112,12 @@ def test_a_rounded_number_is_known_and_a_near_one_only_when_it_says_so(body, kno
     assert holds(answer) == (body in ("It took 415.", "It took 41 minutes."))
 
 
+def test_a_number_from_a_picture_of_this_turn_is_not_called_unread():
+    seen = [user("go"), use("screenshot", {}), result([{"type": "image"}])]
+    assert outgoing_turn.counted(call("send", {"body": "It costs 388.18."}, TEXTS, seen)) == flows.Pass()
+    assert holds(outgoing_turn.counted(call("send", {"body": "It costs 388.18."}, TEXTS, [*seen, user("and now?")])), "388.18")
+
+
 @pytest.mark.parametrize("body", ["We have 3 doors.", "It is 14:55 on 28 December 2026.", "See #431 and version 2.14.99.", "They said \"431 doors\".", "Meet on 2026-01-28.",
                                   "Meet on 28/01/2026.", "Meet on Jan. 28.", "I ask again in 30 minutes.", "It is there 24/7.", "a-" * 50_000, "a." * 50_000])
 def test_a_text_without_a_count_is_no_moment(body):
@@ -185,6 +191,8 @@ def test_the_line_is_the_same_in_other_marks_and_the_newest_reading_counts():
     assert holds(outgoing_turn.passed_on(call("start", {"brief": brief}, PASS_ON, [result(got), result(ITEM)])), "touching the roses")
     assert holds(outgoing_turn.passed_on(call("start", {"brief": "1a2b3c4d"}, PASS_ON, [result(json.dumps({"order": ITEM}))])), "the roses")
     assert holds(outgoing_turn.passed_on(call("message", {"chat": "garden", "kind": "work", "text": "Do 1a2b3c4d."}, PASS_ON, [result(ITEM)], facts={"chat": "me"})))
+    asked = ITEM.replace("Ask: Cut", "Ask: From garden. Cut")
+    assert outgoing_turn.passed_on(call("message", {"chat": "garden", "kind": "work", "text": "May I begin 1a2b3c4d?"}, PASS_ON, [result(asked)], facts={"chat": "me"})) is None
 
 
 @pytest.mark.parametrize("tool, given, wanted", [

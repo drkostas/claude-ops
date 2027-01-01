@@ -325,6 +325,9 @@ def counted(call: flows.Call):
                 known = _numbers(read_before(found, call))
             if not _known(value, known, n.endswith("00") or bool(_ABOUT.search(whole[max(0, m.start() - 40):m.start()]))):
                 unknown.append(n)
+    if unknown and any(isinstance(x, dict) and x.get("type") == "image" for record in newest_turn(found) for b in _blocks(record)
+                       for x in (b.get("content") if isinstance(b.get("content"), list) else [b])):
+        unknown = []  # a number that was read from a picture stands in no text
     unknown = [n for n in unknown if not _sum(_value(n), stated)]
     if unknown:
         faults.append(f"These numbers stand in nothing you read lately: {', '.join(list(dict.fromkeys(unknown))[:MOST_NAMED])}. Say what was "
@@ -382,6 +385,7 @@ def passed_on(call: flows.Call):
     if not found:
         return None
     lines: dict[str, list[str]] = {}
+    back = str(call.input.get("chat") or "").removeprefix(str(call.settings.get("prefix", ""))) if call.tool in call.settings.get("signed", []) else ""
     for record in found:
         for b in _blocks(record):
             got = _text(b.get("content")) if b.get("type") == "tool_result" else str(b.get("text") or "") if record.get("type") == "user" else ""
@@ -389,6 +393,8 @@ def passed_on(call: flows.Call):
             # the order itself: what the item asks stands after its own id, and the newest reading of it counts
             for part in re.split(r"(?m)^(?=Item: )", got):
                 head = re.match(r"Item: ([0-9a-f]{8})", part)
+                if head and back and back in part[:600]:
+                    continue  # an answer to the one who gave the order
                 if head and head.group(1) in ids and (own := outgoing._LINE.findall(_END.split(part)[0])):
                     lines[head.group(1)] = own
     if not lines:
