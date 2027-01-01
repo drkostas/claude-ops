@@ -12,6 +12,9 @@ So a session can take the same text as part of its system prompt:
 text stands in the session once. Both names are in the start line and nowhere else. A session started any other way reads
 the files as before, and a copy that is missing stops the start with an error. No session runs without its instructions.
 
+A change that is too long for the hook is written to one small file that holds only the changed lines. The session is
+told to read it, and the hook refuses calls that change something until the conversation shows the whole file.
+
 Three things would be lost without the hooks that the settings file names (`claude_ops.hooks.kept_rules`):
 
 - Claude Code reads the copy once, when the program starts. After a compaction and at a restart the hook adds the lines
@@ -26,8 +29,8 @@ Three things would be lost without the hooks that the settings file names (`clau
 
 All sessions share the text only while it is the same to the letter. So `keep` gives one copy to every start of a day, and
 a change of that day reaches a session through the hook. The next day's first start writes a new copy, and so does a start
-after a change that is too long for the hook. A session with an older copy then reads the files whole after each compaction.
-`fits` says so, and the way out is a new start on the new copy, together with a compaction.
+after a change that is too long for the hook. A session with an older copy then reads the changed lines after each
+compaction. `fits` says so, and the way out is a new start on the new copy, together with a compaction.
 """
 from __future__ import annotations
 
@@ -50,6 +53,11 @@ SHARE_FLAG = "--exclude-dynamic-system-prompt-sections"
 WITHOUT = ("Explore", "Plan", "fork")
 #: the most a hook may add to a session, under Claude Code's own cut at 10,000 characters
 MOST = 9500
+#: a longer line is cut into pieces in the file of changes, because the Read tool shows only the start of a very long one
+WIDE = 1000
+#: the tools whose calls the second PreToolUse entry sees. The hook decides which of them change something
+ACTS = (r"^(?:Bash|PowerShell|REPL|Monitor|Edit|Write|NotebookEdit|SendMessage|Artifact|CronCreate|CronDelete|RemoteTrigger"
+        r"|PushNotification|SendUserFile|mcp__.*)$")
 HEAD = ("These are the instructions of the person you work for. They hold for every project, they go before any default "
         "behaviour, and you follow them exactly as they are written.")
 
@@ -159,7 +167,8 @@ def settings_of(copy: Path, sources: Sequence[Path | str], *, skip: Sequence[str
     line = (f"PYTHONPATH={shlex.quote(pythonpath)} " if pythonpath else "") + shlex.join(words)
     hook = {"hooks": [{"type": "command", "command": line, "timeout": 20}]}
     out = {"claudeMdExcludes": [str(s) for s in [*sources, *leave_out]],
-           "hooks": {"SessionStart": [hook], "SubagentStart": [hook], "SubagentStop": [hook], "PreToolUse": [{"matcher": "Agent|Task|Workflow", **hook}]}}
+           "hooks": {"SessionStart": [hook], "SubagentStart": [hook], "SubagentStop": [hook],
+                     "PreToolUse": [{"matcher": "Agent|Task|Workflow", **hook}, {"matcher": ACTS, **hook}]}}
     for key, value in (more or {}).items():
         if key == "hooks":
             for event, items in value.items():
@@ -227,7 +236,7 @@ def _lines_since(copy: Path | str, sources: Sequence[Path | str]) -> str:
 
 def fits(copy: Path | str, sources: Sequence[Path | str]) -> bool:
     """Whether the hook can tell a session with `copy` every line that changed since. A copy that is gone never fits.
-    When this is False, the session reads the files whole after each compaction until it is started on a new copy."""
+    When this is False, the session reads the changed lines after each compaction until it is started on a new copy."""
     if not Path(copy).is_file():
         return False
     return len(_lines_since(copy, sources)) <= MOST
@@ -238,8 +247,54 @@ def changed(copy: Path | str, sources: Sequence[Path | str]) -> str:
     said = _lines_since(copy, sources)
     if len(said) <= MOST:
         return said
-    return ("Your instructions changed since this session was started, by more than fits here. Read these files whole before "
-            "you go on, and follow them where they differ from your system prompt: " + ", ".join(str(s) for s in sources))
+    return read_first(change_file(copy, said))
+
+
+def change_file(copy: Path | str, said: str) -> Path:
+    """The changed lines in a file of their own beside the copies, named by what it holds. It is never changed, so the
+    session that was told to read it reads what it was told, even when the instruction files change again."""
+    folder = Path(copy).parent / "changed"
+    folder.mkdir(parents=True, exist_ok=True)
+    lines = [piece for ln in said.splitlines() for piece in [ln[i:i + WIDE] for i in range(0, len(ln), WIDE)] or [""]]
+    path = folder / f"{_sha(said, 12)}.md"
+    _write(path, "\n".join(lines) + "\n")
+    return path
+
+
+def read_first(path: Path | str) -> str:
+    return ("Your instructions changed since this session was started, by more than fits here. The changed lines, and only "
+            f"those, are in {path}. Read that file whole with the Read tool (allow_large true) now. Until then every call "
+            "that changes something is refused.")
+
+
+def _debt(folder: Path | str, session: str) -> Path:
+    return Path(folder) / "owed" / session
+
+
+def owe(folder: Path | str, session: str, file: Path | str, since: float) -> None:
+    """This conversation has to show `file`, in a result that is not older than `since`."""
+    debt = _debt(folder, session)
+    debt.parent.mkdir(parents=True, exist_ok=True)
+    _write(debt, json.dumps({"file": str(file), "since": since}) + "\n")
+
+
+def owed(folder: Path | str, session: str) -> tuple[str, float, list[float]] | None:
+    """(the file, since when a result counts, when a call was refused), or None when nothing is owed."""
+    try:
+        first, *rest = _debt(folder, session).read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return None
+    head = json.loads(first)
+    return head["file"], head["since"], [float(x) for x in rest]
+
+
+def refused(folder: Path | str, session: str, at: float) -> None:
+    with _debt(folder, session).open("a", encoding="utf-8") as f:
+        f.write(f"{at}\n")
+
+
+def settle(folder: Path | str, session: str) -> None:
+    _debt(folder, session).unlink(missing_ok=True)
 
 
 def _mark(copy: Path | str, session: str) -> Path:
@@ -257,3 +312,4 @@ def loaded(folder: Path | str, session: str) -> str | None:
 def forget(folder: Path | str, session: str) -> None:
     """For a conversation that goes back to reading the files themselves."""
     (Path(folder) / "loaded" / session).unlink(missing_ok=True)
+    settle(folder, session)
