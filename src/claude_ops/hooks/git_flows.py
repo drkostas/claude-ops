@@ -8,14 +8,14 @@ from __future__ import annotations
 from claude_ops.hooks import commandline, flows
 
 #: path words that stage the whole tree, or all of the present folder
-EVERYTHING = {".", "./", ":/", "*"}
+EVERYTHING = {".", "./", ":/", "*", "./*", "..", "../"}
 #: short options of `git commit` that take the rest of their word, or the next word, as a value
 COMMIT_VALUES = "mFCct"
 #: short options whose value, if any, is the rest of the same word
 COMMIT_ATTACHED = "Su"
 #: long options of `git commit` and `git push` whose value may be the next word
 LONG_VALUES = {"--message", "--file", "--reuse-message", "--reedit-message", "--template", "--author", "--date",
-               "--fixup", "--squash", "--trailer", "--push-option", "--repo", "--receive-pack", "--exec"}
+               "--fixup", "--squash", "--cleanup", "--pathspec-from-file", "--trailer", "--push-option", "--repo", "--receive-pack", "--exec"}
 
 
 def _git(call: flows.Call, *subcommands: str) -> list[dict]:
@@ -48,18 +48,37 @@ def _options(args: list[str], short_values: str = "", attached: str = "") -> set
     return found
 
 
+def _made_by(init: dict) -> str:
+    """The folder whose repository a `git init` makes."""
+    words = iter(init["args"])
+    for word in words:
+        if word in ("-b", "--initial-branch", "--template", "--separate-git-dir", "--object-format"):
+            next(words, None)
+        elif not word.startswith("-"):
+            return commandline.folder(init["dir"], word, init["names"])
+    return init["dir"]
+
+
 def stage_all(call: flows.Call):
     """`git add -A`, `--all` or `.`, which also stages files nobody meant to commit."""
-    found = _git(call, "add")
+    found = _git(call, "init", "add", "stage")   # `stage` is git's other name for `add`
+    fresh = {_made_by(i) for i in found if i["sub"] == "init"}
+    found = [i for i in found if i["sub"] != "init"]
     if not found:
         return None
     for inv in found:
-        options = _options(inv["args"])
-        if options & {"-n", "--dry-run", "-p", "--patch", "-i", "--interactive"}:
+        # in a repository made on this very line, everything there was put there to be committed
+        if inv["dir"] in fresh:
             continue
-        # -u stages only files git already tracks, also with `.`
-        if options & {"-A", "--all", "--no-ignore-removal"} or (
-                EVERYTHING & set(inv["args"]) and not options & {"-u", "--update"}):
+        args = inv["args"]
+        options = _options(args)
+        if options & {"-n", "--dry-run", "-p", "--patch", "-i", "--interactive", "-e", "--edit", "--refresh",
+                      "-u", "--update", "--pathspec-from-file"}:
+            continue
+        at = args.index("--") if "--" in args else len(args)
+        paths = [a for a in args[:at] if not a.startswith("-")] + args[at + 1:]
+        # with a path, `-A` covers that path only
+        if EVERYTHING & set(paths) or (not paths and options & {"-A", "--all", "--no-ignore-removal"}):
             return flows.Hold("This stages every file, also ones you did not mean to commit. "
                               "Name the files: git add <file> ... (or git add -p for parts of a file).")
     return flows.Pass()
