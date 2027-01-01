@@ -265,15 +265,35 @@ def _pages_sent(call: flows.Call, stored: dict) -> set[str]:
     draft = call.settings.get("drafts", {}).get(call.tool)
     if call.tool == stored["tool"]:
         kept = draft and all(k in call.input and call.input[k] == v for k, v in draft.items())
-        return set() if kept else {str(call.input.get(stored["name"]) or "")} - {""}
+        return set() if kept else {str(call.input.get(stored["name"]) or "").strip()} - {""}
     forms = stored["address"] if isinstance(stored["address"], list) else [stored["address"]]
     address = re.compile(r"(?:" + "|".join(map(re.escape, forms)) + r")([\w.-]{1,200})")
     found = {m.rstrip("._-") for s in _strings_in(call.input) for m in address.findall(s)}
-    return found | {x for f in call.settings.get("named", {}).get(call.tool, []) if isinstance(x := call.input.get(f), str) and x and "/" not in x}
+    return found | {x.strip() for f in call.settings.get("named", {}).get(call.tool, []) if isinstance(x := call.input.get(f), str) and x and "/" not in x}
 
 
-#: a tool's own word that it did not do it
-_REFUSED = re.compile(r'\\?"ok\\?"\s*:\s*false')
+#: a line with an answer that may say that a tool did not do its work
+_MAY_REFUSE = re.compile(r'"is_error":\s*true|ok\\*"\s*:\s*false')
+
+
+def _refused(result: dict) -> bool:
+    """Whether a tool says that it did not do its work, by the outer `ok` of its answer."""
+    if result.get("is_error"):
+        return True
+    words = _text(result.get("content"))
+    for _ in range(3):
+        try:
+            said = json.JSONDecoder().raw_decode(words.lstrip())[0]
+        except (ValueError, RecursionError):
+            return False
+        if not isinstance(said, dict):
+            return False
+        if "ok" in said:
+            return said["ok"] is False
+        words = said.get("result")
+        if not isinstance(words, str):
+            return False
+    return False
 
 
 def _pictured(result: dict) -> bool:
@@ -286,7 +306,7 @@ def page_seen(call: flows.Call):
     if not stored:
         return None
     names = _pages_sent(call, stored)
-    found = records(call, FAR, lambda line: '"image"' in line or stored["tool"] in line or '"tool_use"' in line) if names else None
+    found = records(call, FAR, lambda line: '"image"' in line or stored["tool"] in line or '"tool_use"' in line or _MAY_REFUSE.search(line)) if names else None
     if found is None:
         return None
     answers = {str(b.get("tool_use_id")): b for record in found for b in _blocks(record) if b.get("type") == "tool_result"}
@@ -298,7 +318,7 @@ def page_seen(call: flows.Call):
                 continue
             back = answers.get(str(b.get("id")), {})
             if b.get("name") == stored["tool"]:
-                if not back.get("is_error") and not _REFUSED.search(_text(back.get("content"))[:4000]):
+                if not _refused(back):
                     given.append((_when(record), b["input"]))
             elif not back.get("is_error") and _pictured(back):
                 shown = _file(str(b["input"].get("file_path") or ""), "") if b.get("name") == "Read" else None

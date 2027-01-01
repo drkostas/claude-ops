@@ -360,6 +360,26 @@ def test_a_page_goes_out_after_it_was_seen(tmp_path):
     assert holds(outgoing_turn.page_seen(call("ask", {"page": "plan"}, PAGE, store + blind)))
 
 
+def test_a_page_that_was_not_stored_again_is_still_the_one_that_was_seen(tmp_path):
+    talk, path = tmp_path / "talk.jsonl", tmp_path / "gone.md"
+    store = lambda n, number: [use("publish", {"title": " plan ", "path": str(path), "show": False}, at(n), number)]   # noqa: E731
+    look = [use("screenshot", {}, at(7), "b"), result([{"type": "image"}], at(7), "b")]
+    path.write_text("# Plan")
+    late = outgoing_turn._when({"timestamp": at(8)})
+    os.utime(path, (late, late))
+
+    def seen(records):
+        talk.write_text("\n".join(json.dumps(r) for r in records) + "\n")
+        return outgoing_turn.page_seen(flows.Call({"tool_name": "ask", "tool_input": {"page": "plan"}, "transcript_path": str(talk)}, PAGE))
+    good = store(5, "a") + [result('{"ok": true, "pictures": {"ok": false}}', at(5), "a")] + look
+    assert seen(good) == flows.Pass()
+    assert holds(seen(good + store(10, "c") + [result("ok", at(10), "c")]), "plan")
+    for no in (result('{"ok": false, "refused": true}', at(10), "c"), result([{"type": "text", "text": '{"result": "{\\"ok\\": false}"}'}], at(10), "c"),
+               result("no", at(10), "c", is_error=True)):
+        assert seen(good + store(10, "c") + [no]) == flows.Pass()
+        assert seen(store(10, "c") + [no]) is None
+
+
 def test_what_is_no_page_of_this_session_is_no_moment():
     store = [use("publish", {"title": "plan", "path": "/x/plan.md"}, at(1), "a")]
     for tool, given in [("send", {"body": "See book://page/other."}), ("send", {"body": "The plan is there."}), ("ask", {"page": None}), ("ask", {"page": ["plan"]}),
