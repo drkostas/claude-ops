@@ -4,12 +4,16 @@ A compaction replaces the conversation by a summary, and a rule that only stood 
 adds the whole text of one file to a session, letter for letter,
 
 - when a session begins, and at once after every compaction or /clear (SessionStart);
-- in a session that runs already, at the start of its next turn (UserPromptSubmit), never in the middle of one.
+- in a session that runs already, at the start of its next turn (UserPromptSubmit), never in the middle of one. Claude
+  Code calls that event also for a message that waited while the session works, and then the next turn brings the text.
 
 It adds each version of the text once. At the start of a turn it looks for the text in the transcript, behind the newest
-compaction, and adds it again when it did not arrive. So a changed file reaches every session at its next turn.
+compaction, and adds it once more when it did not arrive. After two tries it writes a fault and is silent until the next
+compaction. So a changed file reaches every session at its next turn, and nothing is repeated without an end.
 
-Claude Code cuts what one hook adds at 10,000 characters. So a longer text goes in parts, one hook command for each:
+Claude Code cuts what one hook adds at 10,000 characters. So a longer text goes in parts, one hook command for each. Each
+part holds whole sections (a section begins with "## "), since the parts can arrive in any order. Only a section that is
+longer than a part is cut, between two paragraphs and never before a list item:
 
     "hooks": {
       "SessionStart":     [{"hooks": [{"type": "command", "timeout": 10, "command":
@@ -22,8 +26,9 @@ Claude Code cuts what one hook adds at 10,000 characters. So a longer text goes 
 `--check` says how many parts the file needs and exits 1 when `--of` is too small. A text that outgrew its parts is never
 cut in silence: its last part then names the file and asks the session to read the rest.
 
-`--quiet S` leaves a person alone who is writing with the session: at a prompt it adds the text only when the session
-last answered more than S seconds ago. `--sent REGEX` names the prompts that a program sent, which need no such rest.
+`--quiet S` leaves a person alone who is writing with the session: at a prompt it adds the text only when the last
+message of a person is more than S seconds old, whoever sent the present one. `--sent REGEX` matches the beginning of a
+message that a program sent. The notices of Claude Code itself are known. Every other message counts as a person's.
 `--kept FOLDER` is the folder of `claude_ops.kept_rules`. A session whose loaded copy holds the text does not get it twice.
 
 A subagent and a session without a person (`claude -p`, the Agent SDK) get nothing. The hook never refuses anything and
@@ -46,11 +51,16 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 
-from ..kept_rules import MOST, loaded
+from ..kept_rules import loaded
+from ..messages import classify
+from ..transcript import is_tool_result, lines_from_end
 
 BOUNDARY = b'"subtype":"compact_boundary"'            # inside a text its quotes are escaped, so only the real line matches
 ADDED = b'"hook_additional_context"'
-ROOM = 700                                            # of MOST, for the lines around the text
+MOST = 9900                                           # Claude Code cuts at 10,000
+ROOM = 600                                            # of MOST, for the lines around the text
+TRIES = 2                                             # for one version of the text since the newest compaction
+NOBODY = re.compile(r"(?!)")                          # matches no message, so without --sent each is a person's
 
 
 def folder() -> Path:
@@ -62,21 +72,29 @@ def _long(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
 
 
-def pieces(text: str, most: int = MOST - ROOM) -> list[str]:
-    """The text in parts of at most `most`, cut between lines. Joined with a newline they are the text again."""
+def _packed(blocks: list[str], most: int) -> list[str]:
+    """The blocks in order, as many together as `most` allows. Each block ends with its newline."""
     out: list[str] = []
-    now: list[str] = []
-    size = 0
-    for line in text.rstrip().split("\n"):
-        long = _long(line) + 1
-        if long > most:
-            raise ValueError(f"one line of the text has {long} characters, and a part holds {most}")
-        if now and size + long > most:
-            out.append("\n".join(now))
-            now, size = [], 0
-        now.append(line)
-        size += long
-    return [*out, "\n".join(now)]
+    for block in blocks:
+        if out and _long(out[-1]) + _long(block) <= most:
+            out[-1] += block
+        else:
+            out.append(block)
+    return out
+
+
+def pieces(text: str, most: int = MOST - ROOM) -> list[str]:
+    """The text in parts of at most `most`, each of whole sections. Joined they are the text again, letter for letter."""
+    blocks: list[str] = []
+    for section in re.split(r"(?m)^(?=## )", text.rstrip()):
+        if _long(section) <= most:
+            blocks.append(section)
+            continue
+        paragraphs = _packed(re.split(r"(?<=\n\n)(?=[^\s-]|-(?! ))", section), most)
+        if longest := max((_long(p) for p in paragraphs if _long(p) > most), default=0):
+            raise ValueError(f"one paragraph of the text has {longest} characters, and a part holds {most}")
+        blocks += paragraphs
+    return _packed([b for b in blocks if b], most)
 
 
 def part(file: Path, text: str, n: int, of: int) -> str | None:
@@ -91,7 +109,10 @@ def part(file: Path, text: str, n: int, of: int) -> str | None:
     tail = ""
     if n == of < len(got):
         tail = f"\n\nThis is not the whole text, {len(got) - of} more part(s) did not fit. Read {file} whole before you go on."
-    return f"{head}\n\n{got[n - 1]}{tail}"
+    said = f"{head}\n\n{got[n - 1].rstrip()}{tail}"
+    if _long(said) > MOST:
+        raise ValueError(f"part {n} has {_long(said)} characters with its first lines, and Claude Code cuts it")
+    return said
 
 
 def _since_compaction(transcript: Path) -> Iterator[bytes]:
@@ -143,18 +164,77 @@ def last_answer(transcript: Path) -> float:
     return at
 
 
+def _main(path: Path) -> Iterator[dict]:
+    """The records of the conversation itself, newest first, without a subagent's and without what Claude Code adds."""
+    for line in lines_from_end(path):
+        if '"type":"user"' in line or '"type":"assistant"' in line or '"queued_command"' in line:
+            d = _record(line.encode())
+            if not (d.get("isSidechain") or d.get("isMeta") or d.get("isCompactSummary") or d.get("isVisibleInTranscriptOnly")):
+                yield d
+
+
+def _said(record: dict) -> str | None:
+    """The text of a message that came into the session, or None for any other record."""
+    held = record.get("attachment") or {}
+    if record.get("type") == "user" and not is_tool_result(record):
+        content = (record.get("message") or {}).get("content")
+    elif held.get("type") == "queued_command" and not held.get("isMeta"):
+        content = held.get("prompt")
+    else:
+        return None
+    if isinstance(content, list):                     # a picture without a word is a person's message too
+        return "\n".join(str(b.get("text") or "[picture]") for b in content if isinstance(b, dict))
+    return str(content or "")
+
+
+def _present(record: dict, text: str, prompt: str) -> bool:
+    """Whether this is the message the hook was called for, which Claude Code may have written already."""
+    return text.strip() == prompt.strip() and time.time() - _at(record) < 30
+
+
+def turn_runs(transcript: Path, prompt: str = "") -> bool:
+    """Whether the session is in the middle of a turn, so that `prompt` came while it works: the last thing in the
+    conversation is a call of a tool or a tool's result."""
+    for d in _main(transcript):
+        if d.get("type") == "attachment":
+            continue
+        if d.get("type") == "user":
+            if is_tool_result(d):
+                return True
+            if _present(d, _said(d) or "", prompt):
+                continue
+            return False
+        content = (d.get("message") or {}).get("content")
+        return isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_use" for b in content)
+    return False
+
+
+def person_wrote(transcript: Path, since: float, sent: re.Pattern, prompt: str = "") -> bool:
+    """Whether a message of a person other than `prompt` came after `since`. One that is not surely a program's is a person's."""
+    for d in _main(transcript):
+        if (at := _at(d)) and at < since:
+            return False
+        text = _said(d)
+        if text is None or _present(d, text, prompt):
+            continue
+        kind = ((d.get("origin") or (d.get("attachment") or {}).get("origin")) or {}).get("kind")
+        if kind in (None, "human") and classify(text, sent)[0] in ("person", "pasted", "command"):
+            return True
+    return False
+
+
 def _mark(session: str, n: int) -> Path | None:
     # a session id is a file name here, so anything that could leave the folder is refused
     return None if not session or "/" in session or session.startswith(".") else folder() / f"{session}.{n}"
 
 
-def _handed(mark: Path, text: str) -> float:
-    """When this text was last given to the session, 0 when it never was."""
+def _handed(mark: Path, text: str) -> tuple[float, int]:
+    """When this text was last given to the session, and how often since its newest compaction. (0, 0) when never."""
     try:
-        sha, at = mark.read_text(encoding="utf-8").split()
-        return float(at) if sha == hashlib.sha256(text.encode()).hexdigest() else 0.0
+        sha, at, times = mark.read_text(encoding="utf-8").split()
+        return (float(at), int(times)) if sha == hashlib.sha256(text.encode()).hexdigest() else (0.0, 0)
     except (OSError, ValueError):
-        return 0.0
+        return 0.0, 0
 
 
 def _in_copy(kept: str | None, session: str, text: str) -> bool:
@@ -165,24 +245,26 @@ def _in_copy(kept: str | None, session: str, text: str) -> bool:
         return False
 
 
-def owes(payload: dict, text: str, whole: str, mark: Path, *, quiet: float, sent: str | None, kept: str | None) -> bool:
-    """Whether the session has to get `text`, a part of `whole`, at this event."""
+def owes(payload: dict, text: str, whole: str, mark: Path, *, quiet: float, sent: re.Pattern, kept: str | None) -> int:
+    """Which try it is to give the session `text`, a part of `whole`, at this event. 0 when it gets nothing now."""
     event, session = payload.get("hook_event_name"), str(payload.get("session_id"))
     if _in_copy(kept, session, whole):
-        return False
+        return 0
     if event == "SessionStart" and payload.get("source") in ("compact", "clear"):
-        return True                                   # the conversation before it is gone, whatever the transcript says
-    transcript = Path(str(payload.get("transcript_path") or ""))
-    there = transcript.is_file()
-    if there and arrived(transcript, text) is not None:
-        return False
-    if event == "SessionStart":
-        return True
-    answered = last_answer(transcript) if there else 0.0
-    if (given := _handed(mark, text)) and answered <= given:
-        return False                                  # given a moment ago, and Claude Code may not have written it yet
-    by_program = sent is not None and re.search(sent, str(payload.get("prompt") or "")[:400]) is not None
-    return by_program or max(time.time() - answered, 0.0) >= quiet
+        return 1                                      # the conversation before it is gone, whatever the transcript says
+    transcript, prompt = Path(str(payload.get("transcript_path") or "")), str(payload.get("prompt") or "")
+    given, times = _handed(mark, text)
+    if transcript.is_file():
+        if arrived(transcript, text) is not None:
+            return 0
+        if event == "UserPromptSubmit":
+            if given and last_answer(transcript) <= given:
+                return 0                              # given a moment ago, and Claude Code may not have written it yet
+            if turn_runs(transcript, prompt) or (quiet and person_wrote(transcript, time.time() - quiet, sent, prompt)):
+                return 0
+    elif event == "UserPromptSubmit" and given:
+        return 0
+    return times + 1
 
 
 def _write(path: Path, text: str) -> None:
@@ -212,9 +294,17 @@ def _hook(args: argparse.Namespace) -> None:
     if not whole.strip():
         raise ValueError("the text is empty")
     text = part(args.file, whole, args.part, args.of)
-    if mark is None or text is None or not owes(payload, text, whole, mark, quiet=args.quiet, sent=args.sent, kept=args.kept):
+    if mark is None or text is None:
         return
-    _write(mark, f"{hashlib.sha256(text.encode()).hexdigest()} {time.time()}")
+    sent = re.compile(args.sent) if args.sent else NOBODY
+    if not (times := owes(payload, text, whole, mark, quiet=args.quiet, sent=sent, kept=args.kept)):
+        return
+    if times <= TRIES + 1:                            # one more than the tries says that the fault is written
+        _write(mark, f"{hashlib.sha256(text.encode()).hexdigest()} {time.time()} {times}")
+    if times > TRIES:
+        if times == TRIES + 1:
+            _fault(f"part {args.part}: given {TRIES} times to {payload.get('session_id')} and never found in its transcript")
+        return
     print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}))
 
 
