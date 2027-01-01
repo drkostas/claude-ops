@@ -185,3 +185,9 @@ def test_the_ask_hook_also_runs_it_on_a_second_stop(tmp_path, monkeypatch, capsy
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(event)))
     assert ask.main() == 0
     assert "reply-gate" in json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
+
+
+def test_many_open_brackets_do_not_slow_the_length():
+    began = time.monotonic()
+    rg.length("[" * 100_000 + "[a](" * 20_000)
+    assert time.monotonic() - began < 1

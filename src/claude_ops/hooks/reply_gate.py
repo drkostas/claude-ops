@@ -62,7 +62,7 @@ NOT_EXEMPT = 3
 HEADLESS = ("sdk-cli", "sdk-py", "sdk-ts")
 #: how long the count of a held thing is kept
 KEEP_S = 7 * 24 * 3600
-_LINK = re.compile(r"\[([^\]]*)\]\([^)\s]*\)")
+_LINK = re.compile(r"\[([^\[\]]*)\]\([^()\s]*\)")   # neither part may start another link, so it stays quick
 
 
 class Config:
