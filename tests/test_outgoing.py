@@ -1,11 +1,13 @@
 """The checks of a text that goes out: what each one holds, and the near misses that must pass."""
+import time
+
 import pytest
 
 from claude_ops.hooks import flows, outgoing
 
 FORM = {"texts": {"send": ["subject", "body"], "ask": ["questions"]}, "opens": ["body"], "most_sentences": {"send.body": 2},
         "most_words": 20, "phrases": [{"regex": r"\blol\b", "say": "Write it plainly."}]}
-ORDER = {"texts": {"message": ["text"], "start": ["brief"]}, "starts": ["start"], "signed": ["message"]}
+ORDER = {"texts": {"message": ["text"], "start": ["brief"]}, "starts": ["start"], "signed": ["message"], "prefix": "session-"}
 
 
 def call(tool, given, settings, **more):
@@ -30,7 +32,12 @@ def holds(answer, words=""):
 
 @pytest.mark.parametrize("body, words", [
     ("The shop answered. See https://example.org/a/b for it.", "bare web address"),
-    ("The shop answered on [https://example.org](https://example.org).", "without words"),
+    ("The shop answered on [https://example.org](https://example.org).", "do not say what opens"),
+    ("The shop answered. See www.example.org for it.", "bare web address"),
+    ("The shop answered. See shop.example.com/a/0 for it.", "bare web address"),
+    ("The shop answered, [click here](https://example.org).", "do not say what opens"),
+    ("The change 1234 is in notes/plan.md now.", "begins with a name"),
+    ("Commit 1234567 is live.", "begins with a name"),
     ("The change 4f2a9c1e is live now.", "begins with a name"),
     ("Done in /srv/app/config/main and working.", "begins with a name"),
     ("It works. These are ready: #101, #102 and #103.", "row of ids"),
@@ -49,7 +56,13 @@ def test_form_names_the_fault(body, words):
     "They wrote \"lol\" and nothing else.",
     "> lol\n\nThat was the whole answer.",
     "Dr. Green comes at 9 a.m. tomorrow. Bring e.g. the keys.",
-    "It cost 3.50 euros and/or a coffee.",
+    "It cost 3.50 euros and/or a coffee.", "Node.js is installed.",
+    "Mail from J. Smith came. The U.S. Embassy answered.",
+    "They wrote \u201clol\u201d and nothing else.",
+    "The command is `open https://example.org` and it works.",
+    "```\nlol https://example.org\n```\nThat was the answer.",
+    "The [town in Greece](https://example.org/Town_(Greece)) is small.",
+    "![a map](https://example.org/map.png)\n\nThe map shows it.",
     "Top words.\n\n## fact\nA. B is one. C is two. D is three. https://example.org",
 ])
 def test_form_lets_a_near_miss_pass(body):
@@ -59,6 +72,23 @@ def test_form_lets_a_near_miss_pass(body):
 def test_form_names_all_faults_at_once():
     answer = form("See https://example.org now. Also #101, #102 and #103. And lol.")
     assert all(w in answer.say for w in ("bare web address", "row of ids", "3 sentences", "Write it plainly"))
+
+
+def test_form_names_each_place_of_a_fault():
+    long = " ".join(["word"] * 21)
+    answer = form(f"See https://example.org and https://example.com now. First {long}. Second {long}.")
+    assert answer.say.count("bare web address") == 2 and answer.say.count("words (") == 2
+
+
+def test_form_says_which_question():
+    questions = [{"text": "Which one?"}, {"text": "See https://example.org?"}]
+    assert holds(outgoing.form(call("ask", {"questions": questions}, FORM)), "questions 2 has a bare web address")
+
+
+def test_words_have_a_limit_without_a_setting():
+    bare = {"texts": {"send": ["body"]}}
+    assert outgoing.form(call("send", {"body": " ".join(["word"] * 40)}, bare)) == flows.Pass()
+    assert holds(outgoing.form(call("send", {"body": " ".join(["word"] * 41)}, bare)), "41 words")
 
 
 def test_form_reads_the_texts_inside_a_list_of_questions():
@@ -84,6 +114,7 @@ def test_doubt_without_a_check_is_held(body):
 @pytest.mark.parametrize("body", [
     "The train is probably late. I checked the board and it shows no time.",
     "It seems the door is open, but I could not see it.",
+    "I expect you at nine.", "You might like the red one.",
     "You may be late if you like.", "The fair is on 5 May and may not open before nine.",
     "She wrote \"it is probably late\" on the card.", "It is late.",
     "This tells me how large it may be.",
@@ -93,6 +124,10 @@ def test_a_doubt_that_names_its_check_passes(body):
     assert doubt(body) == flows.Pass()
 
 
+def test_every_doubt_is_named():
+    assert doubt("It is probably late. The day is long. The sun is high. It seems closed.").say.count("what was checked") == 2
+
+
 WORK = {"chat": "kitchen", "kind": "work", "subject": "Cut the hedge"}
 
 
@@ -100,6 +135,9 @@ WORK = {"chat": "kitchen", "kind": "work", "subject": "Cut the hedge"}
     ("message", {**WORK, "text": "From garden: cut the hedge. Do not touch the roses."}, "Not allowed:"),
     ("start", {"brief": "Cut the hedge. Never touch the roses."}, "Not allowed:"),
     ("message", {**WORK, "text": "From garden: cut the hedge.\nNot allowed: touching the roses."}, "who can lift it"),
+    ("message", {**WORK, "text": "From garden: cut it, but don\u2019t touch the roses."}, "Not allowed:"),
+    ("message", {**WORK, "text": "From garden: cut it. Only the cook may touch the roses."}, "Not allowed:"),
+    ("message", {**WORK, "text": "From garden: cut it.\nNot allowed: touching roses. The crane lifts."}, "who can lift it"),
     ("message", {**WORK, "text": "Cut the hedge."}, "begins with"),
     ("message", {"chat": "kitchen", "text": "From garden, about item 1a2b3c4d: done."}, "reply_to=1a2b3c4d"),
     ("message", {"chat": "kitchen", "text": "From garden: done.", "subject": "Hedge"}, "subject and kind"),
@@ -113,15 +151,27 @@ def test_order_names_what_is_missing(tool, given, words):
     ("message", {**WORK, "text": "From garden: cut the hedge. The sign says \"do not touch\"."}),
     ("message", {**WORK, "reply_to": "1a2b3c4d", "text": "From garden, about item 1a2b3c4d: I do not see the hedge."}),
     ("message", {**WORK, "text": "From garden: cut the hedge. I do not know its height."}),
+    ("message", {**WORK, "text": "From garden: cut the hedge. Don't worry about the roses. Never mind the cat."}),
+    ("message", {**WORK, "kind": "note", "text": "From garden: done. Do not water it now."}),
     ("start", {"brief": "Cut the hedge."}),
 ])
 def test_an_order_in_form_passes(tool, given):
     assert order(tool, given) == flows.Pass()
 
 
-def test_a_reminder_to_itself_is_no_order():
-    assert order("message", {**WORK, "chat": "garden", "text": "Do not forget the hedge."}) is None
+@pytest.mark.parametrize("chat, given", [
+    ("garden", {**WORK, "chat": "garden"}), ("garden", {**WORK, "chat": "session-garden"}),  # a reminder to itself
+    ("garden", {**WORK, "chat": ""}), ("garden", {"kind": "work", "subject": "The gate"}),   # a report without a receiver
+    ("", WORK),                                                                            # nobody knows who sends
+])
+def test_these_are_no_orders(chat, given):
+    assert order("message", {**given, "text": "Do not forget the hedge."}, chat) is None
 
 
-def test_a_report_without_a_receiver_is_no_order():
-    assert order("message", {**WORK, "chat": "", "text": "The gate squeaks."}) is None
+@pytest.mark.parametrize("piece", ["[", "[a](", "[](", "[a](x ", "\u201c", "\n", "> ", ">\n", "```\n", "~~~\n```\n", "`", '"', "www.", "a.", "a-",
+                                   "do not ", ". ", "/a", "abc123", "#12 ", "only ", "not allowed "])
+def test_no_text_takes_long(piece):
+    body = "[a](" + piece * (100_000 // len(piece)) + "x"
+    began = time.perf_counter()
+    form(body), doubt(body), order("message", {**WORK, "text": body})
+    assert time.perf_counter() - began < 0.5
