@@ -69,6 +69,7 @@ With no settings nothing is refused. The file is `--config`, else `CLAUDE_OPS_HE
 from __future__ import annotations
 
 import ast
+import functools
 import glob
 import json
 import os
@@ -85,6 +86,8 @@ from .held_devices import SHELLS, SOURCES, committed, is_shell, read_script, scr
 DEFAULT_CONFIG = "~/.config/claude-ops/helper-acts.json"
 CONFIG_ENV = "CLAUDE_OPS_HELPER_ACTS_CONFIG"
 MAX_DEPTH = 4
+#: the keys of an act that hold one text or a list of texts
+LISTS = {"commands", "but", "tools", "but_tools", "databases", "opened_to_write", "connections", "imports", "deletes_outside", "replaces_inside"}
 #: how much of a transcript's end is read for the model
 TAIL = 512 * 1024
 #: the tools that change a file, and the field each names it in
@@ -140,7 +143,13 @@ def settings(argv: list[str]) -> dict:
         return {}
 
 
+class Texts(list):
+    """The texts of a setting, read once."""
+
+
 def texts(value: object) -> list[str]:
+    if isinstance(value, Texts):
+        return value
     return [value] if isinstance(value, str) else [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
 
 
@@ -150,9 +159,32 @@ def found(patterns: object, text: str) -> bool:
         try:
             if re.search(p, text):
                 return True
-        except re.error:
+        except (re.error, OverflowError, RecursionError):
             ending.fault("a pattern in its settings does not compile")
     return False
+
+
+class Acts(list):
+    """The acts, and beside them what lets a line that none of them names pass with one look."""
+
+    def __init__(self, acts: list[dict]):
+        super().__init__(acts)
+        #: those that ask for more than the words of a command
+        self.more = [a for a in acts if any(texts(a.get(k)) for k in ("databases", "opened_to_write", "deletes_outside", "replaces_inside"))]
+        patterns = [p for a in acts for p in texts(a.get("commands"))]
+        self.any = None
+        # joined, a pattern with a group number, a name or flags of its own would mean something else
+        if not any(re.search(r"\\[1-9]|\(\?(?:P|[aiLmsux-]+\)|\()", p) for p in patterns):
+            try:
+                for p in patterns:                                # one that does not compile alone may compile joined
+                    re.compile(p)
+                self.any = re.compile("|".join(f"(?:{p})" for p in patterns) or r"(?!)")
+            except (re.error, OverflowError, RecursionError):
+                pass
+
+    def for_line(self, line: str) -> list[dict]:
+        """The acts that can stand on this line, in their order."""
+        return self if self.any is None or self.any.search(line) else self.more
 
 
 def named(pattern: object, name: str) -> bool:
@@ -417,6 +449,8 @@ def written(cmd: dict, words: list[str]) -> list[str]:
 
 def replaces(targets: list[str], here: str, names: dict, given: dict, kept: list[str]) -> bool:
     """Whether one of these paths is one of the kept folders or below one."""
+    if not targets:
+        return False
     tops = [os.path.realpath(os.path.expanduser(t)) for t in kept]
     for word in (w for t in targets for w in no_way_back.spelled(t, names, given)):
         unread = re.search(r"[$`]", word)
@@ -427,19 +461,28 @@ def replaces(targets: list[str], here: str, names: dict, given: dict, kept: list
     return False
 
 
+@functools.lru_cache(maxsize=256)
+def handed_on(command: str) -> tuple[bool, frozenset[str], bool, tuple[str, ...]]:
+    """What the whole line says about its variables: (all are exported, the names it exports, the environment is emptied,
+    the names it takes away). Kept, because every command of a line asks for it, and a long line has hundreds."""
+    fronts = ENV_FRONT.findall(command)
+    taken = [*map(" ".join, TAKEN.findall(command)), *(n for f in fronts for n in re.findall(r"\s(?:-u\s*|--unset[= ])(\w+)", f))]
+    return (bool(ALL_EXPORTED.search(command)), frozenset(re.findall(r"\w+", " ".join(EXPORTED.findall(command)))),
+            any(re.search(r"\s(?:-i|-|--ignore-environment)(?=\s|$)", f) for f in fronts),
+            tuple(name for t in taken for name in re.findall(r"\w+", t)))
+
+
 def reaching(cmd: dict, command: str, outer: dict | None) -> dict:
     """The variables that this command is started with, as far as the line and what is around it say so."""
     out = dict(outer or {})
-    exported = " ".join(EXPORTED.findall(command))
+    every, exported, emptied, taken = handed_on(command)
     for name, value in cmd["names"].items():
-        if name in out or name == "PWD" or ALL_EXPORTED.search(command) or re.search(rf"\b{re.escape(name)}\b", exported):
+        if name in out or name == "PWD" or every or name in exported:
             out[name] = commandline.expand(value, out)
-    fronts = ENV_FRONT.findall(command)
-    if any(re.search(r"\s(?:-i|-|--ignore-environment)(?=\s|$)", f) for f in fronts):
+    if emptied:
         out = {}
-    for taken in [*map(" ".join, TAKEN.findall(command)), *(n for f in fronts for n in re.findall(r"\s(?:-u\s*|--unset[= ])(\w+)", f))]:
-        for name in re.findall(r"\w+", taken):
-            out.pop(name, None)
+    for name in taken:
+        out.pop(name, None)
     return {**out, **{name: commandline.expand(value, out) for name, value in cmd["env"].items()}}
 
 
@@ -674,6 +717,7 @@ def judge(command: str, cwd: str, acts: list[dict], outer: dict | None = None, d
     substitutions in it have been judged."""
     if depth > MAX_DEPTH or not command.strip():
         return None
+    acts = acts if isinstance(acts, Acts) else Acts(acts)
     given, text, fresh = no_way_back.loops(command), "", None
     if "(" in command:
         for before, inside in substituted(commandline.strip_comments(commandline.without_heredoc_bodies(command)), start):
@@ -689,13 +733,15 @@ def judge(command: str, cwd: str, acts: list[dict], outer: dict | None = None, d
             text = ""
             continue
         text = cmd["said"] or ""
-        line, set_here = spelled(words, here, names), reaching(cmd, command, outer)
-        harmless = front(set_here) + spelled(["_" if re.search(r"\s", w) else w for w in words], here, names)
-        for act in acts:
+        line, set_here, harmless = spelled(words, here, names), reaching(cmd, command, outer), None
+        for act in acts.for_line(line):
             hit = found(act.get("commands"), line) or (texts(act.get("databases")) and writes_to(cmd, here, piped, texts(act["databases"]))) or (
                 texts(act.get("opened_to_write")) and writes_to(cmd, here, piped, texts(act["opened_to_write"]), set_here.get("PGOPTIONS", "")))
-            if hit and not found(act.get("but"), harmless):
-                return act
+            if hit:
+                if harmless is None:
+                    harmless = front(set_here) + spelled(["_" if re.search(r"\s", w) else w for w in words], here, names)
+                if not found(act.get("but"), harmless):
+                    return act
             if texts(act.get("deletes_outside")) and deletes(cmd["words"], here, names, given, texts(act["deletes_outside"])):
                 return act
             if texts(act.get("replaces_inside")) and replaces(written(cmd, cmd["words"]), here, names, given, texts(act["replaces_inside"])):
@@ -737,7 +783,8 @@ def check(payload: dict, cfg: dict) -> str | None:
     """Why this call is refused, or None. A call of the session itself is never judged."""
     if not payload.get("agent_id"):
         return None
-    acts = [a for a in cfg.get("acts") or [] if isinstance(a, dict) and a.get("what")]
+    # every command of a line asks for these lists again, so they are read here once
+    acts = [{k: Texts(texts(v)) if k in LISTS else v for k, v in a.items()} for a in cfg.get("acts") or [] if isinstance(a, dict) and a.get("what")]
     tool = str(payload.get("tool_name") or "")
 
     def first(among: list[dict]) -> dict | None:
