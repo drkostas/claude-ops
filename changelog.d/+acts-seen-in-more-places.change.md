@@ -1,0 +1,1 @@
+- `no-way-back` also reads Python code on the command line that deletes a kept folder, and can refuse every statement that changes a named database (`"writes": true`). `held-devices` also refuses `settings put` and deleting a person's files on a held device.
