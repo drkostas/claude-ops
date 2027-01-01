@@ -155,17 +155,19 @@ def _limited(function, call: Call, seconds: float):
     left = signal.getitimer(signal.ITIMER_REAL)[0]
     began = time.monotonic()
     old = signal.getsignal(signal.SIGALRM)
-    state = {"restored": False, "rang": False}
+    state = {"restoring": False, "rang": False}
 
     def restore() -> None:
-        if not state["restored"]:
-            state["restored"] = True
+        if not state["restoring"]:
+            state["restoring"] = True  # a ring from here on does nothing, so it cannot cut the restoring
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, old)
             if left:
                 signal.setitimer(signal.ITIMER_REAL, max(left - (time.monotonic() - began), 0.001))
 
     def ring(signum, frame):
+        if state["restoring"]:
+            return
         state["rang"] = True
         restore()
         raise Slow()
@@ -195,7 +197,11 @@ def _run(spec: dict, payload: dict):
     def whole(call: Call):
         return _function(spec)(call)
 
-    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+    # the streams belong to the whole process, so a worker thread must not move them
+    main_thread = threading.current_thread() is threading.main_thread()
+    out = contextlib.redirect_stdout(io.StringIO()) if main_thread else contextlib.nullcontext()
+    err = contextlib.redirect_stderr(io.StringIO()) if main_thread else contextlib.nullcontext()
+    with out, err:
         answer = _limited(whole, Call(copy.deepcopy(payload), spec.get("settings")), float(spec.get("seconds", SECONDS)))
     if answer is None or isinstance(answer, Pass):
         return answer
@@ -390,6 +396,7 @@ def past_calls(root: str, since: str, until: str, stops: bool = False):
     each end of a turn: `transcript_path`, `last_assistant_message`, and `transcript_lines`, how many lines the file
     had then, past which a function must not read."""
     seen: set[str] = set()
+    stopped: set[str] = set()  # a resumed or copied conversation holds the same turns again
     try:
         oldest = datetime.datetime.fromisoformat(since).timestamp() - 86400 if since else 0.0  # a day for the zone
     except ValueError:
@@ -418,11 +425,16 @@ def past_calls(root: str, since: str, until: str, stops: bool = False):
                         continue
                     blocks = [x for x in content if isinstance(x, dict)] if isinstance(content, list) else []
                     if turns and role == "assistant":
+                        ident = str(entry.get("uuid") or f"{path}:{number}")
                         text = "\n".join(str(x.get("text", "")) for x in blocks if x.get("type") == "text")
                         if text:
-                            said = (number, text, at, entry.get("cwd"))
-                    elif turns and said and role == "user" and not any(x.get("type") == "tool_result" for x in blocks):
-                        if since <= said[2] < until:
+                            said = (number, text, at, entry.get("cwd"), ident)
+                    elif turns and said and role == "user" and not entry.get("isMeta") \
+                            and not any(x.get("type") == "tool_result" for x in blocks):
+                        if "[Request interrupted" in str(content):
+                            said = None  # a turn that was stopped by hand ends without this event
+                        elif since <= said[2] < until and said[4] not in stopped:
+                            stopped.add(said[4])
                             yield stop(said)
                         said = None
                     if not since <= at < until:
@@ -434,7 +446,8 @@ def past_calls(root: str, since: str, until: str, stops: bool = False):
                                    "tool_input": block.get("input"), "cwd": entry.get("cwd")}
         except OSError:
             continue
-        if said and since <= said[2] < until:
+        if said and since <= said[2] < until and said[4] not in stopped:
+            stopped.add(said[4])
             yield stop(said)
 
 
