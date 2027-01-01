@@ -79,7 +79,11 @@ answered by then, the call is refused with words that say so and ask to run it a
 with a note under the name `chain` that says which steps had no time. A step that changes the call after such a
 step has judged it makes that step judge it again.
 
-    {"limit_s": 24, "steps": [...]}
+One slow step must not take the time of all others. So a step that this call may go on without gets `step_s` seconds at
+first (5 when the file does not say, 0 for no such limit). One that needs more is put behind the others, and there it
+judges the call again from the beginning, with all the time that is left.
+
+    {"limit_s": 24, "step_s": 5, "steps": [...]}
 
 Each call the chain refused leaves one line in the file `refusals.jsonl` of the same folder, so that a refusal that
 happened can be told from the same words in a document or a test, and counted. A line is a JSON object with the time
@@ -132,6 +136,7 @@ WHY_MAX = 200                        # how much of a reason a line holds
 PLAIN_WORDS = re.compile(r"(?:\(?[^\W\d_]+(?:['\u2019-][^\W\d_]+)*[.,;:!?)]*(?:\s+|$))*")
 
 
+STEP_S = 5.0                         # how long one step may take before the others get their turn
 LIMIT_S = 24.0                       # how long the steps may take, some seconds below a hook timeout of 30
 STARTED = time.time()
 GIT_S = 5.0                          # and how much of it git may take to give the steps their old version, all together
@@ -141,12 +146,18 @@ class OutOfTime(BaseException):
     """The chain's own time is over. Not an Exception, so a step that catches every error does not catch this."""
 
 
+class StepSlow(BaseException):
+    """This step has had its first share of the time. Not an Exception either."""
+
+
 class Clock:
-    """Ends the step that runs when the chain's time is over, by an alarm of this process."""
+    """Ends the step that runs when the chain's time is over, by an alarm of this process. `share` gives the next step a
+    shorter time first, and `whole` takes that back."""
 
     def __init__(self, seconds: float):
-        self.over = False
+        self.over = self.slow = False
         self._before = None
+        self._end = time.monotonic() + seconds
         if seconds <= 0:
             self.over = True
             return
@@ -155,8 +166,22 @@ class Clock:
             signal.setitimer(signal.ITIMER_REAL, seconds)
 
     def _ring(self, *_: object) -> None:
+        left = self._end - time.monotonic()
+        if left > 0.005:
+            self.slow = True
+            signal.setitimer(signal.ITIMER_REAL, left)
+            raise StepSlow
         self.over = True
         raise OutOfTime
+
+    def share(self, seconds: float) -> None:
+        self.slow = False
+        if self._before is not None and 0 < seconds < self._end - time.monotonic():
+            signal.setitimer(signal.ITIMER_REAL, seconds)
+
+    def whole(self) -> None:
+        if self._before is not None and not self.over:
+            signal.setitimer(signal.ITIMER_REAL, max(self._end - time.monotonic(), 0.001))
 
     def stop(self) -> None:
         if self._before is not None:
@@ -264,13 +289,18 @@ def _limit(text: str) -> float:
     return float(n) if isinstance(n, (int, float)) and not isinstance(n, bool) and n > 0 else LIMIT_S
 
 
+def _share(text: str) -> float:
+    n = json.loads(text).get("step_s")
+    return float(n) if isinstance(n, (int, float)) and not isinstance(n, bool) and n >= 0 else STEP_S
+
+
 def config(argv: list[str], state: str | None = None) -> list[dict]:
     """The steps, as `settings` reads them."""
     return settings(argv, state)[0]
 
 
-def settings(argv: list[str], state: str | None = None) -> tuple[list[dict], float]:
-    """(the steps, how many seconds they may take), from `--config`, the environment or the default file; [] when none is readable. With `state`
+def settings(argv: list[str], state: str | None = None) -> tuple[list[dict], float, float]:
+    """(the steps, how many seconds they may take, how many one step may take at first), from `--config`, the environment or the default file; [] when none is readable. With `state`
     the last readable text is kept there, and a file that cannot be read is answered from it, with a note."""
     path = config_path(argv)
     kept = state and _kept(state, path)
@@ -280,22 +310,22 @@ def settings(argv: list[str], state: str | None = None) -> tuple[list[dict], flo
         steps = _steps(text)
     except (OSError, ValueError, TypeError, KeyError) as e:
         if not kept:
-            return [], LIMIT_S
+            return [], LIMIT_S, STEP_S
         if isinstance(e, FileNotFoundError) and not os.path.exists(kept):
-            return [], LIMIT_S                # a chain nobody configured is not a broken one
+            return [], LIMIT_S, STEP_S                # a chain nobody configured is not a broken one
         note(state, "config", type(e).__name__)
         try:
             with open(kept) as f:
                 text = f.read()
-            return _steps(text), _limit(text)
+            return _steps(text), _limit(text), _share(text)
         except (OSError, ValueError, TypeError, KeyError):
-            return [], LIMIT_S
+            return [], LIMIT_S, STEP_S
     if kept:
         works(state, "config")
         with contextlib.suppress(OSError):
             if not _same(kept, text):
                 _write(kept, text)
-    return steps, _limit(text)
+    return steps, _limit(text), _share(text)
 
 
 def _same(path: str, text: str) -> bool:
@@ -562,11 +592,12 @@ def merge(answers: list[dict]) -> dict:
 
 
 def chain(raw: str, steps: list[dict], state: str | None = None, limit: float = LIMIT_S,
-          age: float | None = 0.0) -> tuple[int, str, str]:
+          age: float | None = 0.0, share: float = STEP_S) -> tuple[int, str, str]:
     """(exit code, standard output, standard error) for the call `raw` through `steps`. `state` is the folder of
     the notes about steps that could not run, and None leaves none. `limit` is how many seconds the
     steps may take, and `age` how many of them have gone by. None counts from the start of this process, which is
-    right only for a process that Claude Code started for this one call."""
+    right only for a process that Claude Code started for this one call. `share` is how long a step may take before the
+    others get their turn, and 0 sets no such limit."""
     try:
         payload = json.loads(raw)
     except ValueError:
@@ -580,20 +611,31 @@ def chain(raw: str, steps: list[dict], state: str | None = None, limit: float = 
     guards = {i: must_not_go_on(steps[i], tool, payload.get("tool_input")) for i in todo}
     if age is None:
         age = process_age() if any(guards.values()) else time.time() - STARTED
-    run = _Run(raw, payload, steps, state, guards)
     clock = Clock(limit - age)
+    run = _Run(raw, payload, steps, state, guards, clock)
+    late: set[int] = set()                                      # the steps that have had their first share
     try:
         while todo:
             # the steps this call must not go on without come first, so that a slow one after them costs no check they make
-            todo.sort(key=lambda i: (not guards[i], i))
+            todo.sort(key=lambda i: (not guards[i], i in late, i))
             if clock.over:
                 raise OutOfTime
-            got = run.step(todo[0], tool)
+            at = todo[0]
+            clock.share(share if len(todo) > 1 and not guards[at] and at not in late else 0)
+            try:
+                got = run.step(at, tool)
+            except StepSlow:
+                late.add(at)
+                continue
             if got is not None:
                 clock.stop()
                 return got
             if clock.over:                                      # a step that caught even this
                 raise OutOfTime
+            if clock.slow and at not in late:                   # the same for its share: its answer may lack something
+                late.add(at)
+                clock.slow = False
+                continue
             again = run.changed_by(todo.pop(0), tool)
             todo += [i for i in again if i not in todo]
         clock.stop()
@@ -619,7 +661,8 @@ def chain(raw: str, steps: list[dict], state: str | None = None, limit: float = 
 class _Run:
     """One call on its way through the steps: what it says now, and what the steps have answered."""
 
-    def __init__(self, raw: str, payload: dict, steps: list[dict], state: str | None, guards: dict[int, bool]):
+    def __init__(self, raw: str, payload: dict, steps: list[dict], state: str | None, guards: dict[int, bool], clock: Clock):
+        self.clock = clock
         self.raw, self.payload, self.steps, self.state, self.guards = raw, payload, steps, state, guards
         self.answers: dict[int, dict] = {}                      # by the step's place in the settings, as they are merged
         self.plain: dict[int, str] = {}
@@ -639,6 +682,7 @@ class _Run:
             got = run_module(str(step["module"]), [os.path.expanduser(str(a)) for a in step.get("args") or []], self.raw)
         else:
             got = run_command(step, self.raw, self.passed)
+        self.clock.whole()                                      # from here on the chain works, and no step
         if not isinstance(got, Broken) and got[0] == 2 and not got[2].lstrip().startswith("Blocked:"):
             got = Broken("exit 2 without a reason")
         why = None if isinstance(got, Broken) or got[0] == 2 else unreadable_settings(step)
@@ -715,8 +759,8 @@ def main(argv: list[str] | None = None, age: float | None = 0.0) -> int:
             print(json.dumps(line))
         return 0
     try:
-        steps, limit = settings(args, state)
-        rc, out, err = chain(sys.stdin.read(), steps, state, limit, age)
+        steps, limit, share = settings(args, state)
+        rc, out, err = chain(sys.stdin.read(), steps, state, limit, age, share)
     except Exception as e:  # noqa: BLE001 - a broken hook must never stop work
         note(state, "chain", type(e).__name__)
         return 0

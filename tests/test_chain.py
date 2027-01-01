@@ -354,7 +354,7 @@ def test_the_limit_comes_from_the_settings(tmp_path):
     for text, want in (('{"steps": [], "limit_s": 7}', 7), ('{"steps": []}', chain.LIMIT_S), ('{"steps": [], "limit_s": 0}', chain.LIMIT_S),
                        ('{"steps": [], "limit_s": "7"}', chain.LIMIT_S)):
         f.write_text(text)
-        assert chain.settings(["--config", str(f)]) == ([], want)
+        assert chain.settings(["--config", str(f)]) [:2] == ([], want)
 
 
 def test_a_config_that_cannot_be_read_is_answered_from_the_last_copy(hooks, tmp_path):
@@ -507,3 +507,46 @@ def test_refusals_of_many_processes_at_once_are_all_there(hooks, tmp_path):
     out = subprocess.run([*argv, "--refusals", "--since", "5"], capture_output=True, text=True, env=env)
     assert out.returncode == 0 and len(out.stdout.splitlines()) == 6 and json.loads(out.stdout.splitlines()[0])["step"] == "h_refuse"
     assert subprocess.run([*argv, "--refusals", "--since", "noon"], capture_output=True, text=True, env=env).returncode == 1
+
+
+@pytest.mark.parametrize("how", SLOW)
+def test_a_slow_step_takes_no_time_from_the_checks_behind_it(hooks, tmp_path, how):
+    folder, marker = hooks
+    (folder / f"h_slow_{how}.py").write_text(SLOW[how])
+    state = str(tmp_path / "state")
+    steps = [{"module": f"h_slow_{how}"}, {"module": "h_allow"}, {"module": "h_refuse"}]
+    assert chain.chain(call("bad"), steps, state, limit=3, share=0.2)[0] == 2
+    assert ran(marker) == ["h_allow ", "h_refuse"] and chain.broken(state) == []
+    assert chain.chain(call("ls"), steps, state, limit=0.8, share=0.2) == (0, "", "")
+    [n] = chain.broken(state)
+    assert n["why"] == f"no time for h_slow_{how}"          # it alone, and no check behind it
+    assert signal.getitimer(signal.ITIMER_REAL)[0] == 0
+
+
+def test_a_step_that_needs_more_than_its_share_still_judges(hooks, tmp_path):
+    folder, marker = hooks
+    (folder / "h_half.py").write_text("import json, sys, time\ndef main(argv=None):\n    cmd = json.load(sys.stdin)['tool_input']['command']\n    time.sleep(0.4)\n"
+                                      "    if 'push' in cmd:\n        print('Blocked: late but right', file=sys.stderr)\n        return 2\n    print('said once')\n    return 0\n")
+    state = str(tmp_path / "state")
+    steps = [{"module": "h_half"}, {"module": "h_allow"}]
+    rc, _, err = chain.chain(call("git push"), steps, state, limit=5, share=0.1)
+    assert rc == 2 and "late but right" in err and ran(marker) == ["h_allow "]
+    assert chain.chain(call("ls"), steps, state, limit=5, share=0.1) == (0, "said once", "") and chain.broken(state) == []
+
+
+def test_a_step_the_call_needs_and_the_last_one_have_no_share(hooks):
+    folder, marker = hooks
+    (folder / "h_once.py").write_text("import time\nTIMES = []\ndef main(argv=None):\n    TIMES.append(1)\n    time.sleep(0.3)\n    return 0\n")
+    for steps in ([{"module": "h_once", "when_broken": {"input": "push"}}, {"module": "h_allow"}], [{"module": "h_allow"}, {"module": "h_once"}]):
+        assert chain.chain(call("git push"), steps, None, limit=5, share=0.1)[0] == 0
+    import h_once
+    assert len(h_once.TIMES) == 2
+    assert chain.chain(call("ls"), [{"module": "h_once"}, {"module": "h_allow"}], None, limit=5, share=0)[0] == 0
+    assert len(h_once.TIMES) == 3                           # 0 sets no such limit
+
+
+def test_the_share_is_read_from_the_file(tmp_path):
+    path = tmp_path / "chain.json"
+    for said, want in (("", 5), (', "step_s": 2', 2), (', "step_s": 0', 0), (', "step_s": true', 5), (', "step_s": "x"', 5)):
+        path.write_text('{"steps": []' + said + "}")
+        assert chain.settings(["--config", str(path)], str(tmp_path / "s"))[2] == want
