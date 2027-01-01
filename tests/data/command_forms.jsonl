@@ -1,0 +1,69 @@
+{"flow": "log_builtin", "input": {"command": "log show --last 5m"}, "want": "held", "new_input": {"command": "/usr/bin/log show --last 5m"}}
+{"flow": "log_builtin", "input": {"command": "cd /tmp && log stream"}, "want": "held", "new_input": {"command": "cd /tmp && /usr/bin/log stream"}}
+{"flow": "log_builtin", "input": {"command": "sudo log show | head"}, "want": "held"}
+{"flow": "log_builtin", "input": {"command": "/usr/bin/log show --last 5m"}, "want": "passed"}
+{"flow": "log_builtin", "input": {"command": "git log --oneline show"}, "want": "none"}
+{"flow": "log_builtin", "input": {"command": "echo 'log show' x"}, "want": "none"}
+{"flow": "colon_modifier", "input": {"command": "git show $H:universal/x"}, "want": "held", "new_input": {"command": "git show ${H}:universal/x"}}
+{"flow": "colon_modifier", "input": {"command": "git show \"$H:src/a\""}, "want": "held"}
+{"flow": "colon_modifier", "input": {"command": "echo $REF:apps/a"}, "want": "held", "new_input": {"command": "echo ${REF}:apps/a"}}
+{"flow": "colon_modifier", "input": {"command": "echo '$H:universal'"}, "want": "passed"}
+{"flow": "colon_modifier", "input": {"command": "echo $HOME:$PATH"}, "want": "none"}
+{"flow": "colon_modifier", "input": {"command": "echo ${f:r} $f:r"}, "want": "none"}
+{"flow": "path_variable", "input": {"command": "for path in a b; do ls $path; done"}, "want": "held"}
+{"flow": "path_variable", "input": {"command": "path=/x; ls"}, "want": "held"}
+{"flow": "path_variable", "input": {"command": "echo a | while read -r path; do :; done"}, "want": "held"}
+{"flow": "path_variable", "input": {"command": "for p in a b; do ls $p; done"}, "want": "none"}
+{"flow": "path_variable", "input": {"command": "export PATH=/x; mypath=/y"}, "want": "none"}
+{"flow": "path_variable", "input": {"command": "curl 'http://x?path=1'"}, "want": "none"}
+{"flow": "sed_word_boundary", "input": {"command": "sed 's/\\bfoo\\b/x/' f"}, "want": "held"}
+{"flow": "sed_word_boundary", "input": {"command": "sed -E 's/\\bfoo/x/' f"}, "want": "held"}
+{"flow": "sed_word_boundary", "input": {"command": "sed 's/foo/x/' f"}, "want": "passed"}
+{"flow": "sed_word_boundary", "input": {"command": "gsed 's/\\bfoo/x/' f"}, "want": "none"}
+{"flow": "sed_word_boundary", "input": {"command": "grep '\\bfoo' f"}, "want": "none"}
+{"flow": "port_test", "input": {"command": "lsof -ti:4321"}, "want": "held"}
+{"flow": "port_test", "input": {"command": "p=$(lsof -ti :80); echo $p"}, "want": "held"}
+{"flow": "port_test", "input": {"command": "lsof -t -i:80"}, "want": "held"}
+{"flow": "port_test", "input": {"command": "lsof -ti:4321 | xargs kill"}, "want": "none"}
+{"flow": "port_test", "input": {"command": "lsof -nP -iTCP:4321"}, "want": "none"}
+{"flow": "port_test", "input": {"command": "lsof -t /tmp/file"}, "want": "none"}
+{"flow": "log_follow", "input": {"command": "git log --oneline -- README.md"}, "want": "held"}
+{"flow": "log_follow", "input": {"command": "git log -S foo -- README.md"}, "want": "held"}
+{"flow": "log_follow", "input": {"command": "git log --follow -- README.md"}, "want": "passed"}
+{"flow": "log_follow", "input": {"command": "git log -- src"}, "want": "none"}
+{"flow": "log_follow", "input": {"command": "git log --oneline -5"}, "want": "none"}
+{"flow": "log_follow", "input": {"command": "git log -- README.md LICENSE"}, "want": "none"}
+{"flow": "search_account", "tool": "mcp__gmail__search_emails", "input": {"query": "x"}, "want": "held"}
+{"flow": "search_account", "tool": "mcp__gmail__search_emails", "input": {"query": "x", "account": ""}, "want": "held"}
+{"flow": "search_account", "tool": "mcp__google-calendar__search-events", "input": {"query": "x"}, "want": "held"}
+{"flow": "search_account", "tool": "mcp__gmail__search_emails", "input": {"query": "x", "account": "work"}, "want": "passed"}
+{"flow": "search_account", "tool": "mcp__gmail__send_email", "input": {"to": "a@example.org"}, "want": "none"}
+{"flow": "signed_in_site", "tool": "mcp__playwright-1__browser_navigate", "input": {"url": "https://www.example.org/x"}, "want": "held"}
+{"flow": "signed_in_site", "tool": "mcp__playwright-1__browser_navigate", "input": {"url": "https://example.org"}, "want": "held"}
+{"flow": "signed_in_site", "tool": "mcp__playwright-1__browser_navigate", "input": {"url": "https://notexample.org"}, "want": "none"}
+{"flow": "signed_in_site", "tool": "mcp__playwright-1__browser_navigate", "input": {"url": "http://localhost:3000"}, "want": "none"}
+{"flow": "sed_alternation", "input": {"command": "sed -n '/a\\|b/p' f"}, "want": "held"}
+{"flow": "sed_alternation", "input": {"command": "sed -E 's/a\\|b/x/' f"}, "want": "passed"}
+{"flow": "sed_alternation", "input": {"command": "sed 's/a|b/x/' f"}, "want": "passed"}
+{"flow": "sed_alternation", "input": {"command": "grep 'a\\|b' f"}, "want": "none"}
+{"flow": "sed_alternation", "input": {"command": "gsed 's/a\\|b/x/' f"}, "want": "none"}
+{"flow": "colon_modifier", "input": {"command": "git show $H:src/a"}, "want": "held", "new_input": {"command": "git show ${H}:src/a"}}
+{"flow": "colon_modifier", "input": {"command": "echo $H:docs/x $H:deploy"}, "want": "none"}
+{"flow": "log_follow", "input": {"command": "git log --reverse -- README.md"}, "want": "none"}
+{"flow": "port_test", "input": {"command": "P=$(lsof -nP -iTCP:80 -sTCP:LISTEN -t); ps -p $P"}, "want": "none"}
+{"flow": "colon_modifier", "input": {"command": "echo \"don't\"; grep '$H:tail' f"}, "want": "passed"}
+{"flow": "colon_modifier", "input": {"command": "grep \"\\$H:tail\" f"}, "want": "passed"}
+{"flow": "colon_modifier", "input": {"command": "echo \"don't\" $H:tail"}, "want": "held", "new_input": {"command": "echo \"don't\" ${H}:tail"}}
+{"flow": "log_builtin", "input": {"command": "log() { echo mine; }; log show x"}, "want": "none"}
+{"flow": "path_variable", "input": {"command": "rtk read path/to/x"}, "want": "none"}
+{"flow": "path_variable", "input": {"command": "grep -n read path"}, "want": "none"}
+{"flow": "path_variable", "input": {"command": "gh issue comment 3 -b read path"}, "want": "none"}
+{"flow": "sed_word_boundary", "input": {"command": "sed 's/\\\\begin/x/' f"}, "want": "passed"}
+{"flow": "sed_word_boundary", "input": {"command": "sed 's/a/x/' 'f\\b'"}, "want": "passed"}
+{"flow": "port_test", "input": {"command": "lsof -nP -itcp:80"}, "want": "none"}
+{"flow": "port_test", "input": {"command": "lsof -nP -iTCP:80 -stcp:listen"}, "want": "none"}
+{"flow": "port_test", "input": {"command": "lsof -ti:80 | xargs ps -p"}, "want": "none"}
+{"flow": "port_test", "input": {"command": "lsof -nPit:80"}, "want": "none"}
+{"flow": "log_follow", "input": {"command": "git log -- README.md; git log --follow -- LICENSE"}, "want": "held"}
+{"flow": "log_follow", "input": {"command": "git log --oneline -3; git --no-pager log -- README.md"}, "want": "held"}
+{"flow": "colon_modifier", "input": {"command": "echo $'it\\'s' '$H:tail'"}, "want": "passed"}

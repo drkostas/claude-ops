@@ -1,0 +1,1 @@
+- `outgoing_turn.counted` looks at every price, also a small one, and reads 1 250,00 € with a space.

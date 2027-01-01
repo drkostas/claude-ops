@@ -34,9 +34,13 @@ with `say`. A `moment` takes the conditions of `claude_ops.hooks.rule_moments` (
 
 - `mode`: `off`, `counts` (the default: it only writes what it would have done) or `holds`.
 - `tools`: a pattern that must match the whole tool name. `events`: hook events, `["PreToolUse"]` by default.
+- `word`: a pattern that must be found in the tool's name, the prompt or a text of the input before the flow runs
+  at all.
 - `seconds`: its time limit, 0.5 by default. All flows of one call share `total_seconds`, 3 by default,
   of which the flows that only count use at most half.
-- `broken`: what happens while it cannot run, `passes` (the default) or `holds`.
+- `broken`: what happens while it cannot run, `passes` (the default) or `holds`. With `holds` it refuses only the
+  calls that `when_broken` names, as in a hook chain: `{"tools": "Bash", "input": "\\\\bgit push\\\\b"}`. Every entry
+  needs an `input` pattern. Without one the flow passes while broken and is listed as broken.
 - `settings`: any object, which the function finds in `call.settings`.
 - `meant`: `false` for a check that the comment below does not pass. It is `false` by itself for a flow with
   `"broken": "holds"`.
@@ -110,7 +114,7 @@ class Slow(BaseException):
 
 
 class Call:
-    def __init__(self, payload: dict, settings: dict | None = None):
+    def __init__(self, payload: dict, settings: dict | None = None, read: dict | None = None):
         self.payload = payload
         self.settings = settings or {}
         ti = payload.get("tool_input")
@@ -120,13 +124,15 @@ class Call:
         self.cwd = str(payload.get("cwd") or os.getcwd())
         self.command = self.input.get("command") if self.tool == "Bash" else ""
         self.command = self.command if isinstance(self.command, str) else ""
-        self._steps: list | None = None
+        self._read = {} if read is None else read  # the lines of this call, read once for all flows
 
     def steps(self) -> list:
-        """Each simple command of a shell line as (command, folder), as `commandline.steps` gives them."""
-        if self._steps is None:
-            self._steps = list(commandline.steps(self.command, self.cwd)) if self.command else []
-        return self._steps
+        """Each simple command of a shell line as (command, folder), as `commandline.steps` gives them. The line is
+        read once for all flows of a call, and each gets its own list and words."""
+        key = (self.command, self.cwd)
+        if key not in self._read:
+            self._read[key] = list(commandline.steps(*key)) if self.command else []
+        return [({**cmd, "words": list(cmd["words"])}, here) for cmd, here in self._read[key]]
 
 
 def load(path: str | None) -> dict:
@@ -204,7 +210,7 @@ def _no_room(seconds: float) -> bool:
     return 0 < left <= seconds + 0.2
 
 
-def _run(spec: dict, payload: dict, seconds: float):
+def _run(spec: dict, payload: dict, seconds: float, read: dict | None = None):
     """One flow's answer. The function gets its own copy of the payload, and nothing it prints or warns reaches the
     hook's answer. The limit covers loading its module too."""
     def whole(call: Call):
@@ -215,7 +221,7 @@ def _run(spec: dict, payload: dict, seconds: float):
     out = contextlib.redirect_stdout(io.StringIO()) if main_thread else contextlib.nullcontext()
     err = contextlib.redirect_stderr(io.StringIO()) if main_thread else contextlib.nullcontext()
     with out, err:
-        answer = _limited(whole, Call(copy.deepcopy(payload), spec.get("settings")), seconds)
+        answer = _limited(whole, Call(copy.deepcopy(payload), spec.get("settings"), read), seconds)
     if answer is None or isinstance(answer, Pass):
         return answer
     if not isinstance(answer, Hold) or not isinstance(answer.say, str) \
@@ -249,18 +255,40 @@ def _runs_more(command: str) -> bool:
         c = command[i]
         if quote == "'":
             quote = "" if c == "'" else quote
+        elif quote == "$'":  # here a backslash does count
+            if c == "\\":
+                i += 1
+            elif c == "'":
+                quote = ""
         elif c == "\\":
             i += 1
-        elif c == "`" or command.startswith("$(", i):
+        elif c == "`" or command.startswith(("$(", "${(e"), i) or (not quote and command.startswith("(e", i)):
             return True
         elif c == '"':
             quote = "" if quote else '"'
         elif c == "'" and not quote:
-            quote = "'"
+            quote = "$'" if command[i - 1:i] == "$" else "'"
         elif not quote and command[i:i + 2] in ("<(", ">(", "=("):
             return True
         i += 1
     return False
+
+
+_ONE_CAT = re.compile(r"""\$\(cat[ \t]+(?:"[^"$`\\]+"|'[^']+'|[\w./~-]+)\)""")
+_QUOTED_MARK = re.compile(r"<<-?[ \t]*['\"\\]")
+
+
+def _one_command(call: Call) -> list[str]:
+    """The words of a shell line that runs one command and nothing else, or []. A text that a single `$(cat FILE)`
+    gives is still one command, and a here-document with a quoted mark and a comment run nothing."""
+    text = call.command
+    if "<<" in text and len(_QUOTED_MARK.findall(text)) == text.count("<<"):
+        text = commandline.without_heredoc_bodies(text)
+    text = _ONE_CAT.sub("text", commandline.strip_comments(text), count=1)
+    if _runs_more(text):
+        return []
+    steps = list(commandline.steps(text, call.cwd))
+    return steps[0][0]["words"] if len(steps) == 1 else []
 
 
 def is_alarm(call: Call, alarm: list) -> bool:
@@ -270,16 +298,26 @@ def is_alarm(call: Call, alarm: list) -> bool:
             if not re.fullmatch(a["tool"], call.tool):
                 continue
             if "program" in a:
-                steps = call.steps()
-                if len(steps) == 1 and not _runs_more(call.command):
-                    words = steps[0][0]["words"]
-                    if words and os.path.basename(words[0]) == a["program"] and _says(words[1:], a["options"]):
-                        return True
+                words = _one_command(call)
+                if words and os.path.basename(words[0]) == a["program"] and _says(words[1:], a["options"]):
+                    return True
             elif a["field"] in call.input and _alarm_value(call.input[a["field"]]) in map(_alarm_value, a["values"]):
                 return True
         except (KeyError, TypeError, AttributeError, IndexError, re.error):
             continue  # a wrong entry marks nothing, and the others still count
     return False
+
+
+def _guards(spec: dict, call: Call) -> bool:
+    """Whether `when_broken` names this call. An entry without an `input` pattern would refuse every call of a tool,
+    also the one that repairs the flow, so it counts as wrong."""
+    want = spec.get("when_broken")
+    entries = want if isinstance(want, list) else [want]
+    if not all(isinstance(w, dict) and isinstance(w.get("input"), str) and w["input"] for w in entries):
+        return False
+    from claude_ops.hooks import chain  # imported here: only a broken flow needs it
+
+    return chain.must_not_go_on(spec, call.tool, call.input)
 
 
 def _exit_by_comment(spec: dict) -> bool:
@@ -292,6 +330,26 @@ def meant(call: Call) -> bool:
         return False
     text = commandline.without_heredoc_bodies(call.command)
     return len(_MEANT.findall(text)) > len(_MEANT.findall(commandline.strip_comments(text)))
+
+
+def _said(call: Call) -> list[str]:
+    """The tool's name, the prompt and every text in the input, each as it is, so that a line break or a quote in it
+    is the character itself."""
+    out: list[str] = []
+    todo: list = [call.tool, call.payload.get("prompt"), call.input]
+    while todo:
+        x = todo.pop()
+        if isinstance(x, str):
+            out.append(x)
+        elif isinstance(x, dict):
+            todo += [*x.keys(), *x.values()]
+        elif isinstance(x, list):
+            todo += x
+    return out
+
+
+def _has_word(spec: dict, said: list[str]) -> bool:
+    return any(re.search(spec["word"], text) for text in said)
 
 
 def judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | None]:
@@ -326,6 +384,8 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
         total = TOTAL_SECONDS
     counted = 0.0  # what the flows that only count have used, at most half, so they cannot starve one that holds
     session = str(payload.get("session_id") or "")
+    read: dict = {}
+    said: list[str] | None = None  # the texts of the call, gathered when a flow first asks for them
     for name, spec in config["flows"].items():
         began = time.monotonic()
         answer = None
@@ -336,6 +396,11 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
                 continue
             holds = mode == "holds"
             exit_by_comment = _exit_by_comment(spec)
+            if "word" in spec:  # a cheap look before the flow reads anything
+                if said is None:
+                    said = _said(call)
+                if not _has_word(spec, said):
+                    continue
             overridden = commented and exit_by_comment
             if mode not in MODES:
                 raise ValueError("unknown mode")
@@ -344,7 +409,7 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
                 seconds = min(seconds, total / 2 - counted)
             if seconds <= 0 or _no_room(seconds):
                 raise TimeoutError("no time left")
-            answer = _run(spec, payload, seconds)
+            answer = _run(spec, payload, seconds, read)
             if answer is None:
                 continue
             if isinstance(answer, Pass):
@@ -360,6 +425,7 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
                     changes.append(answer.say)
                     payload = {**payload, "tool_input": changed}
                     call = Call(payload)
+                    said = None
             else:
                 result = "held" if holds else "would_hold"
                 if holds:
@@ -370,7 +436,7 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
         except BaseException as e:  # noqa: BLE001 - one broken flow, also one that exits, must not stop the others
             result = "broken"
             if isinstance(spec, dict) and spec.get("broken") == "holds" and spec.get("mode") == "holds" \
-                    and not (alarm or (commented and exit_by_comment)):
+                    and not (alarm or (commented and exit_by_comment)) and _guards(spec, call):
                 refusals.append(f"{name}: the check cannot run ({type(e).__name__})")
                 exits.append(exit_by_comment)
         if not holds:
@@ -461,6 +527,8 @@ def outcome(config: dict, name: str, payload: dict) -> tuple[str, Hold | None]:
     try:
         spec = config["flows"][name]
         if not _wants(spec, str(payload.get("hook_event_name") or BEFORE), str(payload.get("tool_name") or "")):
+            return "none", None
+        if "word" in spec and not _has_word(spec, _said(Call(payload))):
             return "none", None
         before = ending._fault
         try:

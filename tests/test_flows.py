@@ -14,6 +14,7 @@ from claude_ops.hooks import ending, flows
 
 
 SAFE_PATH = ["-P"] if sys.version_info >= (3, 11) else []  # the option is new in 3.11
+GUARDS = {"tools": "Bash", "input": "ls|deploy push"}
 
 
 def wrong_word(call):
@@ -98,7 +99,8 @@ def test_the_override_is_a_real_comment_with_a_reason(tmp_path, command, code):
 
 @pytest.mark.parametrize("broken, code", [("passes", 0), ("holds", 2)])
 def test_a_broken_flow_passes_or_holds_as_its_settings_say(tmp_path, broken, code):
-    assert flows.hook(config(tmp_path, a=spec("breaks", broken=broken), b=spec("wrong_word")), bash("ls")) == code
+    flow = spec("breaks", broken=broken, when_broken=GUARDS)
+    assert flows.hook(config(tmp_path, a=flow, b=spec("wrong_word")), bash("ls")) == code
     assert ("a", "broken") in results(tmp_path)
 
 
@@ -292,7 +294,7 @@ def test_an_alarm_entry_without_a_tool_marks_nothing(tmp_path):
 
 
 def test_a_flow_that_holds_while_broken_has_no_override(tmp_path, capsys):
-    specs = config(tmp_path, a=spec("breaks", broken="holds"))
+    specs = config(tmp_path, a=spec("breaks", broken="holds", when_broken=GUARDS))
     assert flows.hook(specs, bash("ls # meant so: x")) == 2
     assert "meant so" not in capsys.readouterr().err
 
@@ -352,7 +354,7 @@ def test_an_alarm_holds_no_second_command(tmp_path, command, code):
 
 def test_counting_flows_cannot_use_up_the_time_of_one_that_holds(tmp_path):
     counting = {f"c{i}": spec("sleeps", "counts", seconds=1) for i in range(5)}
-    specs = config(tmp_path, **counting, h=spec("wrong_word", broken="holds"))
+    specs = config(tmp_path, **counting, h=spec("wrong_word", broken="holds", when_broken=GUARDS))
     specs["total_seconds"] = 0.6
     assert flows.judge(specs, bash("deploy"))[0][0] == "h: add --dry"
     assert flows.judge(specs, bash("ls"))[0] == []
@@ -363,3 +365,83 @@ def test_a_total_that_is_no_number_stops_nothing(tmp_path):
     for value in (None, "soon"):
         specs["total_seconds"] = value
         assert flows.hook(specs, bash("deploy")) == 2
+
+
+def test_an_alarm_sees_the_command_after_an_ansi_quote(tmp_path):
+    specs = config(tmp_path, a={"moment": {"command": "deploy"}, "say": "not so", "mode": "holds"})
+    assert flows.hook(specs, bash("notes-cli t --urgent true $'it\\'s' $(deploy) 'x'")) == 2
+
+
+@pytest.mark.parametrize("when_broken", [None, {"tools": "Bash"}, [{"tools": "Bash", "input": "ls"}, {}], "ls"])
+def test_a_broken_flow_without_a_pattern_refuses_nothing_and_is_listed(tmp_path, when_broken):
+    specs = config(tmp_path, a=spec("breaks", broken="holds", when_broken=when_broken))
+    assert flows.hook(specs, bash("ls")) == 0
+    assert flows.failed(str(tmp_path / "log.jsonl"))["a"]["broken"]
+
+
+def test_a_broken_flow_refuses_only_the_calls_it_guards(tmp_path):
+    flow = spec("sleeps", broken="holds", seconds=0.1, when_broken={"tools": "Bash", "input": "push"})
+    assert flows.hook(config(tmp_path, a=flow), bash("git status")) == 0
+    assert flows.hook(config(tmp_path, a=flow), bash("git push")) == 2
+
+
+@pytest.mark.parametrize("command, code", [
+    ('notes-cli t --urgent true --text "$(cat /tmp/a.txt)"', 0),
+    ("notes-cli t --urgent true <<'E'\nsay $(deploy) and `x`\nE", 0),
+    ("notes-cli t --urgent true  # see $(deploy)", 0),
+    ('notes-cli t --urgent true --text "$(cat a)" "$(cat b)"', 2),
+    ('notes-cli t --urgent true --text "$(cat a; deploy)"', 2),
+    ('notes-cli t --urgent true "${(e)X}" deploy', 2),
+    ("notes-cli t --urgent true *(e:deploy:)", 2)])
+def test_an_alarm_may_take_its_text_from_a_file(tmp_path, command, code):
+    specs = config(tmp_path, a={"moment": {"command": "notes-cli"}, "say": "not so", "mode": "holds"})
+    assert flows.hook(specs, bash(command)) == code
+
+
+def test_the_flows_of_a_call_share_one_reading_of_the_line(tmp_path, monkeypatch):
+    reads = []
+    real = flows.commandline.steps
+    monkeypatch.setattr(flows.commandline, "steps", lambda *a: reads.append(a) or real(*a))
+    specs = {**config(tmp_path, a=spec("reads"), b=spec("reads"), c=spec("reads")), "alarm": []}
+    flows.judge(specs, bash("echo one"))
+    assert len(reads) == 1
+
+
+def reads(call):
+    call.steps()
+
+
+def takes_a_word(call):
+    call.steps()[0][0]["words"].pop(0)
+
+
+def sees_the_word(call):
+    return flows.Hold("not so") if "deploy" in call.steps()[0][0]["words"] else None
+
+
+def test_a_flow_cannot_change_what_the_next_one_reads(tmp_path):
+    specs = config(tmp_path, a=spec("takes_a_word", "counts"), h=spec("sees_the_word"))
+    assert flows.hook(specs, bash("deploy")) == 2
+
+
+def test_a_list_of_patterns_guards_nothing_and_a_quoted_path_is_one_file(tmp_path):
+    broken = spec("breaks", broken="holds", when_broken={"input": ["push"]})
+    assert flows.hook(config(tmp_path, a=broken), bash("ls")) == 0
+    flow = {"moment": {"command": "notes-cli"}, "say": "not so", "mode": "holds"}
+    assert flows.hook(config(tmp_path, a=flow), bash('notes-cli t --urgent true --text "$(cat "/tmp/a.txt")"')) == 0
+
+
+def test_a_flow_with_a_word_runs_only_when_the_call_holds_it(tmp_path):
+    specs = config(tmp_path, a=spec("breaks", word="push"))
+    flows.hook(specs, bash("git status"))
+    assert results(tmp_path) == []
+    flows.hook(specs, bash("git push"))
+    assert results(tmp_path) == [("a", "broken")]
+
+
+@pytest.mark.parametrize("command", ["ls\ndeploy", 'x "deploy"', "a\tdeploy"])
+def test_a_word_is_searched_in_the_text_as_it_is(tmp_path, command):
+    specs = config(tmp_path, a=spec("wrong_word", word=r"\bdeploy\b"))
+    assert flows.hook(specs, bash(command)) == 2
+    assert flows.outcome(specs, "a", bash(command))[0] == "held"
+    assert flows.outcome(specs, "a", bash("ls"))[0] == "none"
