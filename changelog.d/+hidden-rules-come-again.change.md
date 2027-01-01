@@ -1,0 +1,1 @@
+The `rule_at_act` hook now counts a rule as given only when the conversation shows its heading and its words. A second hook that refuses the same call can hide the words, and such a rule now comes again. When the conversation does not show either way, the rule comes again when it is needed, at most twice.
