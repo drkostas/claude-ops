@@ -360,3 +360,16 @@ def test_an_odd_line_ends(line):
         assert n < 20
         return 1 + sum(count(inner, n + 1) for cmd, _ in commandline.steps(text, "/tmp") if (inner := commandline.inner_line(cmd)))
     assert count(line) < 20
+
+
+def test_variables_that_name_each_other_end_soon():
+    """Each of them stood for all the others, in every order."""
+    line = "; ".join(f"X{i}='" + "; ".join(f"$X{j} a" for j in range(9) if j != i) + "'" for i in range(9)) + "; $X0"
+    began = time.process_time()
+    assert len(_all_lines(line)) < 200
+    commandline.published_from(line, "/tmp")
+    assert time.process_time() - began < 1
+
+
+def test_a_line_in_a_variable_of_a_line_in_a_variable_is_read():
+    assert "one two b" in _all_lines("Y='one two'; X='$Y b'; $X")

@@ -1886,8 +1886,9 @@ def inner_line(cmd: dict) -> str | None:
     if whole:
         name = whole.group(1) or whole.group(2)
         value = cmd["names"].get(name)
-        # without its own name, so that a value that holds it ends here
-        return _with_names(" ".join([value, *map(shlex.quote, words[1:])]), {n: v for n, v in cmd["names"].items() if n != name}
+        # a line of a line that holds variables again is not followed, since values that name each other would never end
+        return _with_names(" ".join([value, *map(shlex.quote, words[1:])]), {n: v for n, v in cmd["names"].items()
+                                                                             if n != name and not ("$" in v and re.search(r"\s", v))}
                            ) if value and re.search(r"\s", value.strip()) else None
     if words[:1] == ["$"]:
         text = _printed(words[1:]) if words[1:] else None
