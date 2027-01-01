@@ -60,7 +60,7 @@ LOCAL = re.compile(r"\b[a-z][a-z0-9+.-]{0,20}://[^/\s:@\"'<>{}$*]{1,100}:[^/\s@\
 #: `host=` in the query and a text that the shell joins to the host name another place, so none of these passes.
 EXAMPLE_HOST = re.compile(r"(?i)\b[a-z][a-z0-9+.-]{0,30}://[^/\s:@\"'<>{}$*]{1,200}:[^/\s@\"'<>{}$*]{1,200}@"
                           r"(?:(?:[a-z0-9-]{1,63}\.){0,8}example\.(?:com|org|net)|(?:[a-z0-9-]{1,63}\.){1,8}(?:example|invalid|test))"
-                          r"(?=$|[/:?#\s;)\]}>|]|[\"'](?=[\s,)}\];]|$)|`(?![a-z.]|\$\())"
+                          r"(?=$|[/:?#\s;)\]}>|]|[\"'](?=[\s,)}\];]|$)|`(?!\.?[a-z]|\$\())"
                           r"(?![^/?#\s\"'`]*[,@])(?!\S{0,500}[?&]host(?:addr)?=)")
 
 
