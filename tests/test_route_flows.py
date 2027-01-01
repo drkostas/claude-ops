@@ -37,7 +37,9 @@ def test_the_record_is_asked_before_the_first_look_for_a_fault(tmp_path):
     settings = {"commands": r"\blaunchctl list\b", "tool": "mcp__record__whats_wrong"}
     look = lambda command: outcome("ask_first", "Bash", {"command": command}, settings, transcript_path=str(talk))
     assert look("launchctl list | grep x") == "held"
-    assert look("echo 'launchctl list'") == "none"
+    for harmless in ("echo launchctl list", "man launchctl list", "git log --grep 'launchctl list'"):
+        assert look(harmless) == "none", harmless
+    assert look("cd /tmp && sudo launchctl   list") == "held"
     talk.write_text("x" * ((1 << 20) - 5) + '"name":"mcp__record__whats_wrong"\n')
     assert look("launchctl list") == "passed"
 

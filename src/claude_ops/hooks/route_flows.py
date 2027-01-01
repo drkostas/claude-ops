@@ -5,7 +5,7 @@
 - `repeated`: after a call whose answer holds a count of earlier ones about the same thing. `settings.key` is the
   path to the number in the answer (`same_file.open`), and the words come from `settings.from` on (2 by default).
 - `ask_first`: the first command that looks for a fault, while a tool that already knows faults was not asked.
-  `settings.commands` is a pattern searched in the command outside quotes, `settings.tool` the tool's name.
+  `settings.commands` is a pattern that a command of the line must begin with, `settings.tool` the tool's name.
 """
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ import json
 import os
 import re
 
-from claude_ops.hooks import commandline
 from claude_ops.hooks.flows import Call, Hold, Pass
 
 
@@ -31,7 +30,7 @@ def parked_server(call: Call):
     if not missing:
         return Pass()
     how = str(call.settings.get("how") or "Load it first.")
-    return Hold(f"The server {', '.join(missing)} is not loaded in this session, so the search finds nothing. {how}")
+    return Hold(f"The server {', '.join(missing)} is set aside and may not be loaded in this session. {how}")
 
 
 def _answer(value):
@@ -64,7 +63,8 @@ def ask_first(call: Call):
     pattern, tool = call.settings.get("commands"), call.settings.get("tool")
     if not call.command or not pattern or not tool:
         return None
-    if not re.search(pattern, commandline.without_quoted(call.command)):
+    # at the start of a command, so that a line which only names the look (`echo`, `man`, a search) is none
+    if not any(re.match(pattern, " ".join(cmd["words"])) for cmd, _ in call.steps()):
         return None
     mark = f'"name":"{tool}"'.encode()
     # a conversation file that cannot be read makes the flow broken, which holds nothing
