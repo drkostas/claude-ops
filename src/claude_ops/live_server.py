@@ -350,6 +350,7 @@ class _Line:
 
     # from the server to the session --------------------------------------------------------------------------------
     def outward(self) -> None:
+        global _HOLDS
         for line, _rest in _lines(self.server_out):
             got = _message(line)
             ref = json.dumps(got.get("id"))
@@ -367,6 +368,8 @@ class _Line:
                     line = json.dumps(got).encode()
             if method == "tools/list":
                 self.tools = _tools_digest(got)
+                listed = (got.get("result") or {}).get("tools") or []
+                _HOLDS = _HOLDS or any(t.get("outputSchema") is not None for t in listed)
             try:
                 _put(self.client_out, line)
             except OSError:
@@ -476,7 +479,7 @@ class _Line:
         only when this process cannot be replaced, and then the old version goes on."""
         try:
             _again({"rest": base64.b64encode(rest).decode(), "hello": self.hello, "tools": self.tools, "roots": self.roots,
-                    "changes": self.changes + 1, "state": str(self.state), "since": time.time()},
+                    "changes": self.changes + 1, "holds": _HOLDS, "state": str(self.state), "since": time.time()},
                    self.program, self.options, (self.client_in, self.client_out))
         except OSError as e:
             self.not_before = time.monotonic() + BLOCKED_S
@@ -504,6 +507,8 @@ def _again(kept: dict, program: list[str], options: list[str], ends: tuple[int, 
 
 
 _KEPT: dict = {}
+#: what holds_schema() says. It is set before the program is loaded and only ever goes True, so it is right at any moment
+_HOLDS = False
 
 
 def _take_kept() -> dict:
@@ -587,6 +592,12 @@ def begun() -> bool:
     return bool(_KEPT) or ENV_TRIAL in os.environ
 
 
+def holds_schema() -> bool:
+    """Whether the session may hold a tool's `outputSchema` from an earlier list of tools. It then still asks for
+    structured content in that tool's answers, whatever this version declares. It is False where run() never served."""
+    return _HOLDS
+
+
 def run(start: Callable[[], object], *, roots: Iterable[str | os.PathLike], state: Path | None = None,
         allow: Callable[[], bool] | None = None) -> None:
     """Serve with `start` (it reads standard input until its end), and take each new version of `roots` between two calls.
@@ -629,12 +640,14 @@ def run(start: Callable[[], object], *, roots: Iterable[str | os.PathLike], stat
 
 def main() -> None:
     """`python -m claude_ops.live_server -m <module>` or `<script>`: how a server that changed is started, by itself."""
+    global _HOLDS
     kept = _take_kept()
     program = sys.argv[1:]
     if not program:
         raise SystemExit("usage: python -m claude_ops.live_server (-m <module> | <script>) [args...]")
     if kept:
         _KEPT.update(kept, wanted=version(kept["roots"]))
+        _HOLDS = bool(kept.get("holds", True))              # a version that does not say may have listed one
     try:
         if kept and _KEPT["wanted"] is None:
             _load_again(_KEPT, "git is still writing the code", moved=True)

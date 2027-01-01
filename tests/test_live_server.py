@@ -484,6 +484,78 @@ def test_a_library_that_closes_its_output_ends_well(repo, tmp_path):
     assert s.close() == 0
 
 
+def declaring(version, schema=False, front=""):
+    """A server that says in each answer what holds_schema() said when `start` began."""
+    text = SERVER.format(version=version, tools=["a"]).replace("def start():\n", "def start():\n    held = live_server.holds_schema()\n")
+    text = text.replace('"pid": os.getpid(), ', '"pid": os.getpid(), "held": held, ')
+    if schema:
+        text = text.replace('{"name": n}', '{"name": n, "outputSchema": {"type": "object"}}')
+    return front + text
+
+
+def declared_first(repo, tmp_path, **how):
+    publish(repo, "one", server=declaring("one", **how))
+    old = time.time() - 3600
+    os.utime(repo / ".git" / "HEAD", (old, old))
+    s = Session(repo, tmp_path)
+    s.hello()
+    return s
+
+
+def test_a_new_version_knows_that_the_session_was_given_an_output_schema(repo, tmp_path):
+    s = declared_first(repo, tmp_path, schema=True)
+    assert s.ask()["held"] is False                                   # nothing was listed when it started
+    once = tmp_path / "once"                                          # and "two" is loaded a second time
+    publish(repo, "two", server=declaring("two", front=f"import os\nfrom pathlib import Path\n"
+            f"if not os.environ.get('CLAUDE_OPS_LIVE_TRIAL') and not Path({str(once)!r}).exists():\n"
+            f"    Path({str(once)!r}).write_text('x')\n    raise ImportError('mixed')\n"))
+    got = s.ask()
+    assert once.exists() and got["said"] == ["two"] * 3 and got["held"] is True
+    s.ask("tools/list")                                               # a list without one takes nothing back
+    early = tmp_path / "early"                                        # what it says while run() still reads the version
+    publish(repo, "three", server=declaring("three", front=f"from claude_ops import live_server as l\nread = l.version\n"
+            f"def version(roots):\n    with open({str(early)!r}, 'a') as f:\n        print(l.holds_schema(), file=f)\n"
+            f"    return read(roots)\nl.version = version\n"))
+    got = s.ask()
+    assert got["said"][0] == "three" and got["held"] is True
+    assert early.read_text().split()[0] == "True"
+    assert s.close() == 0
+
+
+def test_only_a_list_that_reached_the_session_counts(repo, tmp_path):
+    s = declared_first(repo, tmp_path)
+    publish(repo, "two", server=declaring("two"))
+    got = s.ask()
+    assert got["said"][0] == "two" and got["held"] is False
+    publish(repo, "three", server=declaring("three", schema=True))    # listed by the change itself, unseen by the session
+    assert s.ask()["said"][0] == "three"
+    publish(repo, "four", server=declaring("four"))
+    got = s.ask()
+    assert got["said"][0] == "four" and got["held"] is False
+    publish(repo, "five", server=declaring("five", schema=True))
+    s.ask()
+    s.ask("tools/list")                                               # now the session has it
+    publish(repo, "six", server=declaring("six"))
+    got = s.ask()
+    assert got["said"][0] == "six" and got["held"] is True
+    assert s.close() == 0
+
+
+def test_a_handover_that_does_not_say_counts_as_a_held_schema(repo, tmp_path):
+    older = ("from claude_ops import live_server as l\nagain = l._again\n"
+             "l._again = lambda kept, *a: again({k: v for k, v in kept.items() if k != 'holds'}, *a)\n")
+    s = declared_first(repo, tmp_path, front=older)
+    assert s.ask()["held"] is False
+    publish(repo, "two", server=declaring("two"))
+    got = s.ask()
+    assert got["said"][0] == "two" and got["held"] is True
+    assert s.close() == 0
+
+
+def test_without_run_no_schema_is_held():
+    assert ls.holds_schema() is False
+
+
 def test_the_module_says_how_it_is_started():
     got = subprocess.run([sys.executable, "-m", "claude_ops.live_server"], capture_output=True, text=True,
                          env={**os.environ, "PYTHONPATH": SRC})
