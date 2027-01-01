@@ -13,7 +13,7 @@ import threading
 import pytest
 
 from claude_ops import cli
-from claude_ops.hooks import commandline
+from claude_ops.hooks import chain, commandline
 from claude_ops.hooks import no_session_links as nsl
 
 FAKE_ID = "0d0e0f10-1111-4222-8333-444455556666"
@@ -1231,3 +1231,96 @@ def test_an_id_in_the_code_itself_is_seen(tmp_path):
     line = "python3 -c \"open('made.md','w').write('see " + FAKE_ID + "')\"; " + GH_ISSUE + "--body-file made.md"
     assert nsl.check(bash(line, tmp_path)) is not None
     assert nsl.check(bash(line.replace(FAKE_ID, "a plain text"), tmp_path)) is None
+
+
+# --- a co-author trailer that names Claude ------------------------------------------------------
+
+# built from parts, as every text here that the hook refuses
+ADDRESS = "noreply@" + "anthropic.com"
+COAUTHOR = "Co-Authored-" + "By: " + "Claude <" + ADDRESS + ">"
+NAMES_CLAUDE = [
+    COAUTHOR,
+    COAUTHOR.lower(),
+    COAUTHOR.upper(),
+    "  Co-authored-" + "by: Claude Opus 4 <someone@example.org>",
+    "Co-Authored-" + "By=Claude",
+    "Co-Authored-" + "By: Helper <" + ADDRESS + ">",
+    "Co-authored-" + "by: " + ADDRESS,
+    "Signed-off-" + "by: Helper <" + ADDRESS.upper() + ">",
+]
+NAMES_NOBODY_REFUSED = [
+    "Co-Authored-" + "By: Ada Lovelace <ada@example.org>",
+    "Co-Authored-" + "By: Claudia Smith <claudia@example.org>",
+    "Co-Authored-" + "By: Helper <noreply@example.org>",
+    "Co-Authored-" + "By: Helper <" + ADDRESS + ".example.org>",
+    "Claude Code reads the settings file. Ask Claude about it.",
+    "Claude: a model made by Anthropic",
+    "Refuse the `" + COAUTHOR + "` trailer",
+    "> " + COAUTHOR,
+    "Note: mail from " + ADDRESS + " lands in spam",
+]
+
+
+def refused(payload):
+    return nsl.check(payload, refuse_coauthor=True)
+
+
+@pytest.mark.parametrize("line", NAMES_CLAUDE)
+def test_a_trailer_that_names_claude_is_refused_only_with_the_switch(repo, line):
+    call = bash(f"git commit -m 'subject\n\n{line}'", repo)
+    assert refused(call) == "this would put a co-author trailer that names Claude into git, GitHub or a file"
+    assert nsl.check(call) is None
+
+
+@pytest.mark.parametrize("line", NAMES_NOBODY_REFUSED)
+def test_another_co_author_and_talk_about_claude_go_through(repo, line):
+    assert refused(bash(f"git commit -m 'subject\n\n{line}'", repo)) is None
+    (repo / "b.txt").write_text(line + "\n")
+    assert refused(bash("git add b.txt && git commit -m ok", repo)) is None
+
+
+@pytest.mark.parametrize("command", [
+    'git commit -m subject -m "{t}"',
+    'git commit -m ok --trailer "{t}"',
+    'git commit -F - <<EOF\nsubject\n\n{t}\nEOF',
+    'git tag -a v1 -m "{t}"',
+    'gh pr create --title t --body "{t}"',
+    'gh pr create --title t --body-file msg.md',
+    'gh issue create --title t --body "{t}"',
+    'gh issue comment 5 --body "{t}"',
+    'gh release create v1 --notes "{t}"',
+])
+def test_every_message_a_command_sends_is_read_for_the_trailer(repo, command):
+    (repo / "msg.md").write_text("subject\n\n" + COAUTHOR + "\n")
+    call = bash(command.format(t=COAUTHOR), repo)
+    assert "a co-author trailer that names Claude" in refused(call)
+    assert nsl.check(call) is None
+
+
+def test_a_file_a_write_a_github_call_and_a_push_are_judged_as_for_a_session_link(repo, tmp_path):
+    (repo / "test_x.py").write_text('MESSAGE = """subject\n\n' + COAUTHOR + '\n"""\n')
+    assert "test_x.py:3" in refused(bash("git add test_x.py && git commit -m ok", repo))
+    write = {"tool_name": "Write", "tool_input": {"file_path": str(repo / "n.md"), "content": COAUTHOR}}
+    call = {"tool_name": "mcp__github__create_pull_request", "tool_input": {"body": "text\n\n" + COAUTHOR}}
+    for payload in (write, call):
+        assert refused(payload) and nsl.check(payload) is None
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    git(repo, "remote", "add", "origin", str(bare))
+    git(repo, "commit", "-q", "--allow-empty", "-m", "subject\n\n" + COAUTHOR)
+    assert refused(bash("git push origin HEAD", repo)) == \
+        "this push would publish a co-author trailer that names Claude in a commit message"
+    assert nsl.check(bash("git push origin HEAD", repo)) is None
+
+
+def test_the_switch_is_an_argument_of_the_hook_and_lasts_one_call(repo, monkeypatch, capsys):
+    payload = json.dumps(bash(f'git commit -m "{COAUTHOR}"', repo))
+    monkeypatch.setattr("sys.stdin", io.StringIO(payload))
+    assert nsl.main(["--refuse-coauthor"]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("Blocked:") and "names Claude as an author" in err and "session id" not in err
+    monkeypatch.setattr("sys.stdin", io.StringIO(payload))
+    assert nsl.main([]) == 0
+    step = [{"module": "claude_ops.hooks.no_session_links", "args": ["--refuse-coauthor"]}]
+    ran = chain.run_module(step[0]["module"], step[0]["args"], payload)
+    assert ran[0] == 2 and ran[2].startswith("Blocked:")

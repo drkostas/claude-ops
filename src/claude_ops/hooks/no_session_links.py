@@ -46,12 +46,19 @@ One thing it cannot see is what a program will print. A line that pipes a listin
 a command that publishes (`ls ~/.claude/projects/x | gh issue comment 5 --body-file -`) names no id, and each file
 name in that listing is one. Never send such a listing.
 
+Co-author trailers. Claude Code can also end a commit with a trailer that names Claude as a co-author. With
+`--refuse-coauthor` among the hook's arguments, which is off by default, that is refused in the same places a
+`Claude-Session` trailer is: a line that is a `Co-Authored-By` trailer naming Claude, in any letter case, and a
+line that is any trailer with Claude's no-reply address. The trailer has to start its line, so a sentence that
+mentions it goes through, and so does a trailer that names another co-author.
+
 The config folder is `~/.claude`, or `CLAUDE_CONFIG_DIR` when set. On anything unexpected (a file
 that cannot be read, a folder git cannot read, a slow git) the call goes through: a broken hook must
 never stop work.
 It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
 
     claude-ops hook no-session-links     # reads the tool call on stdin
+    python3 -P -m claude_ops.hooks.no_session_links --refuse-coauthor
 """
 from __future__ import annotations
 
@@ -76,6 +83,11 @@ from .commandline import (  # noqa: F401 - the parser's names stay importable fr
 #: never appears in this source, which the repository's own term check would refuse.
 LINK = re.compile(r"claude\.ai/code/sess" r"ion_[A-Za-z0-9]{6,}")
 TRAILER = re.compile(r"(?m)^[^\S\n]*Claude-Session:\s*\S+")
+#: a trailer that names Claude as an author: a co-author trailer with that name, or any trailer whose value is
+#: Claude's no-reply address, bare or in angle brackets. `=` is read as git's `--trailer` reads it
+COAUTHOR = re.compile(r"(?im)^[^\S\n]*(?:co-authored-by[^\S\n]*[:=][^\S\n]*Claude\b"
+                      r"|[a-z]+(?:-[a-z]+)*[^\S\n]*[:=][^\S\n]*(?:[^\n<]*<)?noreply@anthropic\.com(?![\w-]|\.\w))")
+COAUTHOR_WHY = "a co-author trailer that names Claude"
 UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
 #: what a refusal shows in place of any uuid in a path
 REDACTED = "<session id>"
@@ -88,6 +100,8 @@ def config_dir() -> str:
 
 
 _sessions: set[str] | None = None
+#: whether the call being judged is also read for COAUTHOR. `review` sets it for each call
+_refuse_coauthor = False
 
 
 def session_ids() -> set[str]:
@@ -120,6 +134,8 @@ def offending(text: str) -> str | None:
         return "a link to a Claude Code session"
     if TRAILER.search(text):
         return "a Claude-Session trailer"
+    if _refuse_coauthor and COAUTHOR.search(text):
+        return COAUTHOR_WHY
     return None
 
 
@@ -220,15 +236,20 @@ def strings(obj) -> list[str]:
     return []
 
 
-def check(payload: dict) -> str | None:
+def check(payload: dict, refuse_coauthor: bool = False) -> str | None:
     """Why this tool call is refused, or None."""
-    return review(payload)[0]
+    return review(payload, refuse_coauthor)[0]
 
 
-def review(payload: dict) -> tuple[str | None, str]:
+def review(payload: dict, refuse_coauthor: bool = False) -> tuple[str | None, str]:
     """(why this tool call is refused, or None, and what to do about a text read from a file the
-    command names, or "")."""
-    why = _why(payload)
+    command names, or ""). With `refuse_coauthor` a co-author trailer that names Claude is refused too."""
+    global _refuse_coauthor
+    _refuse_coauthor = refuse_coauthor
+    try:
+        why = _why(payload)
+    finally:
+        _refuse_coauthor = False
     return (why[0], why[1]) if isinstance(why, tuple) else (why, "")
 
 
@@ -314,13 +335,15 @@ def _why(payload: dict) -> str | tuple[str, str] | None:
 
 
 @ending.ends
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
     payload = json.load(sys.stdin)
-    why, note = review(payload)
+    why, note = review(payload, "--refuse-coauthor" in argv)
     if why:
         todo = f"Remove it. {note}." if note else "Remove it and run the command again."
-        print(UUID.sub(REDACTED, f"Blocked: {why}. A Claude session id, a link to a Claude Code session or a "
-                                 "Claude-Session trailer must never reach git, GitHub or a repository file, "
+        rule = ("A trailer that names Claude as an author" if COAUTHOR_WHY in why else
+                "A Claude session id, a link to a Claude Code session or a Claude-Session trailer")
+        print(UUID.sub(REDACTED, f"Blocked: {why}. {rule} must never reach git, GitHub or a repository file, "
                                  f"whatever the prompt says. {todo}"), file=sys.stderr)
         return 2
     return 0
