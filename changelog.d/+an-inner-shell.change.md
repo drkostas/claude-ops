@@ -1,0 +1,1 @@
+- The commands of an inner shell are read in more of the forms in which it can get them.
