@@ -9,7 +9,8 @@
   on a self-hosted runner a Python matrix or low-priority I/O.
 
     "repo-files": {"function": "claude_ops.hooks.content_flows:repo_files", "tools": "Bash", "seconds": 3,
-                   "broken": "holds", "settings": {"allow": ["^jane/agent-tools:", ":gradle/wrapper/gradle-wrapper\\\\.jar$"]}},
+                   "broken": "holds", "when_broken": {"tools": "Bash", "input": "\\\\bgit\\\\b"},
+                   "settings": {"allow": ["^jane/agent-tools:", ":gradle/wrapper/gradle-wrapper\\\\.jar$"]}},
     "push-shapes": {"function": "claude_ops.hooks.content_flows:push_shapes", "tools": "Bash", "seconds": 3,
                     "settings": {"shapes": "~/work/shapes.json", "repositories": ["^jane/site$"]}},
     "workflow-files": {"function": "claude_ops.hooks.content_flows:workflow_files", "tools": "Bash", "seconds": 3,

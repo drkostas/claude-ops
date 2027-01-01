@@ -1,0 +1,1 @@
+- The example settings of `content_flows` name the calls that `"broken": "holds"` refuses, which the frame asks for since `when_broken`.

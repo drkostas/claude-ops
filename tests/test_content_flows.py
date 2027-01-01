@@ -233,7 +233,8 @@ def test_a_big_binary_hides_no_line_and_output_that_is_cut_is_said(judge, tmp_pa
 
 
 def test_an_unknown_visibility_holds_when_the_settings_say_so(judge, tmp_path):
-    got, said = judge("repo_files", make(tmp_path, "unknown", {"CLAUDE.md": "x"}), COMMIT, broken="holds")
+    got, said = judge("repo_files", make(tmp_path, "unknown", {"CLAUDE.md": "x"}), COMMIT, broken="holds",
+                      when_broken={"tools": "Bash", "input": r"\bgit\b"})
     assert got in ("broken", "held") and "GitHubDidNotAnswer" in said[0]
 
 
