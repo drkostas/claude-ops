@@ -1,0 +1,1 @@
+- A password in an address of a host reserved for examples (`example.com`, `.test`, `.invalid`) is no longer taken for a key in a call.
