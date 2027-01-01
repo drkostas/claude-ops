@@ -340,7 +340,10 @@ def bracket_after(text: str, i: int) -> int | None:
 def end_of_substitution(text: str, i: int) -> int | None:
     """Where the substitution ends whose text begins at `i`. When the quotes in it do not pair, the brackets alone are
     counted, so that it is still read."""
-    end = bracket_after(text, i)
+    try:
+        end = bracket_after(text, i)
+    except RecursionError:                         # a thousand `"$(` in each other
+        end = None
     if end is not None:
         return end
     depth = 0

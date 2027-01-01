@@ -146,7 +146,8 @@ def _on_one_line(line: str) -> str:
 def _files_made(line: str) -> tuple[str, list[str]]:
     """The line with a name in place of each `<(...)`, and what stood inside them."""
     out, inside, i = [], [], 0
-    while (at := line.find("<(", i)) >= 0 and (end := commandline.end_of_substitution(line, at + 2)) is not None:
+    read = commandline.without_heredoc_bodies(line)               # an apostrophe in a body opens no quote
+    while (at := line.find("<(", i)) >= 0 and (end := commandline.end_of_substitution(read, at + 2)) is not None:
         out += [line[i:at], f"{MADE_FILE}{len(inside)}"]
         inside.append(line[at + 2:end])
         i = end + 1
@@ -156,8 +157,9 @@ def _files_made(line: str) -> tuple[str, list[str]]:
 def _caught(line: str) -> str:
     """The line without each `NAME=$(...)`, whose output the variable takes, unless an `echo` says it."""
     out, i = [], 0
+    read = commandline.without_heredoc_bodies(line)
     while m := VARIABLE.search(line, i):
-        end = commandline.end_of_substitution(line, m.end())
+        end = commandline.end_of_substitution(read, m.end())
         if end is None:
             break
         j = end + 1
