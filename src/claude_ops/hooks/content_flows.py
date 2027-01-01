@@ -24,6 +24,12 @@ what GitHub said.
 
 The steps of a line are followed in order, since none of them has run yet: what `git add`, `git rm`, `git restore
 --staged`, `git reset`, `rm`, a new branch and `--amend` change before the commit, and the commits before a push.
+Before a step that is not followed exactly (another branch, `reset --hard` or with a commit, `checkout` or `restore` of
+files, `stash`, a name only the shell knows), nothing is guessed: a commit after it passes, and after another branch or
+base a push passes too.
+
+Known limits: a file that is deleted and made again on the same line (`rm -r out && make && git add out`) counts as
+deleted. A matrix that mixes a self-hosted and a hosted runner counts the Python versions of both.
 
 When git or GitHub does not answer, or answers more than is read, the flow raises and the frame does what its `broken` says. Commits that a script
 makes are not seen here, and a push still reads their lines.
@@ -31,6 +37,7 @@ makes are not seen here, and a push still reads their lines.
 from __future__ import annotations
 
 import fnmatch
+import glob
 import os
 import re
 import shlex
@@ -56,6 +63,9 @@ LOW_IO = re.compile(r"\btaskpolicy\b[^\n]*\s(?:-b\b|-[dg]\s*(?:throttle|utility|
                     r"|\bProcessType\b\W+(?:string\W+)?Background")
 DIFF = ["--no-color", "--no-ext-diff", "--no-textconv", "-U0", "--src-prefix=a/", "--dst-prefix=b/"]
 HOUR_S = 3600
+#: the git commands that change what the next commit takes. `pull`, `merge` and `rebase` keep the files that are not
+#: committed yet, so they need no step
+STEPS = ("add", "stage", "rm", "restore", "reset", "checkout", "switch", "stash", "mv", "clean", "apply")
 #: how many new files of one commit are opened to see whether they are programs under another name
 LOOKS = 1000
 NAMED = 4
@@ -179,6 +189,8 @@ class Tree:
         self.removed: list[str] = []               # what the line took out of the index, as absolute paths
         self.untracked: set[str] = set()
         self.made: list[Commit] = []
+        self.unclear = False                       # a step left the files of the next commit unknown
+        self.lost = False                          # and this one which commit it comes after
         self._files: dict[str, tuple[bool, bool]] | None = None
 
     @property
@@ -197,11 +209,11 @@ class Tree:
         found = list(zip(words[::2], words[1::2]))
         return {p: s == "A" for s, p in found if s != "D"}, [p for s, p in found if s == "D"]
 
-    def move(self, base: str, keep: bool = True) -> None:
-        """The next commit comes after `base`. `keep` is whether the index stays as it is."""
-        held = [p for p, (_, index) in self.files.items() if not index and p not in self.untracked] if keep else []
-        untracked = {p: self.files[p] for p in self.untracked if p in self.files} if keep else {}
-        self.base, self._files = base, None if keep else {}
+    def amend(self, base: str) -> None:
+        """The next commit replaces the last one, so it comes after `base`. The index stays as it is."""
+        untracked = {p: self.files[p] for p in self.untracked if p in self.files}
+        held = [p for p, (_, index) in self.files.items() if not index and p not in untracked]
+        self.base, self._files = base, None
         if held:
             now = self._status(cl.Git(self.top, self.g.globals), base, "--", *held)[0]
             for p in held:
@@ -212,11 +224,12 @@ class Tree:
     def take(self, g: cl.Git, specs: list[str], gone: list[str], others: bool, force: bool = False) -> None:
         """What `git add` of these pathspecs stages (all tracked files for none of them). `gone` was deleted on the line."""
         changed, deleted = self._status(g, self.base, *(["--", *specs] if specs else []))
-        new = cl.untracked_files(g, specs, force) if others else []
+        # a name with a slash at its end is a repository inside this one, and git records only which commit it is at
+        new = [p for p in cl.untracked_files(g, specs, force) if not p.endswith("/")] if others else []
         self.untracked.update(new)
         for p, is_new in {**changed, **dict.fromkeys(new, True)}.items():
             self.files[p] = (is_new, False)
-        plain = [s.removeprefix(":(glob)") for s in specs]
+        plain = [s.removeprefix(":(literal)") for s in specs]
         named = [self.real] if not specs or ":/" in specs else [_real(os.path.join(g.cwd, s)) for s in plain]
         missing = [p for p in self.files if gone and _under(gone, self.full(p)) or not os.path.lexists(self.full(p))]
         for p in [*deleted, *(p for p in missing if _under(named, self.full(p)))]:
@@ -228,10 +241,13 @@ class Tree:
             del self.files[p]
 
     def commit(self, g: cl.Git, plan: dict, names: dict, gone: list[str], amend: bool) -> Commit:
+        if self.unclear or self.lost:
+            self.lost = self.lost or amend
+            return Commit(g, self.top, self.base, {}, set())
         if amend and not self.made and g.run("rev-parse", "--verify", "--quiet", "HEAD^2") is None:
             parent = g.run("rev-parse", "--verify", "--quiet", f"{self.base}^")
-            self.move(parent.decode().strip() if parent else _ask(g, "hash-object", "-t", "tree", os.devnull).strip())
-        named = [_spec(p, names, "") for p in plan["paths"]]
+            self.amend(parent.decode().strip() if parent else _ask(g, "hash-object", "-t", "tree", os.devnull).strip())
+        named = [cl.expand(p, names) for p in plan["paths"]]
         if named and not plan["include"]:
             files = {p: (new, False) for p, new in self._status(g, self.base, "--", *named)[0].items()}
             self.drop([self.full(p) for p in files])
@@ -243,11 +259,14 @@ class Tree:
         return self.made[-1]
 
 
-def _spec(word: str, names: dict, command: str) -> str:
-    """A pathspec as git gets it: a `*` outside quotes is the shell's, and stays inside one folder."""
-    word = cl.expand(word, names)
-    quoted = f"'{word}'" in command or f'"{word}"' in command
-    return f":(glob){word}" if "*" in word and command and not quoted and not word.startswith((":", "/")) else word
+def _specs(words: list[str], names: dict, here: str, command: str) -> list[str]:
+    """The pathspecs as git gets them: a pattern outside quotes is the shell's, which gives git the names it matches."""
+    out = []
+    for word in (cl.expand(w, names) for w in words):
+        shells = re.search(r"[*?\[]", word) and not word.startswith(":") and f"'{word}'" not in command and f'"{word}"' not in command
+        out += [f":(literal){p}" for p in glob.glob(word, root_dir=here, recursive=True)] if shells else []
+        out += [] if shells and out else [word]
+    return out
 
 
 class Line:
@@ -285,8 +304,9 @@ class Line:
         for cmd, here in cl.steps(command, cwd):
             words, names = cmd["words"], cmd["names"]
             program = os.path.basename(words[0])
-            if program in ("rm", "trash"):
-                self.gone += [_real(os.path.join(here, cl.expand(w, names))) for w in words[1:] if not w.startswith("-")]
+            if program in ("rm", "trash", "mv"):
+                plain = [cl.expand(w, names) for w in words[1:] if not w.startswith("-")]
+                self.gone += [_real(os.path.join(here, w)) for w in (plain[:-1] if program == "mv" else plain)]
             inv = cl.parse_git(words[1:], here, names) if program == "git" else None
             if inv is None:
                 inner = cl.inner_line(cmd) if depth and program != "git" else None
@@ -295,7 +315,7 @@ class Line:
                 continue
             if inv["sub"] == "init":
                 self.init(inv)
-            if inv["sub"] not in ("add", "stage", "rm", "restore", "reset", "checkout", "switch", "commit", "push"):
+            if inv["sub"] not in (*STEPS, "commit", "push"):
                 continue
             found = self.tree(inv)
             if found is None:
@@ -320,28 +340,46 @@ class Line:
             plan = cl.add_plan({**inv, "sub": "add"})
             if plan is None:
                 return
-            specs = [_spec(p, names, command) for p in plan["paths"]] or ([":/"] if plan["sweeping"] else [])
+            specs = _specs(plan["paths"], names, inv["dir"], command) or ([":/"] if plan["sweeping"] else [])
             update = any(a == "--update" or re.fullmatch(r"-[a-zA-Z]*u[a-zA-Z]*", a) for a in args)
             if specs:
                 tree.take(g, specs, self.gone, others=not update, force=plan["force"])
-        elif sub == "rm":
-            tree.drop(full)
-            tree.removed += full
-        elif sub == "restore":
-            if "--staged" in args or "-S" in args:
-                tree.drop([_real(tree.top)] if {".", ":/"} & set(plain) else full)
-        elif sub == "reset":
-            first = plain[:1] if plain and not os.path.lexists(full[0]) and args[args.index(plain[0]) - 1:][:1] != ["--"] else []
-            commit = self.commit_of(g, first[0]) if first else None
-            if len(plain) > len(first):                       # with paths it only takes them out of the index
-                tree.drop([_real(tree.top)] if {".", ":/"} & set(plain) else full)
+        elif sub in ("checkout", "switch"):
+            made = {"-b", "-B", "-c", "-C"} & set(args)
+            start = plain[1:] if made else plain
+            if "--" in args or len(start) > 1 or start and os.path.lexists(full[-1]):
+                tree.unclear = True                           # files as another commit or the index has them
+            elif start and start != ["HEAD"] or "--orphan" in args or not plain:
+                now = self.commit_of(g, "HEAD")
+                tree.lost = tree.lost or not start or now is None or self.commit_of(g, start[0]) != now
+        elif sub in ("rm", "restore", "reset"):
+            tree.unclear = tree.unclear or any("$" in a or "`" in a or a.startswith(":") for a in plain)
+            if sub == "rm":
+                tree.drop(full)
+                tree.removed += full
+            elif sub == "restore":
+                if any(re.match(r"-[a-zA-Z]*[sWp]|--(source|worktree|patch)", a) for a in args) or not {"--staged", "-S"} & set(args):
+                    tree.unclear = True
+                tree.drop(full)
             else:
-                tree.move(commit or tree.base, keep="--soft" in args)
-        elif "--" not in args:                                # a checkout or switch, to a branch or to a new one
-            start = plain[1:] if {"-b", "-B", "-c", "-C"} & set(args) else plain
-            commit = self.commit_of(g, start[0]) if start and not os.path.lexists(os.path.join(inv["dir"], start[0])) else None
-            if commit:
-                tree.move(commit)
+                self.reset(tree, args, plain, full)
+        else:
+            tree.unclear = True
+
+    @staticmethod
+    def reset(tree: Tree, args: list[str], plain: list[str], full: list[str]) -> None:
+        """`git reset` of the whole index or of files in it. With another commit than HEAD the base is not known."""
+        before = [a for a in (args[:args.index("--")] if "--" in args else args) if not a.startswith("-")]
+        if before[:1] == ["HEAD"]:
+            plain, full = plain[1:], full[1:]
+        elif before and ("--" in args or not os.path.lexists(full[0])):
+            tree.lost = True
+        if {"--hard", "--merge", "--keep", "-p", "--patch"} & set(args):
+            tree.lost = True
+        elif plain:
+            tree.drop(full)
+        elif "--soft" not in args:
+            tree.files.clear()
 
     @staticmethod
     def commit_of(g: cl.Git, name: str) -> str | None:
@@ -413,10 +451,13 @@ def _unpushed(plan: dict, tree: Tree) -> Iterator[tuple[str, list[cl.Row]]]:
 def push_shapes(call: Call) -> Hold | Pass | None:
     if not call.settings.get("shapes") or not re.search(r"\bgit\b.*\bpush\b", call.command, re.S):
         return None
-    shapes, found = None, []
+    seen, shapes, found = False, None, []
     wanted = call.settings.get("repositories")
     for act, tree in Line().acts(call.command, call.cwd):
         if isinstance(act, Commit) or wanted and not _search(wanted, github_remote.slug(cl.push_url(act)) or ""):
+            continue
+        seen = True
+        if tree.lost:
             continue
         shapes = shapes or secret_shapes.load(Path(call.settings["shapes"]).expanduser())
         # a commit earlier on the same line is not made yet, so what it would record is read too
@@ -424,7 +465,7 @@ def push_shapes(call: Call) -> Hold | Pass | None:
             found += [(sha, m) for m in secret_shapes.matches(rows, shapes)]
     places = list(dict.fromkeys(f"{sha} {m['file']}:{m['line']} ({m['shape']['name']}, {m['shape'].get('fix', 'build it at runtime')})"
                                 for sha, m in found))
-    return _answer(shapes is not None, ["lines of this push look like a secret to the scanner, which reads every commit: "
+    return _answer(seen, ["lines of this push look like a secret to the scanner, which reads every commit: "
                           f"{_said(places)}. Change the commit that added them, since a later commit that removes them "
                           "does not help."] if places else [])
 

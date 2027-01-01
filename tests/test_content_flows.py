@@ -72,6 +72,16 @@ CASES = [
     ("repo_files", "public", {"CLAUDE.md": "x", "b.md": "x"}, "git add -A && git reset -q b.md && git commit -m x", "held"),
     ("repo_files", "public", {"CLAUDE.md": "x"}, "git reset -q CLAUDE.md && git add -A && git commit -m x", "held"),
     ("repo_files", "public", {"RELEASE_NOTES.md": "x"}, COMMIT, "passed"),
+    # the shell's own patterns, and names it alone knows
+    ("repo_files", "public", {"docs/CLAUDE.md": "x"}, "git add * && git commit -m x", "held"),
+    ("repo_files", "public", {"src/docs/CLAUDE.md": "x"}, "git add src/* && git commit -m x", "held"),
+    ("repo_files", "public", {"README.md": "x", "docs/CLAUDE.md": "x"}, "git add *.md && git commit -m x", "passed"),
+    ("repo_files", "public", {"docs/CLAUDE.md": "x"}, "git add '*.md' && git commit -m x", "held"),
+    ("repo_files", "public", {"CLAUDE.md": "x"}, 'git add -A && git reset -q "$F" && git commit -m x', "passed"),
+    ("repo_files", "public", {"CLAUDE.md": "x"}, "git add -A && git reset -q ~/no-such-file.md && git commit -m x", "passed"),
+    ("repo_files", "public", {"CLAUDE.md": "x"}, "F=CLAUDE.md; git add -A && git reset -q $F && git commit -m x", "passed"),
+    ("repo_files", "public", {"CLAUDE.md": "x"}, "git add -A && git reset -q && git commit -m x", "passed"),
+    ("repo_files", "public", {"notes.md": "x"}, "mv notes.md guide.md && git add -A && git commit -m x", "passed"),
     ("workflow_files", "private", {W: SELF + MATRIX.replace(", '3.13'", "")}, COMMIT, "passed"),
     ("workflow_files", "public", {W: "\ufeff" + SELF}, COMMIT, "held"),
 ]
@@ -150,15 +160,41 @@ def test_a_removed_file_and_one_that_a_merge_brings_are_not_held(judge, tmp_path
     assert judge("repo_files", repo, "git commit -m gone")[0] == "passed"
 
 
-@pytest.mark.parametrize("change", ["git add -A && git commit --amend --no-edit", "git reset --soft HEAD~1 && git add -A && git commit -m x"])
-def test_a_commit_that_the_line_replaces_is_not_read(judge, tmp_path, change):
+def test_a_commit_that_the_line_replaces_is_not_read(judge, tmp_path):
     repo = make(tmp_path, "public", {"a.py": LINE, "CLAUDE.md": "x"})
     git(repo, "add", "."), git(repo, "commit", "-qm", "adds")
-    line = f"{change} && git push --force-with-lease"
+    line = "git add -A && git commit --amend --no-edit && git push --force-with-lease"
     write(repo, {"b.py": "x"})
     assert judge("push_shapes", repo, line)[0] == judge("repo_files", repo, line)[0] == "held"
     write(repo, {"a.py": "clean\n"}), (repo / "CLAUDE.md").unlink()
     assert judge("push_shapes", repo, line)[0] == judge("repo_files", repo, line)[0] == "passed"
+
+
+@pytest.mark.parametrize("step", ["git checkout other", "git switch other", "git checkout -b new other", "git reset --hard", "git reset --soft HEAD~1",
+                                  "git reset HEAD~1", "git checkout other first.py", "git checkout -- first.py", "git checkout $B",
+                                  "git restore --source=other first.py", "git restore first.py", "git stash"])
+def test_after_a_step_that_is_not_followed_exactly_nothing_is_guessed(judge, tmp_path, step):
+    repo = make(tmp_path, "public", {"a.py": "1"})
+    git(repo, "branch", "other"), git(repo, "add", "."), git(repo, "commit", "-qm", "second")
+    write(repo, {"CLAUDE.md": LINE})
+    for flow, command in (("repo_files", COMMIT), ("push_shapes", f"{COMMIT} && git push")):
+        assert judge(flow, repo, command)[0] == "held"
+        assert judge(flow, repo, f"{step} && {command}")[0] == "passed"
+
+
+@pytest.mark.parametrize("step", ["git checkout -b new", "git switch -c new HEAD", "git checkout same", "git pull", "git restore --staged first.py"])
+def test_a_step_that_keeps_the_files_and_the_base_changes_nothing(judge, tmp_path, step):
+    repo = make(tmp_path, "public", {"CLAUDE.md": "x"})
+    git(repo, "branch", "same")
+    assert judge("repo_files", repo, f"{step} && {COMMIT}")[0] == "held"
+
+
+def test_a_repository_inside_this_one_is_not_read_as_a_file(judge, tmp_path):
+    repo = make(tmp_path, "private", {"a.py": LINE})
+    (repo / "sub").mkdir()
+    make(repo / "sub", "private", {})
+    assert judge("repo_files", repo, COMMIT)[0] == "passed"
+    assert judge("push_shapes", repo, f"{COMMIT} && {PUSH}")[0] == "held"
 
 
 def test_the_first_commit_of_a_repository_is_read(judge, tmp_path):
