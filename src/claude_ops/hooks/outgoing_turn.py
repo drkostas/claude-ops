@@ -68,6 +68,10 @@ _NO_COUNT = re.compile(
     r"|\b(?:19|20)\d\d\b(?![.,]\d)|\b\d{1,2}:\d\d\b|#\d+|\b\d+\.\d+\.\d[\d.]*|(?m:^\s{0,20}\d+[.)] )|\(\d\)|\b\d+(?:st|nd|rd|th)\b"
     r"|(?<![\w.,-])\d+[A-Za-z]+[\w-]*\d[\w-]*|(?<![\w.-])[A-Za-z_][\w.-]*", re.I)
 _NUMBER = re.compile(r"(?<!\d)(?:\d{1,3}(?:,\d{3}){1,4}(?:\.\d{1,9})?|\d{1,15}(?:\.\d{1,9})?)(?!\d)")
+#: 1.250,00 and, beside the sign of a currency, 1.250 are written so in much of Europe
+_EURO = (re.compile(r"(?<![\d.,])(\d{1,3}(?:\.\d{3}){1,4}|\d{1,9}),(\d{1,2})(?![\d,])"),
+         re.compile(r"(?<![\d.,])(\d{1,3}(?:\.\d{3}){1,4})()(?![\d.,]*\d)(?=\s?(?:€|euros?\b|EUR\b))", re.I),
+         re.compile(r"(?<=€)(\d{1,3}(?:\.\d{3}){1,4})()(?![\d.,]*\d)"), re.compile(r"(?<=€ )(\d{1,3}(?:\.\d{3}){1,4})()(?![\d.,]*\d)"))
 #: every number of a long text in one quick pass, read by _numbers
 _ANY = re.compile(r"\d+(?:[.,]\d+)*")
 _PERCENT = re.compile(r"(?<!\b100)(?<!\b100 )(?<=\d)\s?(?:%|percent\b|per cent\b)", re.I)
@@ -328,7 +332,16 @@ def _numbers(read: str) -> set[float]:
         for x in {n.replace(",", ""), *pieces, f"{whole.replace('.', '').replace(',', '')}.{rest}" if whole and len(rest) < 3 else pieces[0]}:
             if len(x) < 40 and x.count(".") < 2:
                 known.add(float(x))
+        if re.fullmatch(r"\d{1,3}(?:\.\d{3}){1,4}", n):
+            known.add(float(n.replace(".", "")))
     return known
+
+
+def _plain_amounts(text: str) -> str:
+    """The text with 1.250,00 as 1250.00, and everything after it in its place."""
+    for pattern in _EURO:
+        text = pattern.sub(lambda m: (m.group(1).replace(".", "") + (f".{m.group(2)}" if m.group(2) else "")).ljust(len(m.group(0))), text)
+    return text
 
 
 def counted(call: flows.Call):
@@ -341,7 +354,7 @@ def counted(call: flows.Call):
     known: set[float] | None = None
     faults, unknown, stated, moment = [], [], set(), False
     for _name, where, text in parts:
-        whole = outgoing.own(text)
+        whole = _plain_amounts(outgoing.own(text))
         own = _NO_COUNT.sub(lambda m: " " * len(m.group(0)), whole)   # every number keeps its place in the whole text
         for s in outgoing.sentences(whole):
             if _PERCENT.search(s) and not _BASE.search(s):

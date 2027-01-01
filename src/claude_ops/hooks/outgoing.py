@@ -19,6 +19,8 @@ then the texts under `inside` are read:
                           "most_sentences": {"send.body": 2}, "most_words": 40,
                           "phrases": [{"regex": "\\\\blol\\\\b", "say": "..."}]}}
 
+With `only_phrases` true nothing but the phrases is looked at, so that one of them can be counted apart.
+
 A field in `opens` holds a text with sections, and only what stands before its first `## ` heading is read. Words in
 quotation marks, in code and in lines that begin with `>` are somebody's exact words, so only a bare address is looked
 for in them.
@@ -134,30 +136,37 @@ def _answer(faults: list[str]):
     return flows.Hold(" ".join(dict.fromkeys(faults))) if faults else flows.Pass()
 
 
+def _shape(call: flows.Call, name: str, field: str, text: str) -> list[str]:
+    settings, faults = call.settings, []
+    prose = _CODE.sub(" ", text)
+    for m in list(_URL.finditer(_LINK.sub(" ", prose)))[:MOST_NAMED]:
+        faults.append(f"{field} has a bare web address ({_shown(m.group(0))}). Write it as [words that say what it is](address).")
+    for m in _LINK.finditer(prose):
+        if not m.group(0).startswith("!") and (_EMPTY.fullmatch(m.group(1)) or _URL.fullmatch(m.group(1).strip())):
+            faults.append(f'{field} has a link whose words do not say what opens ("{_shown(m.group(1))}").')
+    said = sentences(own(text))
+    if said and (first := _NAME.search(said[0])):
+        faults.append(f"{field} begins with a name that the reader does not know ({_shown(first.group(0))}). Say first what happened "
+                      "in plain words, and put the id or the path at the end.")
+    for s in [s for s in said if len(_NAME.findall(s)) >= ROW][:MOST_NAMED]:
+        faults.append(f'{field} has a row of ids or paths in place of an explanation ("{_shown(s)}").')
+    most = int(settings.get("most_words", MOST_WORDS))
+    for s in [s for s in said if len(s.split()) > most][:MOST_NAMED]:
+        faults.append(f'{field} has a sentence of {len(s.split())} words ("{_shown(s)}"). One sentence holds one step, so split it.')
+    limit = settings.get("most_sentences", {}).get(f"{call.tool}.{name}")
+    if limit and len(said) > limit:
+        faults.append(f"{field} has {len(said)} sentences and {limit} is the most. Put the rest under words that open, or on a page.")
+    return faults
+
+
 def form(call: flows.Call):
     parts = texts(call)
     if not parts:
         return None
     settings, faults = call.settings, []
     for name, field, text in parts:
-        prose = _CODE.sub(" ", text)
-        for m in list(_URL.finditer(_LINK.sub(" ", prose)))[:MOST_NAMED]:
-            faults.append(f"{field} has a bare web address ({_shown(m.group(0))}). Write it as [words that say what it is](address).")
-        for m in _LINK.finditer(prose):
-            if not m.group(0).startswith("!") and (_EMPTY.fullmatch(m.group(1)) or _URL.fullmatch(m.group(1).strip())):
-                faults.append(f'{field} has a link whose words do not say what opens ("{_shown(m.group(1))}").')
-        said = sentences(own(text))
-        if said and (first := _NAME.search(said[0])):
-            faults.append(f"{field} begins with a name that the reader does not know ({_shown(first.group(0))}). Say first what happened "
-                          "in plain words, and put the id or the path at the end.")
-        for s in [s for s in said if len(_NAME.findall(s)) >= ROW][:MOST_NAMED]:
-            faults.append(f'{field} has a row of ids or paths in place of an explanation ("{_shown(s)}").')
-        most = int(settings.get("most_words", MOST_WORDS))
-        for s in [s for s in said if len(s.split()) > most][:MOST_NAMED]:
-            faults.append(f'{field} has a sentence of {len(s.split())} words ("{_shown(s)}"). One sentence holds one step, so split it.')
-        limit = settings.get("most_sentences", {}).get(f"{call.tool}.{name}")
-        if limit and len(said) > limit:
-            faults.append(f"{field} has {len(said)} sentences and {limit} is the most. Put the rest under words that open, or on a page.")
+        if not settings.get("only_phrases"):
+            faults += _shape(call, name, field, text)
         for p in settings.get("phrases", []):
             for m in list(re.finditer(p["regex"], own(text)))[:MOST_NAMED]:
                 faults.append(f'{field} has "{_shown(m.group(0))}". {p["say"]}')

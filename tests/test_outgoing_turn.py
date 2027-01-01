@@ -99,6 +99,7 @@ def test_a_state_needs_a_reading_since_the_newest_message():
 @pytest.mark.parametrize("body, words", [
     ("We counted 431 doors.", "431"), ("The rest costs 8 percent.", "does not say of what"), ("It takes 2,500 steps.", "2,500"),
     ("We counted 431 doors, 430 were closed and 1 was open.", "431, 430"), ("We have 431 doors and 200 gates, 631 together.", "631"),
+    ("It costs 1.250,00 euros.", "1250.00"), ("It costs €1.250.", "1250"), ("It costs 1.250 EUR.", "1250"), ("It costs 45,20 €.", "45.20"),
     ("The job ran in 431 seconds.", "431"), ("We passed 45/60 tests.", "45"),
 ])
 def test_a_number_from_nowhere_is_held(body, words):
@@ -114,7 +115,8 @@ def test_a_number_that_was_read_passes(body):
 
 
 @pytest.mark.parametrize("body, known", [
-    ("It costs 388.18.", "388,18"), ("It costs 388.2.", "388.18"), ("It costs 388.", "388.18"), ("It took 415.", "412"),
+    ("It costs 388.18.", "388,18"), ("It costs 1.250,00 euros.", "1,250.00"), ("It costs 1,250 euros.", "1.250,00 €"), ("It costs € 1.250 now.", "1250"),
+    ("It costs 45,20 €.", "45.20"), ("It costs 1,250 euros.", "1.250"), ("It is 1.250 long.", "1.25"), ("It costs 388.2.", "388.18"), ("It costs 388.", "388.18"), ("It took 415.", "412"),
     ("It took about 415.", "412"), ("It took about 41 minutes.", "2460"), ("It took 41 minutes.", "2460"),
 ])
 def test_a_rounded_number_is_known_and_a_near_one_only_when_it_says_so(body, known):

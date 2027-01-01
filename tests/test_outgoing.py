@@ -206,3 +206,10 @@ def test_no_text_takes_long(piece):
     began = time.process_time()
     form(body), doubt(body), order("message", {**WORK, "text": body})
     assert time.process_time() - began < 1
+
+
+def test_one_phrase_can_be_counted_apart():
+    settings = {"texts": {"send": ["body"]}, "only_phrases": True, "phrases": [{"regex": r"\blol\b", "say": "Leave it out."}]}
+    long = "See https://example.org/a. " + "word " * 60
+    assert outgoing.form(flows.Call({"tool_name": "send", "tool_input": {"body": long}}, settings)) == flows.Pass()
+    assert holds(outgoing.form(flows.Call({"tool_name": "send", "tool_input": {"body": long + "lol"}}, settings)), "Leave it out.")
