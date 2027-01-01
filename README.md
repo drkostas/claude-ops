@@ -704,6 +704,13 @@ itself. A parameter a caller may pass by name must have the same name in the fak
 `**kwargs`), and a positional-only one needs a place. `missing(real, fake)` returns the same list
 without raising. It cannot see a function the code under test calls that the test never replaced.
 
+`python3 -m claude_ops.stand_in_scan --base origin/main` looks for the same mistake before any test
+runs. It reads the source, imports nothing, and names each fake in `tests/` that cannot take a keyword
+your branch passes more often than the base does. It matches functions by name and reports only what the
+names support. The test file must import the module of the call, and a fake passed as `run=` is never matched
+with a new keyword of `subprocess.run`. So no finding is no proof, and a finding still deserves a look.
+Exit 0 means no finding, 1 findings, 2 that it could not run. `--tests` gives other test files.
+
 ## Tools for a repository many chats change
 
 ```bash
