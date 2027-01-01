@@ -1,0 +1,1 @@
+- `outgoing.order` takes `forbids`, and with false it does not look for words that forbid.

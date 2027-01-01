@@ -27,6 +27,7 @@ for in them.
 
 `order` reads the session that sends from `call.payload["facts"]["chat"]`, with `prefix` of the settings taken off both
 names. The tools in `signed` are messages with a receiver in `chat`, and those in `starts` always give work.
+With `forbids` false it does not look for words that forbid, which a text can hold without giving an order.
 """
 from __future__ import annotations
 
@@ -213,7 +214,7 @@ def order(call: flows.Call):
     faults = []
     lines = _LINE.findall(whole)
     gives_work = call.tool in call.settings.get("starts", []) or (given.get("kind") == "work" and not given.get("reply_to"))
-    if gives_work and not lines and _FORBIDS.search(own(whole)):
+    if call.settings.get("forbids", True) and gives_work and not lines and _FORBIDS.search(own(whole)):
         faults.append('The order forbids something and has no line that begins with "Not allowed:". Write there what must not be done '
                       "and who can lift it.")
     if lines and not _LIFTS.search(whole):
