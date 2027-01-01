@@ -1,0 +1,1 @@
+`config.terminals(pids)` says which processes have a controlling terminal, so a program can tell a run that a script or a service started from one in a terminal window. `proclist` rows carry it as `terminal`, and `proclist.terminals(pids)` reads it from the macOS kernel with no program started.

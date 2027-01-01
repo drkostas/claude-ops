@@ -13,6 +13,7 @@ milliseconds and the names and arguments of every process in 30 of processor tim
 - `path(pid)`: the file of the program it runs, for a process of any user.
 - `processor_seconds(pid)`: the processor time it has used, for a process of the same user.
 - `folder(pid)`: the folder it runs in, for a process of the same user.
+- `terminals(pids)`: which of them have a controlling terminal, for a process of any user.
 - `alive(pid)`: whether it runs. One that has ended and was not collected by its parent does not.
 - `group_alive(pgid)`: whether a process of that group runs, for one whose leader may be gone.
 - `starts()`: how many of the kernel's numbers for processes are used since the Mac started, of `STARTS_LIMIT`.
@@ -33,7 +34,7 @@ from typing import NamedTuple
 #: sizeof(struct kinfo_proc) and the places in it that are read here (sys/sysctl.h, sys/proc.h). `listing` checks them
 #: on every read against the one row it knows, its own process.
 ROW = 648
-_STARTED, _STAT, _PID, _NAME, _OWNER, _PARENT = 0, 36, 40, 243, 420, 560
+_STARTED, _STAT, _PID, _NAME, _OWNER, _PARENT, _TERMINAL = 0, 36, 40, 243, 420, 560, 572
 _STOPPED, _ENDED = 4, 5  # SSTOP: a signal stopped it. SZOMB: it has ended, and its parent has not collected it
 ARG_MAX = 1 << 20       # the most a command line and its environment take
 DEFUNCT = "<defunct>"   # what ps prints for one that has ended
@@ -48,6 +49,7 @@ class Process(NamedTuple):
     ended: bool         # waits for its parent to collect it
     name: str           # at most 16 characters, and for some programs their version: `program` gives the full one
     stopped: bool = False   # a signal stopped it, and it waits for another to go on (state T in ps)
+    terminal: int | None = None   # the device number of its controlling terminal, None when it has none
 
 
 class _Timebase(ctypes.Structure):
@@ -75,9 +77,10 @@ def _parse(raw: bytes) -> dict[int, Process]:
         pid, = struct.unpack_from("<i", raw, at + _PID)
         uid, = struct.unpack_from("<I", raw, at + _OWNER)
         ppid, pgid = struct.unpack_from("<ii", raw, at + _PARENT)
+        terminal, = struct.unpack_from("<i", raw, at + _TERMINAL)     # -1 for none
         name = raw[at + _NAME:at + _NAME + 17].partition(b"\0")[0].decode(errors="replace")
         out[pid] = Process(ppid, pgid, uid, sec + usec / 1e6, raw[at + _STAT] == _ENDED, name,
-                           raw[at + _STAT] == _STOPPED)
+                           raw[at + _STAT] == _STOPPED, None if terminal == -1 else terminal)
     return dict(sorted(out.items()))
 
 
@@ -112,6 +115,22 @@ def one(pid: int) -> Process | None:
     if libs[0].sysctl((ctypes.c_int * 4)(1, 14, 1, pid), 4, row, ctypes.byref(size), None, 0):
         raise OSError(ctypes.get_errno(), f"the kernel did not say whether process {pid} runs")
     return _parse(row.raw).get(pid) if size.value == ROW else None
+
+
+def terminals(pids) -> dict[int, bool] | None:
+    """{pid: whether it has a controlling terminal} for those of `pids` that run. None when the kernel gives no
+    answer, so an answer that leaves a pid out always means that it does not run."""
+    if _libraries() is None:
+        return None
+    out = {}
+    for pid in pids:
+        try:
+            row = one(pid)
+        except OSError:
+            return None
+        if row is not None and not row.ended:
+            out[pid] = row.terminal is not None
+    return out
 
 
 def alive(pid) -> bool | None:
