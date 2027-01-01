@@ -1,4 +1,4 @@
-"""One frame for many small checks, each of which can first only count (a hook for PreToolUse, PostToolUse and Stop).
+"""One frame for many small checks, each of which can first only count (a hook for PreToolUse and PostToolUse).
 
 A *flow* is one rule that a program applies at its moment. The frame reads the call once, runs every flow that wants it,
 and answers once, so a session gets all faults of a call in one answer. A flow is one small function:
@@ -13,42 +13,54 @@ and answers once, so a session gets all faults of a call in one answer. A flow i
         return flows.Hold("what to do instead", new_input=None)
 
 `new_input` is the whole tool input to run instead. Before a tool call a `Hold` with it changes the call, and one
-without it refuses the call. After a tool call, and on other events, the words are added as context. At a `Stop` they
-keep the turn going once: when the turn is already kept going (`stop_hook_active`), it ends.
+without it refuses the call. After a tool call, and on other events, the words are added as context.
+
+The frame holds nothing at a `Stop`: the end of a turn is `claude_ops.hooks.reply_gate`'s, which is one program so
+that a turn is not held once for each check. `past` still replays the ends of turns, so that a check for them can be
+counted on old conversations.
 
 The settings are a JSON file:
 
-    {"log": "~/.local/state/claude-ops/flows.jsonl",
-     "alarm": [{"field": "urgent", "values": [true]}, {"field": "kind", "values": ["alarm", "stop"]}],
+    {"log": "~/.local/state/claude-ops/flows.jsonl", "total_seconds": 3,
+     "alarm": [{"tool": "mcp__notes__.*", "field": "urgent", "values": [true]},
+               {"tool": "Bash", "program": "notes-cli", "options": {"--urgent": ["true"]}}],
      "flows": {
        "sed-boundary": {"function": "my_checks:sed_boundary", "mode": "counts", "tools": "Bash"},
-       "wifi-join": {"moment": {"command": "\\\\bsetnetwork\\\\b"}, "say": "use the join script", "mode": "holds"}}}
+       "wifi-join": {"moment": {"command": "\\bsetnetwork\\b"}, "say": "use the join script", "mode": "holds"}}}
 
-`path` lists folders with the modules of the functions. Each flow has either `function` ("module:name") or `moment` with `say`. A `moment` takes the conditions of
-`claude_ops.hooks.rule_moments` (`tool`, `bare`, `command`, `files`, `folder`, `input`, `prompt`, `unless`). Its other
-keys:
+`path` lists folders with the modules of the functions. Each flow has either `function` ("module:name") or `moment`
+with `say`. A `moment` takes the conditions of `claude_ops.hooks.rule_moments` (`tool`, `bare`, `command`, `files`,
+`folder`, `input`, `prompt`, `unless`). Its other keys:
 
 - `mode`: `off`, `counts` (the default: it only writes what it would have done) or `holds`.
 - `tools`: a pattern that must match the whole tool name. `events`: hook events, `["PreToolUse"]` by default.
-- `seconds`: its time limit, 0.5 by default.
+- `seconds`: its time limit, 0.5 by default. All flows of one call share `total_seconds`, 3 by default,
+  of which the flows that only count use at most half.
 - `broken`: what happens while it cannot run, `passes` (the default) or `holds`.
 - `settings`: any object, which the function finds in `call.settings`.
-- `meant`: `false` for a check that the comment below does not pass.
+- `meant`: `false` for a check that the comment below does not pass. It is `false` by itself for a flow with
+  `"broken": "holds"`.
 
-No flow holds a call that is an alarm: one whose input has a field and a value that `alarm` names. The answer comes
-from the fields of the tool, never from words in its text. A shell command with a comment `# meant so: <why>` passes
-every flow, and the log says so.
+A flow that writes a call anew must run before the checks that guard, so that they judge the new form. In a hook
+chain, put this step in front of them.
 
-The log has one line for each moment: the time, the flow, the tool, the result and the milliseconds. It never holds a
-word of the call. The results are `passed`, `held`, `changed`, `would_hold`, `would_change`, `alarm`, `meant`,
-`gave_up` and `broken`.
+No flow holds a call that is an alarm. An entry of `alarm` names its `tool`, and either a `field` of the tool's input
+with its `values`, or, for a shell, a `program` with the `options` that mark an alarm. A shell line counts only when
+that program is its single command. The answer never comes from words in a text. A shell command with a comment
+`# meant so: <why>` passes every flow, and the log says so.
+
+The log has one file for each day (`flows-2026-01-31.jsonl` for `flows.jsonl`), kept for 14 days, and one line for
+each moment: the time, the session, the flow, the tool, the result and the milliseconds. It never holds a word of the
+call. The results are `passed`, `held`, `changed`, `would_hold`, `would_change`, `alarm`, `meant` and `broken`.
 
 A program that is no hook, a tool server for example, calls `judge(load(path), payload)` with the same shape of
 payload and gets the refusals, the words about a change and the changed input. It may put more keys into the payload,
-which a function reads from `call.payload`.
+which a function reads from `call.payload`. In a worker thread there is no time limit, so a flow that runs there may
+not start a process or ask the network, and a question to a database carries its own statement timeout.
 
     python3 -P -m claude_ops.hooks.flows --config FILE                 # the hook
-    python3 -P -m claude_ops.hooks.flows set FLOW off --config FILE    # or counts, holds
+    python3 -P -m claude_ops.hooks.flows set FLOW off --why WORDS --config FILE    # or counts, holds
+    python3 -P -m claude_ops.hooks.flows broken --config FILE          # the flows that failed in the last day
     python3 -P -m claude_ops.hooks.flows cases CASES --config FILE     # calls as data, with the result each must have
     python3 -P -m claude_ops.hooks.flows past --since 2026-01-01 --config FILE   # what would have happened to past calls
 """
@@ -78,7 +90,8 @@ DEFAULT = "~/.config/claude-ops/flows.json"
 LOG = "~/.local/state/claude-ops/flows.jsonl"
 MODES = ("off", "counts", "holds")
 SECONDS = 0.5
-LOG_BYTES = 5_000_000
+LOG_DAYS = 14
+TOTAL_SECONDS = 3.0
 BEFORE = "PreToolUse"
 _MEANT = re.compile(r"(?:^|[\s;&|()])#[ \t]*meant so:[ \t]*\S")
 
@@ -191,7 +204,7 @@ def _no_room(seconds: float) -> bool:
     return 0 < left <= seconds + 0.2
 
 
-def _run(spec: dict, payload: dict):
+def _run(spec: dict, payload: dict, seconds: float):
     """One flow's answer. The function gets its own copy of the payload, and nothing it prints or warns reaches the
     hook's answer. The limit covers loading its module too."""
     def whole(call: Call):
@@ -202,7 +215,7 @@ def _run(spec: dict, payload: dict):
     out = contextlib.redirect_stdout(io.StringIO()) if main_thread else contextlib.nullcontext()
     err = contextlib.redirect_stderr(io.StringIO()) if main_thread else contextlib.nullcontext()
     with out, err:
-        answer = _limited(whole, Call(copy.deepcopy(payload), spec.get("settings")), float(spec.get("seconds", SECONDS)))
+        answer = _limited(whole, Call(copy.deepcopy(payload), spec.get("settings")), seconds)
     if answer is None or isinstance(answer, Pass):
         return answer
     if not isinstance(answer, Hold) or not isinstance(answer.say, str) \
@@ -215,16 +228,62 @@ def _alarm_value(value: object) -> str:
     return str(value).lower()
 
 
+def _says(words: list[str], options: dict) -> bool:
+    for option, values in options.items():
+        wanted = [_alarm_value(v) for v in values]
+        for i, word in enumerate(words):
+            if word == option and i + 1 < len(words) and _alarm_value(words[i + 1]) in wanted:
+                return True
+            if word.startswith(option + "=") and _alarm_value(word.partition("=")[2]) in wanted:
+                return True
+    return False
+
+
+def _runs_more(command: str) -> bool:
+    """Whether the line starts a second command inside a word: `$( )` or backquotes outside single quotes, or
+    `<( )`, `>( )` or `=( )` outside all quotes."""
+    if "<<" in command:  # a here-document's quotes are not the line's, so any of them counts
+        return any(x in command for x in ("$(", "`", "<(", ">(", "=("))
+    quote, i = "", 0
+    while i < len(command):
+        c = command[i]
+        if quote == "'":
+            quote = "" if c == "'" else quote
+        elif c == "\\":
+            i += 1
+        elif c == "`" or command.startswith("$(", i):
+            return True
+        elif c == '"':
+            quote = "" if quote else '"'
+        elif c == "'" and not quote:
+            quote = "'"
+        elif not quote and command[i:i + 2] in ("<(", ">(", "=("):
+            return True
+        i += 1
+    return False
+
+
 def is_alarm(call: Call, alarm: list) -> bool:
+    """An entry without `tool` marks nothing, so that a field of the same name in another tool is no way out."""
     for a in alarm:
         try:
-            if "tool" in a and not re.fullmatch(a["tool"], call.tool):
+            if not re.fullmatch(a["tool"], call.tool):
                 continue
-            if a["field"] in call.input and _alarm_value(call.input[a["field"]]) in map(_alarm_value, a["values"]):
+            if "program" in a:
+                steps = call.steps()
+                if len(steps) == 1 and not _runs_more(call.command):
+                    words = steps[0][0]["words"]
+                    if words and os.path.basename(words[0]) == a["program"] and _says(words[1:], a["options"]):
+                        return True
+            elif a["field"] in call.input and _alarm_value(call.input[a["field"]]) in map(_alarm_value, a["values"]):
                 return True
-        except (KeyError, TypeError, re.error):
+        except (KeyError, TypeError, AttributeError, IndexError, re.error):
             continue  # a wrong entry marks nothing, and the others still count
     return False
+
+
+def _exit_by_comment(spec: dict) -> bool:
+    return spec.get("meant", spec.get("broken") != "holds") is not False
 
 
 def meant(call: Call) -> bool:
@@ -260,7 +319,13 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
         commented = meant(call)
     except Exception:  # noqa: BLE001 - a line nobody can read is not overridden
         commented = False
-    ended = call.event == "Stop" and bool(payload.get("stop_hook_active"))
+    started = time.monotonic()
+    try:
+        total = float(config.get("total_seconds") or TOTAL_SECONDS)
+    except (TypeError, ValueError):
+        total = TOTAL_SECONDS
+    counted = 0.0  # what the flows that only count have used, at most half, so they cannot starve one that holds
+    session = str(payload.get("session_id") or "")
     for name, spec in config["flows"].items():
         began = time.monotonic()
         answer = None
@@ -270,13 +335,16 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
             if mode == "off" or not _wants(spec, call.event, call.tool):
                 continue
             holds = mode == "holds"
-            exit_by_comment = spec.get("meant", True) is not False
+            exit_by_comment = _exit_by_comment(spec)
             overridden = commented and exit_by_comment
             if mode not in MODES:
                 raise ValueError("unknown mode")
-            if _no_room(float(spec.get("seconds", SECONDS))):
+            seconds = min(float(spec.get("seconds", SECONDS)), total - (time.monotonic() - started))
+            if not holds:
+                seconds = min(seconds, total / 2 - counted)
+            if seconds <= 0 or _no_room(seconds):
                 raise TimeoutError("no time left")
-            answer = _run(spec, payload)
+            answer = _run(spec, payload, seconds)
             if answer is None:
                 continue
             if isinstance(answer, Pass):
@@ -285,8 +353,6 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
                 result = "meant"
             elif alarm:
                 result = "alarm"
-            elif ended:
-                result = "gave_up"
             elif answer.new_input is not None and call.event == BEFORE:
                 result = "changed" if holds else "would_change"
                 if holds:
@@ -304,10 +370,13 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
         except BaseException as e:  # noqa: BLE001 - one broken flow, also one that exits, must not stop the others
             result = "broken"
             if isinstance(spec, dict) and spec.get("broken") == "holds" and spec.get("mode") == "holds" \
-                    and not (alarm or ended or (commented and exit_by_comment)):
+                    and not (alarm or (commented and exit_by_comment)):
                 refusals.append(f"{name}: the check cannot run ({type(e).__name__})")
                 exits.append(exit_by_comment)
-        lines.append({"at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "flow": name,
+        if not holds:
+            counted += time.monotonic() - began
+        lines.append({"at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "session": session,
+                      "flow": name,
                       "tool": call.tool, "result": result, "ms": round((time.monotonic() - began) * 1000, 1)})
     _write(config.get("log") or LOG, lines)
     # the sentence about the comment is for a call that the comment would let pass whole
@@ -316,24 +385,63 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
     return refusals, changes, changed
 
 
+def _day_file(log: str, day: datetime.date) -> str:
+    stem, end = os.path.splitext(os.path.expanduser(log))
+    return f"{stem}-{day.isoformat()}{end}"
+
+
 def _write(log: str, lines: list[dict]) -> None:
     if not lines:
         return
     try:
-        path = os.path.expanduser(log)
+        today = datetime.date.today()
+        path = _day_file(log, today)
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        if os.path.exists(path) and os.path.getsize(path) > LOG_BYTES:
-            os.replace(path, path + ".1")
+        if not os.path.exists(path):  # the first line of a day takes the old days away
+            stem, end = os.path.splitext(os.path.expanduser(log))
+            oldest = _day_file(log, today - datetime.timedelta(days=LOG_DAYS))
+            for old in glob.glob(f"{glob.escape(stem)}-????-??-??{end}"):
+                if old < oldest:
+                    os.unlink(old)
         with open(path, "a", encoding="utf-8") as f:
             f.write("".join(json.dumps(x) + "\n" for x in lines))
     except (OSError, TypeError, ValueError):
         pass  # a log that cannot be written stops no call
 
 
+def failed(log: str, now: datetime.datetime | None = None) -> dict:
+    """The flows that were broken in the last day: how often, when last, and whether the newest line is still so."""
+    now = now or datetime.datetime.now().astimezone()
+    since = now - datetime.timedelta(days=1)
+    out: dict[str, dict] = {}
+    for day in (since.date(), now.date()):
+        try:
+            with open(_day_file(log, day), encoding="utf-8") as f:
+                rows = f.read().splitlines()
+        except OSError:
+            continue
+        for row in rows:
+            try:
+                x = json.loads(row)
+                if datetime.datetime.fromisoformat(x["at"]) < since:
+                    continue
+                flow, result = x["flow"], x["result"]
+            except (ValueError, KeyError, TypeError):
+                continue
+            if result == "broken":
+                entry = out.setdefault(flow, {"times": 0})
+                entry.update(times=entry["times"] + 1, last=x["at"], broken=True)
+            elif flow in out:
+                out[flow]["broken"] = False
+    return out
+
+
 def hook(config: dict, payload: dict) -> int:
+    if payload.get("hook_event_name") == "Stop":
+        return 0  # the end of a turn is reply_gate's
     refusals, changes, changed = judge(config, payload)
     event = str(payload.get("hook_event_name") or BEFORE)
-    if refusals and event in (BEFORE, "Stop"):
+    if refusals and event == BEFORE:
         words = "\n".join(refusals)
         print(f"Blocked: {words}", file=sys.stderr)
         return 2
@@ -348,19 +456,37 @@ def hook(config: dict, payload: dict) -> int:
     return 0
 
 
-def outcome(spec: dict, payload: dict) -> tuple[str, Hold | None]:
-    """What one flow says about one call, whatever its mode: `held`, `passed` or `none`."""
-    answer = None
-    if _wants(spec, str(payload.get("hook_event_name") or BEFORE), str(payload.get("tool_name") or "")):
-        answer = _run(spec, payload)
-    if answer is None:
-        return "none", None
-    return ("passed", None) if isinstance(answer, Pass) else ("held", answer)
+def outcome(config: dict, name: str, payload: dict) -> tuple[str, Hold | None]:
+    """What one flow says about one call, whatever its mode: `held`, `passed`, `none`, `alarm`, `meant` or `broken`."""
+    try:
+        spec = config["flows"][name]
+        if not _wants(spec, str(payload.get("hook_event_name") or BEFORE), str(payload.get("tool_name") or "")):
+            return "none", None
+        before = ending._fault
+        try:
+            answer = _run(spec, payload, float(spec.get("seconds", SECONDS)))
+        finally:
+            ending._fault = before
+        if answer is None:
+            return "none", None
+        if isinstance(answer, Pass):
+            return "passed", None
+        call = Call(payload)
+        if _exit_by_comment(spec) and meant(call):
+            return "meant", answer
+        if is_alarm(call, config.get("alarm") or []):
+            return "alarm", answer
+        return "held", answer
+    except KeyboardInterrupt:
+        raise
+    except BaseException:  # noqa: BLE001 - a flow that cannot run is a result here
+        return "broken", None
 
 
-def set_mode(path: str, flow: str, mode: str) -> None:
+def set_mode(path: str, flow: str, mode: str, why: str) -> None:
     path = os.path.realpath(os.path.expanduser(path))
     config = load(path)
+    old = config["flows"][flow].get("mode", "counts")
     config["flows"][flow]["mode"] = mode
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
     os.chmod(tmp, os.stat(path).st_mode & 0o777)
@@ -368,10 +494,16 @@ def set_mode(path: str, flow: str, mode: str) -> None:
         json.dump(config, f, indent=1, ensure_ascii=False)
         f.write("\n")
     os.replace(tmp, path)
+    changes = os.path.splitext(os.path.expanduser(config.get("log") or LOG))[0] + "-changes.jsonl"
+    os.makedirs(os.path.dirname(changes) or ".", exist_ok=True)
+    with open(changes, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "flow": flow,
+                            "from": old, "to": mode, "why": why}, ensure_ascii=False) + "\n")
 
 
 def run_cases(config: dict, path: str) -> int:
-    """Each line: {"flow", "tool", "input", "want": "held"|"passed"|"none", "event"?, "cwd"?, "new_input"?}."""
+    """Each line: {"flow", "tool", "input", "want", "event"?, "cwd"?, "new_input"?}. `want` is `held`, `passed`,
+    `none`, `alarm`, `meant` or `broken`."""
     wrong = total = 0
     with open(path, encoding="utf-8") as f:
         for number, line in enumerate(f, 1):
@@ -381,7 +513,7 @@ def run_cases(config: dict, path: str) -> int:
             total += 1
             payload = {"hook_event_name": case.get("event", BEFORE), "tool_name": case.get("tool", "Bash"),
                        "tool_input": case.get("input", {}), "cwd": case.get("cwd", os.getcwd())}
-            got, hold = outcome(config["flows"][case["flow"]], payload)
+            got, hold = outcome(config, case["flow"], payload)
             bad = got != case["want"] or ("new_input" in case and (hold is None or hold.new_input != case["new_input"]))
             if bad:
                 wrong += 1
@@ -459,15 +591,14 @@ def run_past(config: dict, names: list[str], root: str, since: str, until: str, 
     for payload in past_calls(root, since, until, stops):
         calls += 1
         for name in names:
-            try:
-                got, hold = _limited(lambda _: outcome(config["flows"][name], payload), None, 2.0)
-            except (Exception, Slow):  # noqa: BLE001
+            got, hold = outcome(config, name, payload)
+            if got == "broken":
                 found[name]["broken"] += 1
                 continue
             if got == "none":
                 continue
             found[name]["moments"] += 1
-            if got == "held":
+            if got in ("held", "alarm", "meant"):
                 found[name]["held"] += 1
                 # each held call has the same chance to be in the sample
                 kept, count = found[name]["sample"], found[name]["held"]
@@ -488,9 +619,10 @@ def run_past(config: dict, names: list[str], root: str, since: str, until: str, 
 def _options(argv: list[str]) -> argparse.Namespace:
     ap = argparse.ArgumentParser(prog="flows", description="One frame for many small checks.")
     ap.add_argument("--config", default=DEFAULT)
-    ap.add_argument("action", nargs="?", choices=("set", "cases", "past"))
+    ap.add_argument("action", nargs="?", choices=("set", "broken", "cases", "past"))
     ap.add_argument("rest", nargs="*")
     ap.add_argument("--flow", action="append")
+    ap.add_argument("--why", default="")
     ap.add_argument("--since", default="")
     ap.add_argument("--until", default="9999")
     ap.add_argument("--sample", type=int, default=30)
@@ -498,14 +630,17 @@ def _options(argv: list[str]) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
-@ending.ends(by_hand=("set", "cases", "past"))
+@ending.ends(by_hand=("set", "broken", "cases", "past"))
 def main(argv: list[str] | None = None) -> int:
     a = _options(list(sys.argv[1:] if argv is None else argv))
     if a.action == "set":
-        if len(a.rest) != 2 or a.rest[1] not in MODES:
-            print("give a flow and off, counts or holds", file=sys.stderr)
+        if len(a.rest) != 2 or a.rest[1] not in MODES or not a.why.strip():
+            print("give a flow, off, counts or holds, and --why", file=sys.stderr)
             return 1
-        set_mode(a.config, a.rest[0], a.rest[1])
+        set_mode(a.config, a.rest[0], a.rest[1], a.why)
+        return 0
+    if a.action == "broken":
+        print(json.dumps(failed(load(a.config).get("log") or LOG), indent=1))
         return 0
     if a.action == "cases":
         return run_cases(load(a.config), a.rest[0])
@@ -513,9 +648,12 @@ def main(argv: list[str] | None = None) -> int:
         config = load(a.config)
         run_past(config, a.flow or list(config["flows"]), a.root, a.since, a.until, a.sample, sys.stdout)
         return 0
-    if not os.path.exists(os.path.expanduser(a.config)):
+    try:
+        config = load(a.config)
+    except (OSError, ValueError) as e:
+        ending.unread(e, a.config, DEFAULT)
         return 0
-    return hook(load(a.config), json.load(sys.stdin))
+    return hook(config, json.load(sys.stdin))
 
 
 if __name__ == "__main__":

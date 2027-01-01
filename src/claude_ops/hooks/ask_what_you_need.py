@@ -35,6 +35,10 @@ It is a Stop hook because the problem is a tool that was NOT called, and the end
 only moment that can be seen. It always fails open: an unexpected input lets the turn end, because
 a hook that crashes would be worse than one missed question. And it cannot loop: when the stop was
 already held once (`stop_hook_active`), the second stop goes through.
+
+With a config for `claude_ops.hooks.reply_gate`, the same hook also holds a final text that is too long for the chat,
+and what that module says there (it counts its own holds, so it may hold a second stop too). An ask that is held for
+is said first and alone.
 """
 from __future__ import annotations
 
@@ -262,14 +266,34 @@ def check(records: list[dict], heading: str = HEADING_TEXT, tools: tuple[str, ..
     return why
 
 
+def _reply_gate(event: dict, records: list[dict]) -> str | None:
+    """What `reply_gate` holds the turn for, when a config for it exists. It runs on a second stop too, because it
+    counts its own holds and lets go by itself."""
+    try:
+        from . import reply_gate
+        cfg = reply_gate.load()
+        return reply_gate.check(event, cfg, records=records) if cfg else None
+    except Exception:  # noqa: BLE001 - fail open
+        return None
+
+
 def main() -> int:
     try:
         event = json.load(sys.stdin)
-        if event.get("stop_hook_active") or not event.get("transcript_path"):
+        if not event.get("transcript_path"):
             return 0
-        reason = check(ended_turn(event))
+        records = ended_turn(event)
     except Exception:  # noqa: BLE001 - fail open
         return 0
+    why = None
+    if not event.get("stop_hook_active"):
+        try:
+            why = check(records)
+        except Exception:  # noqa: BLE001 - fail open
+            why = None
+    # the ask is said alone and at once: the gate runs programs of the setup, and the time a Stop hook has may end
+    # before they do
+    reason = why or _reply_gate(event, records)
     if reason:
         print(json.dumps(feedback(reason)))
     return 0
