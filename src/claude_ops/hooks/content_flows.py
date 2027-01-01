@@ -1,7 +1,8 @@
 """Flows (see `claude_ops.hooks.flows`) that look at what a `git commit` would record and a `git push` would publish.
 
 - `repo_files`, at a commit: new agent instructions, memory files and scratch notes in a public repository, and new
-  programs and archives in any repository. A file the repository already holds passes.
+  programs and archives in any repository. A file the repository already holds passes. Every new name is read, and of
+  the first thousand new files also how their content begins.
 - `push_shapes`, at a push: added lines with the shape of a secret that a scanner flagged before, in every commit no
   remote has yet, because a scanner reads each commit and not their sum (`claude_ops.secret_shapes`).
 - `workflow_files`, at a commit of a file under `.github/workflows`: a self-hosted runner in a public repository, and
@@ -55,6 +56,8 @@ LOW_IO = re.compile(r"\btaskpolicy\b[^\n]*\s(?:-b\b|-[dg]\s*(?:throttle|utility|
                     r"|\bProcessType\b\W+(?:string\W+)?Background")
 DIFF = ["--no-color", "--no-ext-diff", "--no-textconv", "-U0", "--src-prefix=a/", "--dst-prefix=b/"]
 HOUR_S = 3600
+#: how many new files of one commit are opened to see whether they are programs under another name
+LOOKS = 1000
 NAMED = 4
 
 
@@ -102,6 +105,7 @@ class Commit:
     def __init__(self, g: cl.Git, top: str, base: str, files: dict[str, tuple[bool, bool]], untracked: set[str]):
         self.g, self.top, self.base, self.files, self.untracked = g, top, base, files, untracked
         self._slug: str | None = None
+        self.looks = 0
 
     @property
     def slug(self) -> str:
@@ -156,6 +160,9 @@ class Commit:
             return False
         if _search(patterns, path):
             return True
+        self.looks += 1
+        if self.looks > LOOKS:
+            return False
         try:
             with open(full, "rb") as f:
                 return f.read(4) in MAGIC
@@ -168,6 +175,7 @@ class Tree:
 
     def __init__(self, g: cl.Git, top: str):
         self.g, self.top, self.base = g, top, g.base()
+        self.real = os.path.realpath(top)
         self.removed: list[str] = []               # what the line took out of the index, as absolute paths
         self.untracked: set[str] = set()
         self.made: list[Commit] = []
@@ -181,7 +189,7 @@ class Tree:
         return self._files
 
     def full(self, path: str) -> str:
-        return os.path.join(os.path.realpath(self.top), path)
+        return os.path.join(self.real, path)
 
     def _status(self, g: cl.Git, *args: str) -> tuple[dict[str, bool], list[str]]:
         """(the files a diff changes, and whether each is new; the files it deletes)."""
@@ -208,10 +216,12 @@ class Tree:
         self.untracked.update(new)
         for p, is_new in {**changed, **dict.fromkeys(new, True)}.items():
             self.files[p] = (is_new, False)
-        for p in [*deleted, *(p for p in self.files if _under(gone, self.full(p)) or not os.path.lexists(self.full(p)))]:
-            if p in deleted or p in changed or p in new or _covers(specs, g.cwd, self.full(p)):
-                self.files.pop(p, None)
-                self.removed.append(self.full(p))
+        plain = [s.removeprefix(":(glob)") for s in specs]
+        named = [self.real] if not specs or ":/" in specs else [_real(os.path.join(g.cwd, s)) for s in plain]
+        missing = [p for p in self.files if gone and _under(gone, self.full(p)) or not os.path.lexists(self.full(p))]
+        for p in [*deleted, *(p for p in missing if _under(named, self.full(p)))]:
+            self.files.pop(p, None)
+            self.removed.append(self.full(p))
 
     def drop(self, paths: list[str]) -> None:
         for p in [p for p in self.files if _under(paths, self.full(p))]:
@@ -238,11 +248,6 @@ def _spec(word: str, names: dict, command: str) -> str:
     word = cl.expand(word, names)
     quoted = f"'{word}'" in command or f'"{word}"' in command
     return f":(glob){word}" if "*" in word and command and not quoted and not word.startswith((":", "/")) else word
-
-
-def _covers(specs: list[str], here: str, path: str) -> bool:
-    plain = [s.removeprefix(":(glob)") for s in specs]
-    return not specs or ":/" in specs or _under([_real(os.path.join(here, s)) for s in plain], path)
 
 
 class Line:

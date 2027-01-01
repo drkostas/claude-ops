@@ -2,6 +2,7 @@
 import json
 import shutil
 import subprocess
+import time
 
 import pytest
 
@@ -197,6 +198,13 @@ def test_a_big_binary_hides_no_line_and_output_that_is_cut_is_said(judge, tmp_pa
 def test_an_unknown_visibility_holds_when_the_settings_say_so(judge, tmp_path):
     got, said = judge("repo_files", make(tmp_path, "unknown", {"CLAUDE.md": "x"}), COMMIT, broken="holds")
     assert got in ("broken", "held") and "GitHubDidNotAnswer" in said[0]
+
+
+def test_many_new_files_cost_little(tmp_path):
+    repo = make(tmp_path, "private", {f"d{i % 50}/f{i}.txt": "x" for i in range(3000)})
+    began = time.process_time()
+    assert isinstance(cf.repo_files(flows.Call({"tool_name": "Bash", "tool_input": {"command": COMMIT}, "cwd": str(repo)})), flows.Pass)
+    assert time.process_time() - began < 1
 
 
 def test_another_call_starts_no_process(judge, tmp_path, monkeypatch):
