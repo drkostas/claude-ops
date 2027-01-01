@@ -101,12 +101,13 @@ def judge(tmp_path, monkeypatch):
                 "private_runners": [r"vars\.RUNS_ON"]}
 
     def run(flow, repo, command, **more):
-        log = tmp_path / "log.jsonl"
-        log.write_text("")
+        for old in tmp_path.glob("log*.jsonl"):
+            old.unlink()
         spec = {"function": f"{cf.__name__}:{flow}", "mode": "holds", "seconds": 30, "settings": settings, **more}
-        said = flows.judge({"log": str(log), "total_seconds": 60, "flows": {"f": spec}},
+        said = flows.judge({"log": str(tmp_path / "log.jsonl"), "total_seconds": 60, "flows": {"f": spec}},
                            {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(repo)})
-        return (json.loads(log.read_text())["result"] if log.read_text() else "none"), said[0]
+        lines = [json.loads(f.read_text()) for f in tmp_path.glob("log*.jsonl")]       # one file for each day
+        return (lines[0]["result"] if lines else "none"), said[0]
     return run
 
 
