@@ -2,6 +2,7 @@
 import os
 import shutil
 import subprocess
+import time
 
 import pytest
 
@@ -307,4 +308,14 @@ def test_a_text_for_an_inner_shells_command_is_no_command(line):
 
 
 def test_a_shell_inside_a_shell_runs_its_text():
+    assert ["hit"] in _all_steps("bash -c '# a 5\" disk\n$(cat <<E\nhit\nE\n)'")
+    said = _all_steps("bash -c '# don" + "'\\''" + "t stop\ngit commit -m \"$(cat <<E\nRead \"cd x && hit -f y\"\nE\n)\"'")
+    assert any(w[:2] == ["git", "commit"] for w in said) and not any(w[0] == "hit" for w in said)
     assert ["hit"] in _all_steps("bash -c 'bash -c \"$(cat <<E\necho \"a b\"\nhit\nE\n)\"'")
+
+
+def test_many_here_documents_in_an_inner_shell_are_read_in_a_moment():
+    line = "bash -c \"" + "".join("echo " + "x" * 400 + f"; $(cat <<E{n}\nls {n}\nE{n}\n)\n" for n in range(500)) + "\""
+    began = time.process_time()
+    assert ["ls", "499"] in _all_steps(line, 1)
+    assert time.process_time() - began < 3

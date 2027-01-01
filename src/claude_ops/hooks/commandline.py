@@ -1807,35 +1807,40 @@ def shell_scripts(command: str, cwd: str, limit: int) -> list[dict]:
 _POSITION = re.compile(r"\$(?:\{([0-9])\}|([0-9]))")
 
 
-def _in_double_quotes(text: str) -> bool:
-    """Whether a double quote is open at the end of this text."""
-    double = single = skip = False
+def _quote_after(text: str, quote: str = "", before: str = "\n") -> str:
+    """The quote that is open at the end of this text (`"`, `'` or none), or `#` inside a comment. `quote` was open at its
+    start, and `before` is the character in front of it."""
+    skip = False
     for c in text:
-        if skip:
+        if quote == "#":
+            quote = "" if c == "\n" else "#"
+        elif skip:
             skip = False
-        elif c == "\\" and not single:
+        elif c == "\\" and quote != "'":
             skip = True
-        elif c == "'" and not double:
-            single = not single
-        elif c == '"' and not single:
-            double = not double
-    return double
+        elif quote:
+            quote = "" if c == quote else quote
+        elif c in "'\"" or c == "#" and before in " \t\n;&|()":
+            quote = c
+        before = c
+    return quote
 
 
 def _with_bodies(line: str, bodies: list[str]) -> str:
     """A line for an inner shell in which the here-documents of its `cat`s stand as the shell gets them: outside quotes the
     body, which then runs, and inside double quotes, where it is a value, the whole here-document again."""
-    done, around, at = [], "", 0
+    done, quote, at = [], "", 0
     for n, body in enumerate(bodies):
         m = re.compile(r"\$\(\s*(?:command\s+)?(?:\S*/)?cat(?:\s+-)?\s+<<-?\s*" + re.escape(body) + r"\s*-?\s*\)").search(line, at)
         if m is None:
             continue
-        around += line[at:m.start()]                 # what stands between the bodies, whose own quotes do not count
+        # what stands between the bodies, whose own quotes do not count
+        quote = _quote_after(line[at:m.start()], quote, line[at - 1] if at else "\n")
         end = f"INNER_{n}"
         while end in body:
             end += "_"
         done += [line[at:m.start()], f"$(cat <<'{end}'\n{body}" + ("" if body.endswith("\n") or not body else "\n") + f"{end}\n)"
-                 if _in_double_quotes(around) else body]
+                 if quote == '"' else body]
         at = m.end()
     return "".join(done) + line[at:]
 
