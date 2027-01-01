@@ -476,3 +476,11 @@ def test_counting_flows_that_find_nothing_use_up_their_half_only(tmp_path):
     counting = {f"c{i}": spec("slow_and_silent", "counts", seconds=0.4) for i in range(6)}
     specs = {**config(tmp_path, **counting, h=spec("wrong_word")), "total_seconds": 1.2}
     assert flows.judge(specs, bash("deploy"))[0][0] == "h: add --dry"
+
+
+def test_loading_a_module_is_not_counted_against_the_flows_own_limit(tmp_path):
+    (tmp_path / "slowload.py").write_text("import time\ntime.sleep(0.4)\nfrom claude_ops.hooks import flows\n\n"
+                                          "def held(call):\n    return flows.Hold('not so')\n")
+    specs = {**config(tmp_path, a={"function": "slowload:held", "mode": "holds", "seconds": 0.2}), "path": [str(tmp_path)]}
+    (tmp_path / "f.json").write_text(json.dumps(specs))
+    assert flows.hook(flows.load(str(tmp_path / "f.json")), bash("ls")) == 2

@@ -36,7 +36,7 @@ with `say`. A `moment` takes the conditions of `claude_ops.hooks.rule_moments` (
 - `tools`: a pattern that must match the whole tool name. `events`: hook events, `["PreToolUse"]` by default.
 - `word`: a pattern that must be found in the tool's name, the prompt or a text of the input before the flow runs
   at all.
-- `seconds`: its time limit, 0.5 by default. All flows of one call share `total_seconds`, 3 by default,
+- `seconds`: its time limit, 0.5 by default. Loading its module falls under the shared limit only. All flows of one call share `total_seconds`, 3 by default,
   of which the flows that only count use at most half.
 - `broken`: what happens while it cannot run, `passes` (the default) or `holds`. With `holds` it refuses only the
   calls that `when_broken` names, as in a hook chain: `{"tools": "Bash", "input": "\\\\bgit push\\\\b"}`. Every entry
@@ -210,20 +210,28 @@ def _no_room(seconds: float) -> bool:
     return 0 < left <= seconds + 0.2
 
 
-def _run(spec: dict, payload: dict, seconds: float, read: dict | None = None, said: list[str] | None = None):
+def _run(spec: dict, payload: dict, seconds: float, read: dict | None = None, said: list[str] | None = None,
+         loading: float = TOTAL_SECONDS):
     """One flow's answer. The function gets its own copy of the payload, and nothing it prints or warns reaches the
     hook's answer. The limit covers loading its module too."""
+    function = None
+
+    def load(_):
+        return _function(spec)
+
     def whole(call: Call):
         # the word is searched inside the limit too, since a bad pattern can take for ever
         if "word" in spec and not _has_word(spec, said if said is not None else _said(call)):
             return None  # a cheap look before the flow reads anything
-        return _function(spec)(call)
+        return function(call)
 
     # the streams belong to the whole process, so a worker thread must not move them
     main_thread = threading.current_thread() is threading.main_thread()
     out = contextlib.redirect_stdout(io.StringIO()) if main_thread else contextlib.nullcontext()
     err = contextlib.redirect_stderr(io.StringIO()) if main_thread else contextlib.nullcontext()
     with out, err:
+        # loading a module is not the flow's own work, and on a busy machine it alone can pass a flow's limit
+        function = _limited(load, None, loading)
         answer = _limited(whole, Call(copy.deepcopy(payload), spec.get("settings"), read), seconds)
     if answer is None or isinstance(answer, Pass):
         return answer
@@ -409,7 +417,7 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
                 raise TimeoutError("no time left")
             if "word" in spec and said is None:
                 said = _said(call)
-            answer = _run(spec, payload, seconds, read, said)
+            answer = _run(spec, payload, seconds, read, said, total - (time.monotonic() - started))
             if answer is None:
                 counted += 0 if holds else time.monotonic() - began  # a slow look that finds nothing costs too
                 continue
