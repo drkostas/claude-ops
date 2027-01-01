@@ -11,7 +11,7 @@ What is refused, for a named device only:
 - `adb ... shell` with `input`, `monkey`, `am start` and the other verbs that open, close, press, wake or
   change something on the screen, and `adb install`, `uninstall` and `reboot`;
 - `settings put` and `settings delete`, which change how the device behaves, and `rm` of the person's files on it (a
-  folder, several files at once, or anything in its folders of pictures and documents). Turning auto-rotate off goes
+  folder, a pattern, or anything in its folders of pictures and documents). Turning auto-rotate off goes
   through, since that is how the change that `monkey` makes is taken back, and so does one file in `/data/local/tmp`;
 - `claude-human android tap`, `launch`, `pinch` and `type`, and its `install` without `--only-when-free`;
 - the same lines handed to `adb shell` on its standard input, by a here-document, a pipe or a file;

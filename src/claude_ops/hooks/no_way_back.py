@@ -81,7 +81,9 @@ EMPTIES = re.compile(r"^\s*(?:DROP\s+(TABLE|SCHEMA|DATABASE)|(TRUNCATE)|(DELETE)
 TEMPORARY = re.compile(r"\bCREATE\s+TEMP(?:ORARY)?\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([\w.\"]+)", re.I)
 #: where the next piece of a text for psql begins that is no plain word or sign
 SQL_PIECE = re.compile(r"""--[^\n]*|/\*|(?P<text>[eE]'(?:[^'\\]|\\.|'')*'|'(?:[^']|'')*')|"(?P<name>(?:[^"]|"")*)"|\$(?P<tag>\w*)\$"""
-                       r"""|\\(?P<psql>\S*)|(?P<word>[^\W\d][\w$]*)|(?P<sign>[;(),.])""", re.S)
+                       r"""|\\(?P<psql>;|[^\s;\\]*)|(?P<word>[^\W\d][\w$]*)|(?P<sign>[;(),.])""", re.S)
+#: the line that ends the rows of a `COPY ... FROM STDIN`
+ROWS_END = re.compile(r"^\\\.[ \t]*$", re.M)
 #: psql's commands that run what was typed so far
 RUNS = ("g", "gx", "gset", "gdesc", "crosstabview", ";")
 #: the words of a statement between its verb and the name of the thing
@@ -290,10 +292,15 @@ class Code:
 
     def __init__(self, tree: ast.AST):
         self.given: dict[str, list[ast.AST]] = {}
+        self.bound: dict[str, int] = {}                           # how often anything gives this name a value
         self.calls: list[ast.Call] = []
         self.modules, self.names = {m: m for m in DELETERS}, {}
         for n in ast.walk(tree):
-            if isinstance(n, ast.Call):
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                self.bound[n.id] = self.bound.get(n.id, 0) + 1
+            elif isinstance(n, ast.arg):
+                self.bound[n.arg] = self.bound.get(n.arg, 0) + 1
+            elif isinstance(n, ast.Call):
                 self.calls.append(n)
             elif isinstance(n, ast.Assign):
                 for t in n.targets:
@@ -314,13 +321,16 @@ class Code:
             return node.value if isinstance(node.value, str) else None
         if isinstance(node, ast.Name):
             values = self.given.get(node.id, [])
-            return one(values[0]) if len(values) == 1 else None
+            return one(values[0]) if len(values) == 1 == self.bound.get(node.id) else None
         if isinstance(node, ast.JoinedStr):
             parts = [one(v.value if isinstance(v, ast.FormattedValue) else v) for v in node.values]
             return None if None in parts else "".join(parts)
         if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Div)):
             left, right = one(node.left), one(node.right)
             return None if left is None or right is None else left + right if isinstance(node.op, ast.Add) else os.path.join(left, right)
+        if isinstance(node, ast.Attribute) and node.attr == "parent":
+            inside = one(node.value)
+            return os.path.dirname(inside) if inside else None
         if not isinstance(node, ast.Call):
             return None
         f = node.func
@@ -343,7 +353,7 @@ class Code:
                 out.append(next((a for a in [*c.args, *(k.value for k in c.keywords if k.arg == "path")]), None))
             elif isinstance(f, ast.Attribute) and f.attr == "unlink":
                 out.append(f.value)
-        return [p for n in out if n is not None and (p := self.path(n))]
+        return [p for n in out if n is not None and (p := self.path(n)) and "\0" not in p]
 
 
 def deleted_by_code(cmd: dict, here: str | None, kept: list[tuple[str, dict]]) -> str | None:
@@ -396,17 +406,24 @@ def comment_end(sql: str, i: int) -> int:
     return len(sql)
 
 
-def statements(sql: str) -> list[list[str]]:
+def statements(sql: str, inner: bool = False) -> list[list[str]]:
     """Each statement as its words: a plain one in capitals, a quoted name as `"name`, a text as `'`, the body between
     dollar signs as `$body`, and a command of psql that acts by itself as `\\copy`. One pass over the text."""
     out: list[list[str]] = [[]]
-    i = 0
+    i, ended = 0, True
+
+    def after_rows(i: int) -> int:                                # the rows for a COPY are no SQL
+        nonlocal ended
+        rows = ROWS_END.search(sql, i) if ended else None
+        ended = bool(rows)
+        return rows.end() if rows else i
+
     while m := SQL_PIECE.search(sql, i):
         i = m.end()
         if m[0] == "/*":
             i = comment_end(sql, m.start())
         elif m["text"] is not None:
-            out[-1].append("'")
+            out[-1].append("'" + m["text"].lstrip("eE")[1:-1].replace("''", "'"))
         elif m["name"] is not None:
             out[-1].append('"' + m["name"].lower())
         elif m["tag"] is not None:
@@ -417,23 +434,28 @@ def statements(sql: str) -> list[list[str]]:
             i = end + len(m[0])
         elif m["psql"] is not None:
             name = m["psql"].lower()
+            if name == ";":
+                out.append([])
+                continue
             line = sql.find("\n", i)
             line = len(sql) if line < 0 else line
-            if name in RUNS or name.startswith(";"):
+            if name in RUNS:
                 out.append([])
             elif name == "gexec":
                 out += [["\\GEXEC"], []]
-            elif name == "copy":
-                out[-1:-1] = [["\\COPY", *(w for part in statements(sql[i:line]) for w in part)]]
-            i = m.start() + 2 if name.startswith(";") else line
+            elif name == "copy" and not inner:
+                told = [w for part in statements(sql[i:line], True) for w in part]
+                out[-1:-1] = [["\\COPY", *told]]
+                line = after_rows(line) if "STDIN" in told else line
+            i = line
         elif m["word"]:
-            out[-1].append(m["word"].upper())
+            named = out[-1][-1:] == ["."]                         # `x.update` is a name
+            out[-1].append('"' + m["word"].lower() if named else m["word"].upper())
         elif m["sign"] == ";":
             done = out[-1]
             out.append([])
-            if done[:1] == ["COPY"] and done[-1:] == ["STDIN"]:    # the rows that follow are no SQL
-                rows = re.compile(r"^\\\.[ \t]*$", re.M).search(sql, i)
-                i = rows.end() if rows else i
+            if done[:1] == ["COPY"] and "STDIN" in done:
+                i = after_rows(i)
         else:
             out[-1].append(m["sign"])
     return [w for w in out if w]
@@ -479,20 +501,28 @@ def change_of(words: list[str], own: set[str], depth: int) -> str | None:
         return not names or any(n not in own and not n.startswith("pg_temp.") for n in names)
 
     verb, rest = words[0], words[1:]
+    if depth > MAX_DEPTH:
+        return None
     if verb == "EXPLAIN":
         told = rest[:rest.index(")") + 1] if rest[:1] == ["("] and ")" in rest else list(itertools.takewhile({"ANALYZE", "ANALYSE", "VERBOSE"}.__contains__, rest))
         inner = rest[len(told):]
-        return change_of(inner, own, depth) if inner and {"ANALYZE", "ANALYSE"} & set(told) else None
+        runs = any(a in ("ANALYZE", "ANALYSE") and b not in ("FALSE", "OFF") for a, b in zip(told, [*told[1:], ""]))
+        return change_of(inner, own, depth + 1) if inner and runs else None
     if verb == "PREPARE":
-        return change_of(rest[rest.index("AS") + 1:], own, depth) if "AS" in rest[:-1] else None
+        return change_of(rest[rest.index("AS") + 1:], own, depth + 1) if "AS" in rest[:-1] else None
     if verb == "DO":
-        body = next((w[1:] for w in rest if w[0] == "$"), "")
-        return verb if depth < MAX_DEPTH and any(written_in(w, own) for w in statements(body)) else None
+        body = next((w[1:] for w in rest if w[0] in "$'"), "")
+        return verb if depth < MAX_DEPTH and any(written_in(w, own, True) for w in statements(body)) else None
     if verb in ALWAYS or verb == "\\GEXEC":
         return verb.lower() if verb[0] == "\\" else verb
     if verb in ("COPY", "\\COPY"):
-        into = rest[:1] != ["("] and "FROM" in rest and "TO" not in rest[:rest.index("FROM")]
+        if rest[:1] == ["("]:
+            return written_in(rest, own)
+        into = "FROM" in rest and "TO" not in rest[:rest.index("FROM")]
         return verb.lstrip("\\") if into and kept(things(rest)) else None
+    if verb == "ALTER" and "RENAME" in rest and not kept(things(rest)):
+        own.update(w.lstrip('"').lower() for w in rest[-1:])
+        return None
     if verb in ("UPDATE", "TRUNCATE", "ALTER", "DROP") or verb in ("INSERT", "MERGE") and rest[:1] == ["INTO"] or verb == "DELETE" and rest[:1] == ["FROM"]:
         return verb if kept(things(rest)) else None
     if verb == "CREATE":
@@ -501,25 +531,36 @@ def change_of(words: list[str], own: set[str], depth: int) -> str | None:
             own.update(n.removeprefix("pg_temp.") for n in things(rest[len(front):])[:1])
             return None
         if "INDEX" in front:
-            return verb if "ON" not in rest or kept(things(rest[rest.index("ON") + 1:])[:1]) else None
+            if "ON" not in rest or kept(things(rest[rest.index("ON") + 1:])[:1]):
+                return verb
+            own.update(things(rest[:rest.index("ON")]))
+            return None
         return verb if kept(things(rest)[:1]) else None
     return written_in(words, own) if verb in ("WITH", "SELECT", "(") else None
 
 
-def written_in(words: list[str], own: set[str]) -> str | None:
-    """The same for a statement whose writing part does not stand first: behind a `WITH`, in a block, or a `SELECT ... INTO`."""
+def written_in(words: list[str], own: set[str], block: bool = False) -> str | None:
+    """The same for a statement whose writing part does not stand first: behind a `WITH`, in a block, or a `SELECT ... INTO`.
+    In a `block` an `INTO` fills a variable."""
     depth, verb = 0, words[0]
     for i, w in enumerate(words):
         depth += (w == "(") - (w == ")")
-        after = words[i + 1:i + 2]
+        before, after = words[i - 1] if i else "", words[i + 1:i + 2]
         names = None
+        if before == "AS":                                        # `1 AS update` names a column
+            continue
+        if block and w == "CREATE" and after and after[0] in ("TEMP", "TEMPORARY"):
+            own.update(things(words[i + 2:])[:1])
+            continue
         if w in ("INSERT", "MERGE") and after == ["INTO"] or w == "DELETE" and after == ["FROM"]:
             names = things(words[i + 1:i + 12])[:1]
-        elif w == "UPDATE" and words[i - 1:i] != ["FOR"] and "SET" in words[i + 1:i + 9]:
+        elif w == "UPDATE" and before not in ("FOR", "DO") and "SET" in words[i + 1:i + 9]:
             names = things(words[i + 1:i + 9])[:1]
         elif w in ("TRUNCATE", "DROP", "ALTER", "CREATE", "EXECUTE") and verb not in ("WITH", "SELECT", "("):
+            if w == "EXECUTE" and "INTO" in words[i:]:             # it reads a value
+                continue
             names = [] if w == "EXECUTE" else things(words[i + 1:])
-        elif w == "INTO" and not depth and verb in ("WITH", "SELECT") and words[i - 1:i] not in (["INSERT"], ["MERGE"]):
+        elif w == "INTO" and not block and not depth and verb in ("WITH", "SELECT") and before not in ("INSERT", "MERGE"):
             if after and after[0] in ("TEMP", "TEMPORARY"):
                 own.update(things([x for x in words[i + 2:i + 6] if x != "TABLE"])[:1])
                 continue

@@ -292,6 +292,8 @@ def test_reading_it_goes_through(home, command):
     "PREPARE q AS UPDATE t SET a=1; EXECUTE q", "SELECT * INTO newt FROM t", "WITH a AS (SELECT 1) UPDATE ONLY t x SET a=1",
     "SELECT $$it's$$; UPDATE t SET a='x'", "SELECT \"a'\"; UPDATE t SET a='b'", 'SELECT "--" ; UPDATE t SET a=1',
     "CREATE TABLE x AS SELECT * FROM pg_temp.y", "CREATE VIEW v AS SELECT pg_temp.f()", "CREATE INDEX ON event (a)",
+    "DO 'BEGIN DELETE FROM e; END'", "COPY (DELETE FROM e RETURNING *) TO STDOUT", "COPY t FROM STDIN;\n1\n\\.\nDROP TABLE e",
+    "DO $$ BEGIN EXECUTE 'drop table e'; END $$", "SELECT 1 \\; UPDATE t SET a=1", "INSERT INTO t SELECT 1 ON CONFLICT DO NOTHING",
     "UPDATE public.event SET a=1", 'INSERT INTO "Event" VALUES (1)', "/* a /* b */ c */ DELETE FROM t", "CREATE SCHEMA x",
 ])
 def test_every_way_to_write_is_seen(sql):
@@ -306,18 +308,28 @@ def test_every_way_to_write_is_seen(sql):
     "/* /* */ ; UPDATE t SET a=1 */ SELECT 1", "\\echo done; UPDATE later", 'WITH a AS (SELECT "UPDATE x set" FROM t) SELECT 1',
     "SELECT * FROM t FOR UPDATE", "WITH a AS (SELECT 1) SELECT * FROM t FOR UPDATE OF t", "SET statement_timeout = 0; SHOW all", "DO $$ BEGIN PERFORM 1; END $$",
     "EXPLAIN UPDATE t SET a=1", "EXPLAIN ANALYZE SELECT 1", "SELECT update_x(), update_log FROM created", "\\copy (select * from t) to 'x.csv'",
+    "DO $$ DECLARE n int; BEGIN RAISE NOTICE 'a'; SELECT count(*) INTO n FROM event; RAISE NOTICE '%', n; END $$",
+    "DO $$ DECLARE n int; BEGIN EXECUTE format('select 1') INTO n; END $$",
+    "DO $$ BEGIN CREATE TEMP TABLE t(a int); INSERT INTO t VALUES (1); DROP TABLE t; END $$",
+    "CREATE TEMP TABLE t(a text); COPY t FROM STDIN CSV HEADER;\n1,don't; DROP it\n\\.\nSELECT 1",
+    "CREATE TEMP TABLE t(a text); COPY t FROM STDIN WITH (FORMAT csv);\n1; DROP it\n\\.",
+    "CREATE TEMP TABLE t(a int, b int);\n\\copy t(a,b) from stdin\n1; DROP it\n\\.",
+    "CREATE TEMP TABLE t(a int); WITH x AS (SELECT 1) INSERT INTO t SELECT 1 ON CONFLICT (a) DO UPDATE SET b=1",
+    "CREATE TEMP TABLE t(a int); CREATE INDEX i ON t(a); DROP INDEX i; ALTER TABLE t RENAME TO u; INSERT INTO u VALUES (1)",
+    "EXPLAIN (ANALYZE false) UPDATE t SET a=1", "SELECT x.into FROM x", "WITH x AS (SELECT 1 AS update, 2 AS set) SELECT x.update, x.set FROM x",
     "COPY t TO STDOUT", "BEGIN; SELECT 1; ROLLBACK", "SELECT 1 \\gset\nSELECT :x", "SELECT a::text, $1 FROM t WHERE b = 'DELETE FROM t'", "", ";;",
 ])
 def test_every_way_to_read_goes_through(sql):
     assert hook.changing(sql) is None
 
 
-@pytest.mark.parametrize("sql", ["COPY a" + " " * 200_000, "\n" * 200_000, "".join(f"$a{i}$ " for i in range(30_000)), "/*" * 50_000,
-                                 "'" * 100_001, '"' * 100_001, "SELECT 1;" * 20_000, "(" * 100_000])
+@pytest.mark.parametrize("sql", ["COPY a" + " " * 60_000, "\n" * 60_000, "".join(f"$a{i}$ " for i in range(10_000)), "/*" * 20_000,
+                                 "'" * 40_001, '"' * 40_001, "SELECT 1;" * 8_000, "(" * 40_000,
+                                 "EXPLAIN ANALYZE " * 4_000, "PREPARE a AS " * 5_000, "\\copy " * 10_000, "\\;" * 40_000, "COPY t FROM STDIN;\n" * 4_000], ids=lambda text: text[:12])
 def test_a_long_text_is_read_in_one_pass(sql):
     began = time.process_time()
     hook.changing(sql)
-    assert time.process_time() - began < 5
+    assert time.process_time() - began < 3
 
 
 @pytest.mark.parametrize("code", [
@@ -347,6 +359,9 @@ def test_python_on_the_line_that_deletes_a_kept_folder_is_refused(home, code, mo
     "import os; os.rmdir('{h}/papers')",                            # takes only an empty folder
     "import shutil, sys; shutil.rmtree(sys.argv[1])",
     "def f(p):\n    p = p.resolve()\n    p.unlink()",
+    "import shutil\nd = '{h}/papers'\nfor d in ['/tmp/a']: shutil.rmtree(d)",
+    "import shutil\nd = '{h}/papers'\ndef f(d): shutil.rmtree(d)",
+    "import shutil; shutil.rmtree('/a\\0b/c')",
 ])
 def test_other_python_goes_through(home, code):
     assert run(home, f'python3 -c "{code}"') is None
