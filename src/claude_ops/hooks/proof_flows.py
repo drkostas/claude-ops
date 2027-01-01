@@ -29,7 +29,6 @@ PICTURE = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 PROSE = (".md", ".txt", ".rst", ".log", ".jsonl")
 SCRATCH = ("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/", "/dev/")
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
-DONE_TOOL = re.compile(r"mcp__.+__done")
 REQUEST_TOOL = re.compile(r"WebFetch|mcp__.*(?:browser_navigate|__navigate|web.?fetch|read_site)")
 QUERY_TOOL = re.compile(r"mcp__.*(?:execute_sql|run_sql|__query)")
 TAKE_TOOL = re.compile(r"mcp__.*(?:screenshot|__computer|browser_batch)")
@@ -39,7 +38,7 @@ SCRIPT = re.compile(r"(?:^|[\w-])(?:run_tests?|_test)\.(?:sh|py)$|^test_[\w-]+\.
 FAILED = re.compile(r"\b[1-9]\d* (?:failed|errors?)\b|^FAILED\b|^--- FAIL\b|^FAIL\b|test result: FAILED", re.M)
 COUNTED = re.compile(r"\b\d+ (?:passed|passing)\b|^Ran \d+ tests?\b|^Tests:\s+\d+|^ok\s+\S+|test result: ok", re.M)
 #: the closing line of a run, also when it is read later from a file
-SUMMARY = re.compile(r"^(?:=+ )?\d+ (?:passed|failed)\b[^\n]*\bin [\d.]+ ?s|^Ran \d+ tests? in ", re.M)
+SUMMARY = re.compile(r"^(?:=+ )?\d+ (?:passed|failed|errors?)\b[^\n]*\bin [\d.]+ ?s|^Ran \d+ tests? in |^Tests:\s+\d+", re.M)
 NOT_RUN = re.compile(r"hook error|^Blocked:|doesn't want to proceed|Permission to use")
 
 
@@ -50,6 +49,9 @@ def _is_test(words: list[str]) -> bool:
     if not words:
         return False
     name = os.path.basename(words[0])
+    if commandline.PYTHON.match(name):
+        script = next((w for w in words[1:] if not w.startswith("-")), "")
+        return "-c" not in words and bool(SCRIPT.search(os.path.basename(script)))
     if name in ("bash", "sh", "zsh", "npx", "bunx"):
         return _is_test(words[1:])
     if name in ("uv", "poetry", "pdm") and words[1:2] == ["run"]:
@@ -61,30 +63,57 @@ def _is_test(words: list[str]) -> bool:
     return name in RUNNERS or bool(SCRIPT.search(name))
 
 
+def _verdict(output: str) -> tuple[bool, bool]:
+    """(whether the output tells of a failure, whether it counts the tests). The closing line of a run, when there is
+    one, is judged alone: other programs on the line write of errors too."""
+    closing = list(SUMMARY.finditer(output))
+    if not closing:
+        return bool(FAILED.search(output)), bool(COUNTED.search(output))
+    start = closing[-1].start()
+    end = output.find("\n", start)
+    line = output[start:end if end >= 0 else len(output)]
+    if line.startswith("Ran "):  # unittest gives its verdict below this line
+        return bool(FAILED.search(output[start:])), True
+    return bool(FAILED.search(line)), True
+
+
+def _written(cmd: dict, here: str) -> list[str]:
+    """The files one step of a line writes: redirections, `tee`, an edit in place and a script given with it."""
+    words = cmd["words"]
+    program = os.path.basename(words[0])
+    targets = list(cmd["writes"])
+    if program == "tee":
+        targets += [w for w in words[1:] if not w.startswith("-")]
+    edit = commandline.in_place(words)
+    if edit is not None:
+        targets += edit[1]
+    targets = [commandline.expand(t, cmd.get("names")) for t in targets if t not in commandline.NOT_FILES]
+    if commandline.SCRIPT_PROGRAM.match(program):
+        code = [cmd["heredoc"]] if cmd.get("heredoc") else []
+        code += [words[i + 1] for i, w in enumerate(words[:-1]) if w in commandline.SCRIPT_FLAGS]
+        targets += [t for c in code for t in commandline.code_write_targets(program, c)]
+    return [os.path.normpath(os.path.join(here, t)) for t in targets]
+
+
 def _bash(command: str, cwd: str, output: str, error: bool):
-    """The events of one shell call that ran."""
-    found = []
-    steps = list(commandline.steps(command, cwd))
-    folder = next((here for cmd, here in steps if _is_test(cmd["words"])), None)
-    failed = bool(FAILED.search(output))
-    if folder is not None and (error or failed or COUNTED.search(output)):
-        # with a count of passed tests and no failure, the error is that of another command on the line
-        ok = not failed and (not error or bool(COUNTED.search(output)))
-        found.append(("test", (ok, folder, bool(COUNTED.search(output) or failed))))
-    elif SUMMARY.search(output):
-        found.append(("test", (not failed, None, True)))
-    for cmd, _here in steps:
+    """The events of one shell call that ran, in the order of its steps."""
+    found, judged = [], False
+    failed, counted = _verdict(output)
+    for cmd, here in commandline.steps(command, cwd):
+        found += [("edit", p) for p in _written(cmd, here)]
         name = os.path.basename(cmd["words"][0])
+        if not judged and _is_test(cmd["words"]) and (error or failed or counted):
+            # with a count of passed tests and no failure, the error is that of another command on the line
+            found.append(("test", (not failed and (not error or counted), here, counted or failed)))
+            judged = True
         if not error and name in ("curl", "wget", "http", "https", "xh"):
             found.append(("request", None))
         if not error and name in ("psql", "mysql", "sqlite3"):
             found.append(("query", None))
+    if not judged and SUMMARY.search(output):
+        found.append(("test", (not failed, None, True)))
     if not error and TAKE_COMMAND.search(command):
         found.append(("take", None))
-    if ">" in command or "-i" in command or "tee " in command:
-        found += [("edit", p) for p in commandline.written_paths(command, cwd)]
-    if "<<" in command:  # a script in a here-document that writes a file is an edit too
-        found += [("edit", p) for p in commandline.script_write_paths(command, cwd)]
     return found
 
 
@@ -105,7 +134,7 @@ def _events(name: str, tool_input: dict, cwd: str, result: dict):
     if name == "Read":
         if path.lower().endswith(PICTURE):
             return [("open", path)]
-        return [("test", (not FAILED.search(output), None, True))] if SUMMARY.search(output) else []
+        return [("test", (not _verdict(output)[0], None, True))] if SUMMARY.search(output) else []
     found = [("request", None)] if REQUEST_TOOL.fullmatch(name) else []
     if QUERY_TOOL.fullmatch(name):
         found.append(("query", None))
@@ -113,8 +142,6 @@ def _events(name: str, tool_input: dict, cwd: str, result: dict):
         image = any(isinstance(b, dict) and b.get("type") == "image" for b in blocks)
         # a tool that answers with the picture has shown it to the session already
         found += [("take", None)] + ([("shown", None)] if image else [])
-    if DONE_TOOL.fullmatch(name):
-        found.append(("done", None))
     return found
 
 
@@ -148,7 +175,7 @@ def _lines(path: str, count: int | None):
 
 def history(path: str, count: int | None = None):
     """(kind, time, value, id) for what happened in a conversation, newest first. The kinds: `edit`, `test`, `request`,
-    `query`, `take`, `open`, `shown`, `done`, `text` (words of the session) and `person` (the person wrote)."""
+    `query`, `take`, `open`, `shown`, `text` (words of the session) and `person` (the person wrote)."""
     results: dict[str, dict] = {}
     for line in _lines(os.path.expanduser(path), count):
         try:
@@ -220,6 +247,8 @@ def tests_before_commit(call: flows.Call):
     for kind, _at, value, _id in history(path, call.payload.get("transcript_lines")):
         if kind == "edit" and _counts(value) and _inside(value, root):
             return flows.Pass()
+        if kind == "test" and value[1] is None and not value[0]:
+            continue  # a red result from nobody knows where, a log of something else for one, decides nothing
         if kind == "test" and (value[1] is None or _inside(value[1], root)):
             if value[0]:
                 return flows.Pass()
@@ -279,7 +308,7 @@ WANTS = {"screen": "a picture that was opened", "tests": "a test run with a coun
          "endpoint": "a request", "code": "a test run with a count or a request"}
 CLAIM = re.compile(r"^\W*(?:all )?(?:done|fixed|finished|shipped|deployed)\b|\b(?:is|are|now|it's|that's|i've|i|have|has)\s+"
                    r"(?:now\s+)?(?:done|fixed|finished|complete[d]?|live|deployed|working)\b|\b(?:works|work) now\b", re.I)
-NO_CLAIM = re.compile(r"\b(?:not|no|never|yet|once|when|until|after|before|if|will|would|should|to be)\b|n't\b|\?\s*$", re.I)
+NO_CLAIM = re.compile(r"\b(?:not|no|nothing|none|never|yet|once|when|until|after|before|if|will|would|should|to be)\b|n't\b|\?\s*$", re.I)
 #: the words that say themselves that no check was made, which is the way out
 UNCHECKED = re.compile(r"\b(?:not|un)[ -]?(?:checked|verified|tested)\b|\bcould not (?:check|verify|test)\b", re.I)
 
@@ -302,7 +331,7 @@ def moments(conn, session, since, transcript) -> list[dict]:
         events.append(event)
     events.reverse()
     changed: dict[str, str] = {}  # kind -> the file of the last edit that has no proof yet
-    opened, taken, found, last = [], {}, [], None
+    opened, taken, last = [], {}, None
     for kind, at, value, ident in events:
         if kind == "edit" and _counts(value):
             name = next((n for n, rx, _p in KINDS if rx.search(value)), None)
@@ -325,11 +354,8 @@ def moments(conn, session, since, transcript) -> list[dict]:
                     changed.pop(name, None)
         if kind == "text":
             last = (value, ident) if claims_done(value) else None
-        if kind == "done" and changed:
-            found.append((str(ident), dict(changed)))
-    if last and changed:
-        found.append((str(last[1]), dict(changed)))
-    return [{"flow": "F3", "key": key, "count": True,
+    if not (last and changed):
+        return []
+    return [{"flow": "F3", "key": str(last[1]), "count": True,
              "text": "It says done, and this proof is missing after the last edit: "
-                     + ", ".join(f"{WANTS[n]} for {os.path.basename(p)}" for n, p in sorted(missing.items())) + "."}
-            for key, missing in found]
+                     + ", ".join(f"{WANTS[n]} for {os.path.basename(p)}" for n, p in sorted(changed.items())) + "."}]
