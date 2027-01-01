@@ -89,6 +89,8 @@ RUNS = ("g", "gx", "gset", "gdesc", "crosstabview", ";")
 #: the words of a statement between its verb and the name of the thing
 KINDS = {"TABLE", "VIEW", "MATERIALIZED", "SEQUENCE", "FUNCTION", "PROCEDURE", "AGGREGATE", "INDEX", "TRIGGER", "TYPE", "SCHEMA", "DATABASE", "FOREIGN",
          "ONLY", "IF", "NOT", "EXISTS", "CONCURRENTLY", "UNIQUE", "OR", "REPLACE", "RECURSIVE", "UNLOGGED", "GLOBAL", "LOCAL", "INTO", "FROM"}
+#: a text that `EXECUTE` runs and that writes
+CHANGES_IN_TEXT = re.compile(r"\s*(?:INSERT|UPDATE|DELETE|MERGE|ALTER|CREATE|DROP|GRANT|REVOKE|TRUNCATE)\b", re.I)
 #: the verbs that always change something, whatever follows
 ALWAYS = {"GRANT", "REVOKE", "COMMENT", "REASSIGN", "REFRESH", "IMPORT"}
 #: the options of each database program that take a value, by letter and by name
@@ -521,7 +523,8 @@ def change_of(words: list[str], own: set[str], depth: int) -> str | None:
         into = "FROM" in rest and "TO" not in rest[:rest.index("FROM")]
         return verb.lstrip("\\") if into and kept(things(rest)) else None
     if verb == "ALTER" and "RENAME" in rest and not kept(things(rest)):
-        own.update(w.lstrip('"').lower() for w in rest[-1:])
+        if rest[rest.index("RENAME") + 1:][:1] == ["TO"]:
+            own.update(w.lstrip('"').lower() for w in rest[-1:])
         return None
     if verb in ("UPDATE", "TRUNCATE", "ALTER", "DROP") or verb in ("INSERT", "MERGE") and rest[:1] == ["INTO"] or verb == "DELETE" and rest[:1] == ["FROM"]:
         return verb if kept(things(rest)) else None
@@ -547,7 +550,7 @@ def written_in(words: list[str], own: set[str], block: bool = False) -> str | No
         depth += (w == "(") - (w == ")")
         before, after = words[i - 1] if i else "", words[i + 1:i + 2]
         names = None
-        if before == "AS":                                        # `1 AS update` names a column
+        if before == "AS" or before == "COMMIT" and w == "DROP":  # `1 AS update` names a column, `ON COMMIT DROP` a habit
             continue
         if block and w == "CREATE" and after and after[0] in ("TEMP", "TEMPORARY"):
             own.update(things(words[i + 2:])[:1])
@@ -557,8 +560,9 @@ def written_in(words: list[str], own: set[str], block: bool = False) -> str | No
         elif w == "UPDATE" and before not in ("FOR", "DO") and "SET" in words[i + 1:i + 9]:
             names = things(words[i + 1:i + 9])[:1]
         elif w in ("TRUNCATE", "DROP", "ALTER", "CREATE", "EXECUTE") and verb not in ("WITH", "SELECT", "("):
-            if w == "EXECUTE" and "INTO" in words[i:]:             # it reads a value
-                continue
+            if w == "EXECUTE" and (before == "IN" or "INTO" in words[i:i + 40]) and not any(
+                    x[0] == "'" and CHANGES_IN_TEXT.match(x[1:]) for x in words[i:i + 40]):
+                continue                                          # it reads a value, or the rows of a loop
             names = [] if w == "EXECUTE" else things(words[i + 1:])
         elif w == "INTO" and not block and not depth and verb in ("WITH", "SELECT") and before not in ("INSERT", "MERGE"):
             if after and after[0] in ("TEMP", "TEMPORARY"):
