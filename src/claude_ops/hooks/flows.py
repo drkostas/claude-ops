@@ -34,7 +34,8 @@ with `say`. A `moment` takes the conditions of `claude_ops.hooks.rule_moments` (
 
 - `mode`: `off`, `counts` (the default: it only writes what it would have done) or `holds`.
 - `tools`: a pattern that must match the whole tool name. `events`: hook events, `["PreToolUse"]` by default.
-- `seconds`: its time limit, 0.5 by default. All flows of one call share `total_seconds`, 3 by default.
+- `seconds`: its time limit, 0.5 by default. All flows of one call share `total_seconds`, 3 by default,
+  of which the flows that only count use at most half.
 - `broken`: what happens while it cannot run, `passes` (the default) or `holds`.
 - `settings`: any object, which the function finds in `call.settings`.
 - `meant`: `false` for a check that the comment below does not pass. It is `false` by itself for a flow with
@@ -238,6 +239,30 @@ def _says(words: list[str], options: dict) -> bool:
     return False
 
 
+def _runs_more(command: str) -> bool:
+    """Whether the line starts a second command inside a word: `$( )` or backquotes outside single quotes, or
+    `<( )`, `>( )` or `=( )` outside all quotes."""
+    if "<<" in command:  # a here-document's quotes are not the line's, so any of them counts
+        return any(x in command for x in ("$(", "`", "<(", ">(", "=("))
+    quote, i = "", 0
+    while i < len(command):
+        c = command[i]
+        if quote == "'":
+            quote = "" if c == "'" else quote
+        elif c == "\\":
+            i += 1
+        elif c == "`" or command.startswith("$(", i):
+            return True
+        elif c == '"':
+            quote = "" if quote else '"'
+        elif c == "'" and not quote:
+            quote = "'"
+        elif not quote and command[i:i + 2] in ("<(", ">(", "=("):
+            return True
+        i += 1
+    return False
+
+
 def is_alarm(call: Call, alarm: list) -> bool:
     """An entry without `tool` marks nothing, so that a field of the same name in another tool is no way out."""
     for a in alarm:
@@ -246,7 +271,7 @@ def is_alarm(call: Call, alarm: list) -> bool:
                 continue
             if "program" in a:
                 steps = call.steps()
-                if len(steps) == 1 and "$(" not in call.command and "`" not in call.command:
+                if len(steps) == 1 and not _runs_more(call.command):
                     words = steps[0][0]["words"]
                     if words and os.path.basename(words[0]) == a["program"] and _says(words[1:], a["options"]):
                         return True
@@ -295,7 +320,11 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
     except Exception:  # noqa: BLE001 - a line nobody can read is not overridden
         commented = False
     started = time.monotonic()
-    total = float(config.get("total_seconds", TOTAL_SECONDS))
+    try:
+        total = float(config.get("total_seconds") or TOTAL_SECONDS)
+    except (TypeError, ValueError):
+        total = TOTAL_SECONDS
+    counted = 0.0  # what the flows that only count have used, at most half, so they cannot starve one that holds
     session = str(payload.get("session_id") or "")
     for name, spec in config["flows"].items():
         began = time.monotonic()
@@ -311,6 +340,8 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
             if mode not in MODES:
                 raise ValueError("unknown mode")
             seconds = min(float(spec.get("seconds", SECONDS)), total - (time.monotonic() - started))
+            if not holds:
+                seconds = min(seconds, total / 2 - counted)
             if seconds <= 0 or _no_room(seconds):
                 raise TimeoutError("no time left")
             answer = _run(spec, payload, seconds)
@@ -342,6 +373,8 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
                     and not (alarm or (commented and exit_by_comment)):
                 refusals.append(f"{name}: the check cannot run ({type(e).__name__})")
                 exits.append(exit_by_comment)
+        if not holds:
+            counted += time.monotonic() - began
         lines.append({"at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "session": session,
                       "flow": name,
                       "tool": call.tool, "result": result, "ms": round((time.monotonic() - began) * 1000, 1)})

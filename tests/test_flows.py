@@ -335,3 +335,28 @@ def test_a_guard_later_in_the_chain_judges_the_new_form(tmp_path, capsys):
 
 def to_killall(call):
     return flows.Hold("written anew", {**call.input, "command": "killall python3"}) if "stop-all" in call.command else None
+
+
+@pytest.mark.parametrize("command, code", [
+    ("notes-cli t --urgent true <(deploy)", 2), ("notes-cli t --urgent true >(deploy)", 2),
+    ("notes-cli t --urgent true =(deploy)", 2), ('notes-cli t --urgent true "`deploy`"', 2),
+    ("notes-cli t --urgent true <<E\n$(deploy)\nE", 2),
+    ("notes-cli deploy --text 'costs $(y) and `z`' --urgent true", 0), ('notes-cli deploy --text "\\$(y)" --urgent true', 0)])
+def test_an_alarm_holds_no_second_command(tmp_path, command, code):
+    specs = config(tmp_path, a={"moment": {"command": "deploy"}, "say": "not so", "mode": "holds"})
+    assert flows.hook(specs, bash(command)) == code
+
+
+def test_counting_flows_cannot_use_up_the_time_of_one_that_holds(tmp_path):
+    counting = {f"c{i}": spec("sleeps", "counts", seconds=1) for i in range(5)}
+    specs = config(tmp_path, **counting, h=spec("wrong_word", broken="holds"))
+    specs["total_seconds"] = 0.6
+    assert flows.judge(specs, bash("deploy"))[0][0] == "h: add --dry"
+    assert flows.judge(specs, bash("ls"))[0] == []
+
+
+def test_a_total_that_is_no_number_stops_nothing(tmp_path):
+    specs = config(tmp_path, a=spec("wrong_word"))
+    for value in (None, "soon"):
+        specs["total_seconds"] = value
+        assert flows.hook(specs, bash("deploy")) == 2
