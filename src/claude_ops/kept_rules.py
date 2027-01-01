@@ -289,7 +289,11 @@ def owed(folder: Path | str, session: str) -> tuple[str, float, list[float]] | N
 
 
 def refused(folder: Path | str, session: str, at: float) -> None:
-    with _debt(folder, session).open("a", encoding="utf-8") as f:
+    try:
+        fd = os.open(_debt(folder, session), os.O_WRONLY | os.O_APPEND)     # never made anew: a call beside this one may have settled it
+    except FileNotFoundError:
+        return
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
         f.write(f"{at}\n")
 
 

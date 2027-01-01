@@ -41,7 +41,7 @@ def says(k, rules, monkeypatch, capsys, skip=(), **payload):
     assert hook.main(argv) == 0
     out = capsys.readouterr().out
     said = json.loads(out) if out else None
-    return said.get("hookSpecificOutput", said) if said else None
+    return {**said.pop("hookSpecificOutput", {}), **said} if said else None
 
 
 def test_the_copy_holds_every_line_and_the_settings_leave_the_file_out(tmp_path, rules):
@@ -583,3 +583,28 @@ def test_the_settings_send_changing_tools_to_the_hook_and_never_block_on_a_fault
     entries = json.loads(Path(k.settings).read_text())["hooks"]["PreToolUse"]
     assert [e["matcher"] for e in entries] == ["Agent|Task|Workflow", kr.ACTS] and "onFailure" not in Path(k.settings).read_text()
     assert all(re.search(kr.ACTS, t) for t in ("Bash", "Edit", "mcp__a__b")) and not re.search(kr.ACTS, "Read")
+
+
+def test_a_message_that_waited_and_is_written_after_the_result_hides_nothing(tmp_path, rules, monkeypatch, capsys):
+    k, file, _, t = big(tmp_path, rules, monkeypatch, capsys)
+    queued = json.dumps({"type": "user", "timestamp": "2000-01-01T00:00:00Z", "message": {"content": "hello"}}) + "\n"
+    t.write_text(record(file.read_text(), boundary=True) + queued)
+    assert acts(k, rules, monkeypatch, capsys, t) is None
+
+
+def test_the_person_is_told_also_when_the_call_that_goes_on_starts_a_helper(tmp_path, rules, monkeypatch, capsys):
+    k, _, _, t = big(tmp_path, rules, monkeypatch, capsys)
+    t.write_text(record(boundary=True))
+    clock = [1000.0]
+    monkeypatch.setattr(hook.time, "time", lambda: clock[0])
+    given = {"subagent_type": "general-purpose", "prompt": "do"}
+    for _wave in range(hook.WAVES):
+        assert denied(acts(k, rules, monkeypatch, capsys, t, tool="Agent", given=given))
+        clock[0] += 60
+    out = acts(k, rules, monkeypatch, capsys, t, tool="Agent", given=given)
+    assert "without having shown" in out["systemMessage"] and "<rules>" in out["updatedInput"]["prompt"]
+
+
+def test_a_refusal_after_the_debt_is_settled_leaves_no_broken_note(tmp_path):
+    kr.refused(tmp_path, "s-1", 1.0)
+    assert kr.owed(tmp_path, "s-1") is None

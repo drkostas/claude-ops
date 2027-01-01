@@ -7,7 +7,7 @@
                     At a resume it adds them for the copy that the conversation has. Lines too long to add go to one
                     file, which the session is told to read
     PreToolUse      while such a file is owed, refuses a call that changes something until the conversation shows every
-                    line of it since the last compaction. Reading is never refused, and after WAVES tries the call goes
+                    line of it since the last compaction. The tools and command lines that only read are not refused, and after WAVES tries the call goes
                     on and the person is told
     PreToolUse      on Agent, puts the files before the helper's task, unless the helper's kind never had them. On Workflow
                     it does the same for every helper that the script starts (see `_workflow`)
@@ -169,7 +169,7 @@ def shown(transcript: str, since: float, call: str, want: set[str]) -> set[str]:
             break
         at = entry.get("timestamp")
         if at and dt.datetime.fromisoformat(at.replace("Z", "+00:00")).timestamp() < since:
-            break
+            continue                # a message that waited is written later and keeps its old time, so older ones do not end the search
         message = entry.get("message") or {}
         parts = message.get("content")
         for part in parts if isinstance(parts, list) else []:
@@ -225,7 +225,23 @@ def gate(payload: dict, folder: Path, sleep=time.sleep, now=time.time) -> tuple[
     kr.refused(folder, session, at)
     return (f"Not yet. Your instructions changed, and {len(missing)} of the changed lines in {file} do not stand in this "
             "conversation. Read that file whole with the Read tool (allow_large true), follow it, and then make this call "
-            "again. Reading is not refused."), None
+            "again. Reading that file is not refused."), None
+
+
+def _before_helpers(payload: dict, copy: str, sources: list[str], without: set[str]) -> dict | None:
+    """The input of an Agent or Workflow call with the files in front of each helper's task, or None."""
+    given, flow = payload.get("tool_input") or {}, payload.get("tool_name") == "Workflow"
+    if not flow and (not isinstance(given.get("prompt"), str) or given.get("subagent_type") in without):
+        return None
+    try:
+        text = kr.text_of(sources)
+    except (OSError, ValueError):
+        text = Path(copy).read_text(encoding="utf-8")
+    before = f"<rules>\n{text}</rules>\n\nYour task:\n"
+    if flow:
+        new = _workflow(given, payload.get("cwd") or ".", before, without)
+        return {"updatedInput": new} if new else None
+    return {"permissionDecision": "allow", "updatedInput": {**given, "prompt": before + given["prompt"]}}
 
 
 def answer(payload: dict, copy: str, sources: list[str], skip: list[str]) -> dict | None:
@@ -270,18 +286,8 @@ def answer(payload: dict, copy: str, sources: list[str], skip: list[str]) -> dic
             return {"permissionDecision": "deny", "permissionDecisionReason": why}
         if tool and tool not in ("Agent", "Task", "Workflow"):
             return {"systemMessage": note} if note else None
-        given, flow = payload.get("tool_input") or {}, payload.get("tool_name") == "Workflow"
-        if not flow and (not isinstance(given.get("prompt"), str) or given.get("subagent_type") in without):
-            return None
-        try:
-            text = kr.text_of(sources)
-        except (OSError, ValueError):
-            text = Path(copy).read_text(encoding="utf-8")
-        before = f"<rules>\n{text}</rules>\n\nYour task:\n"
-        if flow:
-            new = _workflow(given, payload.get("cwd") or ".", before, without)
-            return {"updatedInput": new} if new else None
-        return {"permissionDecision": "allow", "updatedInput": {**given, "prompt": before + given["prompt"]}}
+        out = _before_helpers(payload, copy, sources, without)
+        return {**(out or {}), "systemMessage": note} if note else out
     if event == "SubagentStart" and payload.get("agent_type") not in without:
         files = " and ".join(sources if all(Path(s).is_file() for s in sources) else [copy])
         return {"additionalContext": (
