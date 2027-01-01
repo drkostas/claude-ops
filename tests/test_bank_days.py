@@ -34,7 +34,8 @@ def test_the_holidays_that_follow_easter():
     for day in (D(2027, 3, 15), D(2027, 4, 30), D(2027, 5, 3), D(2027, 6, 21)):
         assert not bank_days.is_banking_day(day, country="GR"), day
     # the days next to them are ordinary ones
-    for day in (D(2027, 3, 12), D(2027, 3, 16), D(2027, 4, 29), D(2027, 5, 4), D(2027, 6, 22)):
+    # (the Tuesday after Easter is taken from 2028, because in 2027 a government may move the holiday of 1 May to it)
+    for day in (D(2027, 3, 12), D(2027, 3, 16), D(2027, 4, 29), D(2028, 4, 18), D(2027, 6, 22)):
         assert bank_days.is_banking_day(day, country="GR"), day
 
 
@@ -72,3 +73,13 @@ def test_a_country_with_no_calendar_is_refused_by_name():
         bank_days.is_banking_day(D(2027, 6, 4), country="XX")
     with pytest.raises(ValueError):
         bank_days.last_banking_day(D(2027, 6, 5), country="gr")
+
+
+@pytest.mark.parametrize("ask", [bank_days.is_banking_day, bank_days.last_banking_day])
+def test_anything_but_a_plain_date_is_refused_with_what_is_wanted(ask):
+    # a Friday and a Saturday, because a weekend is answered before the holidays are looked at
+    for day in (4, 5):
+        with pytest.raises(TypeError, match=r"datetime\.date, not a datetime, so pass its \.date\(\)"):
+            ask(datetime.datetime(2027, 6, day, 12), country="GR")
+    with pytest.raises(TypeError, match=r"datetime\.date, not a str$"):
+        ask("2027-06-04", country="GR")
