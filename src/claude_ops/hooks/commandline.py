@@ -102,6 +102,26 @@ ADD_SWEEPING = {"-A", "--all", "-u", "--update", "--no-ignore-removal"}
 
 # --- the command line -----------------------------------------------------------------------------
 
+class _Runs:
+    """The text shlex reads, handed over in one piece up to the next quote or backslash while it is inside quotes. It adds
+    each piece to its token by copying the token, so character by character a long message costs the square of its length."""
+
+    def __init__(self, text: str, lex: shlex.shlex):
+        self.text, self.lex, self.at = text, lex, 0
+
+    def read(self, _size: int = 1) -> str:
+        began, state = self.at, self.lex.state
+        if state in ("'", '"'):
+            ends = [i for c in {state, "\\"} if (i := self.text.find(c, began, began + 65536)) >= 0]
+            self.at = max(min(ends, default=began + 65536), began + 1)
+        else:
+            self.at += 1
+        return self.text[began:self.at]
+
+    def readline(self) -> str:                # shlex asks for it at a comment only, and none is read here
+        return ""
+
+
 @functools.lru_cache(maxsize=256)
 def _tokens(command: str) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
     """(the tokens of the line, the bodies of its here-documents), or None for an unfinished quote. Kept, because
@@ -118,6 +138,7 @@ def _tokens(command: str) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
     lex.whitespace = " \t\r"
     lex.whitespace_split = True
     lex.commenters = ""
+    lex.instream = _Runs(command, lex)
     try:
         return tuple(part for t in lex for part in split_punctuation(t)), tuple(bodies)
     except ValueError:

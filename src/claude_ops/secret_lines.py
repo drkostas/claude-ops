@@ -37,7 +37,7 @@ SECRETS = {
     "Google API key": r"\bAIza[0-9A-Za-z_\-]{35}",
     "Google client secret": r"\bGOCSPX-[0-9A-Za-z_\-]{20,}",
     "Slack token": r"\bxox[abposr]-[0-9A-Za-z\-]{20,}",
-    "API secret key": r"\bsk-(?=[A-Za-z0-9_\-]*\d)(?=[A-Za-z0-9_\-]*[A-Z])[A-Za-z0-9_\-]{24,}",
+    "API secret key": r"\bsk-(?=[A-Za-z0-9_\-]{0,200}\d)(?=[A-Za-z0-9_\-]{0,200}[A-Z])[A-Za-z0-9_\-]{24,}",
     "Stripe key": r"\b(?:[sr]k_(?:live|test)|whsec)_[0-9A-Za-z+/=]{16,}",
     "Supabase key": r"\b(?:sb_secret_[0-9A-Za-z_\-]{16,}|sbp_[0-9a-f]{32,})",
     "Cloudflare token": r"\bcf[a-z]{2}_[0-9A-Za-z_\-]{30,}",
@@ -59,7 +59,7 @@ SECRETS = {
     "Porkbun key": r"\b[ps]k1_[0-9a-f]{40,}",
     "Telegram bot token": r"\b\d{8,10}:AA[0-9A-Za-z_\-]{30,}",
     "signed token": r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}",
-    "password in a web address": r"\b[a-z][a-z0-9+.\-]*://[^/\s:@\"'<>{}$*]+:(?![<{$*])[^/\s@\"'<>{}$*]{6,}@",
+    "password in a web address": r"\b[a-z][a-z0-9+.\-]{0,30}://[^/\s:@\"'<>{}$*]{1,200}:(?![<{$*])[^/\s@\"'<>{}$*]{6,}@",
     "password or key value": r"(?i)(?:password|passwd|passphrase|secret|api[_\-]?key|token)[\"']?\s*[:=]\s*[\"']?"
                              r"(?=[^\s\"'`,;()]*\d)(?=[^\s\"'`,;()]*[A-Za-z])(?![<{$*\[./~%])[^\s\"'`,;()<>{}]{10,}",
 }
