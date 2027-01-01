@@ -49,6 +49,8 @@ from . import ending, rule_moments
 
 #: the settings file when no --config is given
 DEFAULT = "~/.config/claude-ops/guide-count.json"
+#: the options that a person or a script gives, and never a hook
+BY_HAND = ("--try", "--check", "--sum")
 LOG = "guide-count.jsonl"
 #: the log is cut at this size, and the newer part is kept beside it
 LOG_MAX = 8 * 2**20
@@ -235,14 +237,20 @@ def _options(words: list[str]):
     return ap.parse_args(words)
 
 
-@ending.ends(by_hand=("--try", "--check", "--sum"))
+@ending.ends(by_hand=BY_HAND)
 def main(argv: list[str] | None = None) -> int:
     words = sys.argv[1:] if argv is None else argv
     if len(words) == 2 and words[0] == "--config":
         config = words[1]           # without a parser, because building one costs milliseconds before every call
     else:
+        import contextlib
+        import io
+
+        # a person or a script gets the parser's text, and a hook prints nothing
+        by_hand = any(w in BY_HAND for w in words) or sys.stdin is not None and sys.stdin.isatty()
         try:
-            a = _options(words)
+            with contextlib.nullcontext() if by_hand else contextlib.redirect_stderr(io.StringIO()):
+                a = _options(words)
         except SystemExit as e:
             if not e.code:
                 raise           # --help

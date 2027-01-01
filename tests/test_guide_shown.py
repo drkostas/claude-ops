@@ -939,3 +939,11 @@ def test_context_beside_a_result_that_the_next_answer_hangs_on_counts(tmp_path, 
     hook_line(t, got)
     t.act(parent=got)
     assert state(guide, t) == "whole"
+
+
+def test_a_result_that_begins_with_thousands_of_blanks_is_judged_at_once():
+    began = time.process_time()
+    assert not guide_shown.REFUSED.match(" " * 40_000 + "x")
+    assert time.process_time() - began < 0.5
+    for text in ("  Error:  Blocked: no", "\n<tool_use_error>\n PreToolUse:Bash hook error", "   Blocked: no"):
+        assert guide_shown.REFUSED.match(text)

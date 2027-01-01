@@ -63,8 +63,9 @@ PIECE = 2**18
 #: the number that a file reader or a search puts in front of a line
 NUMBER = re.compile(r"\s*\d+(?:\t|→|:)")
 #: how the result of a call begins that never ran, because a hook or the person refused it or it was not valid.
-#: Only the beginning is compared, because the output of a command that ran can hold the same words further down
-REFUSED = re.compile(r"\s*(?:<tool_use_error>|Error:)?\s*(?:PreToolUse:\S+ hook error|Hook PreToolUse:\S+ denied|Blocked:"
+#: Only the beginning is compared, because the output of a command that ran can hold the same words further down.
+#: The second run of blanks stands only behind a mark, since two in a row are tried in every split of a long one
+REFUSED = re.compile(r"\s*(?:(?:<tool_use_error>|Error:)\s*)?(?:PreToolUse:\S+ hook error|Hook PreToolUse:\S+ denied|Blocked:"
                      r"|The user doesn['’]t want to|Permission (?:to use|for this)\b.*\bdenied)"
                      r"|\s*<tool_use_error>\s*(?:Cancelled|InputValidationError)\b", re.S)
 
