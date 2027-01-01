@@ -59,6 +59,8 @@ CONFIG_ENV = "CLAUDE_OPS_REPLY_GATE_CONFIG"
 BUDGET_S = 5
 #: the exit of `text_exempt` that says the text is for a person
 NOT_EXEMPT = 3
+#: what `_run` gives as the exit of a command it had to end, with what it had printed by then
+TIMED_OUT = -1
 HEADLESS = ("sdk-cli", "sdk-py", "sdk-ts")
 #: how long the count of a held thing is kept
 KEEP_S = 7 * 24 * 3600
@@ -136,6 +138,9 @@ def _run(argv: tuple[str, ...], deadline: float, *more: str) -> subprocess.Compl
     try:
         return subprocess.run([*(os.path.expanduser(a) for a in argv), *more], capture_output=True, text=True,
                               timeout=left, check=False, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired as e:
+        said = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else e.stdout or ""
+        return subprocess.CompletedProcess(argv, TIMED_OUT, said, "")
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
 
@@ -196,7 +201,7 @@ def missing(cfg: Config, deadline: float, session: str, since: str,
     if not cfg.moments:
         return []
     done = _run(cfg.moments, deadline, session, since, transcript)
-    if done is None or done.returncode != 0:
+    if done is None or done.returncode not in (0, TIMED_OUT):
         return None
     found = []
     for line in done.stdout.splitlines():
@@ -206,7 +211,11 @@ def missing(cfg: Config, deadline: float, session: str, since: str,
             found.append((str(one["key"]), str(one["text"]), kind))
         except (ValueError, KeyError, TypeError):
             continue
-    return found
+    return found if done.returncode == 0 else Partial(found)
+
+
+class Partial(list):
+    """The moments a command had printed when its time ran out."""
 
 
 def _exempt(cfg: Config, deadline: float, session: str) -> bool:
@@ -243,7 +252,11 @@ def check(event: dict, cfg: Config, folder: Path | None = None, records: list[di
     deadline = time.monotonic() + BUDGET_S
     turn = f"turn:{start.get('uuid') or start.get('timestamp')}"
     found = missing(cfg, deadline, session, str(start.get("timestamp") or ""), str(event.get("transcript_path") or ""))
-    if found is None:
+    if found is None or isinstance(found, Partial):
+        # a busy hour must not read as a clean one: say that nothing was answered, and count what came before
+        _log(folder or state_folder(), session, "no_answer", 0, True)
+        for key, _why, _kind in found or ():
+            _log(folder or state_folder(), session, key.partition(":")[0], 0, True, partial=True)
         return None
     wanted: list[tuple[str, str, str]] = []
     why = long_text(records, cfg)
