@@ -375,6 +375,7 @@ def _walked(command: str, flat: bool = False, bare: bool = False) -> str:
     inside `"$(...)"` or backquotes stays readable."""
     out: list[str] = []
     opened: list[str] = []                         # what is open here, outermost first: `"`, `(` or a backquote
+    quotes = 0                                     # how many of them are a `"`, counted, since a search for each piece takes long in a deep line
     i, n = 0, len(command)
 
     def put(text: str) -> None:
@@ -384,7 +385,7 @@ def _walked(command: str, flat: bool = False, bare: bool = False) -> str:
             closed = len(text) > 1 and text.endswith("'")
             body = text[1:-1] if closed else text[1:]
             text = "'" + re.sub(r"[^\n]", " ", body) + ("'" if closed else "")
-        inner = flat and '"' in opened[:-1]        # a quote is open around the one that is open now
+        inner = flat and quotes > (opened[-1:] == ['"'])  # a quote is open around the one that is open now
         out.append(text.replace("\\", "\\\\").replace('"', '\\"') if inner else text)
 
     while i < n:
@@ -411,10 +412,12 @@ def _walked(command: str, flat: bool = False, bare: bool = False) -> str:
         elif c == '"':
             if top == '"':
                 opened.pop()                       # and then its end is written as the level outside it reads it
+                quotes -= 1
                 put(c)
             else:
                 put(c)
                 opened.append(c)
+                quotes += 1
             i += 1
         elif top == '"':
             put(c)
@@ -423,7 +426,7 @@ def _walked(command: str, flat: bool = False, bare: bool = False) -> str:
             ansi = command.startswith("$", i - 1) if i else False         # $'...', where a backslash keeps a quote
             end = _ANSI_END.match(command, i + 1).end() if ansi else command.find("'", i + 1)
             text = command[i:] if end < 0 else command[i:end + 1]
-            if ansi and flat and '"' not in opened:
+            if ansi and flat and not quotes:
                 text = _ANSI_QUOTE.sub(lambda m: "'\\''" if m.group(1) == "'" else m.group(), text)
             put(text)
             i = n if end < 0 else end + 1

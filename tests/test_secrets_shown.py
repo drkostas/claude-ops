@@ -60,7 +60,7 @@ def test_a_name_with_a_value_counts_only_when_the_settings_say_so():
     "cat .env", "cd app && cat .env.local", "head -3 /srv/vault/secrets.json", "bash -c 'gh auth token'", "echo a; printenv",
     "grep API_KEY .env", "sed -n '1,20p' .env", "cat .env | grep KEY | sort", "printenv GITHUB_TOKEN", "env | sort", "env | grep TOKEN",
     "echo $(gh auth token)", 'echo "it is $(gh auth token)"', "gcloud secrets versions access latest --secret=x",
-    "jq . /srv/vault/secrets.json", "if true; then gh auth token; fi", "{ gh auth token; }", "cat \\\n .env", "gh auth token | tee /tmp/x", "(cd x && gh auth token)", "bash -c env", 'bash -c "cat <(gh auth token)"', "bash -c 'diff <(sort .env) b'", "sort .env", "diff <(sort .env) <(sort .env.local)", "cat <(cat .env)", "cat < <(gh auth token)", "diff .env.old .env", "xxd .env", "od -c .env", "strings .env", "base64 .env", "gh auth token | base64", "echo TOKEN=$(gh auth token)", 'echo "export TOKEN=$(gh auth token)" | cat', "cat < .env",
+    "jq . /srv/vault/secrets.json", "if true; then gh auth token; fi", "{ gh auth token; }", "cat \\\n .env", "gh auth token | tee /tmp/x", "(cd x && gh auth token)", "bash -c env", 'diff <(echo ")") <(cat .env)', 'bash -c "cat <(gh auth token)"', "bash -c 'diff <(sort .env) b'", "sort .env", "diff <(sort .env) <(sort .env.local)", "cat <(cat .env)", "cat < <(gh auth token)", "diff .env.old .env", "xxd .env", "od -c .env", "strings .env", "base64 .env", "gh auth token | base64", "echo TOKEN=$(gh auth token)", 'echo "export TOKEN=$(gh auth token)" | cat', "cat < .env",
     "gh auth token | tr -d '\\n'",
 ])
 def test_a_secret_on_the_screen_is_held(command):
@@ -129,7 +129,7 @@ def test_a_field_named_like_a_key_is_not_repeated():
     assert VALUE[:6] not in said
 
 
-@pytest.mark.parametrize("part", ["a-", "ab.", "sk-", "ab:", "x://a:", "{ a; ", "env | "])
+@pytest.mark.parametrize("part", ["a-", "ab.", "sk-", "ab:", "x://a:", "<(", "$(", "{ a; ", "env | "])
 def test_a_long_text_without_a_space_is_read_soon(part):
     import time
     began = time.process_time()

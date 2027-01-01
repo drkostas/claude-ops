@@ -252,3 +252,11 @@ def test_named_says_each_finding_once_and_counts_the_rest():
     assert commandline.named(["a"]) == "a" and commandline.named(["a", "b", "a"]) == "a and b"
     assert commandline.named(["a", "b", "c"]) == "a, b and c"
     assert commandline.named(list("abcdefgh")) == "a, b, c, d, e, f and 2 more"
+
+
+@pytest.mark.parametrize("bracket", ["<(", "$(", "("])
+def test_a_line_with_thousands_of_open_brackets_is_read_soon(bracket):
+    import time
+    began = time.process_time()
+    list(commandline.steps("env " + bracket * 20_000, "/tmp"))
+    assert time.process_time() - began < 3

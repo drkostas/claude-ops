@@ -143,22 +143,13 @@ def _on_one_line(line: str) -> str:
     return GROUP.sub(r"(\1)", _caught(line))
 
 
-def _closed(line: str, j: int) -> int | None:
-    """Where the bracket ends that was opened just before `j`, or None."""
-    depth = 1
-    while depth and j < len(line):
-        depth += (line[j] == "(") - (line[j] == ")")
-        j += 1
-    return None if depth else j
-
-
 def _files_made(line: str) -> tuple[str, list[str]]:
     """The line with a name in place of each `<(...)`, and what stood inside them."""
     out, inside, i = [], [], 0
-    while (at := line.find("<(", i)) >= 0 and (j := _closed(line, at + 2)):
+    while (at := line.find("<(", i)) >= 0 and (end := commandline.end_of_substitution(line, at + 2)) is not None:
         out += [line[i:at], f"{MADE_FILE}{len(inside)}"]
-        inside.append(line[at + 2:j - 1])
-        i = j
+        inside.append(line[at + 2:end])
+        i = end + 1
     return "".join(out) + line[i:], inside
 
 
@@ -166,9 +157,10 @@ def _caught(line: str) -> str:
     """The line without each `NAME=$(...)`, whose output the variable takes, unless an `echo` says it."""
     out, i = [], 0
     while m := VARIABLE.search(line, i):
-        j = _closed(line, m.end())
-        if not j:
+        end = commandline.end_of_substitution(line, m.end())
+        if end is None:
             break
+        j = end + 1
         said = SAID.search(line, max(0, m.start() - 300), m.start())
         out += [line[i:j]] if said else [line[i:m.end() - 2], "x"]
         i = j

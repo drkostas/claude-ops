@@ -1,0 +1,1 @@
+- A command line with thousands of open brackets is read in a moment by every hook. `secret_printed` reads a bracket in quotes inside `<(...)` as a letter.
