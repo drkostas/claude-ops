@@ -532,3 +532,13 @@ def test_the_flows_with_a_moment_read_a_line_once(tmp_path, monkeypatch):
     one = {"moment": {"bare": "deploy"}, "say": "x", "mode": "counts"}
     flows.judge(config(tmp_path, a=one, b=one, c=one), bash("deploy now"))
     assert len(made) == 1 and [r for _, r in results(tmp_path)] == ["would_hold"] * 3
+
+
+def turns_on(call):
+    return flows.Hold("x", {**call.input, "run_in_background": True})
+
+
+def test_a_change_of_another_field_is_read_anew(tmp_path):
+    first = {"moment": {"input": "run_in_background: true"}, "say": "not so", "mode": "holds"}
+    specs = config(tmp_path, a=first, b=spec("turns_on"), c=first)
+    assert flows.judge(specs, bash("deploy"))[0][0] == "c: not so"
