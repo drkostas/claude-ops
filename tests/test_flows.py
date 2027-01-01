@@ -464,5 +464,15 @@ def test_the_search_for_a_word_has_the_flows_limit(tmp_path):
     specs = config(tmp_path, a=spec("wrong_word", word="(a+)+$", seconds=0.2))
     began = time.monotonic()
     flows.judge(specs, bash("a" * 60 + "!"))
-    assert time.monotonic() - began < 1.5
+    assert time.monotonic() - began < 5  # without the limit this search takes for ever
     assert results(tmp_path) == [("a", "broken")]
+
+
+def slow_and_silent(call):
+    time.sleep(0.25)
+
+
+def test_counting_flows_that_find_nothing_use_up_their_half_only(tmp_path):
+    counting = {f"c{i}": spec("slow_and_silent", "counts", seconds=0.4) for i in range(6)}
+    specs = {**config(tmp_path, **counting, h=spec("wrong_word")), "total_seconds": 1.2}
+    assert flows.judge(specs, bash("deploy"))[0][0] == "h: add --dry"

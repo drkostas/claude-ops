@@ -411,6 +411,7 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
                 said = _said(call)
             answer = _run(spec, payload, seconds, read, said)
             if answer is None:
+                counted += 0 if holds else time.monotonic() - began  # a slow look that finds nothing costs too
                 continue
             if isinstance(answer, Pass):
                 result = "passed"
