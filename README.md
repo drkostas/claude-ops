@@ -1910,7 +1910,7 @@ claude-ops restore --dry-run
 claude-ops restore
 ```
 
-It never overwrites a chat that exists, it keeps each file's original time, and it refuses when more than 200 chats are missing at once (`--max`), because that usually means a wrong path and not lost chats. Set `CLAUDE_OPS_ARCHIVE` for another archive folder.
+It never overwrites a chat that exists, and it leaves out a chat that lives in another project folder by now, because `/cd` inside a chat moves it there. It keeps each file's original time, and it refuses when more than 200 chats are missing at once (`--max`), because that usually means a wrong path and not lost chats. Set `CLAUDE_OPS_ARCHIVE` for another archive folder.
 
 ## Rover
 

@@ -6,6 +6,10 @@ another tool keeps copies (the episodic-memory plugin archives every chat to
 
 - A live transcript is never overwritten. It is the newest version there is, and an archive copy
   can be older than a chat that kept going.
+- A chat that lives in another project folder is not missing. `/cd` inside a chat moves its transcript to the
+  folder of the new directory, and the archive copy stays under the old one. Put back there, the older copy
+  would stand beside the chat that goes on, and a later resume could pick it. A chat that is gone from
+  everywhere and has several copies comes back once, from the newest.
 - Copies keep the archive's modification time, so a sync in the other direction does not treat
   every restored file as new and copy it straight back.
 - More than `max_missing` missing chats at once is refused, because that means something else is
@@ -22,7 +26,13 @@ from .paths import PROJECTS  # noqa: E402
 
 
 def missing(archive: Path = ARCHIVE, projects: Path = PROJECTS) -> list[Path]:
-    return [f for f in sorted(archive.glob("*/*.jsonl")) if not (projects / f.parent.name / f.name).exists()]
+    """The archive copies whose chat is in no project folder, one for each chat, by path."""
+    live = {f.name for f in projects.glob("*/*.jsonl")}
+    newest: dict[str, tuple[float, Path]] = {}
+    for f in sorted(archive.glob("*/*.jsonl")):
+        if f.name not in live:
+            newest[f.name] = max(newest.get(f.name, (float("-inf"), f)), (f.stat().st_mtime, f))
+    return sorted(f for _, f in newest.values())
 
 
 def restore(archive: Path = ARCHIVE, projects: Path = PROJECTS, max_missing: int = 200, dry_run: bool = False) -> dict:
@@ -38,7 +48,7 @@ def restore(archive: Path = ARCHIVE, projects: Path = PROJECTS, max_missing: int
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_name(dest.name + f".restore.{os.getpid()}")
         shutil.copy2(f, tmp)  # keeps the modification time
-        if dest.exists():  # a live chat appeared meanwhile, and it wins
+        if any(projects.glob(f"*/{f.name}")):  # the live chat appeared meanwhile, here or elsewhere, and it wins
             tmp.unlink()
             continue
         os.replace(tmp, dest)
