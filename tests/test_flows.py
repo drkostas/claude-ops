@@ -174,3 +174,12 @@ def test_past_replays_the_end_of_each_turn(tmp_path, capsys):
     out = json.loads(capsys.readouterr().out)
     assert out["flows"]["a"]["held"] == 2
     assert sorted(x["at"].rsplit(":", 1)[1] for x in out["flows"]["a"]["sample"]) == ["2", "4"]
+
+
+def test_a_flow_can_refuse_the_override(tmp_path, capsys):
+    command = bash("deploy # meant so: a trial")
+    assert flows.hook(config(tmp_path, a=spec("wrong_word"), b=spec("wrong_word", meant=False)), command) == 2
+    err = capsys.readouterr().err
+    assert "b: add --dry" in err and "a: add" not in err and "meant so" not in err
+    assert flows.hook(config(tmp_path, a=spec("wrong_word")), bash("deploy")) == 2
+    assert "meant so" in capsys.readouterr().err

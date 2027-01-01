@@ -33,6 +33,7 @@ keys:
 - `seconds`: its time limit, 0.5 by default.
 - `broken`: what happens while it cannot run, `passes` (the default) or `holds`.
 - `settings`: any object, which the function finds in `call.settings`.
+- `meant`: `false` for a check that the comment below does not pass.
 
 No flow holds a call that is an alarm: one whose input has a field and a value that `alarm` names. The answer comes
 from the fields of the tool, never from words in its text. A shell command with a comment `# meant so: <why>` passes
@@ -180,17 +181,19 @@ def judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | Non
     """(words that refuse or add, words about a change, the changed input or None). Writes the log."""
     call = Call(payload)
     refusals: list[str] = []
+    exits: list[bool] = []  # for each refusal, whether the comment would pass it
     changes: list[str] = []
     changed: dict | None = None
     lines: list[dict] = []
     alarm = is_alarm(call, config.get("alarm", []))
-    overridden = meant(call)
+    commented = meant(call)
     for name, spec in config["flows"].items():
         mode = spec.get("mode", "counts")
         if mode == "off" or not _wants(spec, call.event, call.tool):
             continue
         began = time.monotonic()
         holds = mode == "holds"
+        overridden = commented and spec.get("meant", True) is not False
         try:
             flow_call = Call(payload, spec.get("settings"))
             if not spec.get("settings"):
@@ -200,6 +203,7 @@ def judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | Non
             result = "broken"
             if spec.get("broken") == "holds" and holds and not alarm and not overridden:
                 refusals.append(f"{name}: the check cannot run ({type(e).__name__})")
+                exits.append(spec.get("meant", True) is not False)
         else:
             if answer is None:
                 continue
@@ -224,12 +228,16 @@ def judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | Non
                 else:
                     result = "held"
                     refusals.append(f"{name}: {answer.say}")
+                    exits.append(spec.get("meant", True) is not False)
         lines.append({"at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "flow": name,
                       "tool": call.tool, "result": result, "ms": round((time.monotonic() - began) * 1000, 1)})
     _write(config.get("log", LOG), lines)
     broken = [x["flow"] for x in lines if x["result"] == "broken"]
     if broken and changed is None and not refusals:  # a fault beside an answer would drop the answer
         ending.fault("a flow cannot run: " + ", ".join(broken))
+    # the sentence about the comment is for a call that the comment would let pass whole
+    if refusals and all(exits) and call.event == BEFORE and call.tool == "Bash":
+        refusals.append("When this call is right as it is, add the comment `# meant so: <why>` to it.")
     return refusals, changes, changed
 
 
@@ -250,8 +258,6 @@ def hook(config: dict, payload: dict) -> int:
     event = str(payload.get("hook_event_name") or BEFORE)
     if refusals and event in (BEFORE, "Stop"):
         words = "\n".join(refusals)
-        if event == BEFORE:
-            words += "\nWhen this call is right as it is, a shell command passes with the comment `# meant so: <why>`."
         print(f"Blocked: {words}", file=sys.stderr)
         return 2
     spec: dict = {"hookEventName": event}
