@@ -1,0 +1,1 @@
+The relative-time hook takes `--stamp`. A call whose words such as "today" all stand in a field that `stamp_fields` names for the tool is no longer refused. The hook adds one line with the day at the end of that text, `(Written on 9 Mar 2026.)`, and the session is told. Everything else is refused as before.

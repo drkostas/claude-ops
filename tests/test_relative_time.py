@@ -174,3 +174,83 @@ def test_a_text_built_in_a_variable_is_read_and_an_unread_part_is_named(tmp_path
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(call('notes.sh add --text "$(tail -1 log)"'))))
     assert rt.main(["--config", str(path)]) == 0
     assert "$(tail -1 log)" in json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
+
+
+# --- --stamp: the day of writing goes at the end of the text ------------------------------------------------
+
+LINE = "(Written on 9 Mar 2026.)"
+
+
+def stamp(given, tool="mcp__notes__add", **more):
+    payload = {"tool_name": tool, "tool_input": given, "cwd": "/"}
+    answer = rt.stamped(payload, cfg(**{"stamp_fields": {"mcp__notes__add": ["text"]}, **more}), TODAY)
+    return json.loads(answer)["hookSpecificOutput"] if answer else None
+
+
+def test_the_day_of_writing_goes_at_the_end_of_the_text_and_nothing_else_changes():
+    given = {"text": "It broke today.\nAn hour ago it ran.\n", "subject": "The deploy", "when": "2026-04-01", "n": [1, {"a": None}]}
+    out = stamp(given)
+    assert out["updatedInput"] == {**given, "text": f"It broke today.\nAn hour ago it ran.\n\n{LINE}"}
+    assert LINE in out["additionalContext"] and "text" in out["additionalContext"]
+    assert "permissionDecision" not in out
+
+
+def test_a_line_that_is_there_already_dates_nothing():
+    # a message quoted at the end of another brings the line of its own day along
+    quoted = "It broke today.\n\nYou wrote:\nThe queue is empty.\n\n(Written on 1 Mar 2026.)"
+    assert found(quoted) == ["today"]
+    assert stamp({"text": quoted})["updatedInput"]["text"] == f"{quoted}\n\n{LINE}"
+    assert found(f"It broke today.\n\n{LINE}") == ["today"]
+
+
+@pytest.mark.parametrize("given, more", [
+    ({"text": "all is well", "subject": "Done today"}, {}),                     # the word is in another field
+    ({"text": "It broke today", "subject": "Done today"}, {}),                  # one field of two
+    ({"text": "It broke today"}, {"stamp_fields": {}}),
+    ({"text": "It broke today"}, {"stamp_fields": {"mcp__notes__other": ["text"]}}),   # named for another tool
+    ({"text": ["It broke today"]}, {}),                                         # a list is not a text
+    ({"text": "It broke on 9 Mar"}, {}),                                        # nothing was refused
+])
+def test_anything_else_is_not_stamped(given, more):
+    assert stamp(given, **more) is None
+
+
+@pytest.mark.parametrize("tool, given", [
+    ("Bash", {"command": "notes.sh --text 'it broke today'", "text": "it broke today"}),
+    ("Bash", {"command": "git commit -m 'it broke today'"}),
+    ("Write", {"file_path": "/n/a.md", "content": "it broke today", "text": "it broke today"}),
+    ("mcp__other__add", {"text": "it broke today"}),
+])
+def test_only_a_configured_tool_is_stamped(tool, given):
+    assert stamp(given, tool=tool) is None
+
+
+def run_main(monkeypatch, capsys, path, payload, *flags):
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    code = rt.main(["--config", str(path), *flags])
+    got = capsys.readouterr()
+    return code, got.out, got.err
+
+
+def test_main_stamps_with_the_flag_alone_and_a_fault_refuses(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "c.json"
+    path.write_text(json.dumps({**CONFIG, "stamp_fields": {"mcp__notes__add": ["text"]}}))
+    payload = mcp("It broke today")
+    assert run_main(monkeypatch, capsys, path, payload)[0] == 2
+    code, out, err = run_main(monkeypatch, capsys, path, payload, "--stamp")
+    assert code == 0 and not err and "(Written on " in json.loads(out)["hookSpecificOutput"]["updatedInput"]["text"]
+    code, out, err = run_main(monkeypatch, capsys, path, mcp("Done today", key="subject"), "--stamp")
+    assert code == 2 and not out and err.startswith("Blocked:")
+    monkeypatch.setattr(rt.ending, "faulted", lambda: True)
+    assert run_main(monkeypatch, capsys, path, payload, "--stamp")[0] == 2
+    monkeypatch.setattr(rt.ending, "faulted", lambda: False)
+    monkeypatch.setattr(rt, "stamped", lambda *a: 1 / 0)
+    assert run_main(monkeypatch, capsys, path, payload, "--stamp")[0] == 2
+
+
+def test_the_chain_passes_the_stamped_call_on(tmp_path, monkeypatch):
+    path = tmp_path / "c.json"
+    path.write_text(json.dumps({**CONFIG, "stamp_fields": {"mcp__notes__add": ["text"]}}))
+    step = {"module": "claude_ops.hooks.relative_time", "args": ["--config", str(path), "--stamp"]}
+    code, out, err = chain.chain(json.dumps(mcp("It broke today")), [step])
+    assert code == 0 and "(Written on " in json.loads(out)["hookSpecificOutput"]["updatedInput"]["text"], (out, err)
