@@ -1,0 +1,1 @@
+- `claude_ops.hooks.outgoing` has three checks for the frame `claude_ops.hooks.flows`. They read a text before it goes to a person or to another session and name all its faults in one answer.
