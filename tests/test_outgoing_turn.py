@@ -126,6 +126,7 @@ def test_a_number_that_was_read_passes(body):
     ("Fuel is €1.859.", "1.8594"), ("A kWh is 0.125 euros.", "0.1254"), ("IP 192.168.100.200,22 open.", "192.168.100.200 22"), ("Version 2.100.200,45 came.", "2.100.200 45"),
     ("It costs EUR 21.250.", "21250"), ("It costs **21.250** €.", "21250"), ("It costs 21.250,- €.", "21250"), ("It costs 1,45 €.", "1,45"), ("It costs 1 250,00 €.", "1250"), ("It costs 1\u202f250,00 €.", "1250"), ("Room 12 250,00 € each.", "250.00"),
     ("It costs 0 €.", "nothing"), ("The total was 1 250,00 in May.", "1250"), ("It costs 1 250,00 and is stated in euros.", "1250"), ("Call 20 250,00 now.", "20250"),
+    ("It costs 1 250 300,45 €.", "1 250 300,45 €"), ("Row 1 431 250,45 € each.", "row 1431, price 250.45"), ("Rows 12 431,12 failed.", "12 431 12"),
     ("It costs 45 €\n3 shops have it.", "45"), ("It costs 45 € 3 times.", "45"), ("It changed to EUR\n3 files moved.", "nothing"), ("We have 5 euro coins.", "nothing"), ("There are 3 files for 45,20 €.", "45.20"), ("We waited 9 days and paid €45.", "45"),
     ("See https://example.org/14,15 now.", "nothing"), ("See item-431,12 now.", "nothing"), ("At 10:30,45 came.", "45"), ("#120,45 came.", "45"),
     ("On 2/1/2026,45 came.", "45"), ("On 1 May 2026,45 came.", "45"), ("On May 14,15 doors.", "15"), ("Rows 14,15 failed, 29 together.", "14 15"),

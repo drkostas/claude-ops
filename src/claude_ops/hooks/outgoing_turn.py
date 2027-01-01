@@ -338,8 +338,8 @@ def _numbers(read: str) -> tuple[set[float], set[str]]:
             if len(x) < 40 and x.count(".") < 2:
                 known.add(float(x))
     for m in _AMOUNT.finditer(read):
-        if digits := m["after"] or m["before"]:
-            known.add(float(digits.replace(".", "")))
+        digits = m["after"] or m["before"] or m["whole"]
+        known.add(float(re.sub(r"[.\s]", "", digits) + (f".{m['cents']}" if m["cents"] else "")))
     return known, tokens
 
 
@@ -422,8 +422,9 @@ def counted(call: flows.Call):
                 continue
             # "rows 14,15": each part was read by itself, or is small enough to be counted by eye
             if len(pieces) == 3:
-                if _known(float(f"{pieces[1]}.{pieces[2]}"), known, loose) and all(
-                        float(x) <= SMALL or float(x) in known for x in {pieces[0].replace(" ", ""), pieces[0].split()[-1]}):
+                front = {float(pieces[0].replace(" ", ""))}, {float(x) for x in pieces[0].split()}
+                seen = any(all(x <= SMALL or x in known for x in one) for one in front)
+                if seen and (_known(float(f"{pieces[1]}.{pieces[2]}"), known, loose) or not _money(whole, start) and {pieces[1], pieces[2]} <= tokens):
                     continue
             elif pieces and not _money(whole, start) and all(x in tokens or x.isdigit() and int(x) <= SMALL and x == str(int(x)) for x in pieces):
                 stated.update(float(x) for x in pieces if x.count(".") < 2)
