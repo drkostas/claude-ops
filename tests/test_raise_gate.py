@@ -5,6 +5,8 @@ import io
 import json
 import sys
 
+import pytest
+
 from claude_ops.hooks import raise_gate as rg
 
 CFG = rg.Config({"heading": "Raised upstream",
@@ -267,3 +269,107 @@ def test_an_everyday_word_is_no_name_of_a_tool():
     # the number of a pull request says nothing about a call, and a command written with its arguments does
     assert not rg.reports("It told me that claude-ops #563 merged, which is wrong.", "claude-ops", CFG)
     assert rg.reports("`margin link README.md` failed twice.", "margin", CFG)
+
+
+# --- how often the failed tool was called -----------------------------------------------------------------
+
+def many(ok, failed, name="mcp__svc__open", tag="", text="refused", **inp):
+    """`ok` calls that worked and `failed` calls that did not, of one tool."""
+    out = []
+    for n in range(ok + failed):
+        key, bad = f"{tag}{name}{n}", n >= ok
+        out += [call(key, name, **inp), result(key, text if bad else "ok", error=bad)]
+    return out
+
+
+def both_texts(tmp_path, middle):
+    """The text that asks for a line and the one that asks the record, for the same turn."""
+    return (rg.check(timed(*middle), CFG),
+            rg.check(timed(*middle), asking(tmp_path), "s-1"))
+
+
+@pytest.mark.parametrize("ok, failed, line", [(0, 1, "open: 1 call, 1 failed since the last user record"),
+                                              (19, 1, "open: 20 calls, 1 failed since the last user record"),
+                                              (0, 20, "open: 20 calls, 20 failed since the last user record")])
+def test_a_held_turn_says_how_often_the_tool_was_called(tmp_path, ok, failed, line):
+    for why in both_texts(tmp_path, many(ok, failed)):
+        assert f"\n{line}\n" in why, why
+
+
+def test_two_failed_tools_and_two_servers_stay_apart(tmp_path):
+    mid = [*many(2, 1), *many(0, 1, "Bash", command="toolA frob", text="usage: toolA")]
+    for why in both_texts(tmp_path, mid):
+        assert ("\nopen: 3 calls, 1 failed since the last user record\n"
+                "toolA: 1 call, 1 failed since the last user record\n") in why, why
+    for why in both_texts(tmp_path, [*many(2, 1), *many(0, 1, "mcp__svc__two__open")]):
+        assert ("\nopen: 3 calls, 1 failed since the last user record\n"
+                "open: 1 call, 1 failed since the last user record\n") in why, why
+
+
+def test_the_record_text_counts_only_the_tools_still_unreported(tmp_path):
+    mid = [*many(2, 1), *many(0, 1, "Bash", command="toolA frob", text="usage: toolA")]
+    why = rg.check(timed(*mid), asking(tmp_path, "`open` refused a good id"), "s-1")
+    assert "toolA: 1 call, 1 failed since the last user record" in why and "open:" not in why
+
+
+def test_an_ignored_failure_and_one_without_a_shape_are_calls_and_no_faults():
+    ignored = [call("i", "mcp__svc__open"), result("i", "schema was not in your prompt")]
+    why = rg.check(turn(*ignored, *many(0, 1), final="Done."), CFG)
+    assert "\nopen: 2 calls, 1 failed since the last user record\n" in why
+    mid = [*many(0, 1, "Bash", command="toolA frob", text="1 finding"),
+           *many(0, 1, "Bash", tag="u", command="toolA frob", text="usage: toolA")]
+    assert "\ntoolA: 2 calls, 1 failed since the last user record\n" in rg.check(turn(*mid, final="Done."), CFG)
+
+
+def test_a_piped_failure_is_a_call_that_did_not_fail():
+    piped = [call("p", "Bash", command="toolA frob | tail -1"), result("p", "usage: toolA frob", error=False)]
+    mid = [*piped, *many(0, 1, "Bash", command="toolA frob", text="usage: toolA")]
+    assert "\ntoolA: 2 calls, 1 failed since the last user record\n" in rg.check(turn(*mid, final="Done."), CFG)
+
+
+def test_only_calls_of_this_turn_with_a_result_count_and_each_once():
+    once = many(0, 1)
+    mid = [*once, once[1], call("interrupted", "mcp__svc__open")]
+    records = [user("first"), *many(5, 0, tag="old"), *turn(*mid, final="Done.")]
+    assert "\nopen: 1 call, 1 failed since the last user record\n" in rg.check(records, CFG)
+
+
+def test_the_same_turns_are_held_as_before():
+    unreadable = [call("h", "Bash", command="toolA 'x"), result("h", "ok", error=False)]
+    held = (FAULT, [*unreadable, *FAULT],  # a command that cannot be parsed must not let a fault go
+            [*many(3, 0), *FAULT], many(0, 1, "Bash", command="toolA x", text="usage: x"))
+    passed = (many(3, 0), many(0, 1, "Bash", command="toolA x", text="1 finding"),
+              many(0, 1, text="Blocked: sleep"), many(0, 1, "Edit"), [call("x", "mcp__svc__open")])
+    for mid in held:
+        assert rg.check(turn(*mid, final="Done."), CFG), mid
+    for mid in passed:
+        assert rg.check(turn(*mid, final="Done."), CFG) is None, mid
+
+
+def test_the_count_begins_at_a_user_record_written_in_the_middle_of_a_turn(tmp_path):
+    meta = {**user("a reminder"), "isMeta": True, "timestamp": "2026-03-09T13:05:00Z"}
+    for why in both_texts(tmp_path, [*many(4, 0, tag="before"), meta, *many(1, 1)]):
+        assert "\nopen: 2 calls, 1 failed since the last user record\n" in why, why
+
+
+def test_a_turn_that_passes_parses_only_its_failed_calls(tmp_path, monkeypatch):
+    parsed, real = [], rg.commandline.simple_commands
+    monkeypatch.setattr(rg.commandline, "simple_commands", lambda c: parsed.append(c) or real(c))
+    mid = many(5, 1, "Bash", command="toolA frob", text="usage: toolA")
+    assert rg.check(timed(*mid, final="Raised upstream: 5e186818"), CFG) is None
+    assert rg.check(timed(*mid), asking(tmp_path, "The tool toolA failed."), "s-1") is None
+    assert parsed == ["toolA frob"] * 2
+
+
+@pytest.mark.parametrize("command, line", [("toolA 'x", None),        # a quote without an end
+                                           ("toolA breaks", None),    # the parser itself fails on it
+                                           ("toolA grep __heredoc_9__", "toolA: 2 calls, 1 failed since")])
+def test_a_command_that_cannot_be_parsed_takes_only_its_own_number(monkeypatch, command, line):
+    real = rg.commandline.simple_commands
+    monkeypatch.setattr(rg.commandline, "simple_commands", lambda c: 1 / 0 if "breaks" in c else real(c))
+    mid = [call("h", "Bash", command=command), result("h", "ok", error=False), *many(2, 1),
+           *many(0, 1, "Bash", command="python3 -m tool_a x", text="usage: x"),
+           *many(0, 1, "Bash", tag="u", command="toolA frob", text="usage: toolA")]
+    why = rg.check(turn(*mid, final="Done."), CFG)
+    assert "\nopen: 3 calls, 1 failed since" in why and "\ntool_a: 1 call, 1 failed since" in why, why
+    assert f"\n{line}" in why if line else "toolA:" not in why, why
