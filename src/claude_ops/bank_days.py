@@ -11,7 +11,8 @@ system TARGET is closed, among them Good Friday and Easter Monday of the Western
 Another one is a function from a date to "is this a bank holiday", added to CALENDARS under its two letters.
 
 The holidays are the ones that come every year. A holiday that a government moves or adds for a single year is
-not known here.
+not known here. In Greece that can be 1 May when it falls in the days around Orthodox Easter: the day it is moved
+to still counts as a banking day.
 """
 from __future__ import annotations
 
@@ -56,7 +57,11 @@ CALENDARS = {"GR": _greek_holiday}
 
 
 def is_banking_day(d: datetime.date, country: str) -> bool:
-    """True when the banks of `country` work on `d`. ValueError for a country with no calendar here."""
+    """True when the banks of `country` work on `d`. ValueError for a country with no calendar here. TypeError for
+    anything but a plain date. A datetime is refused too, because its day depends on a time zone only the caller knows."""
+    if isinstance(d, datetime.datetime) or not isinstance(d, datetime.date):
+        raise TypeError(f"bank_days needs a datetime.date, not a {type(d).__name__}"
+                        + (", so pass its .date()" if isinstance(d, datetime.datetime) else ""))
     holiday = CALENDARS.get(country)
     if holiday is None:
         raise ValueError(f"no bank calendar for {country!r}, there is one for {', '.join(sorted(CALENDARS))}")

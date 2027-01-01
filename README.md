@@ -1497,6 +1497,7 @@ bank_days.last_banking_day(datetime.date(2027, 1, 1), country="GR")   # datetime
 
 Greece (`"GR"`) is the only country so far, with its fixed holidays and the four that follow Orthodox Easter,
 for the years 1900 to 2099. A holiday that is moved or added for a single year is not known to it.
+The functions take a `datetime.date`. A `datetime` is refused, so pass its `.date()` in the time zone you mean.
 
 ## End a block of database reads after a time
 
