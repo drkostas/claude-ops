@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+import os
+
 from claude_ops.hooks import commandline, flows
 
 #: path words that stage the whole tree, or all of the present folder
@@ -55,7 +57,8 @@ def _made_by(init: dict) -> str:
         if word in ("-b", "--initial-branch", "--template", "--separate-git-dir", "--object-format"):
             next(words, None)
         elif not word.startswith("-"):
-            return commandline.folder(init["dir"], word, init["names"])
+            # it may not exist yet, so the path is taken as written
+            return os.path.normpath(os.path.join(init["dir"], commandline.expand(word, init["names"])))
     return init["dir"]
 
 
