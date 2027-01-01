@@ -522,3 +522,13 @@ def test_the_flows_that_only_count_have_one_second_together(tmp_path):
     assert time.monotonic() - began < 2
     rows = [json.loads(x) for f in tmp_path.glob("*.jsonl") for x in f.read_text().splitlines()]
     assert rows and {x.get("skipped") for x in rows} <= {"counts", None} and any(x.get("skipped") for x in rows)
+
+
+def test_the_flows_with_a_moment_read_a_line_once(tmp_path, monkeypatch):
+    from claude_ops.hooks import rule_moments
+    made = []
+    real = rule_moments._readings
+    monkeypatch.setattr(rule_moments, "_readings", lambda *a: made.append(a) or real(*a))
+    one = {"moment": {"bare": "deploy"}, "say": "x", "mode": "counts"}
+    flows.judge(config(tmp_path, a=one, b=one, c=one), bash("deploy now"))
+    assert len(made) == 1 and [r for _, r in results(tmp_path)] == ["would_hold"] * 3
