@@ -125,12 +125,12 @@ class Call:
         self._read = {} if read is None else read  # the lines of this call, read once for all flows
 
     def steps(self) -> list:
-        """Each simple command of a shell line as (command, folder), as `commandline.steps` gives them. All flows of
-        a call share them, so a flow reads them and changes nothing in them."""
+        """Each simple command of a shell line as (command, folder), as `commandline.steps` gives them. The line is
+        read once for all flows of a call, and each gets its own list and words."""
         key = (self.command, self.cwd)
         if key not in self._read:
             self._read[key] = list(commandline.steps(*key)) if self.command else []
-        return self._read[key]
+        return [({**cmd, "words": list(cmd["words"])}, here) for cmd, here in self._read[key]]
 
 
 def load(path: str | None) -> dict:
@@ -272,7 +272,7 @@ def _runs_more(command: str) -> bool:
     return False
 
 
-_ONE_CAT = re.compile(r"\$\(cat[ \t]+[\w./~-]+\)")
+_ONE_CAT = re.compile(r"""\$\(cat[ \t]+(?:"[^"$`\\]+"|'[^']+'|[\w./~-]+)\)""")
 _QUOTED_MARK = re.compile(r"<<-?[ \t]*['\"\\]")
 
 
@@ -311,7 +311,7 @@ def _guards(spec: dict, call: Call) -> bool:
     also the one that repairs the flow, so it counts as wrong."""
     want = spec.get("when_broken")
     entries = want if isinstance(want, list) else [want]
-    if not all(isinstance(w, dict) and w.get("input") for w in entries):
+    if not all(isinstance(w, dict) and isinstance(w.get("input"), str) and w["input"] for w in entries):
         return False
     from claude_ops.hooks import chain  # imported here: only a broken flow needs it
 

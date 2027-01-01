@@ -408,3 +408,23 @@ def test_the_flows_of_a_call_share_one_reading_of_the_line(tmp_path, monkeypatch
 
 def reads(call):
     call.steps()
+
+
+def takes_a_word(call):
+    call.steps()[0][0]["words"].pop(0)
+
+
+def sees_the_word(call):
+    return flows.Hold("not so") if "deploy" in call.steps()[0][0]["words"] else None
+
+
+def test_a_flow_cannot_change_what_the_next_one_reads(tmp_path):
+    specs = config(tmp_path, a=spec("takes_a_word", "counts"), h=spec("sees_the_word"))
+    assert flows.hook(specs, bash("deploy")) == 2
+
+
+def test_a_list_of_patterns_guards_nothing_and_a_quoted_path_is_one_file(tmp_path):
+    broken = spec("breaks", broken="holds", when_broken={"input": ["push"]})
+    assert flows.hook(config(tmp_path, a=broken), bash("ls")) == 0
+    flow = {"moment": {"command": "notes-cli"}, "say": "not so", "mode": "holds"}
+    assert flows.hook(config(tmp_path, a=flow), bash('notes-cli t --urgent true --text "$(cat "/tmp/a.txt")"')) == 0
