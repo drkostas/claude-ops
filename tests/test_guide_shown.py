@@ -766,3 +766,176 @@ def test_an_unlisted_attachment_or_skill_between_kept_lines_never_counts(tmp_pat
     keeps(t, [first, last])
     t.act()
     assert state(guide, t) == "none"
+
+
+# ---- a guide opened together with other calls in one message ----
+
+def skill_line(t, parent):
+    return t.add(parent=parent, type="user", isMeta=True,
+                 message={"role": "user", "content": [{"type": "text", "text": BASE + GUIDE}]})
+
+
+def hook_line(t, parent):
+    return t.add(parent=parent, type="attachment",
+                 attachment={"type": "hook_additional_context", "hookEvent": "PostToolUse", "content": [GUIDE]})
+
+
+def plain_attachment(t, parent):
+    return t.add(parent=parent, type="attachment", attachment={"type": "todo_reminder", "content": []})
+
+
+def beside(t, under, skill_first=True, message="m1"):
+    """Two calls in one message, as their two lines and the lines of their results. What `under` adds hangs under the
+    result of the skill, and the conversation goes on from the result of the other call."""
+    names = ["c-skill", "c-other"] if skill_first else ["c-other", "c-skill"]
+    first = t.use(names[0], message, command="one")
+    second = t.use(names[1], message, command="two")
+    line = {names[0]: first, names[1]: second}
+    shown = t.result("c-skill", "Launching skill: charts", parent=line["c-skill"])
+    under(t, shown)
+    # the other result hangs on the later of the two call lines, so that both of them stand on the branch
+    t.result("c-other", "done", parent=second)
+
+
+@pytest.mark.parametrize("skill_first", [True, False], ids=["the skill first", "the skill second"])
+@pytest.mark.parametrize("under", [skill_line, hook_line, lambda t, at: skill_line(t, plain_attachment(t, at))],
+                         ids=["skill text", "context of a hook", "skill text under an attachment"])
+def test_what_hangs_under_a_result_beside_the_branch_counts(tmp_path, guide, under, skill_first):
+    t = Talk(tmp_path)
+    beside(t, under, skill_first)
+    t.act()
+    assert state(guide, t) == "whole"
+
+
+def test_a_skill_opened_beside_the_act_in_its_own_message_was_not_read_before_it(tmp_path, guide):
+    t = Talk(tmp_path)
+    first = t.use("c-skill", "m-act", name="Skill", skill="charts")
+    t.act(message="m-act")
+    skill_line(t, t.result("c-skill", "Launching skill: charts", parent=first))
+    assert state(guide, t) == "none"
+
+
+def test_a_skill_under_a_result_whose_call_was_left_does_not_count(tmp_path, guide):
+    t = Talk(tmp_path)
+    start = t.add(type="user", message={"role": "user", "content": "go"})
+    beside(t, skill_line)
+    t.add(parent=start, type="user", message={"role": "user", "content": "do it another way"})
+    t.act()
+    assert state(guide, t) == "none"
+
+
+def test_a_skill_text_under_another_line_beside_the_branch_does_not_count(tmp_path, guide):
+    def under_an_answer(t, at):
+        said = t.add(parent=at, type="assistant", message={"id": "m-left", "role": "assistant", "content": []})
+        skill_line(t, said)
+
+    t = Talk(tmp_path)
+    beside(t, under_an_answer)
+    t.act()
+    assert state(guide, t) == "none"
+
+
+def test_a_skill_text_that_a_compaction_does_not_list_never_counts(tmp_path, guide):
+    t = Talk(tmp_path)
+    use = t.use("c-skill", "m1", name="Skill", skill="charts")
+    shown = t.result("c-skill", "Launching skill: charts")
+    skill_line(t, shown)
+    keeps(t, [use, shown])
+    t.act()
+    assert state(guide, t) == "none"
+
+
+@pytest.mark.parametrize("between", [False, True], ids=["after the act", "between two calls of its message"])
+def test_what_is_hung_on_an_old_result_later_was_not_read_before_the_act(tmp_path, guide, between):
+    t = Talk(tmp_path)
+    t.use("c1", "m1", command="one")
+    old = t.result("c1", "done")
+    if between:
+        first = t.use("c2", "m-act", command="two")
+        hook_line(t, old)
+        t.act(parent=first)
+    else:
+        t.act()
+        hook_line(t, old)
+    assert state(guide, t) != "whole"
+
+
+def test_a_skill_text_written_after_the_act_does_not_count(tmp_path, guide):
+    t = Talk(tmp_path)
+    first = t.use("c-skill", "m1", name="Skill", skill="charts")
+    second = t.use("c-other", "m1", command="two")
+    shown = t.result("c-skill", "Launching skill: charts", parent=first)
+    other = t.result("c-other", "done", parent=second)
+    t.act(parent=other)
+    skill_line(t, shown)
+    assert state(guide, t) != "whole"
+
+
+@pytest.mark.parametrize("on_the_call", [False, True], ids=["from the result", "from the call"])
+def test_a_skill_text_that_a_new_prompt_went_back_past_does_not_count(tmp_path, guide, on_the_call):
+    t = Talk(tmp_path)
+    call = t.use("c-skill", "m1", name="Skill", skill="charts")
+    shown = t.result("c-skill", "Launching skill: charts")
+    skill_line(t, shown)
+    t.add(parent=call if on_the_call else shown, type="user", message={"role": "user", "content": "another way"})
+    t.act()
+    assert state(guide, t) == "none"
+
+
+@pytest.mark.parametrize("between", [plain_attachment, lambda t, at: t.add(
+    parent=at, type="user", isMeta=True, message={"role": "user", "content": "a note"})], ids=["attachment", "isMeta"])
+@pytest.mark.parametrize("on_the_call", [False, True], ids=["from the result", "from the call"])
+def test_a_prompt_behind_an_added_line_also_leaves_the_side(tmp_path, guide, between, on_the_call):
+    t = Talk(tmp_path)
+    call = t.use("c-skill", "m1", name="Skill", skill="charts")
+    shown = t.result("c-skill", "Launching skill: charts")
+    skill_line(t, shown)
+    added = between(t, call if on_the_call else shown)
+    t.add(parent=added, type="user", message={"role": "user", "content": "another way"})
+    t.act()
+    assert state(guide, t) == "none"
+
+
+def test_a_read_that_a_new_prompt_went_back_past_does_not_count(tmp_path, guide):
+    t = Talk(tmp_path)
+    call = t.use("c1", "m1", name="Read", file_path="/path/to/charts.md")
+    t.result("c1", GUIDE)
+    t.add(parent=call, type="user", message={"role": "user", "content": "another way"})
+    t.act()
+    assert state(guide, t) == "none"
+
+
+@pytest.mark.parametrize("shows", ["the result", "a skill text", "context of a hook"])
+def test_parallel_calls_whose_results_end_out_of_order_still_count(tmp_path, guide, shows):
+    t = Talk(tmp_path)
+    first = t.use("c1", "m1", command="one")
+    second = t.use("c2", "m1", command="two")
+    got = t.result("c2", GUIDE if shows == "the result" else "done", parent=second)
+    if shows == "a skill text":
+        skill_line(t, got)
+    elif shows == "context of a hook":
+        hook_line(t, got)
+    t.result("c1", "done", parent=first)        # written last, so the branch goes on here and passes the second call by
+    t.act()
+    assert state(guide, t) == "whole"
+
+
+def test_a_call_beside_the_branch_of_a_message_that_was_left_does_not_count(tmp_path, guide):
+    t = Talk(tmp_path)
+    start = t.add(type="user", message={"role": "user", "content": "go"})
+    first = t.use("c1", "m1", command="one")
+    second = t.use("c2", "m1", command="two")
+    t.result("c2", GUIDE, parent=second)
+    t.result("c1", "done", parent=first)
+    t.add(parent=start, type="user", message={"role": "user", "content": "another way"})
+    t.act()
+    assert state(guide, t) == "none"
+
+
+def test_context_beside_a_result_that_the_next_answer_hangs_on_counts(tmp_path, guide):
+    t = Talk(tmp_path)
+    t.use("c1", "m1", command="one")
+    got = t.result("c1", "done")
+    hook_line(t, got)
+    t.act(parent=got)
+    assert state(guide, t) == "whole"

@@ -17,7 +17,10 @@ attachment puts in front of the session, which is a skill put back after a compa
 a hook. This proves that the text stands in the conversation file, not that the model still has it, because Claude Code
 can leave out or shorten old results without a line in the file that this module knows. What the session wrote into the
 guide itself with Write or Edit counts when the call did not fail. The field `toolUseResult` of a line never counts,
-because it can hold a whole text of which the session saw only the beginning.
+because it can hold a whole text of which the session saw only the beginning. When one message held several calls, some
+of its calls and results can stand beside the branch, with the text of a skill or the context of a hook under them. They
+count when the message has a line on the branch, when they were written before the message of the act, and when the
+branch does not go on from there with a new prompt, because the conversation then went back past them.
 
 Nothing counts that the session had not seen when it wrote the act. That is the message of the act itself and all that
 came after the message began. When the act is not in the file yet, nobody can tell whether the newest message in the
@@ -88,6 +91,9 @@ class _Line(NamedTuple):
     parent: object
     message: str | None     # the id of the session's message that this line is a part of
     hits: set[str]          # the lines of the guides that this line puts in front of the session
+    answers: list[str]      # the calls whose results this line holds
+    kind: str               # answer, result, prompt, added (an attachment or a text of Claude Code) or other
+    place: int              # its place counted from the end of the file, so a line written earlier has a higher one
 
 
 class _Call(NamedTuple):
@@ -162,6 +168,8 @@ class _Talk:
         self.since = time.time() - ROW
         self.until = until
         self.lines: dict[str, _Line] = {}
+        self.begins: dict[str, int] = {}   # the place of the first line of each message of the session
+        self.showing: list[str] = []       # those of them that show a line of a guide by themselves
         self.calls: dict[str, _Call] = {}
         self.results: dict[str, _Result] = {}
         self.earlier: list[tuple[float, str | None]] = []     # the acts of the same kind, the newest first
@@ -270,7 +278,7 @@ class _Talk:
         if len(self.found) < len(self.wanted):
             return False
         branch, first, _ = self._cut()
-        return self._on(branch[first:]) >= self.wanted
+        return self._on(branch, first) >= self.wanted
 
     def _search(self, raws: Iterator[bytes]) -> None:
         for raw in raws:
@@ -293,7 +301,7 @@ class _Talk:
         if len(self.found) < len(self.wanted) or len(self.lines) < self.ask_at:
             return False
         branch, first, _ = self._cut()
-        if any(self.lines[uuid].message for uuid in branch[first:]) and self._on(branch[first:]) >= self.wanted:
+        if any(self.lines[uuid].message for uuid in branch[first:]) and self._on(branch, first) >= self.wanted:
             return True
         # the walk takes longer with every line, so it waits until a quarter more lines are there
         self.ask_at = len(self.lines) * 5 // 4 + 1
@@ -332,7 +340,12 @@ class _Talk:
         said = said if isinstance(said, str) and said else None
         hits = self._blocks(rec, uuid, said)
         if uuid and uuid not in self.lines:
-            self.lines[uuid] = _Line(rec.get("parentUuid"), said, hits)
+            answers = _answers(rec)
+            self.lines[uuid] = _Line(rec.get("parentUuid"), said, hits, answers, _kind(rec, answers), len(self.lines))
+            if said:
+                self.begins[said] = self.lines[uuid].place      # the file is read backwards, so the first line comes last
+            if hits:
+                self.showing.append(uuid)
             self.newest = self.newest or uuid
         return False
 
@@ -457,24 +470,126 @@ class _Talk:
         """The lines of the guides the session had surely seen when it wrote the act, those it had seen when the
         newest message in the file is not the message of the act, and whether the branch was followed to its start."""
         branch, first, end = self._cut()
-        sure = self._on(branch[first:])
-        return sure, sure if self.act in self.calls else self._on(branch), end is None or end == self.start
+        sure = self._on(branch, first)
+        return sure, sure if self.act in self.calls else self._on(branch, 0), end is None or end == self.start
 
-    def _on(self, branch: list[str]) -> set[str]:
-        """What these lines show. A result hangs beside the branch when one message held several calls, so it counts
-        where its call stands."""
-        on = set(branch)
+    def _on(self, branch: list[str], first: int) -> set[str]:
+        """What the lines of the branch from `first` on show, with what stands beside them and was seen too."""
+        on = set(branch[first:])
+        side = _Side(self, branch, first, on)
         found = set(self.front)
-        for uuid in branch:
+        for uuid in on:
             found |= self.lines[uuid].hits
         for call, result in self.results.items():
             made = self.calls.get(call)
+            counts = made is not None and side.counts(made, result)
             # a compaction can keep the line of a result without the line of its call
-            if made and made.line in on or result.line in self.kept:
+            if counts or result.line in self.kept:
                 found |= result.hits
-            if made and not result.error and (made.line in on or made.line in self.kept):
+            if made and not result.error and (counts or made.line in self.kept):
                 found |= made.hits
+        for uuid in self.showing:
+            if uuid not in on and side.shows(uuid):
+                found |= self.lines[uuid].hits
         return found
+
+
+class _Side:
+    """What stands beside the branch. One message can hold several calls, and the branch goes on from only one of their
+    results, so the other results, and sometimes their calls, hang beside it."""
+
+    def __init__(self, talk: _Talk, branch: list[str], first: int, on: set[str]):
+        self.talk = talk
+        self.lines = talk.lines
+        self.on = on
+        self.messages = {self.lines[uuid].message for uuid in on} - {None}
+        # a line can be hung on an old one at any time, so only its place in the file says that it came before the act
+        act = talk.calls.get(talk.act)
+        self.begin = -1
+        if first:
+            self.begin = talk.begins[self.lines[branch[first - 1]].message]
+        elif act and act.line in self.lines:
+            self.begin = self.lines[act.line].place
+        # the lines after which a prompt is the next that the session or the person said, so what hangs beside was left
+        self.left: set[str] = set()
+        prompt = False
+        for uuid in branch:
+            if prompt:
+                self.left.add(uuid)
+            if self.lines[uuid].kind in ("answer", "result", "prompt"):
+                prompt = self.lines[uuid].kind == "prompt"
+        self.above: dict[str, str | None] = {}
+        self.leaves: dict[str, str | None] = {}
+
+    def counts(self, call: _Call, result: _Result) -> bool:
+        """Whether the session saw the result of this call."""
+        return result.line in self.on and call.line in self.on or (
+            self._belongs(call, result.line) and self._went_on(result.line, call))
+
+    def shows(self, uuid: str) -> bool:
+        """Whether the session saw this line, which hangs under a result with only added lines between them."""
+        if self.lines[uuid].place <= self.begin:
+            return False
+        above = self._up(uuid, self.above, lambda at: self.lines[at].kind == "result",
+                         lambda at: self.lines[at].kind == "added")
+        made = [self.talk.calls[c] for c in self.lines[above].answers if c in self.talk.calls] if above else []
+        return any(self._belongs(call, above) and self._went_on(uuid, call) for call in made)
+
+    def _belongs(self, call: _Call, result: str | None) -> bool:
+        """Whether the call stands on the branch, or beside it in a message that has a line there."""
+        if call.line in self.on:
+            return True
+        # only lines after the compaction are in `lines`, and before it only the kept ones count
+        return (call.message in self.messages and call.line in self.lines and result in self.lines
+                and self.lines[result].place > self.begin)
+
+    def _went_on(self, uuid: str | None, call: _Call) -> bool:
+        """Whether the branch went on, and not back to a prompt, from the line where the way to this line leaves it."""
+        leave = self._up(uuid, self.leaves, self.on.__contains__, lambda at: self.lines[at].kind != "prompt")
+        if leave is None and call.line in self.on:
+            leave = call.line
+        return leave is not None and leave not in self.left
+
+    def _up(self, uuid: str | None, known: dict[str, str | None], there: Callable[[str], bool],
+            over: Callable[[str], bool]) -> str | None:
+        """The nearest line, this one or one above it, for which `there` holds, going only over lines for which `over`
+        holds. `known` keeps the answer for each line on the way, so that a long row of lines is walked once."""
+        way: list[str] = []
+        at: object = uuid
+        got = None
+        while isinstance(at, str) and at in self.lines:
+            if at in known:
+                got = known[at]
+                break
+            known[at] = None                # parents that form a circle end the walk here
+            way.append(at)
+            if there(at):
+                got = at
+                break
+            if not over(at):
+                break
+            at = self.lines[at].parent
+        known.update(dict.fromkeys(way, got))
+        return got
+
+
+def _answers(rec: dict) -> list[str]:
+    """The ids of the calls whose results stand in this line."""
+    message = rec.get("message")
+    content = message.get("content") if rec.get("type") == "user" and isinstance(message, dict) else None
+    return [b["tool_use_id"] for b in content if isinstance(b, dict) and b.get("type") == "tool_result"
+            and isinstance(b.get("tool_use_id"), str)] if isinstance(content, list) else []
+
+
+def _kind(rec: dict, answers: list[str]) -> str:
+    kind = rec.get("type")
+    if kind == "assistant":
+        return "answer"
+    if answers:
+        return "result"
+    if kind == "attachment" or kind == "user" and rec.get("isMeta") is True:
+        return "added"
+    return "prompt" if kind == "user" else "other"
 
 
 def _plain(line: str) -> str:
