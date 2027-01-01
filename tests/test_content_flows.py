@@ -1,5 +1,6 @@
 """What a commit would record and a push would publish: calls that must be held, near misses, and a check that cannot run."""
 import json
+import shutil
 import subprocess
 
 import pytest
@@ -47,7 +48,31 @@ CASES = [
     ("push_shapes", "private", {"a.py": f'x = {{"{WORD}s": ""}}\n'}, f"{COMMIT} && {PUSH}", "passed"),
     ("push_shapes", "private", {"a.py": LINE}, PUSH, "passed"),
     ("push_shapes", "private", {"a.py": LINE}, f"{COMMIT} && git push --dry-run", "none"),
-    ("push_shapes", "private", {"a.py": LINE}, "git push origin no-such-branch", "broken"),
+    # a line that makes the branch, the tag or the first commit it pushes
+    ("push_shapes", "private", {"a.py": LINE}, f"git checkout -b feat && {COMMIT} && git push -u origin feat", "held"),
+    ("push_shapes", "private", {"a.py": "ok"}, f"git checkout -b feat && {COMMIT} && git push -u origin feat", "passed"),
+    ("push_shapes", "private", {"a.py": LINE}, f'{COMMIT} && git push origin "$(git branch --show-current)"', "held"),
+    ("push_shapes", "private", {"a.py": LINE}, f"{COMMIT} && git tag v1 && git push origin tag v1", "held"),
+    ("push_shapes", "private", {"a.py": LINE}, f"{COMMIT} && bash -c 'git push'", "held"),
+    ("push_shapes", "private", {"a.py": LINE}, f"git push && {COMMIT}", "passed"),
+    # what an add sweeps
+    ("repo_files", "public", {"notes.md": "x", "first.py": "2"}, "git add -u && git commit -m x", "passed"),
+    ("repo_files", "public", {"notes.md": "x", "src/a.py": "2"}, "git add -A src && git commit -m x", "passed"),
+    ("repo_files", "public", {"src/notes.md": "x"}, "git add -A src && git commit -m x", "held"),
+    ("repo_files", "public", {"notes.md": "x"}, "git stage -A && git commit -m x", "held"),
+    ("push_shapes", "private", {"a.py": LINE, "first.py": "2"}, f"git add -u && git commit -m x && {PUSH}", "passed"),
+    ("push_shapes", "private", {"a.py": LINE, "src/b.py": "2"}, f"git add -A src && git commit -m x && {PUSH}", "passed"),
+    # what is taken out again before the commit
+    ("repo_files", "public", {"CLAUDE.md": "x"}, "git add -A && git restore --staged CLAUDE.md && git commit -m x", "passed"),
+    ("repo_files", "public", {"CLAUDE.md": "x"}, "git add -A && git reset -q CLAUDE.md && git commit -m x", "passed"),
+    ("repo_files", "public", {"CLAUDE.md": "x"}, "git add -A && git reset HEAD -- CLAUDE.md && git commit -m x", "passed"),
+    ("repo_files", "public", {"CLAUDE.md": "x"}, "git add -A && git rm --cached CLAUDE.md && git commit -m x", "passed"),
+    ("repo_files", "public", {"CLAUDE.md": "x"}, "rm CLAUDE.md && git add -A && git commit -m x", "passed"),
+    ("repo_files", "public", {"CLAUDE.md": "x", "b.md": "x"}, "git add -A && git reset -q b.md && git commit -m x", "held"),
+    ("repo_files", "public", {"CLAUDE.md": "x"}, "git reset -q CLAUDE.md && git add -A && git commit -m x", "held"),
+    ("repo_files", "public", {"RELEASE_NOTES.md": "x"}, COMMIT, "passed"),
+    ("workflow_files", "private", {W: SELF + MATRIX.replace(", '3.13'", "")}, COMMIT, "passed"),
+    ("workflow_files", "public", {W: "\ufeff" + SELF}, COMMIT, "held"),
 ]
 
 
@@ -79,7 +104,8 @@ def make(tmp_path, name, files):
     repo.mkdir()
     git(repo, "init", "-q")
     git(repo, "remote", "add", "origin", f"https://github.com/jane/{name}.git")
-    git(repo, "commit", "-q", "--allow-empty", "-m", "first")
+    write(repo, {"first.py": "1"})
+    git(repo, "add", "."), git(repo, "commit", "-q", "-m", "first")
     write(repo, files)
     return repo
 
@@ -116,8 +142,56 @@ def test_a_removed_file_and_one_that_a_merge_brings_are_not_held(judge, tmp_path
     assert judge("repo_files", repo, "git commit -m merge")[0] == "passed"
     write(repo, {"CLAUDE.md": "changed"})
     assert judge("repo_files", repo, "git commit -am merge")[0] == "held"
-    git(repo, "add", "."), git(repo, "commit", "-qm", "merge"), git(repo, "rm", "-q", "CLAUDE.md")
+    git(repo, "add", "."), git(repo, "commit", "-qm", "merge")
+    write(repo, {"CLAUDE.md": "again"})
+    assert judge("repo_files", repo, "git commit -am tracked")[0] == "passed"
+    git(repo, "rm", "-qf", "CLAUDE.md")
     assert judge("repo_files", repo, "git commit -m gone")[0] == "passed"
+
+
+@pytest.mark.parametrize("change", ["git add -A && git commit --amend --no-edit", "git reset --soft HEAD~1 && git add -A && git commit -m x"])
+def test_a_commit_that_the_line_replaces_is_not_read(judge, tmp_path, change):
+    repo = make(tmp_path, "public", {"a.py": LINE, "CLAUDE.md": "x"})
+    git(repo, "add", "."), git(repo, "commit", "-qm", "adds")
+    line = f"{change} && git push --force-with-lease"
+    write(repo, {"b.py": "x"})
+    assert judge("push_shapes", repo, line)[0] == judge("repo_files", repo, line)[0] == "held"
+    write(repo, {"a.py": "clean\n"}), (repo / "CLAUDE.md").unlink()
+    assert judge("push_shapes", repo, line)[0] == judge("repo_files", repo, line)[0] == "passed"
+
+
+def test_the_first_commit_of_a_repository_is_read(judge, tmp_path):
+    repo = make(tmp_path, "private", {"a.py": LINE, "tool.jar": "x"})
+    git(repo, "update-ref", "-d", "HEAD")
+    assert judge("push_shapes", repo, f"{COMMIT} && git push -u origin main")[0] == "held"
+    shutil.rmtree(repo / ".git")
+    assert judge("repo_files", repo, f"git init && {COMMIT}")[0] == "held"
+    write(repo, {".gitignore": "*.jar"})
+    assert judge("repo_files", repo, f"git init && {COMMIT}")[0] == "passed"
+    assert not (repo / ".git").exists()
+
+
+def test_a_commit_in_another_repository_is_not_part_of_the_push(judge, tmp_path):
+    (tmp_path / "other").mkdir()
+    other, repo = make(tmp_path / "other", "private", {"a.py": LINE}), make(tmp_path, "private", {})
+    assert judge("push_shapes", repo, f"(cd {other} && {COMMIT}); {PUSH}")[0] == "passed"
+
+
+def test_a_link_to_a_program_is_no_program(judge, tmp_path):
+    repo = make(tmp_path, "private", {})
+    (repo / "ls").symlink_to("/bin/ls")
+    assert judge("repo_files", repo, COMMIT)[0] == "passed"
+
+
+def test_a_big_binary_hides_no_line_and_output_that_is_cut_is_said(judge, tmp_path, monkeypatch):
+    repo = make(tmp_path, "private", {"a.py": LINE})
+    git(repo, "add", "."), git(repo, "commit", "-qm", "adds")
+    monkeypatch.setattr(cf.cl, "DIFF_LIMIT", 20_000)
+    write(repo, {"big.pdf": b"%PDF\0" + b"x\n" * 50_000})
+    assert judge("push_shapes", repo, f"{COMMIT} && {PUSH}")[0] == "held"
+    write(repo, {"big.txt": "x\n" * 50_000})
+    git(repo, "add", "."), git(repo, "commit", "-qm", "big")
+    assert judge("push_shapes", repo, PUSH)[0] == "broken"
 
 
 def test_an_unknown_visibility_holds_when_the_settings_say_so(judge, tmp_path):

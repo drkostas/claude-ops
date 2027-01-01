@@ -1,7 +1,7 @@
 """Flows (see `claude_ops.hooks.flows`) that look at what a `git commit` would record and a `git push` would publish.
 
-- `repo_files`, at a commit: agent instructions, memory files and scratch notes that would enter a public repository,
-  and new programs and archives in any repository.
+- `repo_files`, at a commit: new agent instructions, memory files and scratch notes in a public repository, and new
+  programs and archives in any repository. A file the repository already holds passes.
 - `push_shapes`, at a push: added lines with the shape of a secret that a scanner flagged before, in every commit no
   remote has yet, because a scanner reads each commit and not their sum (`claude_ops.secret_shapes`).
 - `workflow_files`, at a commit of a file under `.github/workflows`: a self-hosted runner in a public repository, and
@@ -21,13 +21,19 @@ searched in `owner/name:path` (`:path` for a repository that is not on GitHub). 
 public, for a variable with a hosted runner as its fallback. `visibility_cache` is the file that keeps, for an hour,
 what GitHub said.
 
-When git or GitHub does not answer, the flow raises and the frame does what its `broken` says. Commits that a script
+The steps of a line are followed in order, since none of them has run yet: what `git add`, `git rm`, `git restore
+--staged`, `git reset`, `rm`, a new branch and `--amend` change before the commit, and the commits before a push.
+
+When git or GitHub does not answer, or answers more than is read, the flow raises and the frame does what its `broken` says. Commits that a script
 makes are not seen here, and a push still reads their lines.
 """
 from __future__ import annotations
 
+import fnmatch
 import os
 import re
+import shlex
+import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -37,16 +43,17 @@ from claude_ops.hooks import public_voice
 from claude_ops.hooks.flows import Call, Hold, Pass
 
 INSTRUCTIONS = [r"(^|/)(CLAUDE|AGENTS|GEMINI|MEMORY|SKILL)(\.local)?\.md$", r"(^|/)\.claude/", r"(^|/)memory/[^/]+\.md$"]
-SCRATCH = [r"(?i)(^|/)([^/]*[-_ ])?(scratch|notes?|plan|todo|findings|handover)\.md$"]
+SCRATCH = [r"(?i)(^|/)(([^/]*[-_ ])?(scratch|plan|findings|handover)|notes?|todo)\.md$"]
 PROGRAMS = [r"(?i)\.(jar|war|class|exe|dll|so|dylib|msi|dmg|pkg|deb|rpm|apk|aab|ipa|whl|pyc"
             r"|zip|tar|tgz|gz|bz2|xz|zst|7z|rar)$"]
 #: how the content of a program begins, whatever its name says (ELF, Windows, Java and the Mac's forms)
 MAGIC = (b"\x7fELF", b"MZ\x90\x00", b"\xca\xfe\xba\xbe", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe")
 WORKFLOW = re.compile(r"^\.github/workflows/[^/]+\.ya?ml$")
-PYTHON_KEY = re.compile(r"(?mi)(?:^|[\s{,\"'])python[\w-]*[\"']?\s*:")
+PYTHON_KEY = re.compile(r"(?mi)(?:^|[\s{,\"'])python[\w-]*[\"']?[ \t]*:[ \t]*(\[[^\]]*\]|[^\n]+|(?:\n\s*- [^\n]*)+)")
 LOW_IO = re.compile(r"\btaskpolicy\b[^\n]*\s(?:-b\b|-[dg]\s*(?:throttle|utility|passive)|-c\s*(?:background|maintenance|utility))"
                     r"|\bionice\b[^\n]*\s(?:-c\s*|--class[ =])(?:3|idle)|\bLowPriority(?:Background)?IO\b"
                     r"|\bProcessType\b\W+(?:string\W+)?Background")
+DIFF = ["--no-color", "--no-ext-diff", "--no-textconv", "-U0", "--src-prefix=a/", "--dst-prefix=b/"]
 HOUR_S = 3600
 NAMED = 4
 
@@ -59,51 +66,42 @@ class GitHubDidNotAnswer(Exception):
     pass
 
 
+class TooMuchToRead(Exception):
+    pass
+
+
 def _ask(g: cl.Git, *args: str) -> str:
     out = g.run(*args)
     if out is None:
         raise GitDidNotAnswer
+    if len(out) >= cl.DIFF_LIMIT:
+        raise TooMuchToRead
     return out.decode(errors="replace")
-
-
-def _top(folder: str) -> str | None:
-    """The work tree that holds `folder`, found without git. None for a folder that is not there yet."""
-    d = os.path.abspath(folder)
-    while os.path.isdir(d):
-        if os.path.exists(os.path.join(d, ".git")):
-            return d
-        if d == os.path.dirname(d):
-            break
-        d = os.path.dirname(d)
-    return None
-
-
-def _lines(command: str, cwd: str, depth: int = 2) -> Iterator[tuple[str, str]]:
-    """The line and the lines that a shell on it is given (`bash -c "..."`), each with its folder."""
-    yield command, cwd
-    if depth:
-        for cmd, here in cl.steps(command, cwd):
-            inner = cl.inner_line(cmd)
-            if inner:
-                yield from _lines(inner, here, depth - 1)
 
 
 def _search(patterns: list[str], text: str) -> bool:
     return any(re.search(p, text) for p in patterns)
 
 
+def _real(path: str) -> str:
+    """The absolute path with the links of its folders followed, and not a link that it is itself."""
+    path = os.path.abspath(path)
+    return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+
+
+def _under(patterns: list[str], path: str) -> bool:
+    """Whether an absolute path is one of these paths (`*` matches inside one name), or lies below one."""
+    parts = path.split("/")
+    return any(len(want) <= len(parts) and all(map(fnmatch.fnmatchcase, parts, want))
+               for want in (p.rstrip("/").split("/") for p in patterns))
+
+
 class Commit:
     """What one `git commit` would record: `files` is path -> (whether it is new, whether the index holds its content)."""
 
-    def __init__(self, g: cl.Git, top: str):
-        self.g, self.top, self.files = g, top, {}
-        self.untracked: set[str] = set()
+    def __init__(self, g: cl.Git, top: str, base: str, files: dict[str, tuple[bool, bool]], untracked: set[str]):
+        self.g, self.top, self.base, self.files, self.untracked = g, top, base, files, untracked
         self._slug: str | None = None
-
-    def take(self, g: cl.Git, *args: str, index: bool = False) -> None:
-        words = _ask(g, "diff", "--name-status", "--no-renames", "--diff-filter=d", "-z", *args).split("\0")
-        for status, path in zip(words[::2], words[1::2]):
-            self.files[path] = (status == "A", index)
 
     @property
     def slug(self) -> str:
@@ -117,7 +115,8 @@ class Commit:
     def public(self, settings: dict) -> bool:
         if not self.slug:
             return False
-        said = public_voice.visibility(self.slug, os.path.expanduser(settings.get("visibility_cache") or public_voice.DEFAULT_CACHE), HOUR_S)
+        cache = os.path.expanduser(settings.get("visibility_cache") or public_voice.DEFAULT_CACHE)
+        said = public_voice.visibility(self.slug, cache, HOUR_S)
         if said is None:
             raise GitHubDidNotAnswer
         return said == "PUBLIC"
@@ -137,46 +136,220 @@ class Commit:
         with open(os.path.join(self.top, path), encoding="utf-8", errors="replace") as f:
             return f.read(cl.READ_LIMIT)
 
+    def rows(self) -> list[cl.Row]:
+        """The lines it adds."""
+        out = []
+        for cached in (True, False):
+            paths = {p for p, (_, index) in self.files.items() if index is cached} - self.untracked
+            if paths:
+                diff = _ask(self.g, "diff", *DIFF, *(["--cached"] if cached else []), self.base)
+                out += [r for r in cl.added_lines(diff.encode(errors="replace")) if r[0] in paths]
+        for path in sorted(self.untracked & set(self.files)):
+            if not os.path.islink(os.path.join(self.top, path)):
+                text = self.text(path)
+                out += [] if "\0" in text else [(path, n, row) for n, row in enumerate(text.splitlines(), 1)]
+        return out
+
     def is_program(self, path: str, patterns: list[str]) -> bool:
+        full = os.path.join(self.top, path)
+        if os.path.islink(full):
+            return False
         if _search(patterns, path):
             return True
         try:
-            with open(os.path.join(self.top, path), "rb") as f:
+            with open(full, "rb") as f:
                 return f.read(4) in MAGIC
         except OSError:
             return False
 
 
-def commits(command: str, cwd: str) -> Iterator[Commit]:
-    """Each commit of the line, with the files it and the `git add` before it name."""
-    if not re.search(r"\bgit\b.*\bcommit\b", command, re.S):
-        return
-    for line, here in _lines(command, cwd):
-        invs = cl.git_invocations(line, here)
-        for at, inv in enumerate(invs):
-            plan, top = cl.commit_plan(inv), _top(inv["dir"])
-            if plan is None or top is None:
+class Tree:
+    """One work tree while the line goes on: what the next commit would take, and which commit it comes after."""
+
+    def __init__(self, g: cl.Git, top: str):
+        self.g, self.top, self.base = g, top, g.base()
+        self.removed: list[str] = []               # what the line took out of the index, as absolute paths
+        self.untracked: set[str] = set()
+        self.made: list[Commit] = []
+        self._files: dict[str, tuple[bool, bool]] | None = None
+
+    @property
+    def files(self) -> dict[str, tuple[bool, bool]]:
+        if self._files is None:
+            self._files = {p: (new, True) for p, new in self._status(self.g, "--cached", self.base)[0].items()
+                           if not _under(self.removed, self.full(p))}
+        return self._files
+
+    def full(self, path: str) -> str:
+        return os.path.join(os.path.realpath(self.top), path)
+
+    def _status(self, g: cl.Git, *args: str) -> tuple[dict[str, bool], list[str]]:
+        """(the files a diff changes, and whether each is new; the files it deletes)."""
+        words = _ask(g, "diff", "--name-status", "--no-renames", "-z", *args).split("\0")
+        found = list(zip(words[::2], words[1::2]))
+        return {p: s == "A" for s, p in found if s != "D"}, [p for s, p in found if s == "D"]
+
+    def move(self, base: str, keep: bool = True) -> None:
+        """The next commit comes after `base`. `keep` is whether the index stays as it is."""
+        held = [p for p, (_, index) in self.files.items() if not index and p not in self.untracked] if keep else []
+        untracked = {p: self.files[p] for p in self.untracked if p in self.files} if keep else {}
+        self.base, self._files = base, None if keep else {}
+        if held:
+            now = self._status(cl.Git(self.top, self.g.globals), base, "--", *held)[0]
+            for p in held:
+                self.files.pop(p, None)
+            self.files.update({p: (new, False) for p, new in now.items()})
+        self.files.update(untracked)
+
+    def take(self, g: cl.Git, specs: list[str], gone: list[str], others: bool, force: bool = False) -> None:
+        """What `git add` of these pathspecs stages (all tracked files for none of them). `gone` was deleted on the line."""
+        changed, deleted = self._status(g, self.base, *(["--", *specs] if specs else []))
+        new = cl.untracked_files(g, specs, force) if others else []
+        self.untracked.update(new)
+        for p, is_new in {**changed, **dict.fromkeys(new, True)}.items():
+            self.files[p] = (is_new, False)
+        for p in [*deleted, *(p for p in self.files if _under(gone, self.full(p)) or not os.path.lexists(self.full(p)))]:
+            if p in deleted or p in changed or p in new or _covers(specs, g.cwd, self.full(p)):
+                self.files.pop(p, None)
+                self.removed.append(self.full(p))
+
+    def drop(self, paths: list[str]) -> None:
+        for p in [p for p in self.files if _under(paths, self.full(p))]:
+            del self.files[p]
+
+    def commit(self, g: cl.Git, plan: dict, names: dict, gone: list[str], amend: bool) -> Commit:
+        if amend and not self.made and g.run("rev-parse", "--verify", "--quiet", "HEAD^2") is None:
+            parent = g.run("rev-parse", "--verify", "--quiet", f"{self.base}^")
+            self.move(parent.decode().strip() if parent else _ask(g, "hash-object", "-t", "tree", os.devnull).strip())
+        named = [_spec(p, names, "") for p in plan["paths"]]
+        if named and not plan["include"]:
+            files = {p: (new, False) for p, new in self._status(g, self.base, "--", *named)[0].items()}
+            self.drop([self.full(p) for p in files])
+        else:
+            if plan["all"] or named:
+                self.take(g, named, gone, others=False)
+            files, self._files = self.files, {}
+        self.made.append(Commit(g, self.top, self.base, files, set(self.untracked)))
+        return self.made[-1]
+
+
+def _spec(word: str, names: dict, command: str) -> str:
+    """A pathspec as git gets it: a `*` outside quotes is the shell's, and stays inside one folder."""
+    word = cl.expand(word, names)
+    quoted = f"'{word}'" in command or f'"{word}"' in command
+    return f":(glob){word}" if "*" in word and command and not quoted and not word.startswith((":", "/")) else word
+
+
+def _covers(specs: list[str], here: str, path: str) -> bool:
+    plain = [s.removeprefix(":(glob)") for s in specs]
+    return not specs or ":/" in specs or _under([_real(os.path.join(here, s)) for s in plain], path)
+
+
+class Line:
+    """The steps of a shell line in order, and of the lines that a shell on it is given (`bash -c "..."`)."""
+
+    def __init__(self) -> None:
+        self.trees: dict[str, Tree] = {}
+        self.new: dict[str, tempfile.TemporaryDirectory] = {}     # a repository the line creates, and a stand-in for it
+        self.gone: list[str] = []
+
+    def tree(self, inv: dict) -> tuple[cl.Git, Tree] | None:
+        """git in the folder of this command and its work tree. None for a folder that is not there yet, or in none."""
+        d = os.path.abspath(inv["dir"])
+        if not os.path.isdir(d):
+            return None
+        while d not in self.new and not os.path.exists(os.path.join(d, ".git")):
+            if d == os.path.dirname(d):
+                return None
+            d = os.path.dirname(d)
+        given = ["--git-dir", self.new[d].name, "--work-tree", d] if d in self.new else inv["globals"]
+        g = cl.Git(inv["dir"], given)
+        if d not in self.trees:
+            self.trees[d] = Tree(g, d)
+        return g, self.trees[d]
+
+    def init(self, inv: dict) -> None:
+        named = [a for a in inv["args"] if not a.startswith("-")]
+        d = os.path.abspath(os.path.join(inv["dir"], *named[-1:]))
+        if os.path.isdir(d) and not os.path.exists(os.path.join(d, ".git")):
+            self.new[d] = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+            _ask(cl.Git(d, []), "init", "-q", "--bare", self.new[d].name)
+
+    def acts(self, command: str, cwd: str, depth: int = 2) -> Iterator[tuple[Commit | dict, Tree]]:
+        """Each commit, and each push as `push_plans` gives it, with its work tree at that moment."""
+        for cmd, here in cl.steps(command, cwd):
+            words, names = cmd["words"], cmd["names"]
+            program = os.path.basename(words[0])
+            if program in ("rm", "trash"):
+                self.gone += [_real(os.path.join(here, cl.expand(w, names))) for w in words[1:] if not w.startswith("-")]
+            inv = cl.parse_git(words[1:], here, names) if program == "git" else None
+            if inv is None:
+                inner = cl.inner_line(cmd) if depth and program != "git" else None
+                if inner:
+                    yield from self.acts(inner, here, depth - 1)
                 continue
-            g = cl.Git(inv["dir"], inv["globals"])
-            made = Commit(g, top)
-            if not plan["paths"] or plan["include"]:
-                made.take(g, "--cached", index=True)
-            if plan["all"]:
-                made.take(g, g.base())
-            if plan["paths"]:
-                made.take(g, g.base(), "--", *(cl.expand(p, inv["names"]) for p in plan["paths"]))
-            for before in invs[:at]:
-                add = cl.add_plan(before)
-                if add is None or _top(before["dir"]) != top:
-                    continue
-                specs = [":/"] if add["sweeping"] else [cl.expand(p, before["names"]) for p in add["paths"]]
-                if specs:
-                    ga = cl.Git(before["dir"], before["globals"])
-                    made.take(ga, ga.base(), "--", *specs)
-                    found = cl.untracked_files(ga, specs, add["force"])
-                    made.untracked.update(found)
-                    made.files.update({p: (True, False) for p in found})
-            yield made
+            if inv["sub"] == "init":
+                self.init(inv)
+            if inv["sub"] not in ("add", "stage", "rm", "restore", "reset", "checkout", "switch", "commit", "push"):
+                continue
+            found = self.tree(inv)
+            if found is None:
+                continue
+            g, tree = found
+            if inv["sub"] == "commit":
+                plan = cl.commit_plan(inv)
+                if plan is not None:
+                    yield tree.commit(g, plan, names, self.gone, "--amend" in inv["args"]), tree
+            elif inv["sub"] == "push":
+                for plan in cl.push_plans(shlex.join(["git", "-C", inv["dir"], *inv["globals"], "push", *inv["args"]]), here):
+                    yield plan, tree
+            else:
+                self.step(inv, g, tree, names, command)
+
+    def step(self, inv: dict, g: cl.Git, tree: Tree, names: dict, command: str) -> None:
+        """One git command that changes what the next commit takes."""
+        sub, args = inv["sub"], inv["args"]
+        plain = [cl.expand(a, names) for a in args if not a.startswith("-")]
+        full = [_real(os.path.join(inv["dir"], a)) for a in plain]
+        if sub in ("add", "stage"):
+            plan = cl.add_plan({**inv, "sub": "add"})
+            if plan is None:
+                return
+            specs = [_spec(p, names, command) for p in plan["paths"]] or ([":/"] if plan["sweeping"] else [])
+            update = any(a == "--update" or re.fullmatch(r"-[a-zA-Z]*u[a-zA-Z]*", a) for a in args)
+            if specs:
+                tree.take(g, specs, self.gone, others=not update, force=plan["force"])
+        elif sub == "rm":
+            tree.drop(full)
+            tree.removed += full
+        elif sub == "restore":
+            if "--staged" in args or "-S" in args:
+                tree.drop([_real(tree.top)] if {".", ":/"} & set(plain) else full)
+        elif sub == "reset":
+            first = plain[:1] if plain and not os.path.lexists(full[0]) and args[args.index(plain[0]) - 1:][:1] != ["--"] else []
+            commit = self.commit_of(g, first[0]) if first else None
+            if len(plain) > len(first):                       # with paths it only takes them out of the index
+                tree.drop([_real(tree.top)] if {".", ":/"} & set(plain) else full)
+            else:
+                tree.move(commit or tree.base, keep="--soft" in args)
+        elif "--" not in args:                                # a checkout or switch, to a branch or to a new one
+            start = plain[1:] if {"-b", "-B", "-c", "-C"} & set(args) else plain
+            commit = self.commit_of(g, start[0]) if start and not os.path.lexists(os.path.join(inv["dir"], start[0])) else None
+            if commit:
+                tree.move(commit)
+
+    @staticmethod
+    def commit_of(g: cl.Git, name: str) -> str | None:
+        out = g.run("rev-parse", "--verify", "--quiet", "--end-of-options", name + "^{commit}")
+        return out.decode().strip() if out else None
+
+
+def commits(command: str, cwd: str) -> Iterator[Commit]:
+    """Each commit of the line."""
+    if re.search(r"\bgit\b.*\bcommit\b", command, re.S):
+        for act, _ in Line().acts(command, cwd):
+            if isinstance(act, Commit):
+                yield act
 
 
 def _said(paths: list[str]) -> str:
@@ -191,8 +364,7 @@ def file_kinds(made: Commit, settings: dict) -> tuple[list[str], list[str]]:
     """(the new programs and archives, the files that do not belong in a public repository)."""
     new = [p for p, (is_new, _) in made.files.items() if is_new]
     programs = [p for p in new if made.is_program(p, settings.get("programs", PROGRAMS))]
-    private = [p for p in made.files if _search(settings.get("instructions", INSTRUCTIONS), p)]
-    private += [p for p in new if p not in private and _search(settings.get("scratch", SCRATCH), p)]
+    private = [p for p in new if _search([*settings.get("instructions", INSTRUCTIONS), *settings.get("scratch", SCRATCH)], p)]
     return programs, private
 
 
@@ -206,7 +378,7 @@ def repo_files(call: Call) -> Hold | Pass | None:
             faults.append(f"this commit would add a program or an archive ({_said(programs)}). Leave it out, or build or "
                           "download it where it is used.")
         if private and made.public(call.settings):
-            faults.append(f"{made.slug} is public, and this commit would record agent instructions or scratch notes "
+            faults.append(f"{made.slug} is public, and this commit would add agent instructions or scratch notes "
                           f"({_said(private)}). Unstage them (`git restore --staged FILE`) and keep them on this machine.")
     if faults:
         faults.append("When such a file belongs there, the person can add it to `allow` in the settings of this check.")
@@ -216,11 +388,19 @@ def repo_files(call: Call) -> Hold | Pass | None:
 _COMMIT = re.compile(r"^\x01([0-9a-f]{7,40})$", re.M)
 
 
-def _unpushed(plan: dict) -> Iterator[tuple[str, list[cl.Row]]]:
-    """(commit, the lines it adds) of every commit that the push brings and no remote has yet."""
-    log = _ask(plan["git"], "log", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "--text", "-U0", "--format=%x01%h",
-               "--src-prefix=a/", "--dst-prefix=b/", *plan["refs"], "--not", "--remotes")
-    parts = _COMMIT.split(log)
+def _unpushed(plan: dict, tree: Tree) -> Iterator[tuple[str, list[cl.Row]]]:
+    """(commit, the lines it adds) of every commit that the push brings and no remote has yet. A ref that names the
+    present commit, or nothing yet, is the branch as the line leaves it."""
+    g = plan["git"]
+    now, base = Line.commit_of(g, "HEAD"), Line.commit_of(g, tree.base)
+    refs = []
+    for ref in plan["refs"]:
+        sha = ref if ref.startswith("--") else Line.commit_of(g, ref)
+        refs.append(base if sha in (None, now) else sha)
+    refs = [r for r in refs if r]
+    if not refs:
+        return
+    parts = _COMMIT.split(_ask(g, "log", "-p", *DIFF, "--format=%x01%h", *refs, "--not", "--remotes"))
     for sha, diff in zip(parts[1::2], parts[2::2]):
         yield sha, cl.added_lines(diff.encode(errors="replace"))
 
@@ -228,22 +408,18 @@ def _unpushed(plan: dict) -> Iterator[tuple[str, list[cl.Row]]]:
 def push_shapes(call: Call) -> Hold | Pass | None:
     if not call.settings.get("shapes") or not re.search(r"\bgit\b.*\bpush\b", call.command, re.S):
         return None
-    seen, found = False, []
+    shapes, found = None, []
     wanted = call.settings.get("repositories")
-    for line, here in _lines(call.command, call.cwd):
-        for plan in cl.push_plans(line, here):
-            if _top(plan["git"].cwd) is None:
-                continue
-            if wanted and not _search(wanted, github_remote.slug(cl.push_url(plan)) or ""):
-                continue
-            shapes = secret_shapes.load(Path(call.settings["shapes"]).expanduser()) if not seen else shapes
-            seen = True
-            # a commit earlier on the same line is not made yet, so what it would record is read too
-            for sha, rows in [*_unpushed(plan), ("this commit", cl.commit_lines(line, here))]:
-                found += [(sha, m) for m in secret_shapes.matches(rows, shapes)]
+    for act, tree in Line().acts(call.command, call.cwd):
+        if isinstance(act, Commit) or wanted and not _search(wanted, github_remote.slug(cl.push_url(act)) or ""):
+            continue
+        shapes = shapes or secret_shapes.load(Path(call.settings["shapes"]).expanduser())
+        # a commit earlier on the same line is not made yet, so what it would record is read too
+        for sha, rows in [*_unpushed(act, tree), *(("this commit", made.rows()) for made in tree.made)]:
+            found += [(sha, m) for m in secret_shapes.matches(rows, shapes)]
     places = list(dict.fromkeys(f"{sha} {m['file']}:{m['line']} ({m['shape']['name']}, {m['shape'].get('fix', 'build it at runtime')})"
                                 for sha, m in found))
-    return _answer(seen, ["lines of this push look like a secret to the scanner, which reads every commit: "
+    return _answer(shapes is not None, ["lines of this push look like a secret to the scanner, which reads every commit: "
                           f"{_said(places)}. Change the commit that added them, since a later commit that removes them "
                           "does not help."] if places else [])
 
@@ -267,7 +443,7 @@ def _blocks(lines: list[str], key: str, depth: int | None = None) -> list[str]:
 
 def jobs(text: str) -> Iterator[tuple[str, str, str]]:
     """(what the job runs on, its matrix, all its lines) of each job of a workflow, without comments and empty lines."""
-    lines = [x for x in (re.sub(r"(^|\s)#.*", "", row).rstrip() for row in text.splitlines()) if x]
+    lines = [x for x in (re.sub(r"(^|\s)#.*", "", row).rstrip() for row in text.removeprefix("\ufeff").splitlines()) if x]
     for body in _blocks(lines, "jobs", 0):
         rows = body.split("\n")[1:]
         depth = min((len(r) - len(r.lstrip()) for r in rows), default=0)
@@ -279,6 +455,14 @@ def jobs(text: str) -> Iterator[tuple[str, str, str]]:
             yield runs_on + ("\n" + matrix if "matrix." in runs_on else ""), matrix, "\n".join(own)
 
 
+def python_versions(matrix: str) -> set[str]:
+    """The Python versions a matrix names. One that is worked out while it runs counts as two."""
+    found: set[str] = set()
+    for value in PYTHON_KEY.findall(matrix):
+        found |= {"?", "??"} if "${{" in value else set(re.findall(r"[\w.-]*\w[\w.-]*", value))
+    return found
+
+
 def workflow_faults(text: str, public, settings: dict) -> list[str]:
     """What is wrong in one workflow. `public()` is asked only when the answer depends on it."""
     faults = []
@@ -287,7 +471,7 @@ def workflow_faults(text: str, public, settings: dict) -> list[str]:
         if not sure and not _search(settings.get("private_runners", []), runs_on):
             continue
         wrong = []
-        if PYTHON_KEY.search(matrix):
+        if len(python_versions(matrix)) > 1:
             wrong.append("a self-hosted runner gets a Python matrix, which installs each version on that machine. Test one "
                          "version there, or use a hosted runner.")
         if LOW_IO.search(body):
