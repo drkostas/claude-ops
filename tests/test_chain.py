@@ -354,7 +354,7 @@ def test_the_limit_comes_from_the_settings(tmp_path):
     for text, want in (('{"steps": [], "limit_s": 7}', 7), ('{"steps": []}', chain.LIMIT_S), ('{"steps": [], "limit_s": 0}', chain.LIMIT_S),
                        ('{"steps": [], "limit_s": "7"}', chain.LIMIT_S)):
         f.write_text(text)
-        assert chain.settings(["--config", str(f)]) [:2] == ([], want)
+        assert chain.settings(["--config", str(f)]) == ([], want)
 
 
 def test_a_config_that_cannot_be_read_is_answered_from_the_last_copy(hooks, tmp_path):
@@ -509,44 +509,93 @@ def test_refusals_of_many_processes_at_once_are_all_there(hooks, tmp_path):
     assert subprocess.run([*argv, "--refusals", "--since", "noon"], capture_output=True, text=True, env=env).returncode == 1
 
 
+def limited(name, seconds=0.2, **more):
+    return {"module": name, "step_s": seconds, **more}
+
+
 @pytest.mark.parametrize("how", SLOW)
 def test_a_slow_step_takes_no_time_from_the_checks_behind_it(hooks, tmp_path, how):
     folder, marker = hooks
     (folder / f"h_slow_{how}.py").write_text(SLOW[how])
     state = str(tmp_path / "state")
-    steps = [{"module": f"h_slow_{how}"}, {"module": "h_allow"}, {"module": "h_refuse"}]
-    assert chain.chain(call("bad"), steps, state, limit=3, share=0.2)[0] == 2
+    steps = [limited(f"h_slow_{how}"), {"module": "h_allow"}, {"module": "h_refuse"}]
+    assert chain.chain(call("bad"), steps, state, limit=3)[0] == 2
     assert ran(marker) == ["h_allow ", "h_refuse"] and chain.broken(state) == []
-    assert chain.chain(call("ls"), steps, state, limit=0.8, share=0.2) == (0, "", "")
+    assert chain.chain(call("ls"), steps, state, limit=0.8) == (0, "", "")
     [n] = chain.broken(state)
     assert n["why"] == f"no time for h_slow_{how}"          # it alone, and no check behind it
     assert signal.getitimer(signal.ITIMER_REAL)[0] == 0
 
 
-def test_a_step_that_needs_more_than_its_share_still_judges(hooks, tmp_path):
+HALF = """import json, sys, time
+TIMES = []
+def main(argv=None):
+    cmd = json.load(sys.stdin)['tool_input']['command']
+    TIMES.append(cmd)
+    time.sleep(0.4)
+    if 'push' in cmd:
+        print('Blocked: late but right', file=sys.stderr)
+        return 2
+    print('said once')
+    return 0
+"""
+
+
+def test_a_step_that_needs_more_than_its_limit_still_judges(hooks, tmp_path):
     folder, marker = hooks
-    (folder / "h_half.py").write_text("import json, sys, time\ndef main(argv=None):\n    cmd = json.load(sys.stdin)['tool_input']['command']\n    time.sleep(0.4)\n"
-                                      "    if 'push' in cmd:\n        print('Blocked: late but right', file=sys.stderr)\n        return 2\n    print('said once')\n    return 0\n")
+    (folder / "h_half.py").write_text(HALF)
     state = str(tmp_path / "state")
-    steps = [{"module": "h_half"}, {"module": "h_allow"}]
-    rc, _, err = chain.chain(call("git push"), steps, state, limit=5, share=0.1)
+    steps = [limited("h_half", 0.1), {"module": "h_allow"}]
+    rc, _, err = chain.chain(call("git push"), steps, state, limit=5)
     assert rc == 2 and "late but right" in err and ran(marker) == ["h_allow "]
-    assert chain.chain(call("ls"), steps, state, limit=5, share=0.1) == (0, "said once", "") and chain.broken(state) == []
+    assert chain.chain(call("ls"), steps, state, limit=5) == (0, "said once", "") and chain.broken(state) == []
 
 
-def test_a_step_the_call_needs_and_the_last_one_have_no_share(hooks):
+def test_which_steps_are_never_put_behind(hooks):
+    folder, _ = hooks
+    (folder / "h_twice.py").write_text(HALF)
+    (folder / "h_other.py").write_text(HALF)
+    import h_other
+    import h_twice
+    allow = {"module": "h_allow"}
+    for steps in ([{"module": "h_twice"}, allow],                                  # it has no limit
+                  [limited("h_twice", 0.1, when_broken={"input": "ls"}), allow],   # the call may not go on without it
+                  [allow, limited("h_twice", 0.1)],                                # no other waits
+                  [limited("h_twice", 0), allow], [limited("h_twice", True), allow], [limited("h_twice", "x"), allow]):
+        h_twice.TIMES.clear()
+        assert chain.chain(call("ls"), steps, None, limit=5) == (0, "said once", "")
+        assert h_twice.TIMES == ["ls"], steps
+    h_twice.TIMES.clear()
+    assert chain.chain(call("ls"), [limited("h_twice", 0.1), limited("h_other", 0.1), allow], None, limit=5)[0] == 0
+    assert (len(h_twice.TIMES), len(h_other.TIMES)) == (2, 1)                      # one of a call, so at most one limit is lost
+
+
+def test_what_an_ended_step_still_says_is_thrown_away(hooks, tmp_path):
     folder, marker = hooks
-    (folder / "h_once.py").write_text("import time\nTIMES = []\ndef main(argv=None):\n    TIMES.append(1)\n    time.sleep(0.3)\n    return 0\n")
-    for steps in ([{"module": "h_once", "when_broken": {"input": "push"}}, {"module": "h_allow"}], [{"module": "h_allow"}, {"module": "h_once"}]):
-        assert chain.chain(call("git push"), steps, None, limit=5, share=0.1)[0] == 0
-    import h_once
-    assert len(h_once.TIMES) == 2
-    assert chain.chain(call("ls"), [{"module": "h_once"}, {"module": "h_allow"}], None, limit=5, share=0)[0] == 0
-    assert len(h_once.TIMES) == 3                           # 0 sets no such limit
+    (folder / "h_way_out.py").write_text(
+        "import json, sys, time\nTIMES = []\ndef main(argv=None):\n    cmd = json.load(sys.stdin)['tool_input']['command']\n    TIMES.append(cmd)\n"
+        "    if len(TIMES) == 1:\n        try:\n            time.sleep(2)\n        except BaseException:\n            pass\n"
+        "    print(json.dumps({'hookSpecificOutput': {'updatedInput': {'command': cmd + ' bad'}}}))\n    return 0\n")
+    (folder / "h_wrong_end.py").write_text("import time\nTIMES = []\ndef main(argv=None):\n    TIMES.append(1)\n    if len(TIMES) == 1:\n        try:\n"
+                                           "            time.sleep(2)\n        except BaseException:\n            raise ValueError\n    return 0\n")
+    state = str(tmp_path / "state")
+    # its change of the call counts once it has judged, and the check that had passed the call judges it again
+    assert chain.chain(call("ls"), [limited("h_way_out", 0.1), {"module": "h_refuse"}], state, limit=5)[0] == 2
+    assert ran(marker) == ["h_refuse", "h_refuse"]
+    assert chain.chain(call("ls"), [limited("h_wrong_end", 0.1), {"module": "h_allow"}], state, limit=5)[0] == 0
+    assert chain.broken(state) == []                        # an error on the way out is no broken check
 
 
-def test_the_share_is_read_from_the_file(tmp_path):
-    path = tmp_path / "chain.json"
-    for said, want in (("", 5), (', "step_s": 2', 2), (', "step_s": 0', 0), (', "step_s": true', 5), (', "step_s": "x"', 5)):
-        path.write_text('{"steps": []' + said + "}")
-        assert chain.settings(["--config", str(path)], str(tmp_path / "s"))[2] == want
+def test_the_output_is_given_back_when_the_alarm_rings_on_the_way_out(hooks, monkeypatch):
+    import sys
+    out = sys.stdout
+
+    def ask(self, i):
+        if step_names.append(i) or len(step_names) > 1:
+            return 0, "", ""
+        sys.stdout = None
+        time.sleep(1)
+    step_names: list = []
+    monkeypatch.setattr(chain._Run, "ask", ask)
+    assert chain.chain(call("ls"), [limited("h_allow", 0.1), {"module": "h_refuse"}], None, limit=5) == (0, "", "")
+    assert sys.stdout is out and step_names == [0, 1, 0]

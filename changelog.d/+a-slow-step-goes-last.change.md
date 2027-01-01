@@ -1,1 +1,1 @@
-- In the hook chain a slow step takes no time from the checks behind it. Each step gets `step_s` seconds at first (5 when the file does not say), and one that needs more judges the call after the others.
+- A step of the hook chain can have a limit of its own, `step_s`. When it has not answered by then, the checks behind it judge first, and it judges the call again after them.
