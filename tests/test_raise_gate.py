@@ -335,7 +335,7 @@ def test_only_calls_of_this_turn_with_a_result_count_and_each_once():
 
 
 def test_the_same_turns_are_held_as_before():
-    unreadable = [call("h", "Bash", command="toolA grep __heredoc_9__"), result("h", "ok", error=False)]
+    unreadable = [call("h", "Bash", command="toolA 'x"), result("h", "ok", error=False)]
     held = (FAULT, [*unreadable, *FAULT],  # a command that cannot be parsed must not let a fault go
             [*many(3, 0), *FAULT], many(0, 1, "Bash", command="toolA x", text="usage: x"))
     passed = (many(3, 0), many(0, 1, "Bash", command="toolA x", text="1 finding"),
@@ -361,11 +361,15 @@ def test_a_turn_that_passes_parses_only_its_failed_calls(tmp_path, monkeypatch):
     assert parsed == ["toolA frob"] * 2
 
 
-@pytest.mark.parametrize("command", ["toolA grep __heredoc_9__", "toolA 'x"])
-def test_a_command_that_cannot_be_parsed_takes_only_its_own_number(tmp_path, command):
-    unreadable = [call("h", "Bash", command=command), result("h", "ok", error=False)]
-    mid = [*unreadable, *many(2, 1), *many(0, 1, "Bash", command="python3 -m tool_a x", text="usage: x"),
+@pytest.mark.parametrize("command, line", [("toolA 'x", None),        # a quote without an end
+                                           ("toolA breaks", None),    # the parser itself fails on it
+                                           ("toolA grep __heredoc_9__", "toolA: 2 calls, 1 failed since")])
+def test_a_command_that_cannot_be_parsed_takes_only_its_own_number(monkeypatch, command, line):
+    real = rg.commandline.simple_commands
+    monkeypatch.setattr(rg.commandline, "simple_commands", lambda c: 1 / 0 if "breaks" in c else real(c))
+    mid = [call("h", "Bash", command=command), result("h", "ok", error=False), *many(2, 1),
+           *many(0, 1, "Bash", command="python3 -m tool_a x", text="usage: x"),
            *many(0, 1, "Bash", tag="u", command="toolA frob", text="usage: toolA")]
     why = rg.check(turn(*mid, final="Done."), CFG)
     assert "\nopen: 3 calls, 1 failed since" in why and "\ntool_a: 1 call, 1 failed since" in why, why
-    assert "toolA:" not in why
+    assert f"\n{line}" in why if line else "toolA:" not in why, why
