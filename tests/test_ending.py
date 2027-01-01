@@ -54,6 +54,7 @@ CASES = {
     "mail_guard": ({"send_tools": ["mcp__mail__send"], "rules": []}, ("mcp__mail__send", {"account": "a", "to": "eve@example.org", "subject": "x", "body": "x"})),
     "guide_files": (None, ("Skill", {"skill": "charts", "text": "x"})),
     "rule_at_act": ({"rules": "{tmp}/rules.json", "moments": [{"name": "message", "bare": "^notify", "rules": ["a"]}]}, bash("notify all")),
+    "guide_count": (None, None),        # it refuses nothing, and its own tests ask about broken settings
     "rtk_rewrite": (None, None),
     "detach_wrap": (None, None),
     "ignores_stdin": (None, bash("ls | rtk proxy grep x")),

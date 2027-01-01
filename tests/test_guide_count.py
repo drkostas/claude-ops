@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from claude_ops.hooks import guide_count, guide_shown
+from claude_ops.hooks import ending, guide_count, guide_shown
 from test_guide_shown import GUIDE, Talk, earlier, numbered, payload, slow_talk
 
 SRC = str(Path(__file__).resolve().parents[1] / "src")
@@ -145,7 +145,7 @@ def test_two_calls_at_the_same_time_each_write_one_whole_line(home):
     t = Talk(home)
     t.act()
     sent = json.dumps(payload(t.save()))
-    procs = [subprocess.Popen([sys.executable, "-P", "-m", "claude_ops.hooks.guide_count", "--config",
+    procs = [subprocess.Popen([sys.executable, "-m", "claude_ops.hooks.guide_count", "--config",
                                str(home / "settings.json")], stdin=subprocess.PIPE,
                               env={**os.environ, "PYTHONPATH": SRC}) for _ in range(8)]
     for p in procs:
@@ -195,3 +195,12 @@ def test_sum_counts_each_guide_and_each_session(home, capsys):
 def test_a_misspelled_option_never_refuses(home, monkeypatch):
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"tool_name": "Bash", "tool_input": {"command": "ls"}})))
     assert guide_count.main(["--confg", str(home / "settings.json")]) == 0
+
+
+@pytest.mark.parametrize("text", ['{"rules": [],,}', '["rules"]', ""], ids=["a comma too many", "a list", "empty"])
+def test_settings_that_cannot_be_read_are_said_and_refuse_nothing(home, monkeypatch, capsys, text):
+    (home / "settings.json").write_text(text)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload(home / "t.jsonl"))))
+    rc = guide_count.main(["--config", str(home / "settings.json")])
+    assert isinstance(rc, ending.Unjudged) and "settings" in rc.why
+    assert capsys.readouterr().out == ""
