@@ -10,6 +10,9 @@ What is refused, for a named device only:
 
 - `adb ... shell` with `input`, `monkey`, `am start` and the other verbs that open, close, press, wake or
   change something on the screen, and `adb install`, `uninstall` and `reboot`;
+- `settings put` and `settings delete`, which change how the device behaves, and `rm` of the person's files on it (a
+  folder, several files at once, or anything in its folders of pictures and documents). Turning auto-rotate off goes
+  through, since that is how the change that `monkey` makes is taken back, and so does one file in `/data/local/tmp`;
 - `claude-human android tap`, `launch`, `pinch` and `type`, and its `install` without `--only-when-free`;
 - the same lines handed to `adb shell` on its standard input, by a here-document, a pipe or a file;
 - a script or a program with those in it, when the command starts it and it names the device: a file given
@@ -71,8 +74,13 @@ ON_DEVICE: dict[str, set[str] | None] = {
     "am": {"start", "start-activity", "force-stop", "kill", "kill-all", "instrument"},
     "pm": {"install", "uninstall", "clear", "disable", "disable-user", "suspend", "hide"},
     "svc": {"power"}, "wm": {"dismiss-keyguard", "size", "density"},
-    "cmd": {"statusbar"},
+    "cmd": {"statusbar"}, "settings": {"put", "delete", "reset"},
 }
+#: the storage of the device where a person's files are, and its folders that hold nothing else
+STORAGE = re.compile(r"^(?:/sdcard|/storage|/mnt/sdcard|/data/media)(?:/|$)")
+PERSONAL = re.compile(r"/(?:DCIM|Pictures|Movies|Music|Documents|Download|Recordings|WhatsApp|Android/media)(?:/|$)", re.I)
+#: what takes back the auto-rotate that `monkey` turned on
+TAKEN_BACK = ["settings", "put", "system", "accelerometer_rotation", "0"]
 #: what `cmd <service>` is the long way of saying (`cmd input tap 1 2` is `input tap 1 2`)
 SERVICES = {"input": "input", "activity": "am", "package": "pm", "window": "wm"}
 #: the words of `cmd power` that only read. Every other one changes how the device runs or whether it sleeps
@@ -91,7 +99,7 @@ SOURCES = {"source", "."}
 #: programs that hand their standard input on as it is
 PASS_ON = {"cat", "tee"}
 #: a word that must stand in a text before it is worth reading as a script
-WORTH = re.compile(r"\b(?:input|monkey|am|pm|svc|wm|cmd|statusbar|install|uninstall|reboot|tap|launch|pinch|type)\b")
+WORTH = re.compile(r"\b(?:rm|settings|input|monkey|am|pm|svc|wm|cmd|statusbar|install|uninstall|reboot|tap|launch|pinch|type)\b")
 #: the app a command names: after `-p`, `-n`, `--package` or `force-stop`
 APP = re.compile(r"(?:(?<=\s)-[pn]|--package|\bforce-stop)[=\s]+['\"]?([A-Za-z]\w*(?:\.\w+)+)")
 #: this machine's own address, where a device behind a tunnel answers
@@ -147,6 +155,13 @@ def mentioned(text: str, held: list[dict], code: bool = False) -> dict | None:
     return None
 
 
+def deletes_files(words: list[str]) -> bool:
+    """Whether this `rm` takes a person's files: one of them in their folders, or a folder or a pattern in the storage."""
+    options = [w for w in words[1:] if w.startswith("-")]
+    many = any(w == "--recursive" or re.match(r"-[A-Za-z]*[rR]", w) for w in options)
+    return any(STORAGE.match(p) and (many or re.search(r"[*?\[]", p) or PERSONAL.search(p)) for p in words[1:] if p not in options)
+
+
 def on_device(line: str, depth: int = 0) -> str | None:
     """The first act in a line given to the device's own shell, as the words that name it, or None."""
     for cmd in commandline.parse(line):
@@ -166,6 +181,10 @@ def on_device(line: str, depth: int = 0) -> str | None:
             if service[1:] and service[1] in SERVICES:
                 typed, words = f"cmd {service[1]}", [SERVICES[service[1]], *service[2:]]
         program, verb = os.path.basename(words[0]), words[1] if len(words) > 1 else ""
+        if program == "rm" and deletes_files(words):
+            return "rm"
+        if words == TAKEN_BACK:
+            continue
         verbs = ON_DEVICE.get(program, set())
         if verbs is None:
             return typed or program

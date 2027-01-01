@@ -9,9 +9,13 @@ What is refused:
 
 - **deleting a kept folder** with `rm -r`, `find -delete` or `find -exec rm`: the folder itself, one above it, and
   whatever its entry in the settings keeps. A `~`, a variable the line sets, a loop over names and a `*` are read
-  the way the shell reads them. A path that does not exist and a link are left alone, because nothing is lost;
+  the way the shell reads them. A path that does not exist and a link are left alone, because nothing is lost.
+  Python code on the line that deletes one (`shutil.rmtree`, `os.remove`, `Path.unlink`) is judged the same way;
 - **emptying a named database**: `DROP TABLE`, `DROP SCHEMA`, `DROP DATABASE`, `TRUNCATE` and a `DELETE` without
   `WHERE` handed to `psql` by an option, a here-document, a pipe or a file, and `dropdb` or `pg_restore --clean`.
+  With `"writes": true` on its entry, every statement that changes it is refused: `INSERT`, `UPDATE`, `DELETE`, `MERGE`,
+  `ALTER`, `CREATE`, `DROP`, `GRANT`, `REVOKE`, and a `COPY` into a table. What the text makes as temporary is its own, and a
+  text that ends with `ROLLBACK` is not let through, because a sequence and a statement after it stay.
   A `\\c name` in the text counts from there on. A service (`PGSERVICE`, `service=`) is not read, so what it names is not known;
 - **changing the main branch directly**: a push to it, its deletion, and the API calls and GitHub tools that write
   there. The first push of a new repository goes through, and so does a remote that is a folder on this disk.
@@ -47,6 +51,7 @@ The file is `--config`, else `CLAUDE_OPS_NO_WAY_BACK_CONFIG`, else `~/.config/cl
 """
 from __future__ import annotations
 
+import ast
 import fnmatch
 import glob
 import json
@@ -55,13 +60,13 @@ import re
 import sys
 from urllib.parse import unquote
 
-from . import commandline, ending
+from . import commandline, ending, helper_acts
 
 DEFAULT_CONFIG = "~/.config/claude-ops/no-way-back.json"
 CONFIG_ENV = "CLAUDE_OPS_NO_WAY_BACK_CONFIG"
 #: a command without one of these words holds nothing this hook refuses
-WORTH = re.compile(r"\b(?:rm|unlink|find|psql|dropdb|pg_restore|push|gh)\b")
-DELETES = re.compile(r"\b(?:rm|unlink|find)\b")
+WORTH = re.compile(r"\b(?:rm|unlink|find|psql|dropdb|pg_restore|push|gh|rmtree|removedirs|rmdir|remove)\b")
+DELETES = re.compile(r"\b(?:rm|unlink|find|rmtree|removedirs|rmdir|remove)\b")
 #: the GitHub tools that write to a branch, and the one that makes a repository
 BRANCH_TOOLS = re.compile(r"^mcp__.*github.*__(?:push_files|create_or_update_file|delete_file)$", re.I)
 CREATE_TOOL = re.compile(r"^mcp__.*github.*__create_repository$", re.I)
@@ -71,6 +76,15 @@ NARROW = re.compile(r"^-(?:i?name|i?path|i?regex|[amc](?:min|time)|newer\w*|empt
 NOT_SQL = re.compile(r"--[^\n]*|/\*.*?\*/|'(?:[^']|'')*'", re.S)
 EMPTIES = re.compile(r"^\s*(?:DROP\s+(TABLE|SCHEMA|DATABASE)|(TRUNCATE)|(DELETE)\s+FROM)\b(?P<rest>.*)", re.I | re.S)
 TEMPORARY = re.compile(r"\bCREATE\s+TEMP(?:ORARY)?\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([\w.\"]+)", re.I)
+CHANGES = re.compile(r"^\s*(?:(INSERT\s+INTO|UPDATE|DELETE\s+FROM|MERGE\s+INTO|ALTER|CREATE|DROP|GRANT|REVOKE|TRUNCATE)|COPY\s+[\w.\"]+\s*(?:\([^)]*\))?\s*(FROM))\b"
+                     r"(?P<rest>.*)", re.I | re.S)
+#: a `WITH` in front of a statement that changes, or one whose parts change
+WITH_CHANGE = re.compile(r"^\s*WITH\b.*?\b(INSERT\s+INTO|DELETE\s+FROM|MERGE\s+INTO|UPDATE\s+[\w.\"]+(?:\s+(?:AS\s+)?\w+)?\s+SET)\b", re.I | re.S)
+#: what makes something that only this connection sees
+OWN = re.compile(r"^\s*(?:OR\s+REPLACE\s+)?(?:(?:GLOBAL|LOCAL)\s+)?TEMP(?:ORARY)?\b|\bpg_temp\.", re.I)
+MADE = re.compile(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?TEMP(?:ORARY)?\s+(?:TABLE|VIEW|SEQUENCE)\s+(?:IF\s+NOT\s+EXISTS\s+)?([\w.\"]+)", re.I)
+#: the body of a function or a block: its statements do not run one by one
+BODY = re.compile(r"\$(\w*)\$.*?\$\1\$", re.S)
 #: the options of each database program that take a value, by letter and by name
 CONNECTS = {"h": "host", "p": "port", "U": "username"}
 VALUED = {
@@ -262,6 +276,30 @@ def deleting(words: list[str], here: str | None, names: dict, given: dict, kept:
     return None
 
 
+class _Home(ast.NodeTransformer):
+    """`os.path.expanduser("~/x")` as the path that it gives."""
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        name = node.func.attr if isinstance(node.func, ast.Attribute) else ""
+        if name == "expanduser" and len(node.args) == 1 and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+            return ast.copy_location(ast.Constant(os.path.expanduser(node.args[0].value)), node)
+        return node
+
+
+def deleted_by_code(command: str, here: str, kept: list[tuple[str, dict]]) -> str | None:
+    """The same question for Python on the line, for each path that its code names as a text."""
+    for _program, code, folder in commandline.inline_programs(command, here):
+        tree = helper_acts.parsed(code)
+        for path in helper_acts.removed(_Home().visit(tree)) if tree else ():
+            if not os.path.isabs(path):
+                path = os.path.join(folder, path)
+            found = lost(path, True, kept)
+            if found:
+                return said(*found)
+    return None
+
+
 # --- a database ---------------------------------------------------------------------------------------------------
 
 def empties(sql: str) -> list[tuple[str, str]]:
@@ -278,6 +316,28 @@ def empties(sql: str) -> list[tuple[str, str]]:
         if name not in own:
             out.append(("a DELETE without WHERE" if m[3] else "TRUNCATE" if m[2] else f"DROP {m[1].upper()}", name))
     return out
+
+
+def changing(sql: str) -> str | None:
+    """The first statement in the text that changes the database it runs in, as its first words, or None."""
+    text = BODY.sub(" ", NOT_SQL.sub(lambda m: "''" if m.group(0).startswith("'") else " ", sql))
+    own = {t.strip('"').lower() for t in MADE.findall(text)}
+    for statement in text.split(";"):
+        statement = re.sub(r"(?m)^\s*\\.*$", " ", statement)       # psql's own commands
+        m = CHANGES.match(statement)
+        if not m:
+            w = WITH_CHANGE.match(statement)
+            if w:
+                return " ".join(w[1].split()[:1]).upper()
+            continue
+        what = (m[1] or "COPY").split()[0].upper()
+        first = re.sub(r"^\s*(?:(?:TABLE|VIEW|SEQUENCE|ONLY|IF\s+EXISTS)\s+)*", "", m["rest"], flags=re.I).split()
+        if what == "COPY":
+            first = statement.split()[1:2]
+        if first and first[0].split("(")[0].strip('",').lower() in own or what == "CREATE" and OWN.search(m["rest"]):
+            continue
+        return what
+    return None
 
 
 def text_of(path: str) -> str:
@@ -359,8 +419,8 @@ def emptying(cmd: dict, here: str, given: str, bases: list[dict]) -> str | None:
         said_by = {k: cmd["env"].get(k) or cmd["names"].get(k) or "" for k in ("PGDATABASE", "PGUSER")}
         # with no database named, psql takes the one that is called like the user
         connected = database(last.get("dbname", "")) or said_by["PGDATABASE"] or last.get("username") or said_by["PGUSER"]
-        acts = [(what, name, base) for base, part in by_database(";\n".join([*sql, *(text_of(f) for f in files)]), connected)
-                for what, name in empties(part)]
+        parts = by_database(";\n".join([*sql, *(text_of(f) for f in files)]), connected)
+        acts = [(what, name, base) for base, part in parts for what, name in empties(part)]
     elif program == "dropdb":
         acts = [("dropdb", "", free[0] if free else "")]
     elif {"c", "clean"} & set(last):
@@ -370,6 +430,10 @@ def emptying(cmd: dict, here: str, given: str, bases: list[dict]) -> str | None:
         what = next((w for w, name, at in acts if (name if w == "DROP DATABASE" else at) in names), None)
         if what:
             return said(f"{what} empties a database that is kept", base)
+        if base.get("writes") is True and program == "psql":
+            what = next((w for at, part in parts if at in names and (w := changing(part))), None)
+            if what:
+                return said(f"{what} changes a database that is not written to by hand", base)
     return None
 
 
@@ -550,6 +614,8 @@ def judge(command: str, cwd: str, cfg: dict, depth: int = 0) -> str | None:
         return None
     kept = keeping(cfg) if DELETES.search(command) else []
     bases, main, force = listed(cfg, "databases"), part(cfg, "main"), part(cfg, "force")
+    if kept and (why := deleted_by_code(command, cwd, kept)):
+        return why
     given = loops(command)
     moves = [(at, w) for at, c in enumerate(commandline.parse(command))
              if (w := commandline.unwrap(c["words"])) and os.path.basename(w[0]) in ("cd", "pushd", "popd")]

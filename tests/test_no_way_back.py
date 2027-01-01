@@ -241,6 +241,72 @@ def test_other_sql_goes_through(home, command):
     assert run(home, command) is None
 
 
+def with_writes(h):
+    return {"databases": [{"names": ["production"], "writes": True, "way": "Use the tool."}]}
+
+
+@pytest.mark.parametrize("command", [
+    "psql production -c 'INSERT INTO event (a) VALUES (1)'",
+    "psql production -c \"UPDATE event SET a = 'x' WHERE id = 3\"",
+    "psql -d production -c 'DELETE FROM event WHERE id = 3'",
+    "psql production <<'X'\nSELECT 1;\n\\echo next\nALTER TABLE event ADD b int;\nX",
+    "psql production -c 'CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$'",
+    "psql production -c 'WITH gone AS (DELETE FROM event WHERE id = 3 RETURNING *) SELECT * FROM gone'",
+    "psql production -c 'WITH a AS (SELECT 1) INSERT INTO event SELECT * FROM a'",
+    "psql production -c 'COPY event FROM STDIN' < rows.csv",
+    "psql production -c 'BEGIN; UPDATE event SET a = 1; ROLLBACK'",
+    "echo 'GRANT ALL ON event TO me' | psql production",
+    "psql trial <<'X'\n\\c production\nINSERT INTO event VALUES (1);\nX",
+    "psql production -c 'DROP VIEW recent'",
+])
+def test_a_database_not_written_by_hand(home, command):
+    why = run(home, command, cfg=with_writes(home))
+    assert why and why.endswith("Use the tool.")
+
+
+@pytest.mark.parametrize("command", [
+    "psql production -c 'SELECT count(*) FROM event'",
+    "psql production -c \"SELECT 'INSERT INTO event', updated FROM event\"",
+    "psql production -c 'WITH a AS (SELECT updated FROM event) SELECT * FROM a'",
+    "psql production <<'X'\n-- update the page later\nSELECT 1;\nX",
+    "psql production <<'X'\nCREATE TEMP TABLE t ON COMMIT DROP AS SELECT 1;\nINSERT INTO t VALUES (2);\nDROP TABLE t;\nX",
+    "psql production -c 'create or replace temp view x as select 1; select * from x'",
+    "psql production -c \"create function pg_temp.x() returns int language sql as 'select 1'\"",
+    "psql production -c 'COPY (SELECT * FROM event) TO STDOUT'",
+    "psql production -c '\\copy event to rows.csv'",
+    "psql production -c 'EXPLAIN SELECT 1'",
+    "psql production_test -c 'INSERT INTO event VALUES (1)'",
+    "grep -n 'INSERT INTO event' schema.sql; psql production -c 'SELECT 1'",
+])
+def test_reading_it_goes_through(home, command):
+    assert run(home, command, cfg=with_writes(home)) is None
+
+
+@pytest.mark.parametrize("code", [
+    "import shutil; shutil.rmtree('{h}/papers')",
+    "import shutil, os\nd = '{h}/papers'\nshutil.rmtree(d, ignore_errors=True)",
+    "import shutil, os\nshutil.rmtree(os.path.expanduser('~/papers'))",
+    "from pathlib import Path\nPath('{h}/papers/tax/2024.pdf').unlink()",
+    "import shutil; shutil.rmtree('../papers')",
+])
+def test_python_on_the_line_that_deletes_a_kept_folder_is_refused(home, code, monkeypatch):
+    monkeypatch.setenv("HOME", str(home))
+    (home / "papers/tax").mkdir(parents=True, exist_ok=True)
+    (home / "papers/tax/2024.pdf").write_text("x")
+    for command in (f'python3 -c "{code}"', f"python3 - <<'X'\n{code}\nX"):
+        assert run(home, command)
+
+
+@pytest.mark.parametrize("code", [
+    "import shutil; shutil.rmtree('{h}/tmp/trial')",
+    "import os; print(os.listdir('{h}/papers'))",
+    "print('shutil.rmtree({h}/papers)')",
+    "import shutil; shutil.copytree('{h}/papers', '/tmp/x')",
+])
+def test_other_python_goes_through(home, code):
+    assert run(home, f'python3 -c "{code}"') is None
+
+
 MAIN, FORCE = "Open a pull request.", "Push a new branch."
 
 
