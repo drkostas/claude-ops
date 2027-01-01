@@ -194,7 +194,7 @@ def _present(record: dict, text: str, prompt: str) -> bool:
 
 def turn_runs(transcript: Path, prompt: str = "") -> bool:
     """Whether the session is in the middle of a turn, so that `prompt` came while it works: the last thing in the
-    conversation is a call of a tool or a tool's result."""
+    conversation is a tool's result, a call of a tool, or what the session said or thought before one."""
     for d in _main(transcript):
         if d.get("type") == "attachment":
             continue
@@ -204,8 +204,11 @@ def turn_runs(transcript: Path, prompt: str = "") -> bool:
             if _present(d, _said(d) or "", prompt):
                 continue
             return False
-        content = (d.get("message") or {}).get("content")
-        return isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_use" for b in content)
+        message = d.get("message") or {}
+        content = message.get("content")
+        # each block of a message is a record of its own, so a thought or a sentence can stand last before the call it leads to
+        return message.get("stop_reason") == "tool_use" or (
+            isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_use" for b in content))
     return False
 
 

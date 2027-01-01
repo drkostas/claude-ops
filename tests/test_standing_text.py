@@ -146,6 +146,9 @@ def test_the_present_message_is_not_the_persons_last_one(run):
     (call_of_a_tool(9) + queued("[bot] more", 8) + result_of_a_tool(7) + queued("[bot] more", 0), True),
     (call_of_a_tool(9) + result_of_a_tool(8) + typed("a picture's size", 7, isMeta=True), True),
     (call_of_a_tool(9) + result_of_a_tool(8) + line("assistant", 7, message={"content": [{"type": "text", "text": "done"}]}), False),
+    (line("assistant", 9, message={"stop_reason": "tool_use", "content": [{"type": "text", "text": "I look."}]}), True),
+    (line("assistant", 9, message={"stop_reason": "tool_use", "content": [{"type": "thinking", "thinking": ""}]}), True),
+    (line("assistant", 9, message={"stop_reason": "end_turn", "content": [{"type": "text", "text": "I looked."}]}), False),
     (call_of_a_tool(9) + typed("[Request interrupted by user]", 8), False),
     (line("assistant", 9) + call_of_a_tool(8).replace("}\n", ',"isSidechain":true}\n'), False)])
 def test_nothing_is_added_in_the_middle_of_a_turn(run, talk, runs):
