@@ -492,7 +492,7 @@ def changing(sql: str, own: set[str] | None = None, depth: int = 0) -> str | Non
     """The word of the first statement in the text that changes the database it runs in, or None. `own` is what the text
     made as temporary, which only its own connection sees."""
     own = set() if own is None else own
-    for words in statements(sql):
+    for words in statements(sql.replace("\\$", "$")):           # in double quotes a shell wants `\$$` for `$$`
         if verb := change_of(words, own, depth):
             return verb
     return None
@@ -561,7 +561,7 @@ def written_in(words: list[str], own: set[str], block: bool = False) -> str | No
             names = things(words[i + 1:i + 9])[:1]
         elif w in ("TRUNCATE", "DROP", "ALTER", "CREATE", "EXECUTE") and verb not in ("WITH", "SELECT", "("):
             if w == "EXECUTE" and (before == "IN" or "INTO" in words[i:i + 40]) and not any(
-                    x[0] == "'" and CHANGES_IN_TEXT.match(x[1:]) for x in words[i:i + 40]):
+                    x[0] in "'$" and CHANGES_IN_TEXT.match(x[1:]) for x in words[i:i + 40]):
                 continue                                          # it reads a value, or the rows of a loop
             names = [] if w == "EXECUTE" else things(words[i + 1:])
         elif w == "INTO" and not block and not depth and verb in ("WITH", "SELECT") and before not in ("INSERT", "MERGE"):

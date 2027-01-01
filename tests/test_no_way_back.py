@@ -259,6 +259,9 @@ def with_writes(h):
     "echo 'GRANT ALL ON event TO me' | psql production",
     "psql trial <<'X'\n\\c production\nINSERT INTO event VALUES (1);\nX",
     "psql production -c 'DROP VIEW recent'",
+    r'psql production -c "DO \$\$ BEGIN DELETE FROM event; END \$\$"',
+    "psql production -c 'DO $$ BEGIN DELETE FROM event; END $$'",
+    "psql production <<X\nDO \\$\\$ BEGIN DELETE FROM event; END \\$\\$;\nX",
 ])
 def test_a_database_not_written_by_hand(home, command):
     why = run(home, command, cfg=with_writes(home))
@@ -293,7 +296,8 @@ def test_reading_it_goes_through(home, command):
     "SELECT $$it's$$; UPDATE t SET a='x'", "SELECT \"a'\"; UPDATE t SET a='b'", 'SELECT "--" ; UPDATE t SET a=1',
     "CREATE TABLE x AS SELECT * FROM pg_temp.y", "CREATE VIEW v AS SELECT pg_temp.f()", "CREATE INDEX ON event (a)",
     "DO 'BEGIN DELETE FROM e; END'", "COPY (DELETE FROM e RETURNING *) TO STDOUT", "COPY t FROM STDIN;\n1\n\\.\nDROP TABLE e",
-    "DO $$ BEGIN EXECUTE 'drop table e'; END $$", "DO $$ DECLARE n int; BEGIN EXECUTE 'INSERT INTO e VALUES (1) RETURNING a' INTO n; END $$",
+    "DO $$ BEGIN EXECUTE 'drop table e'; END $$", r"DO \$\$ BEGIN DELETE FROM e; END \$\$", r"DO \$x\$ BEGIN DELETE FROM e; END \$x\$",
+    "DO $$ DECLARE n int; BEGIN EXECUTE $q$DELETE FROM e RETURNING 1$q$ INTO n; END $$", "DO $$ DECLARE n int; BEGIN EXECUTE 'INSERT INTO e VALUES (1) RETURNING a' INTO n; END $$",
     "CREATE TEMP TABLE t(a int); ALTER TABLE t RENAME COLUMN a TO e; UPDATE e SET a=1", "SELECT 1 \\; UPDATE t SET a=1", "INSERT INTO t SELECT 1 ON CONFLICT DO NOTHING",
     "UPDATE public.event SET a=1", 'INSERT INTO "Event" VALUES (1)', "/* a /* b */ c */ DELETE FROM t", "CREATE SCHEMA x",
 ])
@@ -317,7 +321,8 @@ def test_every_way_to_write_is_seen(sql):
     "CREATE TEMP TABLE t(a int, b int);\n\\copy t(a,b) from stdin\n1; DROP it\n\\.",
     "CREATE TEMP TABLE t(a int); WITH x AS (SELECT 1) INSERT INTO t SELECT 1 ON CONFLICT (a) DO UPDATE SET b=1",
     "CREATE TEMP TABLE t(a int); CREATE INDEX i ON t(a); DROP INDEX i; ALTER TABLE t RENAME TO u; INSERT INTO u VALUES (1)",
-    "DO $$ BEGIN CREATE TEMP TABLE z ON COMMIT DROP AS SELECT 1; END $$",
+    "DO $$ BEGIN CREATE TEMP TABLE z ON COMMIT DROP AS SELECT 1; END $$", r"DO \$\$ BEGIN PERFORM 1; END \$\$",
+    "DO $$ DECLARE n int; BEGIN EXECUTE $q$SELECT 1$q$ INTO n; END $$", r"SELECT \$\$DELETE FROM e; DROP TABLE e\$\$",
     "DO $$ DECLARE r record; BEGIN FOR r IN EXECUTE 'select 1' LOOP RAISE NOTICE 'x'; END LOOP; END $$",
     "EXPLAIN (ANALYZE false) UPDATE t SET a=1", "SELECT x.into FROM x", "WITH x AS (SELECT 1 AS update, 2 AS set) SELECT x.update, x.set FROM x",
     "COPY t TO STDOUT", "BEGIN; SELECT 1; ROLLBACK", "SELECT 1 \\gset\nSELECT :x", "SELECT a::text, $1 FROM t WHERE b = 'DELETE FROM t'", "", ";;",
