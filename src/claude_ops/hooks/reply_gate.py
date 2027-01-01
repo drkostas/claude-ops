@@ -31,6 +31,7 @@ and prints one JSON object a line, {"key": "...", "text": "...", "flow": "..."}:
 into the log line so that each can be counted by itself. The key names the thing, so it is held at most
 `holds` times however the turn's words change, and the text says what to do and why. A moment with "count": true is
 only written to `holds.jsonl`, never held, so that a new one can be counted beside others that hold. A moment with
+"hold": true holds also while `count_only` is set, so that one check can be switched on before the others. A moment with
 "ride": true holds nothing by itself and is said only in a list that holds anyway. All that holds a
 turn is said in one list, and one turn is held at most `holds` times in all, whatever the keys. `gave_up` gets the session id, the key and the text as
 three more arguments. `text_exempt` gets the session id. Exit 3 says that the text is for a person, and only then is its
@@ -39,7 +40,7 @@ broken command holds nothing. Every hold is a line in `holds.jsonl` beside
 the counts (time, session, key, which hold), so that a setup can count what the hook costs it. A headless session (`claude -p`, the SDKs) is never held, because its final text is the answer a
 program reads.
 
-With `count_only` true nothing is held. Every hold that would have happened is still a line in `holds.jsonl`, marked
+With `count_only` true nothing is held but a moment marked "hold". Every hold that would have happened is still a line in `holds.jsonl`, marked
 `"counted": true`, so that a setup can see what the hook would cost before it switches it on.
 """
 from __future__ import annotations
