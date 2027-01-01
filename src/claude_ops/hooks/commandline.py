@@ -167,8 +167,8 @@ def parse(command: str) -> list[dict]:
     "piped": whether a pipe feeds it, "after": the operator that ends it (`&&`, `||`, `|`, `;`, `&`,
     a newline as "\\n", or "" for the last command), "frames": the subshells it runs in, each `(` or
     `$(` as its own number, outermost first}, and "inside", the bodies of the here-documents inside its words, where there are any.
-    "output_at", where it stands, begins with how many of its words are in front of a bracket, as in `bash <(echo x)`, and
-    holds three values once that bracket is closed, the second being where its words end. "compared" stands in what is no
+    "output_at", where it stands, says where the words of a bracket begin and end, as in `bash <(echo x)`, both counted from
+    the last word, so that it holds when words in front are taken off. "compared" stands in what is no
     command: a part of a `[[ ... ]]`, of a `(( ... ))` or of an array.
     A command of a `case` branch is one of its own: the patterns in front of it are no words of it, and
     those of the first branch stay with the `case`. The commands of a function's body are commands of the line, and its
@@ -261,7 +261,7 @@ def parse(command: str) -> list[dict]:
                 values.append(len(opened))
                 out[-1]["compared"] = True
             elif words and words[-1] != "$":
-                out[-1].setdefault("output_at", (len(words), len(opened)))  # `bash <(...)`: the words of its command follow
+                out[-1].setdefault("output_at", [len(words), None, len(opened)])  # `bash <(...)`: the words of its command follow
             count += 1
             opened.append(count)
         elif t == ")":
@@ -269,8 +269,8 @@ def parse(command: str) -> list[dict]:
                 opened.pop()
             if values and values[-1] >= len(opened):
                 values.pop()
-            if out[-1].get("output_at", ())[1:] == (len(opened),):
-                out[-1]["output_at"] = (out[-1]["output_at"][0], len(out[-1]["words"]), "")
+            if out[-1].get("output_at", [0])[1:] == [None, len(opened)]:
+                out[-1]["output_at"][1] = len(out[-1]["words"])
         else:
             # a command belongs to the deepest subshell any of its words is in: `X=$(cd a` is the cd's
             if len(opened) >= len(out[-1]["frames"]):
@@ -289,6 +289,10 @@ def parse(command: str) -> list[dict]:
                     asked, pattern = None, len(words) + 1
             words.append(t)
             test = t == "[[" or test and t != "]]"
+    for c in out:
+        if "output_at" in c:
+            begin, end, _ = c["output_at"]
+            c["output_at"] = (len(c["words"]) - begin, 0 if end is None else len(c["words"]) - end)
     return [c for c in out if c["words"]]
 
 
@@ -765,9 +769,7 @@ def steps(command: str, cwd: str):
                 texts[-1][0].append(said)         # it goes on to the group around this step
             there, known = closed[1:] if closed else (here, names)
             yield dict(cmd, words=words, env=env, names=dict(known), at=at, stdin=stdin, prints=handed,
-                       said=said, negated=front.count("!") % 2 == 1, fed=given,
-                       **({"output_at": tuple(n - len(front) for n in cmd["output_at"][:2]) if len(cmd["output_at"]) == 3
-                           else (cmd["output_at"][0] - len(front), None)} if "output_at" in cmd else {})), there
+                       said=said, negated=front.count("!") % 2 == 1, fed=given), there
 
 
 #: the words that open a group of steps whose output goes on as one, and those that close it
@@ -1949,7 +1951,7 @@ def inner_line(cmd: dict) -> str | None:
     if command and words[0] == "$":
         text = _printed(words[1:]) if words[1:] else None
         return _with_names(text, cmd["names"]) if text and text.strip() else None
-    at, end = cmd.get("output_at") or (0, None)
+    at, end = (len(words) - n for n in cmd.get("output_at") or (len(words), 0))
     if at > 0 and words[at:end] and (os.path.basename(words[0]) in {"source", "."} and at == 1 or (
             os.path.basename(words[0]) in _SCRIPT_SHELLS and _reads_its_input(words[:at]))):
         text = _printed(words[at:end])

@@ -398,3 +398,10 @@ def test_values_that_double_each_time_end_soon_and_say_so():
 def test_a_command_behind_a_test_or_an_array_is_read():
     for front in ("[[ -n $A && -n $B ]]", "A=(a b)", "(( 1 > 0 ))"):
         assert "one two" in _all_lines(f"X='one two'; {front} && $X"), front
+
+
+def test_where_a_bracket_stands_holds_for_the_words_as_parsed_too():
+    for front in ("", "env A=b ", "time "):
+        [cmd] = commandline.parse(front + "sh <(echo one two) a")
+        words = commandline.unwrap(cmd["words"])
+        assert commandline.inner_line({"names": {}, **cmd, "words": words}) == "one two", front
