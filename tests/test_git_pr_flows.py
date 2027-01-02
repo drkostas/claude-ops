@@ -326,4 +326,41 @@ def test_an_older_base_and_a_commit_on_the_same_line(tmp_path):
     settings = {"words": COST["words"], "entries": ["entries/*.md"]}
     ask = lambda command: answer(pr_flows.body, "Bash", {"command": command}, tmp_path, settings)
     assert ask("gh pr create -t x --body y") == "held"
-    assert ask("git commit -qm n && gh pr create -t x --body y") == "passed"
+    assert ask("git commit -qm n && gh pr create -t x --body y") == "held"
+    assert ask("echo x > entries/next.md && git add entries && git commit -qm n && gh pr create -t x --body y") == "passed"
+    (tmp_path / "entries" / "next.md").write_text("Measured: none.\n")
+    assert ask("git add entries && git commit -qm n && gh pr create -t x --body y") == "held"
+    (tmp_path / "entries" / "next.md").write_text("before after memory\n")
+    assert ask("git add entries && git commit -qm n && gh pr create -t x --body y") == "passed"
+    (tmp_path / "entries" / "next.md").write_text("Cost per run: none.\n")
+    settings["instead"] = "^Cost"
+    assert ask("git add entries && git commit -qm 'see entries/none.md' && gh pr create -t x --body y") == "held"
+    settings["instead"] = ["(?m)^Cost per run"]
+    assert ask("git add entries && git commit -qm n && gh pr create -t x --body y") == "passed"
+
+
+def test_a_repaired_entry_and_one_the_line_writes(tmp_path):
+    git(tmp_path, "init", "-q", "-b", "main")
+    git(tmp_path, "remote", "add", "origin", GITHUB)
+    (tmp_path / "a.txt").write_text("a\n")
+    git(tmp_path, "add", "a.txt")
+    git(tmp_path, "commit", "-q", "-m", "a")
+    git(tmp_path, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(tmp_path, "checkout", "-q", "-b", "feat/a")
+    (tmp_path / "entries").mkdir()
+    (tmp_path / "entries" / "a b.md").write_text("thin\n")
+    git(tmp_path, "add", "entries")
+    git(tmp_path, "commit", "-q", "-m", "b")
+    settings = {"words": COST["words"], "entries": ["entries/*.md"]}
+    ask = lambda command: answer(pr_flows.body, "Bash", {"command": command}, tmp_path, settings)
+    line = "git commit -qam n && gh pr create -t x --body y"
+    assert ask(line) == "held"
+    assert ask(f"cat entries/n.md; echo see entries/n.md && {line}") == "held"
+    for write in ("echo before after memory > 'entries/a b.md'", "cd entries && echo x >> n.md && cd ..",
+                  "echo x > ./entries/n.md", f"echo x | tee {tmp_path}/entries/n.md",
+                  "F=entries/n.md; echo x > $F", "cp /tmp/draft entries/n.md", "sed -i '' s/a/b/ entries/n.md",
+                  "python3 write.py entries/n.md", "python3 - <<'E'\nopen('entries/n.md', 'w')\nE\n"):
+        assert ask(f"{write} && {line}") == "passed", write
+    (tmp_path / "entries" / "a b.md").write_text("before after memory\n")
+    assert ask(line) == "passed"
+    assert ask("gh pr create -t x --body y") == "held"  # repaired and not committed

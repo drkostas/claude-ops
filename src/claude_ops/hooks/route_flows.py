@@ -6,6 +6,12 @@
   path to the number in the answer (`same_file.open`), and the words come from `settings.from` on (2 by default).
 - `ask_first`: the first command that looks for a fault, while a tool that already knows faults was not asked.
   `settings.commands` is a pattern that a command of the line must begin with, `settings.tool` the tool's name.
+- `known_faults`: after a command that looks for a fault, the faults already known about what it names. The names are
+  the labels of a `launchctl` line, the ports of `lsof -i`, what `pgrep` searches for and what `grep` filters out of a
+  `ps`, `launchctl` or `lsof` listing. `settings.ignore` lists words that name nothing here, such as the machine's own. `settings.list` is a
+  program, with its arguments, that prints one open fault a line. `settings.commands` is as above. It says nothing
+  when no line holds one of the names. A look that finds nothing ends with an error code, so the flow wants both
+  events, `["PostToolUse", "PostToolUseFailure"]`. `settings.wait` (0.4 seconds) needs the flow's `seconds` above it.
 """
 from __future__ import annotations
 
@@ -13,7 +19,7 @@ import json
 import os
 import re
 
-from claude_ops.hooks.flows import Call, Hold, Pass
+from claude_ops.hooks.flows import Call, Hold, Pass, ended
 
 
 def parked_server(call: Call):
@@ -91,3 +97,82 @@ def ask_first(call: Call):
                 return Pass()
             rest = chunk[-len(mark):]
     return Hold(str(call.settings.get("say") or f"Ask {tool} first. It may already know what is wrong."))
+
+
+#: searched words that name no thing of their own
+_NOT_NAMES = {"grep", "python", "python3", "node", "bash", "zsh", "true", "false", "error", "errors", "running", "state",
+              "listen", "service", "port", "full", "disk", "file", "down", "warn", "warning", "fail", "failed", "name",
+              "system", "user"}
+#: options of a search whose next word is their value
+_VALUED = {"-A", "-B", "-C", "-m", "-f", "-g", "-t", "-T", "-d", "-D", "-u", "-U", "-P", "-s", "-F"}
+
+
+def _searched(words: list[str]) -> list[str]:
+    """What a `grep`, `rg` or `pgrep` searches for, as plain words."""
+    program, rest, patterns = os.path.basename(words[0]), iter(words[1:]), []
+    # these letters take a value for one program and none for another
+    valued = _VALUED - ({"-F", "-P", "-s", "-u", "-U"} if program != "pgrep" else {"-f"})
+    for word in rest:
+        if word in ("-e", "--regexp"):
+            patterns.append(next(rest, ""))
+        elif word in valued:
+            next(rest, "")
+        elif not word.startswith("-"):
+            patterns = patterns or [word]
+            break
+    return [re.sub(r"\[(\w)\]", r"\1", part).strip("^$()") for pattern in patterns for part in re.split(r"\\?\|", pattern)]
+
+
+def _ports(words: list[str]) -> set[str]:
+    """The ports of `lsof -i`, in each way to write them."""
+    found, after = set(), False
+    for word in words[1:]:
+        flag = re.match(r"-[a-zA-Z]*?i(.*)$", word)
+        spec = flag.group(1) if flag else word if after else ""
+        after = bool(flag) and not flag.group(1)
+        listed = re.search(r":(\d{1,5}(?:,\d{1,5})*)$", spec)
+        found |= set(listed.group(1).split(",")) if listed else set()
+    return found
+
+
+def _named(call: Call) -> set[str]:
+    """What the looks of a line are about: launchd labels, ports and searched words."""
+    names, ports, source = set(), set(), ""
+    for cmd, _ in call.steps():
+        words = cmd["words"]
+        if not words:
+            continue
+        program = os.path.basename(words[0])
+        if not cmd["piped"]:
+            source = program  # whose output the rest of this pipeline filters
+        if program == "launchctl":
+            rest = [w for w in words[2:] if not w.startswith("-")]
+            names |= {w.rstrip("/").rsplit("/", 1)[-1].removesuffix(".plist") for w in rest}
+        elif program == "lsof":
+            ports |= _ports(words)
+        elif program == "pgrep" or program in ("grep", "egrep", "rg") and source in ("launchctl", "ps", "lsof"):
+            names |= set(_searched(words))
+    skip = _NOT_NAMES | {str(w).lower() for w in call.settings.get("ignore", [])}
+    return {n for n in names if len(n) >= 4 and n.lower() not in skip} | ports
+
+
+def known_faults(call: Call):
+    pattern, program = call.settings.get("commands"), call.settings.get("list")
+    if not call.command or not pattern or not program:
+        return None
+    if not any(re.match(pattern, " ".join(cmd["words"])) for cmd, _ in call.steps()):
+        return None
+    names = _named(call)
+    if not names:
+        return None
+    got = ended([os.path.expanduser(str(w)) for w in program], text=True, timeout=float(call.settings.get("wait", 0.4)))
+    if got.returncode:
+        raise OSError("the list of open faults was not given")  # no answer is not "no fault"
+    # a number is not a port when it stands in a percentage or a version
+    wanted = re.compile("|".join(rf"(?<![\w.-]){re.escape(n)}(?![\w%-]|\.\w)" if n.isdigit() else
+                                 rf"(?<![\w-]){re.escape(n)}(?![\w-])" for n in sorted(names)), re.I)
+    found = [line.strip()[:200] for line in got.stdout.splitlines() if wanted.search(line)]
+    if not found:
+        return Pass()
+    more = f" ({len(found) - 3} more)" if len(found) > 3 else ""
+    return Hold(f"Already known about what you look at{more}: " + " / ".join(found[:3]))
