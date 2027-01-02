@@ -3,7 +3,7 @@
     {"flows": {
       "failed-tests": {"function": "claude_ops.hooks.proof_flows:tests_before_commit", "tools": "Bash", "seconds": 1},
       "ungated-tests": {"function": "claude_ops.hooks.proof_flows:ungated_tests", "tools": "Bash", "seconds": 1,
-                        "once": 10, "settings": {"red": true}},
+                        "once": 10, "settings": {"red": true, "late": true}},
       "seen-change": {"function": "claude_ops.hooks.proof_flows:picture_after_edit", "tools": "Bash|",
                       "events": ["PreToolUse", "Stop"], "seconds": 2}}}
 
@@ -11,8 +11,11 @@
 - `ungated_tests`: the last run of tests failed in that same sense, and the line of the `git commit` runs tests whose
   result does not decide the commit (a pipe, `;`, `||`, `&`), or runs them only after it. A line with no run of tests
   passes. Setting `red`: false judges the form alone, whatever the last run was, to count how often it occurs.
+  Setting `late`: false passes a line whose only runs of tests stand behind the commit. The `tag` of a hold is `front`
+  (a run in front of the commit does not decide it) or `behind` (the only runs stand behind it).
 - `picture_after_edit`: a file that changes what can be seen was edited, and no picture was taken and opened after
-  that. At a `git commit`, and at the end of a turn for the edits of that turn. Setting `visual`: the file endings.
+  that. At a `git commit` that carries the file, and at the end of a turn for the edits of that turn. A file of tests is
+  nothing that can be seen. Setting `visual`: the file endings.
 - `moments`: a plain function for another program that runs at the end of a turn. It answers when the words say done
   and the proof that fits the kind of the changed files is missing.
 
@@ -72,6 +75,7 @@ LOOKS = {"which", "type", "whereis", "ls", "find", "cat", "grep", "pip", "pip3",
 #: a line that defines a function, whose body runs where it is called and not where it stands
 DEFINES = re.compile(r"[\w-]+[ \t]*\([ \t]*\)\s*[{(]|(?:^|[;&|\n])[ \t]*function[ \t]+[\w-]+")
 NOT_RUN = re.compile(r"hook error|^Blocked:|doesn't want to proceed|Permission to use")
+TEST_FILE = re.compile(r"(?:^|/)(?:tests?|__tests__)/|(?:^|/)test_[^/]+$|_test\.\w+$|\.(?:test|spec)\.\w+$")
 
 
 def _targets(words: list[str]) -> list[str]:
@@ -706,7 +710,7 @@ def ungated_tests(call: flows.Call):
         return flows.Pass()                          # where the tests of a function run cannot be told
     loose = _commits_anyway(commandline.parse(call.command), runs, commits)
     late = min(runs) > max(commits)
-    if not (loose or late):
+    if not (loose or late and call.settings.get("late", True)):
         return flows.Pass()
     if call.settings.get("red", True):
         path = _readable(call)
@@ -720,9 +724,63 @@ def ungated_tests(call: flows.Call):
             return None if red is None else flows.Pass()
     if loose:
         return flows.Hold("This line commits whatever its tests say, so run the tests without the pipe and join them "
-                          "to the commit with &&.")
+                          "to the commit with &&.", tag="front")
     return flows.Hold("This line runs its tests only after the commit, so put the tests in front of the commit and "
-                      "join them with &&.")
+                      "join them with &&.", tag="behind")
+
+
+def _carried(call: flows.Call) -> set[str]:
+    """The files that the commits of the line take: what is staged already, what an `add` before them stages, and what
+    `-a` or a path of the commit itself names. git that gives no answer raises."""
+    from claude_ops.hooks.git_flows import ask  # only a commit with an unseen change needs git
+
+    staged: dict[str, set[str]] = {}          # by repository, what the line has added so far
+    carried: set[str] = set()
+    for inv in commandline.git_invocations(call.command, call.cwd):
+        add = commandline.add_plan({**inv, "sub": "add"}) if inv["sub"] in ("add", "stage") else None
+        commit = commandline.commit_plan(inv)
+        if add is None and commit is None:
+            continue
+
+        def git(*args: str) -> str:
+            return ask(inv["dir"], *inv["globals"], *args)
+
+        def named(specs: list[str], *args: str) -> set[str]:
+            specs = [commandline.expand(s, inv["names"]) for s in specs]
+            if any(re.search(r"[$`{]", s) for s in specs):
+                specs = [":/"]                    # which files it names the line does not tell
+            return {p for p in git(*args, "-z", *(["--", *specs] if specs else [])).split("\0") if p}
+
+        top = git("rev-parse", "--show-toplevel")
+        if not top:
+            raise OSError("the repository of the commit cannot be read")
+        changed, cached = ("diff", "--name-only"), ("diff", "--cached", "--name-only")
+        new = ("ls-files", "--full-name", "--others", "--exclude-standard")
+        lined = staged.setdefault(top, set())
+        if add is not None:
+            update = any(a == "--update" or re.fullmatch(r"-[a-zA-Z]*u[a-zA-Z]*", a) for a in inv["args"])
+            specs = add["paths"] or ([":/"] if add["sweeping"] else [])
+            if specs:
+                lined |= named(specs, *changed)
+                if not update:
+                    lined |= named(specs, *(new[:-1] if add["force"] else new))
+            continue
+        taken: set[str] = set()
+        if commit["paths"]:
+            # a new file that the line adds is not in the index yet
+            taken |= named(commit["paths"], *cached) | named(commit["paths"], *changed) | named(commit["paths"], *new) & lined
+        if commit["include"] or not commit["paths"]:
+            taken |= named([], *cached) | lined
+        if commit["all"]:
+            taken |= named([], *changed)
+        carried |= {os.path.realpath(os.path.join(top, p)) for p in taken}
+    return carried
+
+
+def _of_tests(path: str) -> bool:
+    # from the top of its repository, so that a folder above it that is called `tests` says nothing
+    top = _root(os.path.dirname(path))
+    return bool(TEST_FILE.search(os.path.relpath(path, top) if top else path))
 
 
 def _seen(at: float, opened: list[str], taken: bool, shown: bool) -> bool:
@@ -745,20 +803,25 @@ def picture_after_edit(call: flows.Call):
     # a plain look through the text first: most conversations name no such file, and this is far cheaper than reading it
     if not any(e in line for line in _lines(path, call.payload.get("transcript_lines")) for e in endings):
         return None
-    opened, taken, shown = [], False, False
+    opened, taken, shown, carried = [], False, False, None
     for kind, at, value, _id in history(path, call.payload.get("transcript_lines")):
         if kind == "open":
             opened.append(value)
         taken, shown = taken or kind == "take", shown or kind == "shown"
         if stop and kind == "person":
             return None
-        if kind == "edit" and value.lower().endswith(endings) and _counts(value) and _inside(value, root):
+        if kind == "edit" and value.lower().endswith(endings) and _counts(value) and _inside(value, root) \
+                and not _of_tests(value):
             if _seen(at, opened, taken, shown):
                 return flows.Pass()
+            if commits:
+                carried = _carried(call) if carried is None else carried
+                if os.path.realpath(value) not in carried:
+                    continue                      # an older edit of a file that the commit does take still counts
             return flows.Hold(f"{os.path.basename(value)} changes what can be seen, and no picture was taken and opened "
                               "after that edit. Take one, open it and look at it. When no picture can be taken, say in "
                               "your answer that the change was not checked by eye.")
-    return None
+    return None if carried is None else flows.Pass()
 
 
 # --- done without proof -------------------------------------------------------------------------------------------
@@ -766,7 +829,7 @@ def picture_after_edit(call: flows.Call):
 #: the kind of a changed file, the first that fits, with what proves it
 KINDS = (
     ("screen", re.compile(r"\.(?:tsx|jsx|css|html|svelte|vue)$"), {"picture"}),
-    ("tests", re.compile(r"(?:^|/)tests?/|(?:^|/)test_[^/]+$|_test\.\w+$|\.(?:test|spec)\.\w+$"), {"test"}),
+    ("tests", TEST_FILE, {"test"}),
     ("database", re.compile(r"\.sql$|(?:^|/)migrations?/"), {"query"}),
     ("endpoint", re.compile(r"(?:^|/)(?:api|routes|server|endpoints)/[^/]+\.\w+$|(?:^|/)(?:server|serve|app)\.(?:py|ts|js|go)$"),
      {"request"}),

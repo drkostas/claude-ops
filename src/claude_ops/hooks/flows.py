@@ -12,6 +12,9 @@ and answers once, so a session gets all faults of a call in one answer. A flow i
             return flows.Pass()              # the moment came and the call is fine
         return flows.Hold("what to do instead", new_input=None)
 
+`tag` is a short fixed word of the flow itself, for a flow that holds for more than one reason, so that they can be
+counted apart: `flows.Hold(words, tag="late")`.
+
 `new_input` is the whole tool input to run instead. Before a tool call a `Hold` with it changes the call, and one
 without it refuses the call. After a tool call, and on other events, the words are added as context.
 
@@ -61,8 +64,8 @@ that program is its single command. The answer never comes from words in a text.
 `# meant so: <why>` passes every flow, and the log says so.
 
 The log has one file for each day (`flows-2026-01-31.jsonl` for `flows.jsonl`), kept for 14 days, and one line for
-each moment: the time, the session, the flow, the tool, the result and the milliseconds. It never holds a word of the
-call. The results are `passed`, `held`, `changed`, `would_hold`, `would_change`, `alarm`, `meant`, `held_before` and `broken`.
+each moment: the time, the session, the flow, the tool, the result and the milliseconds, and the `tag` of a hold that
+has one. It never holds a word of the call. The results are `passed`, `held`, `changed`, `would_hold`, `would_change`, `alarm`, `meant`, `held_before` and `broken`.
 
 A program that is no hook, a tool server for example, calls `judge(load(path), payload)` with the same shape of
 payload and gets the refusals, the words about a change and the changed input. It may put more keys into the payload,
@@ -107,6 +110,7 @@ TOTAL_SECONDS = 3.0
 COUNTING_SECONDS = 1.0  # all flows that only count, together, so that a hanging one costs a call this much
 BEFORE = "PreToolUse"
 LOG_TAIL = 1_000_000  # the newest part of the log that is searched for an earlier hold
+_TAG = re.compile(r"[a-z-]{0,16}")
 _MEANT = re.compile(r"(?:^|[\s;&|()])#[ \t]*meant so:[ \t]*\S")
 
 
@@ -117,6 +121,7 @@ class Pass(NamedTuple):
 class Hold(NamedTuple):
     say: str
     new_input: dict | None = None
+    tag: str = ""  # goes into the log, so a fixed word of the flow and never one of the call
 
 
 class Slow(BaseException):
@@ -267,8 +272,9 @@ def _run(spec: dict, payload: dict, seconds: float, read: dict | None = None, sa
     if answer is None or isinstance(answer, Pass):
         return answer
     if not isinstance(answer, Hold) or not isinstance(answer.say, str) \
-            or not (answer.new_input is None or isinstance(answer.new_input, dict)):
-        raise TypeError("a flow answers None, Pass() or Hold(words, new input)")
+            or not (answer.new_input is None or isinstance(answer.new_input, dict)) \
+            or not (isinstance(answer.tag, str) and _TAG.fullmatch(answer.tag)):
+        raise TypeError("a flow answers None, Pass() or Hold(words, new input, tag)")
     return answer
 
 
@@ -502,6 +508,8 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
                       "tool": call.tool, "result": result, "ms": round((time.monotonic() - began) * 1000, 1)})
         if result == "held" and "once" in spec and call.event == BEFORE:
             lines[-1]["once"] = True
+        if isinstance(answer, Hold) and answer.tag:
+            lines[-1]["tag"] = answer.tag
         if skipped:  # never run, which is not the same fault as a flow that failed
             lines[-1]["skipped"] = "holds" if holds else "counts"
     if not _write(log, lines) and once:
@@ -785,6 +793,8 @@ def run_past(config: dict, names: list[str], root: str, since: str, until: str, 
                     if "transcript_lines" in payload:
                         path = payload.get("transcript_path") or payload["past_transcript"]
                         entry["at"] = f"{path}:{payload['transcript_lines']}"
+                    if hold.tag:
+                        entry["tag"] = hold.tag
                     if hold.new_input is not None:
                         entry["new"] = hold.new_input.get("command", hold.new_input)
                     kept[slot:slot + 1] = [entry]

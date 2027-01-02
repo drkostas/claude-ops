@@ -685,3 +685,24 @@ def test_a_replayed_call_names_the_conversation_it_came_from(tmp_path):
     assert calls[None]["past_transcript"] == str(tmp_path / "one.jsonl") and calls[None]["transcript_lines"] == 2
     assert calls["x"]["transcript_lines"] == 1
     assert all("transcript_path" not in c for c in calls.values())   # a reader without a line limit gets nothing
+
+
+def tagged(call):
+    return flows.Hold("no", tag=call.settings.get("tag", "late"))
+
+
+def test_the_log_and_the_sample_of_past_show_the_tag_of_a_hold(tmp_path, capsys):
+    log = tmp_path / "log.jsonl"
+    config = {"log": str(log), "flows": {"a": {"function": f"{__name__}:tagged", "mode": "holds"}}}
+    payload = {"session_id": "s", "tool_name": "Bash", "tool_input": {"command": "deploy"}}
+    assert flows.judge(config, payload)[0][:1] == ["a: no"]
+    config["flows"]["a"]["settings"] = {"tag": "Words of a call"}
+    assert flows.judge(config, payload)[0] == []
+    rows = [json.loads(line) for p in tmp_path.glob("log-*.jsonl") for line in p.read_text().splitlines()]
+    assert [(x["result"], x.get("tag")) for x in rows] == [("held", "late"), ("broken", None)]
+    del config["flows"]["a"]["settings"]
+    (tmp_path / "one.jsonl").write_text(json.dumps({"timestamp": "2026-05-02T10:00:00Z", "cwd": "/", "message": {
+        "role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "Bash",
+                                          "input": {"command": "deploy"}}]}}) + "\n")
+    flows.run_past(config, ["a"], str(tmp_path), "", "9999", 5, sys.stdout)
+    assert json.loads(capsys.readouterr().out)["flows"]["a"]["sample"][0]["tag"] == "late"
