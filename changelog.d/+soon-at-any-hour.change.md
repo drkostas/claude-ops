@@ -1,0 +1,1 @@
+- The test of refusals passes at every hour. Near midnight its time ahead of the clock fell on the next day.
