@@ -555,7 +555,7 @@ def asked(tmp_path, cfg, session="s1", command="deploy x", tool="send"):
 def test_a_flow_can_hold_a_session_only_once(tmp_path):
     cfg = once_config(tmp_path)
     first = asked(tmp_path, cfg)
-    assert first == ["a: not yet", "Repair it and send it again. It is held only once."]
+    assert first == ["a: not yet", "Repair it and send it again. It is held only once, so the next try goes out, also unchanged."]
     assert asked(tmp_path, cfg) == [] and asked(tmp_path, cfg, command="deploy y") == []     # also a repaired text with another fault
     assert asked(tmp_path, cfg, session="s2") == first                                      # another session has its own first time
     assert [r for _flow, r in results(tmp_path)] == ["held", "held_before", "held_before", "held"]

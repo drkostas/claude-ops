@@ -336,6 +336,9 @@ def test_a_page_goes_out_after_it_was_seen(tmp_path):
         seen = lambda records: outgoing_turn.page_seen(call(tool, given, PAGE, records))   # noqa: B023, E731
         os.utime(path, (minute(2), minute(2)))
         assert holds(seen(store), "the page plan") and holds(seen(look(1) + store), "since it last changed")
+        clock = lambda n: outgoing_turn._clock(minute(n))   # noqa: E731
+        assert holds(seen(look(1) + store), f"(at {clock(2)}, and your last look was at {clock(1)})")
+        assert holds(seen(store), f"(at {clock(2)}, and you have looked at no picture)")
         assert seen(look(3) + store) == seen(store + look(7)) == flows.Pass(), "a look before the page was stored counts too"
     os.utime(path, (minute(4), minute(4)))
     assert holds(outgoing_turn.page_seen(call("ask", {"page": "plan"}, PAGE, look(3) + store)), "plan")
@@ -351,6 +354,7 @@ def test_a_page_goes_out_after_it_was_seen(tmp_path):
     assert outgoing_turn.page_seen(call("ask", {"page": "plan"}, PAGE, again)) is None, "a store that was refused stored nothing"
     assert outgoing_turn.page_seen(call("ask", {"page": "plan"}, PAGE, look(3) + store)) == flows.Pass(), "without the file nobody can say"
     assert holds(outgoing_turn.page_seen(call("ask", {"page": "plan"}, PAGE, store)), "plan"), "but no look at all is still none"
+    assert holds(outgoing_turn.page_seen(call("ask", {"page": "plan"}, PAGE, [use("publish", {"title": "plan", "path": "/gone.md"}, "", "a"), result("ok", "", "a")])), "last changed. Open"), "and a time that nobody knows is not named"
     untimed = [use("screenshot", {}, "", "b"), result([{"type": "image"}], "", "b")]
     assert outgoing_turn.page_seen(call("ask", {"page": "plan"}, PAGE, store + untimed)) == flows.Pass()
     several = {**PAGE, "stored": {**PAGE["stored"], "address": ["book://page/", "/go/page/"]}}
