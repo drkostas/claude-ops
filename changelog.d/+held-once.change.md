@@ -1,0 +1,1 @@
+- A flow with `once` holds the same session at the same tool only one time within its minutes, so that a message is never lost.

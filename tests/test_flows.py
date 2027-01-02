@@ -542,3 +542,100 @@ def test_a_change_of_another_field_is_read_anew(tmp_path):
     first = {"moment": {"input": "run_in_background: true"}, "say": "not so", "mode": "holds"}
     specs = config(tmp_path, a=first, b=spec("turns_on"), c=first)
     assert flows.judge(specs, bash("deploy"))[0][0] == "c: not so"
+
+
+def once_config(tmp_path, **more):
+    return config(tmp_path, a=spec("always", once=10), **more)
+
+
+def asked(tmp_path, cfg, session="s1", command="deploy x", tool="send"):
+    return flows.judge(cfg, {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": {"command": command}, "session_id": session})[0]
+
+
+def test_a_flow_can_hold_a_session_only_once(tmp_path):
+    cfg = once_config(tmp_path)
+    first = asked(tmp_path, cfg)
+    assert first == ["a: not yet", "Repair it and send it again. It is held only once."]
+    assert asked(tmp_path, cfg) == [] and asked(tmp_path, cfg, command="deploy y") == []     # also a repaired text with another fault
+    assert asked(tmp_path, cfg, session="s2") == first                                      # another session has its own first time
+    assert [r for _flow, r in results(tmp_path)] == ["held", "held_before", "held_before", "held"]
+
+
+def test_two_flows_name_their_faults_together_and_count_as_one_hold(tmp_path):
+    cfg = once_config(tmp_path, b=spec("always", once=10), c=spec("always"))
+    assert len(asked(tmp_path, cfg)) == 3                                                   # c may hold again, so no promise is made
+    assert [x.split(":")[0] for x in asked(tmp_path, cfg)] == ["c"]
+
+
+def test_after_its_minutes_a_hold_comes_again(tmp_path):
+    cfg = once_config(tmp_path)
+    asked(tmp_path, cfg)
+    log = next(tmp_path.glob("log-*.jsonl"))
+    row = json.loads(log.read_text())
+    now = flows.datetime.datetime.now().astimezone()
+    for minutes, want in ((9, 0), (11, 2)):
+        log.write_text(json.dumps({**row, "at": (now - flows.datetime.timedelta(minutes=minutes)).isoformat(timespec="seconds")}) + "\nno json\n[]\n")
+        assert len(asked(tmp_path, cfg)) == want
+
+
+def test_a_hold_before_midnight_is_found_in_the_log_of_that_day(tmp_path):
+    cfg = once_config(tmp_path)
+    asked(tmp_path, cfg)
+    log = next(tmp_path.glob("log-*.jsonl"))
+    now = flows.datetime.datetime.now().astimezone()
+    yesterday = now.date() - flows.datetime.timedelta(days=1)
+    log.rename(tmp_path / f"log-{yesterday}.jsonl")
+    cfg["flows"]["a"]["once"] = 24 * 60
+    assert asked(tmp_path, cfg) == []
+
+
+@pytest.mark.parametrize("why", ["no session", "no folder", "a folder", "a long log", "no number", "two days", "broken"])
+def test_when_nobody_can_know_the_call_goes_through(tmp_path, why):
+    cfg, session = once_config(tmp_path), "s1"
+    if why == "no session":
+        session = ""
+    elif why == "no folder":
+        (tmp_path / "file").write_text("")
+        cfg["log"] = str(tmp_path / "file" / "log.jsonl")                                     # cannot be written
+    elif why == "a folder":
+        os.mkdir(flows._day_file(cfg["log"], flows.datetime.date.today()))                   # cannot be read
+    elif why == "a long log":
+        now = flows.datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+        line = json.dumps({"at": now, "session": "other", "flow": "a", "tool": "send", "result": "passed", "ms": 1}) + "\n"
+        Path(flows._day_file(cfg["log"], flows.datetime.date.today())).write_text(line * (flows.LOG_TAIL // len(line) + 5))
+    elif why == "broken":
+        cfg["flows"]["a"] = spec("breaks", once=10, broken="holds", when_broken={"tools": "send", "input": "deploy"})
+        assert asked(tmp_path, cfg) == []
+        return
+    else:
+        cfg["flows"]["a"]["once"] = {"no number": "ten", "two days": 2880}[why]
+    assert asked(tmp_path, cfg, session=session) == []
+    cfg["flows"]["a"].pop("once")                                                             # without it the hold stays as it was
+    assert asked(tmp_path, cfg, session=session) == ["a: not yet"]
+
+
+def test_a_hold_of_another_kind_does_not_use_up_the_one_hold(tmp_path):
+    cfg = once_config(tmp_path, g={"moment": {"command": "sed"}, "say": "use awk", "mode": "holds", "tools": "Bash"})
+    cfg["flows"]["a"]["word"] = "notes-cli"
+    assert asked(tmp_path, cfg, command="sed -n 1p f", tool="Bash")[0] == "g: use awk"
+    assert asked(tmp_path, cfg, command="notes-cli send bad", tool="Bash")[0] == "a: not yet"
+    assert asked(tmp_path, cfg, command="notes-cli send bad", tool="Bash") == []
+
+
+def test_after_the_call_nobody_is_told_to_send_again(tmp_path):
+    cfg = config(tmp_path, a=spec("always", once=10, events=["PostToolUse", "PreToolUse"]))
+    call = {"tool_name": "send", "tool_input": {"command": "x"}, "session_id": "s1"}
+    for _ in range(2):
+        assert flows.judge(cfg, {**call, "hook_event_name": "PostToolUse"})[0] == ["a: not yet"]
+    assert len(asked(tmp_path, cfg)) == 2                                                    # those words refused nothing
+
+
+def test_a_cut_line_or_a_wrong_clock_hides_no_hold(tmp_path):
+    cfg = once_config(tmp_path)
+    log = Path(flows._day_file(cfg["log"], flows.datetime.date.today()))
+    log.write_text('{"at":')
+    assert asked(tmp_path, cfg) and asked(tmp_path, cfg) == []
+    old = (flows.datetime.datetime.now().astimezone() - flows.datetime.timedelta(hours=1)).isoformat(timespec="seconds")
+    with open(log, "a") as f:
+        f.write(json.dumps({"at": old, "session": "s2", "flow": "a", "tool": "send", "result": "passed", "ms": 1}) + "\n")
+    assert asked(tmp_path, cfg) == []
