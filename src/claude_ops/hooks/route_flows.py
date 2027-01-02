@@ -7,7 +7,8 @@
 - `ask_first`: the first command that looks for a fault, while a tool that already knows faults was not asked.
   `settings.commands` is a pattern that a command of the line must begin with, `settings.tool` the tool's name.
 - `known_faults`: after a command that looks for a fault, the faults already known about what it names. The names are
-  the labels of a `launchctl` line, the ports of `lsof -i` and what `grep` or `pgrep` search for. `settings.list` is a
+  the labels of a `launchctl` line, the ports of `lsof -i`, what `pgrep` searches for and what `grep` filters out of a
+  `ps`, `launchctl` or `lsof` listing. `settings.ignore` lists words that name nothing here, such as the machine's own. `settings.list` is a
   program, with its arguments, that prints one open fault a line. `settings.commands` is as above. It says nothing
   when no line holds one of the names. A look that finds nothing ends with an error code, so the flow wants both
   events, `["PostToolUse", "PostToolUseFailure"]`. `settings.wait` (0.4 seconds) needs the flow's `seconds` above it.
@@ -136,20 +137,23 @@ def _ports(words: list[str]) -> set[str]:
 
 def _named(call: Call) -> set[str]:
     """What the looks of a line are about: launchd labels, ports and searched words."""
-    names, ports = set(), set()
+    names, ports, source = set(), set(), ""
     for cmd, _ in call.steps():
         words = cmd["words"]
         if not words:
             continue
         program = os.path.basename(words[0])
+        if not cmd["piped"]:
+            source = program  # whose output the rest of this pipeline filters
         if program == "launchctl":
             rest = [w for w in words[2:] if not w.startswith("-")]
             names |= {w.rstrip("/").rsplit("/", 1)[-1].removesuffix(".plist") for w in rest}
         elif program == "lsof":
             ports |= _ports(words)
-        elif program in ("grep", "egrep", "pgrep", "rg"):
+        elif program == "pgrep" or program in ("grep", "egrep", "rg") and source in ("launchctl", "ps", "lsof"):
             names |= set(_searched(words))
-    return {n for n in names if len(n) >= 4 and n.lower() not in _NOT_NAMES} | ports
+    skip = _NOT_NAMES | {str(w).lower() for w in call.settings.get("ignore", [])}
+    return {n for n in names if len(n) >= 4 and n.lower() not in skip} | ports
 
 
 def known_faults(call: Call):

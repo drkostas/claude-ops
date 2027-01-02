@@ -74,7 +74,8 @@ FAULTS = ["service dev.example.sync is down", "port 8787 does not answer", "disk
     ("lsof -p 8787", "none"), ("lsof -i TCP:8787", "held"), ("lsof -nPiTCP@localhost:8787", "held"),
     ("lsof -i:443,8787", "held"), ("lsof -i:80", "passed"), ("ps aux | grep -A 3000 other-thing", "passed"),
     ("ps aux | grep -E 'dev.example.sync|other-thing'", "held"), ("ps aux | grep '[z]ebra-store'", "held"),
-    ("ps aux | grep service", "none"), ("launchctl print system", "none"), ("ps aux | grep '^zebra-store$'", "held"),
+    ("ps aux | grep service", "none"), ("grep zebra-store notes.txt; lsof -p 1", "none"),
+    ("ps aux | grep -v grep | grep zebra-store", "held"), ("pgrep -fl zebra-store && ps -p 1", "held"), ("launchctl print system", "none"), ("ps aux | grep '^zebra-store$'", "held"),
     ("ps aux | grep -E '(zebra-store|other-thing)'", "held"), ("launchctl print gui/501/dev.example.sync.plist", "held"), ("launchctl list", "none"), ("echo lsof -i:8787", "none")])
 def test_a_known_fault_about_what_is_looked_at_is_shown(command, want, tmp_path):
     listing = tmp_path / "faults"
@@ -86,3 +87,10 @@ def test_a_known_fault_about_what_is_looked_at_is_shown(command, want, tmp_path)
 def test_a_list_of_faults_that_is_not_given_holds_nothing():
     settings = {"commands": "lsof ", "list": ["false"]}
     assert outcome("known_faults", "Bash", {"command": "lsof -i:8787"}, settings) == "broken"
+
+
+def test_a_word_of_the_machine_itself_names_nothing(tmp_path):
+    listing = tmp_path / "faults"
+    listing.write_text("\n".join(FAULTS) + "\n")
+    settings = {"commands": "ps ", "list": ["cat", str(listing)], "ignore": ["Zebra-Store"]}
+    assert outcome("known_faults", "Bash", {"command": "ps aux | grep zebra-store"}, settings) == "none"
