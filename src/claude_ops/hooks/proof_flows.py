@@ -27,7 +27,6 @@ import datetime
 import json
 import os
 import re
-import subprocess
 
 from claude_ops import transcript
 from claude_ops.hooks import commandline, flows
@@ -815,7 +814,7 @@ def _carried(call: flows.Call) -> set[str] | None:
             argv = ["git", "--no-optional-locks", *args]
             p = flows.ended(argv, cwd=inv["dir"], timeout=GIT_SECONDS)
             if p.returncode != 0:
-                raise subprocess.CalledProcessError(p.returncode, argv)
+                raise OSError(f"git ended with {p.returncode}, so what the commit carries cannot be told")
             return p.stdout.decode(errors="replace").strip()
 
         def named(specs: list[str], *args: str) -> set[str]:

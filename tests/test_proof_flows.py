@@ -503,5 +503,5 @@ def test_a_relative_diff_setting_hides_no_staged_file(tmp_path, shown):
 
 def test_a_git_that_refuses_is_broken(tmp_path, shown):
     path = red_run(tmp_path, shown, edit("/work/app/page.tsx"))      # a folder that is no repository to git
-    with pytest.raises(subprocess.CalledProcessError):
+    with pytest.raises(OSError):
         seen(shown, path, "git commit -m x")
