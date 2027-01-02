@@ -63,14 +63,18 @@ def test_a_conversation_that_cannot_be_read_holds_nothing(tmp_path):
     assert route_flows.ask_first
 
 
-FAULTS = ["service dev.example.sync is down", "port 8787 does not answer", "disk is almost full"]
+FAULTS = ["service dev.example.sync is down", "port 8787 does not answer", "disk is 80% full",
+          "backup of zebra-store took 3000 hours"]
 
 
 @pytest.mark.parametrize("command, want", [
     ("launchctl print gui/501/dev.example.sync", "held"), ("launchctl list | grep dev.example.sync", "held"),
     ("lsof -nP -iTCP:8787", "held"), ("lsof -ti:8787", "held"), ("lsof -i :8787", "held"),
     ("lsof -nP -iTCP:878", "passed"), ("ps aux | grep other-thing", "passed"), ("ps aux | grep -v grep", "none"),
-    ("lsof -p 8787", "none"), ("launchctl list", "none"), ("echo lsof -i:8787", "none")])
+    ("lsof -p 8787", "none"), ("lsof -i TCP:8787", "held"), ("lsof -nPiTCP@localhost:8787", "held"),
+    ("lsof -i:443,8787", "held"), ("lsof -i:80", "passed"), ("ps aux | grep -A 3000 other-thing", "passed"),
+    ("ps aux | grep -E 'dev.example.sync|other-thing'", "held"), ("ps aux | grep '[z]ebra-store'", "held"),
+    ("ps aux | grep service", "none"), ("launchctl print gui/501/dev.example.sync.plist", "held"), ("launchctl list", "none"), ("echo lsof -i:8787", "none")])
 def test_a_known_fault_about_what_is_looked_at_is_shown(command, want, tmp_path):
     listing = tmp_path / "faults"
     listing.write_text("\n".join(FAULTS) + "\n")

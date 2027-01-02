@@ -9,7 +9,8 @@
 - `known_faults`: after a command that looks for a fault, the faults already known about what it names. The names are
   the labels of a `launchctl` line, the ports of `lsof -i` and what `grep` or `pgrep` search for. `settings.list` is a
   program, with its arguments, that prints one open fault a line. `settings.commands` is as above. It says nothing
-  when no line holds one of the names.
+  when no line holds one of the names. A look that finds nothing ends with an error code, so the flow wants both
+  events, `["PostToolUse", "PostToolUseFailure"]`. `settings.wait` (0.4 seconds) needs the flow's `seconds` above it.
 """
 from __future__ import annotations
 
@@ -98,25 +99,56 @@ def ask_first(call: Call):
 
 
 #: searched words that name no thing of their own
-_NOT_NAMES = {"grep", "python", "python3", "node", "bash", "zsh", "true", "false", "error", "running", "state", "listen"}
+_NOT_NAMES = {"grep", "python", "python3", "node", "bash", "zsh", "true", "false", "error", "errors", "running", "state",
+              "listen", "service", "port", "full", "disk", "file", "down", "warn", "warning", "fail", "failed", "name"}
+#: options of a search whose next word is their value
+_VALUED = {"-A", "-B", "-C", "-m", "-f", "-g", "-t", "-T", "-d", "-D", "-u", "-U", "-P", "-s", "-F"}
+
+
+def _searched(words: list[str]) -> list[str]:
+    """What a `grep`, `rg` or `pgrep` searches for, as plain words."""
+    program, rest, patterns = os.path.basename(words[0]), iter(words[1:]), []
+    # these letters take a value for one program and none for another
+    valued = _VALUED - ({"-F", "-P", "-s", "-u", "-U"} if program != "pgrep" else {"-f"})
+    for word in rest:
+        if word in ("-e", "--regexp"):
+            patterns.append(next(rest, ""))
+        elif word in valued:
+            next(rest, "")
+        elif not word.startswith("-"):
+            patterns = patterns or [word]
+            break
+    return [re.sub(r"\[(\w)\]", r"\1", part) for pattern in patterns for part in re.split(r"\\?\|", pattern)]
+
+
+def _ports(words: list[str]) -> set[str]:
+    """The ports of `lsof -i`, in each way to write them."""
+    found, after = set(), False
+    for word in words[1:]:
+        flag = re.match(r"-[a-zA-Z]*?i(.*)$", word)
+        spec = flag.group(1) if flag else word if after else ""
+        after = bool(flag) and not flag.group(1)
+        listed = re.search(r":(\d{1,5}(?:,\d{1,5})*)$", spec)
+        found |= set(listed.group(1).split(",")) if listed else set()
+    return found
 
 
 def _named(call: Call) -> set[str]:
     """What the looks of a line are about: launchd labels, ports and searched words."""
-    names = set()
+    names, ports = set(), set()
     for cmd, _ in call.steps():
         words = cmd["words"]
         if not words:
             continue
         program = os.path.basename(words[0])
-        rest = [w for w in words[1:] if not w.startswith("-")]
         if program == "launchctl":
-            names |= {w.rsplit("/", 1)[-1] for w in rest if "." in w}
+            rest = [w for w in words[2:] if not w.startswith("-")]
+            names |= {w.rstrip("/").rsplit("/", 1)[-1].removesuffix(".plist") for w in rest}
         elif program == "lsof":
-            names |= {port for w in words[1:] for port in re.findall(r"^(?:-[a-z]*i[A-Z46]*)?:(\d{2,5})$", w)}
-        elif program in ("grep", "egrep", "pgrep", "rg") and rest:
-            names.add(rest[0])
-    return {n for n in names if (n.isdigit() or len(n) >= 4) and n.lower() not in _NOT_NAMES}
+            ports |= _ports(words)
+        elif program in ("grep", "egrep", "pgrep", "rg"):
+            names |= set(_searched(words))
+    return {n for n in names if len(n) >= 4 and n.lower() not in _NOT_NAMES} | ports
 
 
 def known_faults(call: Call):
@@ -128,10 +160,12 @@ def known_faults(call: Call):
     names = _named(call)
     if not names:
         return None
-    got = ended([os.path.expanduser(str(w)) for w in program], text=True, timeout=float(call.settings.get("wait", 0.8)))
+    got = ended([os.path.expanduser(str(w)) for w in program], text=True, timeout=float(call.settings.get("wait", 0.4)))
     if got.returncode:
         raise OSError("the list of open faults was not given")  # no answer is not "no fault"
-    wanted = re.compile("|".join(rf"(?<![\w-]){re.escape(n)}(?![\w-])" for n in sorted(names)), re.I)
+    # a number is not a port when it stands in a percentage or a version
+    wanted = re.compile("|".join(rf"(?<![\w.-]){re.escape(n)}(?![\w%-]|\.\w)" if n.isdigit() else
+                                 rf"(?<![\w-]){re.escape(n)}(?![\w-])" for n in sorted(names)), re.I)
     found = [line.strip()[:200] for line in got.stdout.splitlines() if wanted.search(line)]
     if not found:
         return Pass()
