@@ -639,3 +639,36 @@ def test_a_cut_line_or_a_wrong_clock_hides_no_hold(tmp_path):
     with open(log, "a") as f:
         f.write(json.dumps({"at": old, "session": "s2", "flow": "a", "tool": "send", "result": "passed", "ms": 1}) + "\n")
     assert asked(tmp_path, cfg) == []
+
+
+def test_the_switch_lets_no_guard_hold_only_once(tmp_path, capsys):
+    path = tmp_path / "flows.json"
+    path.write_text(json.dumps(config(tmp_path, a=spec("always", "counts", once=10, broken="holds"), b=spec("always", "counts", once=10))))
+    switch = lambda flow, mode: flows.main(["set", flow, mode, "--why", "ready", "--config", str(path)])
+    assert switch("a", "holds") == 1 and "second try" in capsys.readouterr().err
+    assert json.loads(path.read_text())["flows"]["a"]["mode"] == "counts"
+    assert switch("a", "off") == 0 and switch("b", "holds") == 0
+
+
+def test_a_long_log_with_a_wrong_time_in_it_holds_nobody_twice(tmp_path):
+    cfg = once_config(tmp_path)
+    now = flows.datetime.datetime.now().astimezone()
+    row = lambda minutes, **more: json.dumps({"at": (now - flows.datetime.timedelta(minutes=minutes)).isoformat(timespec="seconds"), "session": "s2",
+                                              "flow": "a", "tool": "send", "result": "passed", "ms": 1, **more}) + "\n"
+    log = Path(flows._day_file(cfg["log"], flows.datetime.date.today()))
+    held, between = row(6, session="s1", result="held", once=True), row(5)
+    log.write_text(held + between * (flows.LOG_TAIL // len(between) + 5) + row(60))
+    assert asked(tmp_path, cfg) == []
+    log.write_text(row(60) * (flows.LOG_TAIL // len(between) + 5) + between)                 # long, and read back far enough
+    assert asked(tmp_path, cfg)[0] == "a: not yet"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every file")
+def test_a_log_that_may_only_be_written_still_gets_its_line(tmp_path):
+    cfg = config(tmp_path, a=spec("always"))
+    log = Path(flows._day_file(cfg["log"], flows.datetime.date.today()))
+    log.write_text("")
+    log.chmod(0o200)
+    assert asked(tmp_path, cfg) == ["a: not yet"]
+    log.chmod(0o600)
+    assert len(log.read_text().splitlines()) == 1
