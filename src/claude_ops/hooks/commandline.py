@@ -1550,13 +1550,15 @@ class Git:
         self._top: str | None = None
         self._base: str | None = None
 
+    def argv(self, *args: str) -> list[str]:
+        """The words that start git with these arguments."""
+        import shutil  # slow to load, and most hooks never run git, so import it only here
+        return [shutil.which("git") or "/usr/bin/git", "--no-pager", *self.globals, "-c", "core.quotePath=false", *args]
+
     def run(self, *args: str, ok: tuple = (0,)) -> bytes | None:
         """git's output, or None when it ended with an exit not in `ok`, took too long or could not start."""
-        import shutil  # slow to load, and most hooks never run git, so import it only here
-        exe = shutil.which("git") or "/usr/bin/git"
         try:
-            p = subprocess.run([exe, "--no-pager", *self.globals, "-c", "core.quotePath=false", *args],
-                               cwd=self.cwd, capture_output=True, timeout=GIT_TIMEOUT_S)
+            p = subprocess.run(self.argv(*args), cwd=self.cwd, capture_output=True, timeout=GIT_TIMEOUT_S)
         except subprocess.TimeoutExpired:
             ending.fault("git did not answer in time")
             return None

@@ -84,6 +84,7 @@ import os
 import random
 import re
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -136,6 +137,16 @@ class Call:
         if key not in self._read:
             self._read[key] = list(commandline.steps(*key)) if self.command else []
         return copy.deepcopy(self._read[key])
+
+
+def ended(argv: list[str], **how) -> subprocess.CompletedProcess:
+    """A program a flow asks, once it ended by itself, whatever its exit code says. One that gives no answer (it takes
+    too long, a signal ends it, or it does not start) raises, so that the flow is logged as broken. A flow that catches
+    this, or asks through a helper that does, takes no answer for a "no"."""
+    p = subprocess.run(argv, capture_output=True, **how)
+    if p.returncode < 0:
+        raise subprocess.CalledProcessError(p.returncode, argv)
+    return p
 
 
 def load(path: str | None) -> dict:

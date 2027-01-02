@@ -23,7 +23,6 @@ import glob
 import json
 import os
 import re
-import subprocess
 
 from claude_ops import github_remote, transcript
 
@@ -35,15 +34,15 @@ COMMITS = 5
 PLACES = 5
 #: how much of the end of a conversation file is searched for a claim
 TRANSCRIPT_BYTES = 64 * 2**20
-#: how often the history is asked for again when git did not answer
+#: how often git is asked for one file when it does not answer
 TRIES = 2
 FORMAT = "--format=%h %ad %s"
 
 
 def _git(folder: str, *args: str) -> str | None:
-    """What git printed, or None when it failed. The flow's time limit ends a git that takes too long."""
-    p = subprocess.run(["git", "--no-optional-locks", "-C", folder, *args], capture_output=True, text=True,
-                       errors="replace")
+    """What git printed, or None when it says no. No answer raises, and the flow's time limit ends a git that takes too
+    long."""
+    p = flows.ended(["git", "--no-optional-locks", "-C", folder, *args], text=True, errors="replace")
     return p.stdout if p.returncode == 0 else None
 
 
@@ -212,14 +211,19 @@ def claim(call: flows.Call):
     if got is None:
         return None
     path, note = got
-    if f"claim\t{path}" in _marks(note):
+    had, tried = _marks(note), f"claim-try\t{path}"
+    if f"claim\t{path}" in had or had.count(tried) >= TRIES:
         return None
-    rel = tracked(path)
-    if rel is None:
-        return None
+    try:
+        rel = tracked(path)
+        if rel is None:
+            return None
+        repo = github_remote.slug(_git(os.path.dirname(path), "remote", "get-url", "origin"))
+    except BaseException:                            # also the end of the flow's time, which is no `Exception`
+        _mark(note, tried)
+        raise
     # marked before the answer, so that a record that cannot be written ends the flow as broken and never holds for ever
     _mark(note, f"claim\t{path}")
-    repo = github_remote.of_folder(os.path.dirname(path))
     if repo is None or repo.lower() not in {str(r).lower() for r in named}:
         return None
     there = f"{repo}/{rel}"
