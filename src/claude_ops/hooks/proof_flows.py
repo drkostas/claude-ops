@@ -2,10 +2,15 @@
 
     {"flows": {
       "failed-tests": {"function": "claude_ops.hooks.proof_flows:tests_before_commit", "tools": "Bash", "seconds": 1},
+      "ungated-tests": {"function": "claude_ops.hooks.proof_flows:ungated_tests", "tools": "Bash", "seconds": 1,
+                        "once": 10, "settings": {"red": true}},
       "seen-change": {"function": "claude_ops.hooks.proof_flows:picture_after_edit", "tools": "Bash|",
                       "events": ["PreToolUse", "Stop"], "seconds": 2}}}
 
 - `tests_before_commit`: at a `git commit`, the last run of tests after the last edit in that repository failed.
+- `ungated_tests`: the last run of tests failed in that same sense, and the line of the `git commit` runs tests whose
+  result does not decide the commit (a pipe, `;`, `||`, `&`), or runs them only after it. A line with no run of tests
+  passes. Setting `red`: false judges the form alone, whatever the last run was, to count how often it occurs.
 - `picture_after_edit`: a file that changes what can be seen was edited, and no picture was taken and opened after
   that. At a `git commit`, and at the end of a turn for the edits of that turn. Setting `visual`: the file endings.
 - `moments`: a plain function for another program that runs at the end of a turn. It answers when the words say done
@@ -47,6 +52,25 @@ FAILED = re.compile(r"\b[1-9]\d* (?:failed|errors?)\b|^FAILED\b|^--- FAIL\b|^FAI
 COUNTED = re.compile(r"\b\d+ (?:passed|passing)\b|^Ran \d+ tests?\b|^Tests:\s+\d+|^ok\s+\S+|test result: ok", re.M)
 #: the closing line of a run, also when it is read later from a file
 SUMMARY = re.compile(r"^(?:=+ )?\d+ (?:passed|failed|errors?)\b[^\n]*\bin [\d.]+ ?s|^Ran \d+ tests? in |^Tests:\s+\d+", re.M)
+#: the words in front of a command that shape the line, and those of them that open something which is closed again
+KEYWORDS = {"!", "{", "}", "if", "then", "elif", "else", "fi", "while", "until", "for", "select", "do", "done", "case",
+            "esac"}
+BLOCK_OPENS, BLOCK_CLOSES = {"{", "if", "for", "while", "until", "case", "select"}, {"}", "fi", "done", "esac"}
+#: programs of which a line can be sure enough that they succeed. Of any other, nothing is known
+SUCCEEDS = {"echo", "printf", "true", ":", "cd", "pwd", "tail", "head", "cat", "tee", "date", "sleep", "ls", "wc",
+            "sort", "mkdir", "cp", "rm", "git", "set", "export", "local"}
+#: a word that is one variable, and one that is the status of a command of a pipe
+VARIABLE_WORD = re.compile(r"\$\{?([A-Za-z_]\w*)(?::-\d+)?\}?")
+PIPE_WORD = re.compile(r"\$\{?(PIPESTATUS|pipestatus)(?:\[(\d+)\])?\}?")
+#: programs that write no variable of the shell, whatever words they are given
+READS = (SUCCEEDS - {"export", "local", "set"}) | {"[", "[[", "test", "exit", "return"}
+NAME = re.compile(r"[A-Za-z_]\w*")
+#: words with which a runner or `make` only tells of itself or of its tests, and programs that only look for a runner
+NO_RUN_WORDS = {"--help", "-h", "-V", "--version", "--collect-only", "--co"}
+NO_RUN_MAKE = {"-n", "--dry-run", "--just-print", "--recon", "-q", "--question"}
+LOOKS = {"which", "type", "whereis", "ls", "find", "cat", "grep", "pip", "pip3", "install", "-c"}
+#: a line that defines a function, whose body runs where it is called and not where it stands
+DEFINES = re.compile(r"[\w-]+[ \t]*\([ \t]*\)\s*[{(]|(?:^|[;&|\n])[ \t]*function[ \t]+[\w-]+")
 NOT_RUN = re.compile(r"hook error|^Blocked:|doesn't want to proceed|Permission to use")
 
 
@@ -298,20 +322,14 @@ def _readable(call: flows.Call) -> str | None:
     return call.payload.get("transcript_path") or call.payload.get("past_transcript")  # the second is a replayed call
 
 
-def tests_before_commit(call: flows.Call):
-    commits, root = _commit_root(call)
-    path = _readable(call)
-    if not commits or not path:
-        return None
-    for cmd, _here in call.steps():
-        if _is_test(cmd["words"]) and cmd["after"] == "&&":
-            return flows.Pass()  # the line runs the tests itself and commits only when they pass
+def _last_run(call: flows.Call, path: str, root: str | None) -> bool | None:
+    """Whether the last run of tests after the last edit failed. None when nobody can tell."""
     green, elsewhere = None, False               # the call whose run passed, and a red run from nobody knows where
     for kind, _at, value, ident in history(path, call.payload.get("transcript_lines"), root):
         if green is not None and ident != green:
-            return flows.Pass()
+            return False
         if kind == "edit" and _counts(value) and _inside(value, root):
-            return None if elsewhere else flows.Pass()
+            return None if elsewhere else False
         if kind != "test":
             continue
         passed, folder, _counted = value
@@ -326,9 +344,385 @@ def tests_before_commit(call: flows.Call):
         elif folder is None:
             elsewhere = True
         else:
-            return flows.Hold("The last run of tests after the last edit failed. Repair it and run the tests again, "
-                              "then commit.")
-    return flows.Pass() if green is not None else None
+            return True
+    return False if green is not None else None
+
+
+def tests_before_commit(call: flows.Call):
+    commits, root = _commit_root(call)
+    path = _readable(call)
+    if not commits or not path:
+        return None
+    for cmd, _here in call.steps():
+        if _is_test(cmd["words"]) and cmd["after"] == "&&":
+            return flows.Pass()  # the line runs the tests itself and commits only when they pass
+    red = _last_run(call, path, root)
+    if red:
+        return flows.Hold("The last run of tests after the last edit failed. Repair it and run the tests again, "
+                          "then commit.")
+    return None if red is None else flows.Pass()
+
+
+# --- tests that do not decide the commit ---------------------------------------------------------------------------
+
+def _tokens_of(cmds: list[dict]) -> list[tuple]:
+    """The commands of a line as a flat row of (kind, value): `word` a keyword or a subshell bracket, `run` a command
+    with its place, `op` what follows."""
+    out, open_, frames = [], [], []
+    for cmd in cmds:  # the brackets of `(( ))` are no subshell
+        frames.append((frames[-1] if frames else ()) if cmd.get("compared") else cmd["frames"])
+    for at, cmd in enumerate(cmds):
+        words, front = list(cmd["words"]), []
+        while words and words[0] in KEYWORDS:
+            front.append(words.pop(0))
+            if front[-1] in ("for", "select", "case"):
+                words = []                               # the head of the loop or the `case` runs nothing
+        new = [f for f in frames[at] if f not in open_]
+        inside = False                                   # whether the subshell holds the whole of what the words open
+        if new and front[:1] and front[0] in BLOCK_OPENS:
+            span = [w for c, f in zip(cmds[at:], frames[at:]) if new[0] in f for w in c["words"][:2]]
+            inside = sum(w in BLOCK_OPENS for w in span) <= sum(w in BLOCK_CLOSES for w in span)
+        keywords = [("word", w) for w in front]
+        brackets = [("word", "(")] * len(new)
+        out += brackets + keywords if inside else keywords + brackets
+        open_ += new
+        if words and commandline.SUBSTITUTED.match(words[0]) and new:
+            words = words[1:]
+        if words:
+            out.append(("run", (at, words, bool(cmd.get("compared")))))
+        following = frames[at + 1] if at + 1 < len(cmds) else ()
+        while open_ and open_[-1] not in following:
+            open_.pop()
+            out.append(("word", ")"))
+        if cmd["after"]:
+            out.append(("op", cmd["after"]))
+    return out
+
+
+def _tree(tokens: list[tuple], at: int, ends: set) -> tuple[list, int]:
+    """(the list of commands up to one of the words `ends`, the place of that word). A list is [(and-or, separator)],
+    an and-or [(operator, pipeline)], a pipeline (negated, [node])."""
+    found, andor, units, negated, joined = [], [], [], False, ""
+
+    def word(i: int) -> str:
+        return tokens[i][1] if i < len(tokens) and tokens[i][0] == "word" else ""
+
+    def close_pipeline() -> None:
+        nonlocal units, negated
+        if units:
+            andor.append((joined, (negated, units)))
+        units, negated = [], False
+
+    while at < len(tokens) and word(at) not in ends:
+        kind, value = tokens[at]
+        node = None
+        if kind == "op":
+            if value != "|":
+                close_pipeline()
+                if value in ("&&", "||"):
+                    joined = value
+                else:
+                    if andor:
+                        found.append((andor, value))
+                    andor, joined = [], ""
+        elif kind == "run":
+            node = ("run", value)
+        elif value == "!":
+            negated = not negated
+        elif value in ("(", "{"):
+            body, at = _tree(tokens, at + 1, {")" if value == "(" else "}"})
+            node = ("sub" if value == "(" else "group", body)
+        elif value == "if":
+            clauses, otherwise = [], None
+            while word(at) in ("if", "elif"):
+                condition, at = _tree(tokens, at + 1, {"then"})
+                body, at = _tree(tokens, at + 1, {"elif", "else", "fi"})
+                clauses.append((condition, body))
+            if word(at) == "else":
+                otherwise, at = _tree(tokens, at + 1, {"fi"})
+            node = ("if", clauses, otherwise)
+        elif value in ("while", "until"):
+            condition, at = _tree(tokens, at + 1, {"do"})
+            body, at = _tree(tokens, at + 1, {"done"})
+            node = ("while", condition, body)
+        elif value in ("for", "select", "case"):
+            body, at = _tree(tokens, at + 1, {"esac" if value == "case" else "done"})
+            node = ("maybe", body)
+        if node:
+            units.append(node)
+        at += 1
+    close_pipeline()
+    if andor:
+        found.append((andor, ""))
+    return found, at
+
+
+class _Failing:
+    """A line walked as the shell walks it, with every run of tests on it failing. A status is True (success), False
+    or None when nobody can tell. `reached` gets the commits that happen for certain all the same."""
+
+    def __init__(self, runs: set, commits: set, unknown: set):
+        self.runs, self.commits, self.unknown, self.reached = runs, commits, unknown, set()
+        self.status, self.pipe, self.names = True, [True], {}
+        self.errexit = self.pipefail = False
+        self.stopped = False                             # None when the line may have ended
+
+    def _scope(self) -> tuple:
+        return dict(self.names), self.errexit, self.pipefail, self.stopped
+
+    def child(self, run, sure: bool):
+        """`run` in a shell of its own, whose `exit` and variables stay in it."""
+        before = self._scope()
+        status = run(sure)
+        maybe = self.stopped is None and before[3] is False
+        self.names, self.errexit, self.pipefail, self.stopped = before
+        return None if maybe else status
+
+    def list_(self, items: list, sure: bool):
+        for andor, separator in items:
+            if self.stopped is True:
+                break
+            if separator == "&":
+                self.child(lambda s, a=andor: self.andor(a, s), sure)
+                self.status = True
+            else:
+                self.andor(andor, sure)
+        return self.status
+
+    def andor(self, andor: list, sure: bool):
+        status, last = None, False
+        for n, (joined, pipeline) in enumerate(andor):
+            if self.stopped is True:
+                break
+            need = joined == "&&"
+            if joined and status is (not need):
+                last = False
+                continue
+            certain = not joined or status is need
+            got = self.pipeline(pipeline, sure and certain)
+            status = got if certain or got is (not need) else None
+            self.status = status
+            last = n == len(andor) - 1 and not pipeline[0]
+        if self.errexit and last and status is not True and self.stopped is False:
+            self.stopped = True if sure and status is False else None
+        return status
+
+    def pipeline(self, pipeline: tuple, sure: bool):
+        negated, units = pipeline
+        if len(units) == 1:
+            statuses = [self.node(units[0], sure)]
+            status = statuses[0]
+        else:
+            statuses = [self.child(lambda s, u=u: self.node(u, s), sure) for u in units]
+            status = statuses[-1]
+            if self.pipefail:
+                status = False if False in statuses else None if None in statuses else True
+        self.pipe = statuses
+        if negated and status is not None:
+            status = not status
+        self.status = status
+        return status
+
+    def node(self, node: tuple, sure: bool):
+        sure = sure and self.stopped is False
+        kind = node[0]
+        if kind == "run":
+            return self.command(*node[1], sure)
+        if kind == "group":
+            return self.list_(node[1], sure)
+        if kind == "sub":
+            return self.child(lambda s: self.list_(node[1], s), sure)
+        if kind == "maybe":
+            return self.list_(node[1], False)
+        if kind == "while":
+            if self.tests(node[1]):                      # it goes on only with what the tests say
+                self.stopped = self.stopped or None
+            self.list_(node[1], False)
+            self.list_(node[2], False)
+            return None
+        _, clauses, otherwise = node
+        unknown = False
+        for condition, body in clauses:
+            errexit, self.errexit = self.errexit, False
+            met = self.list_(condition, sure and not unknown)
+            self.errexit = errexit
+            if met is True:
+                status = self.list_(body, sure and not unknown)
+                return None if unknown else status
+            if met is None:
+                self.list_(body, False)
+                unknown = True
+        if otherwise is not None:
+            status = self.list_(otherwise, sure and not unknown)
+            return None if unknown else status
+        self.status = None if unknown else True
+        return self.status
+
+    def tests(self, items: list) -> bool:
+        return any(unit[0] == "run" and unit[1][0] in self.runs
+                   for andor, _ in items for _, (_, units) in andor for unit in units)
+
+    def value(self, word: str):
+        """Whether the status that a word stands for is success."""
+        if word in ("$?", "${?}"):
+            return self.status
+        piped = PIPE_WORD.fullmatch(word)
+        if piped:
+            at = int(piped.group(2) or 0) - (piped.group(1) == "pipestatus" and piped.group(2) is not None)
+            return self.pipe[at] if 0 <= at < len(self.pipe) else None
+        named = VARIABLE_WORD.fullmatch(word)
+        if named:
+            return None if named.group(1) in self.unknown else self.names.get(named.group(1))
+        return word == "0" if word.isdigit() else None
+
+    def compare(self, words: list[str]):
+        args = words[1:] if words[0] == "test" else words[1:-1]
+        negated = args[:1] == ["!"]
+        args = args[negated:]
+        if len(args) != 3:
+            return None
+        left, op, right = args
+        if left.isdigit() and op in ("=", "==", "!=", "-eq", "-ne"):
+            left, right = right, left
+        ok = self.value(left) if left.startswith("$") else None
+        same = {("=", "0"), ("==", "0"), ("-eq", "0"), ("-lt", "1"), ("-le", "0")}
+        other = {("!=", "0"), ("-ne", "0"), ("-gt", "0"), ("-ge", "1")}
+        if ok is None or (op, right) not in same | other:
+            return None
+        return ok ^ ((op, right) in other) ^ negated
+
+    def command(self, at: int, words: list[str], compared: bool, sure: bool):
+        if compared:  # `(( ))`, `$(( ))` or an array
+            return True if words[0].endswith("=") else None
+        assigned = commandline.assignments(words, {})
+        if assigned is not None:
+            pairs = [w.split("=", 1) for w in words if "=" in w]
+            for name, value in pairs:
+                got = self.value(value)
+                # a write that may not happen leaves the variable known only when both values agree
+                self.names[name] = got if sure or self.names.get(name) is got else None
+            return True
+        if words[0] == "exec" and words[1:]:             # the shell ends with that program
+            self.stopped = True if sure else None
+            return None
+        words = commandline.unwrap(words)
+        if not words:
+            return True
+        name = os.path.basename(words[0])
+        if at in self.runs:
+            return False
+        if at in self.commits:
+            if sure:
+                self.reached.add(at)
+            return True
+        if name in ("exit", "return"):
+            status = self.value(words[1]) if words[1:] else self.status
+            self.stopped = True if sure else None
+            return status
+        if name in ("source", ".") and words[-1].endswith("activate"):
+            return True                                  # of a virtual environment, which leaves the line as it is
+        if name in ("source", ".", "eval") or name == "trap" and {"ERR", "DEBUG"} & set(words):
+            self.stopped = self.stopped or None          # what it does to the line cannot be told
+            return None
+        if name == "set":
+            for flag, value in zip(words[1:], [*words[2:], ""]):
+                if flag[:1] in ("-", "+") and flag[:2] != "--":
+                    on = flag[0] == "-"
+                    if "e" in flag[1:] or flag.endswith("o") and value == "errexit":
+                        self.errexit = on
+                    if flag.endswith("o") and value == "pipefail":
+                        self.pipefail = on
+            return True
+        if name == "false":
+            return False
+        if name in ("[", "[[", "test"):
+            return self.compare(words)
+        if name == "git" and "--quiet" in words:
+            return None
+        return True if name in SUCCEEDS else None
+
+
+def _commits_anyway(cmds: list[dict], runs: list[int], commits: list[int]) -> bool:
+    """Whether a commit that follows a run of tests happens also when the tests fail."""
+    line = _Failing(set(runs), set(commits), _written_names(cmds))
+    line.list_(_tree(_tokens_of(cmds), 0, set())[0], True)
+    return any(next((c for c in commits if c > at), None) in line.reached for at in runs)
+
+
+def _runs_tests(words: list[str]) -> bool:
+    # a program that prints text has the names of runners in its patterns, and runs none of them
+    name = os.path.basename(words[0])
+    if name in commandline.PRINTS_ITS_FILES | {"echo", "printf"} or NO_RUN_WORDS & set(words):
+        return False
+    if name in TARGETS and NO_RUN_MAKE & set(words):
+        return False
+    if name in CARRIERS and LOOKS & {os.path.basename(w) for w in words[1:]}:
+        return False
+    return _is_test(words) or _may_test(words)
+
+
+def _written_names(cmds: list[dict]) -> set[str]:
+    """The variables that the line writes in a way the walk does not follow (arithmetic, `+=`, `let`, `read`, the
+    output of a command). What such a variable holds is never known."""
+    found: set[str] = set()
+    for cmd in cmds:
+        words = list(cmd["words"])
+        while words and words[0] in KEYWORDS - {"for", "select"}:
+            words.pop(0)
+        if not words:
+            continue
+        output = commandline.SUBSTITUTED.match(words[0])
+        if output:                                       # `name=$(...)`
+            found.add(output.group(1))
+        if not cmd.get("compared"):
+            if commandline.assignments(words, {}) is not None:
+                for name, value in (w.split("=", 1) for w in words if "=" in w):
+                    if not (value.isdigit() or value in ("$?", "${?}") or PIPE_WORD.fullmatch(value)
+                            or VARIABLE_WORD.fullmatch(value)):
+                        found.add(name)
+                continue
+            plain = commandline.unwrap(words)
+            if plain and os.path.basename(plain[0]) in READS and plain[:2] != ["printf", "-v"]:
+                continue
+        found.update(n for w in words for n in NAME.findall(w))
+    return found
+
+
+def ungated_tests(call: flows.Call):
+    if "commit" not in call.command:
+        return None
+    commits, runs = [], []
+    for cmd, here in call.steps():
+        words = cmd["words"]
+        if os.path.basename(words[0]) == "git":
+            inv = commandline.parse_git(words[1:], here, cmd.get("names"))
+            if inv and commandline.commit_plan(inv) is not None:
+                commits.append(cmd["at"])
+        elif _runs_tests(words):
+            runs.append(cmd["at"])
+    if not commits or not runs:
+        return None
+    if DEFINES.search(commandline.without_quoted(commandline.without_heredoc_bodies(call.command))):
+        return flows.Pass()                          # where the tests of a function run cannot be told
+    loose = _commits_anyway(commandline.parse(call.command), runs, commits)
+    late = min(runs) > max(commits)
+    if not (loose or late):
+        return flows.Pass()
+    if call.settings.get("red", True):
+        path = _readable(call)
+        if not path:
+            return None
+        root = _commit_root(call)[1]
+        if root is None:
+            raise OSError("the repository of the commit cannot be read")
+        red = _last_run(call, path, root)
+        if not red:
+            return None if red is None else flows.Pass()
+    if loose:
+        return flows.Hold("This line commits whatever its tests say, so run the tests without the pipe and join them "
+                          "to the commit with &&.")
+    return flows.Hold("This line runs its tests only after the commit, so put the tests in front of the commit and "
+                      "join them with &&.")
 
 
 def _seen(at: float, opened: list[str], taken: bool, shown: bool) -> bool:

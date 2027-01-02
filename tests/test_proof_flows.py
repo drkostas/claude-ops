@@ -161,3 +161,204 @@ def test_done_without_proof(tmp_path, held, calls, said):
 @pytest.mark.parametrize("command", ["pnpm turbo run test", "yarn nx affected --target test", "pnpm -w check", "make -w check"])
 def test_a_rerun_through_another_runner_is_seen_as_a_possible_test(command):
     assert proof_flows._may_test(command.split())
+
+
+# --- tests that do not decide the commit ----------------------------------------------------------------------------
+
+LOOSE = [
+    'source .venv/bin/activate; pytest -q | tail -3 && git commit -m x',
+    'set -e; . .venv/bin/activate; pytest -q | tail -3; git commit -m x',
+    'pytest -q; rc=$?; (exit $rc); git commit -m x',
+    'pytest -q; rc=$?; false && exit $rc; git commit -m x',
+    'pytest -q; rc=$?; if [ $rc -ne 0 ]; then git commit -m x; fi',
+    'pytest -q; rc=$?; [ $rc != 0 ] && git commit -m x',
+    'pytest -q; rc=$?; [ $rc = 0 ] && exit 1; git commit -m x',
+    'pytest -q; rc=$?; [ $rc -ne 0 ] || exit 1; git commit -m x',
+    "pytest -q | tail -3 && git commit -m x",
+    "pytest -q | tail -3; git commit -m x",
+    "pytest -q; git commit -m x",
+    "pytest -q || true; git commit -m x",
+    "pytest -q || echo red && git commit -m x",
+    "pytest -q || true && git commit -m x",
+    "pytest -q > /tmp/log; git commit -m x",
+    "pytest -q > /tmp/log\ngit commit -m x",
+    "pytest -q & git commit -m x",
+    "pytest -q && echo ok; git commit -m x",
+    "pytest -q && cd .; git commit -m x",
+    "! pytest -q && git commit -m x",
+    "(pytest -q); git commit -m x",
+    "(pytest -q || exit 1); git commit -m x",
+    "set -e; pytest -q | tail -3; git commit -m x",
+    "set -e; pytest -q && echo ok; git commit -m x",
+    "set -o pipefail; pytest -q | tail -3; git commit -m x",
+    "set -e; set +e; pytest -q; git commit -m x",
+    "pytest -q; echo $?; git commit -m x",
+    "pytest -q; rc=$?; echo $rc; git commit -m x",
+    "pytest -q | tail -3; rc=$?; [ $rc = 0 ] && git commit -m x",
+    "pytest -q; rc=$?; [ $rc = 0 ] && echo ok; git commit -m x",
+    "if pytest -q | tail -3; then git commit -m x; fi",
+    "if pytest -q; then echo ok; fi; git commit -m x",
+    "docker exec app pytest | tail -3; git commit -m x",
+    "make check | tail -3 && git commit -m x",
+    "pytest -q && ruff check; pytest -q a | tail -1; git commit -m x",
+]
+DECIDES = [
+    'fail=0; pytest -q || fail=$((fail+1)); [ $fail -eq 0 ] && git commit -m x',
+    'fail=0; pytest -q || ((fail++)); [ $fail -eq 0 ] && git commit -m x',
+    'fail=0; pytest -q || ((fail+=1)); [ $fail -eq 0 ] && git commit -m x',
+    'fail=0; pytest -q || let fail=1; [ $fail -eq 0 ] && git commit -m x',
+    'fail=0; pytest -q || fail+=1; [ $fail -eq 0 ] && git commit -m x',
+    'fail=0; pytest -q || read fail; [ $fail -eq 0 ] && git commit -m x',
+    'fail=0; pytest -q || fail=$(echo 1); [ $fail -eq 0 ] && git commit -m x',
+    'rc=0; pytest -q; ((rc=$?)); [ $rc -eq 0 ] && git commit -m x',
+    'pytest -q; rc=$?; grep -q x notes && rc=0; [ $rc -eq 0 ] && git commit -m x',
+    'set -e; pytest -q & p=$!; wait $p; git commit -m x',
+    'pytest -q || exec false; git commit -m x',
+    "pytest -q || eval 'exit 1'; git commit -m x",
+    'pytest -q; rc=$?; if [ $rc -ne 0 ]; then exit 1; fi; git commit -m x',
+    'pytest -q; if [ $? -ne 0 ]; then exit 1; fi; git commit -m x',
+    'pytest -q | tail -3; if [ ${PIPESTATUS[0]} -ne 0 ]; then exit 1; fi; git commit -m x',
+    'pytest -q; rc=$?; if [[ $rc != 0 ]]; then echo bad; else git commit -m x; fi',
+    'pytest -q; rc=$?; [ $rc -ne 0 ] || git commit -m x',
+    'if cd . && pytest -q; then git commit -m x; fi',
+    'if (cd . && pytest -q); then git commit -m x; fi',
+    '(if pytest -q; then git commit -m x; fi)',
+    'pytest -q a; a=$?; pytest -q b; b=$?; if [ $a = 0 ] && [ $b = 0 ]; then git commit -m x; fi',
+    'pytest -q; rc=$?; (( rc == 0 )) && git commit -m x',
+    'pytest -q | tail -3; pytest -q && git commit -m x',
+    'f() { pytest -q; }; f && git commit -m x',
+    'function f { pytest -q; }; f && git commit -m x',
+    'pytest -q > /tmp/log; grep -q passed /tmp/log && git commit -m x',
+    'until pytest -q; do sleep 1; done; git commit -m x',
+    'for d in a b; do pytest -q || exit 1; done; git commit -m x',
+    'out=$(pytest -q) && git commit -m x',
+    "pytest -q && git commit -m x",
+    "pytest -q > /tmp/log 2>&1 && git add a.py && git commit -m x",
+    "pytest -q &&\n git commit -m x",
+    "cd . && pytest -q && cd . && git commit -m x",
+    "(cd . && pytest -q) && git commit -m x",
+    "{ pytest -q; } && git commit -m x",
+    "pytest -q && { git add a.py; git commit -m x; }",
+    "set -o pipefail; pytest -q | tail -3 && git commit -m x",
+    "set -euo pipefail\npytest -q | tail -3\ngit commit -m x",
+    "set -e; pytest -q; git commit -m x",
+    "pytest -q || exit 1; git commit -m x",
+    "pytest -q || exit; git commit -m x",
+    "pytest -q || { echo red; exit 1; }; git commit -m x",
+    "pytest -q && echo ok || exit 1; git commit -m x",
+    "pytest -q; rc=$?; echo $rc; [ $rc = 0 ] && git commit -m x",
+    "pytest -q\nrc=$?\n[ \"$rc\" -eq 0 ] || exit 1\ngit commit -m x",
+    "pytest -q; rc=$?; [ $rc != 0 ] && exit 1; git commit -m x",
+    "pytest -q; [ $? = 0 ] && git commit -m x",
+    "pytest -q | tail -3; rc=${PIPESTATUS[0]}; [ $rc = 0 ] && git commit -m x",
+    "pytest -q; rc=$?; if [ $rc = 0 ]; then git commit -m x; fi",
+    "if pytest -q; then git commit -m x; fi",
+    "if pytest -q\nthen\n  git commit -m x\nfi",
+    "if ! pytest -q; then exit 1; fi; git commit -m x",
+    "if pytest -q; then :; else exit 1; fi; git commit -m x",
+    "pytest -q && git commit -m x && pytest -q",
+]
+NO_RUN = [
+    'pytest --help | head; git commit -m x',
+    'pytest -h | head; git commit -m x',
+    'pytest -V | head; git commit -m x',
+    'pytest --version | head; git commit -m x',
+    'pytest --collect-only | head; git commit -m x',
+    'docker exec a which pytest; git commit -m x',
+    'make -n test; git commit -m x',
+    "git commit -m x",
+    "grep FAILED /tmp/old.log | tail -3; git commit -m x",
+    "grep -n -- pytest notes | head; git commit -m x",
+    "tail /var/log/printer.log; git commit -m x",
+    "echo 'pytest -q | tail'; git commit -m x",
+    "git commit -m 'pytest | tail; npm test'",
+    "git commit -F - <<'E'\npytest -q | tail\nE",
+    "cat > notes <<'E'\npytest -q; done\nE\ngit commit -m x",
+    "pytest -q | tail -3",
+    "pytest -q; git commit --dry-run",
+]
+AFTER = ["git commit -m x; pytest -q", "git commit -m x && pytest -q", "git commit -m x\npytest -q | tail -3"]
+
+
+@pytest.fixture
+def repo(tmp_path):
+    (tmp_path / "app" / ".git").mkdir(parents=True)
+    return str(tmp_path / "app")
+
+
+def judged(repo, path, command, **settings):
+    payload = {"hook_event_name": "PreToolUse", "transcript_path": path, "cwd": repo, "tool_name": "Bash",
+               "tool_input": {"command": command}}
+    return proof_flows.ungated_tests(flows.Call(payload, settings))
+
+
+def red_run(tmp_path, repo, *calls):
+    path = write(tmp_path, list(calls))
+    with open(path) as f:
+        text = f.read().replace("/work/app", repo)
+    with open(path, "w") as f:
+        f.write(text)
+    return path
+
+
+@pytest.mark.parametrize("command", LOOSE)
+def test_a_result_that_does_not_decide_the_commit_holds(tmp_path, repo, command):
+    got = judged(repo, red_run(tmp_path, repo, edit(CODE), RED), command)
+    assert isinstance(got, flows.Hold) and "without the pipe" in got.say and "&&" in got.say
+
+
+@pytest.mark.parametrize("command", DECIDES)
+def test_a_result_that_decides_the_commit_passes(tmp_path, repo, command):
+    assert isinstance(judged(repo, red_run(tmp_path, repo, edit(CODE), RED), command), flows.Pass)
+
+
+@pytest.mark.parametrize("command", NO_RUN)
+def test_a_line_that_starts_no_run_of_tests_is_no_moment(tmp_path, repo, command):
+    path = red_run(tmp_path, repo, edit(CODE), RED)
+    assert judged(repo, path, command) is None and judged(repo, path, command, red=False) is None
+
+
+@pytest.mark.parametrize("command", AFTER)
+def test_a_run_behind_the_commit_comes_too_late(tmp_path, repo, command):
+    got = judged(repo, red_run(tmp_path, repo, edit(CODE), RED), command)
+    assert isinstance(got, flows.Hold) and "in front of the commit" in got.say
+
+
+def test_the_log_of_an_earlier_run_is_no_run(tmp_path, repo):
+    path = red_run(tmp_path, repo, edit(CODE), RED)
+    assert judged(repo, path, "cat /tmp/pytest.log; git commit -m x") is None
+
+
+def test_only_after_a_red_run_unless_the_form_alone_counts(tmp_path, repo):
+    path = red_run(tmp_path, repo, edit(CODE), GREEN)
+    assert isinstance(judged(repo, path, LOOSE[0]), flows.Pass)
+    assert isinstance(judged(repo, path, LOOSE[0], red=False), flows.Hold)
+
+
+def judge(tmp_path, repo, transcript, command=LOOSE[0]):
+    config = {"log": str(tmp_path / "log.jsonl"), "flows": {
+        "u": {"function": "claude_ops.hooks.proof_flows:ungated_tests", "mode": "holds", "once": 10}}}
+    payload = {"session_id": "s", "tool_name": "Bash", "tool_input": {"command": command}, "cwd": repo,
+               "transcript_path": transcript}
+    refusals = flows.judge(config, payload)[0]
+    logged = [json.loads(line)["result"] for p in tmp_path.glob("log-*.jsonl") for line in p.read_text().splitlines()]
+    return refusals, logged
+
+
+def test_the_same_call_passes_the_second_time(tmp_path, repo):
+    path = red_run(tmp_path, repo, edit(CODE), RED)
+    assert judge(tmp_path, repo, path)[0]
+    refusals, logged = judge(tmp_path, repo, path)
+    assert refusals == [] and logged == ["held", "held_before"]
+
+
+@pytest.mark.parametrize("lost", ["transcript", "unreadable", "repository"])
+def test_what_cannot_be_read_passes_and_is_logged_as_broken(tmp_path, repo, lost):
+    path = red_run(tmp_path, repo, edit(CODE), RED)
+    if lost == "transcript":
+        path = str(tmp_path / "absent")
+    elif lost == "unreadable":
+        path = str(tmp_path)                                     # a folder, which nobody can read as a file
+    else:
+        repo = str(tmp_path)
+    assert judge(tmp_path, repo, path) == ([], ["broken"])

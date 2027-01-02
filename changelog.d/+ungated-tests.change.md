@@ -1,0 +1,1 @@
+A flow holds a `git commit` once after a failed run of tests, when the same line runs tests whose result does not decide the commit, or runs them only after it (`claude_ops.hooks.proof_flows:ungated_tests`).
