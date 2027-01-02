@@ -263,27 +263,41 @@ def _in_folder(pr: dict, patterns: list[str]) -> str:
 
 #: programs that name a file without writing it
 _READ_ONLY = {"git", "gh", "cat", "ls", "grep", "head", "tail", "echo", "printf", "wc"}
+#: calls in inline code that act on a file and put no text into it, which `commandline` counts as writes
+_NO_TEXT = re.compile(r"""(?<![\w/-])(?:remove|unlink|rmdir|removedirs|rmtree|rm|rm_rf|delete|chmod|chown|utime|"""
+                      r"""copymode|copystat|mkdir|mkdir_p|makedirs|touch|truncate|"""
+                      r"""rename|renames|replace|move|mv|link|symlink|symlink_to|hardlink_to)(?:Sync)?(?=\s*[('"])""")
 
 
 def _writes_entry(call: flows.Call, pr: dict, patterns: list[str]) -> bool:
     """Whether the line itself may write a matching file: a redirection to one, a program that names one and may write
-    it, or a script on the line that names the entries' folder."""
+    it, a script on the line that names the entries' folder, a copy or move that puts one into a folder, or inline
+    code that writes one. Code that only removes, moves or links it or changes its mode does not count, and
+    neither does code that moves a finished file into its place: the line does not show that text."""
     top = os.path.realpath(_top(pr))
     folders = [p.split("*")[0] for p in patterns]
+    in_repo = lambda path: os.path.relpath(os.path.realpath(path), top)
+    paths = [os.path.join(here, path) for program, code, here in commandline.inline_programs(call.command, call.cwd)
+             for path in commandline.code_write_targets(program, _NO_TEXT.sub("_", code))
+             if not commandline.unknown_start(path)]
     for cmd, here in call.steps():
         words = cmd["words"]
         program = os.path.basename(words[0]) if words else ""
         named = [*cmd["writes"], *cmd.get("appends", [])]
         if program and program not in _READ_ONLY:
-            named += [w for w in words[1:] if not w.startswith("-")]
+            plain = [w for w in words[1:] if not w.startswith("-")]
+            named += plain
+            # the line does not tell a folder from a new file's name, so the destination is read as a folder only when
+            # a pattern's files lie in it, and as the file itself otherwise
+            if program in ("cp", "mv") and plain and any(
+                    fnmatch.fnmatch(in_repo(os.path.join(here, commandline.expand(plain[-1], cmd["names"]))),
+                                    os.path.dirname(p) or ".") for p in patterns):
+                named += [os.path.join(plain[-1], os.path.basename(commandline.expand(w, cmd["names"]).rstrip("/")))
+                          for w in plain[:-1]]
             if any(f and f in str(cmd.get("heredoc") or "") for f in folders):
                 return True
-        for target in named:
-            target = commandline.expand(target, cmd["names"])
-            name = os.path.relpath(os.path.realpath(os.path.join(here, target)), top)
-            if any(fnmatch.fnmatch(name, p) for p in patterns):
-                return True
-    return False
+        paths += [os.path.join(here, commandline.expand(target, cmd["names"])) for target in named]
+    return any(fnmatch.fnmatch(name, p) for name in map(in_repo, paths) for p in patterns)
 
 
 def body(call: flows.Call):

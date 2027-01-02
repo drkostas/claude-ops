@@ -359,8 +359,51 @@ def test_a_repaired_entry_and_one_the_line_writes(tmp_path):
     for write in ("echo before after memory > 'entries/a b.md'", "cd entries && echo x >> n.md && cd ..",
                   "echo x > ./entries/n.md", f"echo x | tee {tmp_path}/entries/n.md",
                   "F=entries/n.md; echo x > $F", "cp /tmp/draft entries/n.md", "sed -i '' s/a/b/ entries/n.md",
-                  "python3 write.py entries/n.md", "python3 - <<'E'\nopen('entries/n.md', 'w')\nE\n"):
+                  "python3 write.py entries/n.md", "python3 - <<'E'\nopen('entries/n.md', 'w')\nE\n",
+                  "cp /tmp/n.md entries/ && git add -A", "mv /tmp/n.md entries", "cp /tmp/a.txt /tmp/n.md entries/",
+                  "cd entries && cp /tmp/n.md . && cd ..", "F=/tmp/n.md; D=entries; cp $F $D/",
+                  "python3 -c \"open('entries/n.md', 'w').write('x')\" && git add -A",
+                  "cd entries && python3 -c \"open('n.md', 'w').write('x')\" && cd ..",
+                  "cp /tmp/n.md entries/n.md", "cp /tmp/n.md entries", "cp -p /tmp/n.md entries/",
+                  "mv -- /tmp/n.md entries/", "cp /tmp/*.md entries/"):
         assert ask(f"{write} && {line}") == "passed", write
+    for other in ("cp /tmp/n.txt entries/", "cp /tmp/n.md /tmp/entries/", "cp -r entries /tmp/b", "mkdir -p entries",
+                  "python3 -c \"print(open('entries/n.md').read())\"", "python3 -c \"open('/tmp/entries/n.md', 'w')\"",
+                  "python3 -c \"open('entries/n.txt', 'w')\"", "cp /tmp/n.md entries/x.txt",
+                  "mv /tmp/n.md entries/x.txt", "cp -p /tmp/n.md entries/x.txt", "mv -- /tmp/n.md entries/x.txt",
+                  "cp /tmp/n.md entries/x", "mv /tmp/n.md entries/x", "cd entries && cp /tmp/n.md x.txt && cd .."):
+        assert ask(f"{other} && {line}") == "held", other
+    path, write = "Path('entries/n.md')", "open('entries/n.md', 'w').write('x')"
+    codes = {"import os; os.remove('entries/n.md')": "held", "import os; os.unlink('entries/n.md')": "held",
+             "from os import remove; remove('entries/n.md')": "held",
+             "import os; os.chmod('entries/n.md', 0o644)": "held",
+             f"from pathlib import Path; {path}.unlink()": "held",
+             f"from pathlib import Path; p = {path}; p.chmod(420)": "held",
+             f"from pathlib import Path; {path}.touch()": "held",
+             "import shutil; shutil.rmtree('entries/n.md')": "held",
+             "import os; os.remove('entries/n.md'); open('/tmp/a', 'w')": "held",
+             "import os; os.rename('entries/n.md', '/tmp/a')": "held",
+             "import os; os.replace('entries/n.md', '/tmp/a')": "held",
+             "import shutil; shutil.move('entries/n.md', '/tmp/a')": "held",
+             f"from pathlib import Path; {path}.rename('/tmp/a')": "held",
+             "import os; os.symlink('/tmp/x', 'entries/n.md')": "held",
+             "import os; os.link('/tmp/x', 'entries/n.md')": "held",
+             f"from pathlib import Path; {path}.symlink_to('/tmp/x')": "held",
+             f"from pathlib import Path; {path}.hardlink_to('/tmp/x')": "held",
+             write: "passed", "open('entries/n.md', 'a').write('x')": "passed",
+             "open('entries/n.md', 'w').write('a'.replace('a', 'b'))": "passed",
+             f"import os; os.remove('entries/n.md'); {write}": "passed",
+             f"import os; os.makedirs('entries'); {write}": "passed",
+             f"from pathlib import Path; {path}.write_text('x')": "passed", "open('entries/remove.md', 'w')": "passed",
+             "import shutil; shutil.copy('/tmp/a', 'entries/n.md')": "passed"}
+    wrong = {code: said for code, due in codes.items() if (said := ask(f'python3 -c "{code}" && {line}')) != due}
+    assert wrong == {}
+    assert ask(f"""node -e "fs.unlinkSync('entries/n.md')" && {line}""") == "held"
+    for call in ("renameSync('entries/n.md', '/tmp/a')", "symlinkSync('/tmp/x', 'entries/n.md')",
+                 "linkSync('/tmp/x', 'entries/n.md')"):
+        assert ask(f"""node -e "fs.{call}" && {line}""") == "held", call
+    assert ask(f"""cd entries && python3 -c "open('$U/n.md', 'w')" && cd .. && {line}""") == "held"
+    assert ask(f"""node -e "fs.writeFileSync('entries/n.md', 'x')" && {line}""") == "passed"
     (tmp_path / "entries" / "a b.md").write_text("before after memory\n")
     assert ask(line) == "passed"
     assert ask("gh pr create -t x --body y") == "held"  # repaired and not committed
