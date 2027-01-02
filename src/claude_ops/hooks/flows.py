@@ -43,7 +43,8 @@ with `say`. A `moment` takes the conditions of `claude_ops.hooks.rule_moments` (
 - `once`: minutes, for a flow on a message that must never be lost. When a flow with `once` refused the same
   session at the same tool within that time (at most 1440), this one lets the call through and the log says
   `held_before`. It also lets it through while it is broken, when the log cannot be read or written, and when nobody
-  knows which session calls, because then a second hold could not be told from the first.
+  knows which session calls, because then a second hold could not be told from the first. `set` refuses to let a flow
+  hold that has `once` and `"broken": "holds"`, because a guard must not open at the second try.
 - `broken`: what happens while it cannot run, `passes` (the default) or `holds`. With `holds` it refuses only the
   calls that `when_broken` names, as in a hook chain: `{"tools": "Bash", "input": "\\\\bgit push\\\\b"}`. Every entry
   needs an `input` pattern. Without one the flow passes while broken and is listed as broken.
@@ -533,9 +534,11 @@ def _write(log: str, lines: list[dict]) -> bool:
             for old in glob.glob(f"{glob.escape(stem)}-????-??-??{end}"):
                 if old < oldest:
                     os.unlink(old)
-        with open(path, "ab+") as f:
+        cut = False
+        with contextlib.suppress(OSError), open(path, "rb") as f:
             # a line that a full disk or an ended writer cut would swallow the first one of these
-            cut = f.seek(0, os.SEEK_END) and (f.seek(-1, os.SEEK_END), f.read(1))[1] != b"\n"
+            cut = bool(f.seek(0, os.SEEK_END)) and (f.seek(-1, os.SEEK_END), f.read(1))[1] != b"\n"
+        with open(path, "ab") as f:
             f.write(("\n" if cut else "").encode() + "".join(json.dumps(x) + "\n" for x in lines).encode())
         return True
     except (OSError, TypeError, ValueError):
@@ -560,12 +563,12 @@ def _held_lately(log: str, session: str, tool: str, minutes: float) -> bool:
             continue
         except OSError:
             return True
-        older = False
+        older = False  # whether the row that was read last, the oldest one, is from before that time
         for row in reversed(rows):
             try:
                 x = json.loads(row)
-                if datetime.datetime.fromisoformat(x["at"]) < since:
-                    older = True  # no end of the search: a clock that was wrong for a moment leaves such a row
+                older = datetime.datetime.fromisoformat(x["at"]) < since
+                if older:  # no end of the search, because a clock that was wrong for a moment leaves such a row
                     continue
                 if x["result"] == "held" and x.get("once") and x["session"] == session and x["tool"] == tool:
                     return True
@@ -803,6 +806,11 @@ def main(argv: list[str] | None = None) -> int:
     if a.action == "set":
         if len(a.rest) != 2 or a.rest[1] not in MODES or not a.why.strip():
             print("give a flow, off, counts or holds, and --why", file=sys.stderr)
+            return 1
+        wanted = load(a.config)["flows"].get(a.rest[0])
+        if a.rest[1] == "holds" and isinstance(wanted, dict) and "once" in wanted and wanted.get("broken") == "holds":
+            print('"once" is for a message that must not be lost, and "broken": "holds" for an act that nobody can take back. '
+                  "A flow with both would open its door at the second try, so take one of them out.", file=sys.stderr)
             return 1
         set_mode(a.config, a.rest[0], a.rest[1], a.why)
         return 0
