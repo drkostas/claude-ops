@@ -780,7 +780,8 @@ claude-ops npm-lock repair --repo owner/name --severity critical        # move w
 - `plan-apply` applies a written plan's `(Write `path`)` and `(Edit on `path`)` steps exactly, and
   stops at the first step that cannot be applied.
 - `pr-changes` reads every open pull request (`gh pr list`) and the files and functions its branch
-  changes against its base (a `git diff` over fetched `origin/` refs, then the file's own
+  changes against its base (a `git diff` over fetched `origin/` refs, and for a pull request from a fork over its own
+  commit, which `--fetch` gets from `refs/pull/<number>/head`, then the file's own
   definitions: Python by its syntax tree, SQL by its CREATE statements, shell by its function
   openers, TypeScript and JavaScript by their top-level functions), and with `--text` prints which
   open pull request already changes a function or code file the text names, by number. A text that

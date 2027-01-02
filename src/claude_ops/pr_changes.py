@@ -16,8 +16,10 @@ which open pull request already changes the same function, by number.
   empty list. A pull request git could not read (its branch is not fetched, `git_dir` is no git
   repository) comes back with `files` {} and `unread`, the reason, and is never mistaken for one
   that changes nothing; when gh could not list the pull requests at all, the reason goes into the
-  `unread` list the caller passes. The answer is cached in a JSON file for ten minutes, per
-  repository and per repository folder (the worktrees of one clone share an entry, and the
+  `unread` list the caller passes. A pull request from a fork has no branch on origin, and one of
+  the same name there is another thing, so it is read by its own commit id (`fetch=True` brings it
+  from `refs/pull/<number>/head`, and no ref is written). The answer is cached in a JSON file
+  for ten minutes, per repository and per repository folder (the worktrees of one clone share an entry, and the
   entries of other repositories stay), because the readers of it run often. A cached pull request
   that was unread is read again on the next call, and nothing is cached when gh failed. Once the
   cache is older than that, the listing is asked again, and a pull request whose head commit and
@@ -165,19 +167,22 @@ def list_prs(repo: str | None, *, git_dir: str | None = None, run=subprocess.run
     With no `repo`, the repository is the one `git_dir`'s origin names (github_remote.read), so the
     listing is of the folder the caller named, and ([], why) when that origin names none. gh asked
     with no repository answers for the process's own working folder, which is a different
-    repository whenever `git_dir` points elsewhere. With neither, gh asks the working folder."""
+    repository whenever `git_dir` points elsewhere. With neither, gh asks the working folder.
+
+    A pull request from a fork carries `fork` True."""
     if not repo and git_dir is not None:
         repo, why = github_remote.read(git_dir, run=run, timeout_s=TIMEOUT_S)
         if not repo:
             return [], why
     # every open pull request, never the newest page only (pr_list.read)
-    rows, why = pr_list.read("number,headRefName,baseRefName,title,headRefOid,createdAt", repo, run=run, timeout_s=TIMEOUT_S)
+    rows, why = pr_list.read("number,headRefName,baseRefName,title,headRefOid,createdAt,isCrossRepository", repo, run=run, timeout_s=TIMEOUT_S)
     if why:
         return [], why
     return [{"number": int(r["number"]), "branch": r.get("headRefName") or "",
              "base": r.get("baseRefName") or "", "title": r.get("title") or "",
              **({"head": r["headRefOid"]} if r.get("headRefOid") else {}),
-             **({"created": r["createdAt"]} if r.get("createdAt") else {})}
+             **({"created": r["createdAt"]} if r.get("createdAt") else {}),
+             **({"fork": True} if r.get("isCrossRepository") is True else {})}
             for r in rows if "number" in r], None
 
 
@@ -317,17 +322,28 @@ def functions_in(defs: list[tuple[str, int, int]], ranges: list[Range]) -> list[
 UNREAD = "could not be read"
 
 
+def _asked_as(pr: dict) -> str:
+    """What origin is asked for: the pull request's branch, or refs/pull/<n>/head for one from a fork."""
+    return f"refs/pull/{pr['number']}/head" if pr.get("fork") else pr.get("branch") or ""
+
+
+def _head_ref(pr: dict, ref_prefix: str) -> str:
+    """What git reads a pull request's head by: a fork's by its commit id, never by its branch name."""
+    return (pr.get("head") or _asked_as(pr)) if pr.get("fork") else f"{ref_prefix}{pr.get('branch') or ''}"
+
+
 def read_files(git_dir: str, base: str, branch: str, *, run=subprocess.run, ref_prefix: str = "origin/",
-               refs: set[str] | None = None) -> tuple[dict[str, list[str]], str | None]:
+               refs: set[str] | None = None, head: str | None = None) -> tuple[dict[str, list[str]], str | None]:
     """({path: [function, ...]}, None) of what `branch` changes over `base`, read in `git_dir`, or
     ({}, why) when git could not read it: the branch's ref is not there (not fetched yet, or
     deleted), the base's is not, or the diff failed. The why names the ref, the folder and, for a
-    remote prefix, the fetch that brings it. `refs` (from `refs_in`) spares a git call per ref."""
-    head, root = f"{ref_prefix}{branch}", f"{ref_prefix}{base}"
+    remote prefix, the fetch that brings it. `refs` (from `refs_in`) spares a git call per ref. With
+    `head`, that is what is read, and `branch` only names the fetch the why advises."""
+    head, root = head or f"{ref_prefix}{branch}", f"{ref_prefix}{base}"
     for ref, name in ((head, branch), (root, base)):
         if refs is not None and ref in refs:
             continue
-        if git(git_dir, "rev-parse", "--verify", "--quiet", ref, run=run) is None:
+        if git(git_dir, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", run=run) is None:
             remote = ref_prefix.rstrip("/")
             how = f" (git fetch {remote} {name})" if remote and ref_prefix.endswith("/") else ""
             return {}, f"{ref} is not in {git_dir}{how}"
@@ -358,6 +374,28 @@ def ref_oids(git_dir: str, *, run=subprocess.run) -> dict[str, str]:
         sha, _, name = row.strip().partition(" ")
         if name:
             oids[name] = sha
+    return oids
+
+
+def _oids_for(git_dir: str, rows: list[dict], *, run=subprocess.run) -> dict[str, str]:
+    """`ref_oids`, plus {id: id} for the head of each pull request from a fork among `rows` that the clone holds as a
+    commit, from one `git cat-file --batch-check`, and no process when there is no such id. The refs alone when that
+    call could not run."""
+    oids = ref_oids(git_dir, run=run)
+    ids = list(dict.fromkeys(r["head"] for r in rows if r.get("fork") and _SHA.fullmatch(r.get("head") or "")))
+    if not ids:
+        return oids
+    try:
+        p = run(["git", "-C", git_dir, "cat-file", "--batch-check"], input="".join(f"{s}\n" for s in ids),
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return oids
+    if p.returncode != 0:
+        return oids
+    for sha, row in zip(ids, p.stdout.splitlines()):
+        words = row.split()
+        if len(words) == 3 and words[1] == "commit":
+            oids[sha] = sha
     return oids
 
 
@@ -528,11 +566,11 @@ def read_batch(git_dir: str, rows: list[dict], *, run=subprocess.run, ref_prefix
     `oids` lacks, a merge base git could not find, a head two rows reach from different bases, a batch call that
     failed) is absent, for `read_files` to read alone and say why. `defs` keeps each file's definitions by its blob
     id, so a file several pull requests leave alike is read once."""
-    oids = ref_oids(git_dir, run=run) if oids is None else oids
+    oids = _oids_for(git_dir, rows, run=run) if oids is None else oids
     defs = {} if defs is None else defs
     pairs = {}
     for i, r in enumerate(rows):
-        head, base = oids.get(f"{ref_prefix}{r['branch']}"), oids.get(f"{ref_prefix}{r.get('base') or 'main'}")
+        head, base = oids.get(_head_ref(r, ref_prefix)), oids.get(f"{ref_prefix}{r.get('base') or 'main'}")
         if head and base:
             pairs[i] = (base, head)
     bases = merge_bases(git_dir, pairs, run=run)
@@ -574,7 +612,9 @@ def changes(repo: str | None, git_dir: str = ".", *, run=subprocess.run, prs: li
     `unread` (the reason) on one git could not read, whose `files` is {}. From the cache while it is
     younger than `max_age` seconds, for the same repository read in the same repository folder; a
     cached pull request that was unread is read again. `fetch` fetches the branches that are not in
-    `git_dir` once, before reading. `prs` stands in for gh (a listing already in hand, or a test's).
+    `git_dir` once, before reading. A pull request from a fork (`fork` True) is read by its `head`
+    commit, which is fetched from `refs/pull/<number>/head`, never by its branch name.
+    `prs` stands in for gh (a listing already in hand, or a test's).
     When gh could not list the pull requests, the answer is [] and the reason is appended to
     `unread` (a list the caller passes), and nothing is cached.
 
@@ -619,18 +659,23 @@ def changes(repo: str | None, git_dir: str = ".", *, run=subprocess.run, prs: li
         # head commit and base are the ones an earlier reading saw keeps that reading's files, at any age
         kept = _kept(entry)
         for r in rows:
-            seen = kept.get((r["number"], r.get("head"), r.get("base")))
+            seen = kept.get((r["number"], r.get("head"), r.get("base"), bool(r.get("fork"))))
             if r.get("head") and seen is not None:
                 r["files"], r["kept"] = seen, True
     todo = [r for r in rows if (fresh and not r.pop("kept", False)) or r.get("unread")]
-    oids = ref_oids(top, run=run)
+    oids = _oids_for(top, todo, run=run)
     refs = set(oids)
     remote = ref_prefix.rstrip("/") if ref_prefix.endswith("/") else ""
     if fetch and remote:
-        missing = [n for r in todo for n in (r["branch"], r.get("base") or "main") if f"{ref_prefix}{n}" not in refs]
-        if missing:
-            git(top, "fetch", "--quiet", remote, *dict.fromkeys(missing), run=run)
-            oids = ref_oids(top, run=run)
+        missing = [n for r in todo for n in ([] if r.get("fork") else [r["branch"]]) + [r.get("base") or "main"]
+                   if f"{ref_prefix}{n}" not in refs]
+        forks = [_asked_as(r) for r in todo if r.get("fork") and _head_ref(r, ref_prefix) not in refs]
+        # apart, because git brings nothing when one name it is asked for is not there
+        for names in (missing, forks):
+            if names:
+                git(top, "fetch", "--quiet", remote, *dict.fromkeys(names), run=run)
+        if missing or forks:
+            oids = _oids_for(top, todo, run=run)
             refs = set(oids)
     defs: dict = {}
     size = max(1, BATCH)
@@ -658,7 +703,8 @@ def changes(repo: str | None, git_dir: str = ".", *, run=subprocess.run, prs: li
             if left is not None and left() <= 0:
                 r["unread"] = f"not reached, the {deadline_s:g} s allowed for the whole read ran out"
                 continue
-            files, failed = read_files(top, r.get("base") or "main", r["branch"], run=run, ref_prefix=ref_prefix, refs=refs)
+            files, failed = read_files(top, r.get("base") or "main", _asked_as(r), run=run, ref_prefix=ref_prefix,
+                                       refs=refs, head=_head_ref(r, ref_prefix))
             if left is not None and left() <= 0:
                 # a call that was stopped reads like a call that found nothing, so what git answered
                 # for this pull request may be a part of it and is not kept
@@ -682,10 +728,10 @@ def changes(repo: str | None, git_dir: str = ".", *, run=subprocess.run, prs: li
 
 
 def _kept(entry) -> dict:
-    """{(number, head, base): files} of an earlier reading's pull requests that were read and carry their
+    """{(number, head, base, from a fork): files} of an earlier reading's pull requests that were read and carry their
     head commit, from a cache entry of any age; {} when there is none."""
     rows = entry.get("changes") if isinstance(entry, dict) else None
-    return {(r["number"], r["head"], r.get("base")): r["files"] for r in rows or ()
+    return {(r["number"], r["head"], r.get("base"), bool(r.get("fork"))): r["files"] for r in rows or ()
             if isinstance(r, dict) and r.get("head") and not r.get("unread") and isinstance(r.get("files"), dict)
             and "number" in r}
 
@@ -748,29 +794,37 @@ def functions_held(listing: list[dict], text: str, *, git_dir: str = ".", exclud
     than the function is told from one that removed it. A file that is not there holds none, and one whose functions cannot be told (a
     syntax error, or no definition in it) is None. {} when the text names no file together with a function, which reads
     nothing, and None when git could not answer. `overlaps` needs it to say that a pull request changes the file and NOT
-    the function the text names."""
+    the function the text names. For a pull request from a fork, the key's `branch` is `refs/pull/<number>/head` and its
+    own side is read by its head commit; a commit the clone does not hold gives None."""
     named = names_in(text)
     if not named["files"] or not named["functions"]:
         return {}
-    rows = [(pr.get("branch") or "", pr.get("base") or "main", path) for pr in _listed(listing, exclude)
+    rows = [(pr, _asked_as(pr), pr.get("base") or "main", path) for pr in _listed(listing, exclude)
             for path in (pr.get("files") or {}) if _named_path(path, named["files"])]
     if not rows:
         return {}
     bounded, _left = within(with_env(run, env), HELD_S)
-    where = {(ref, path): f"{ref_prefix}{ref}:{path}" for branch, base, path in rows for ref in (branch, base)}
+    where: dict[tuple, str | None] = {(base, path): f"{ref_prefix}{base}:{path}" for _, _, base, path in rows}
     try:
-        oids = ref_oids(git_dir, run=bounded)
-        pairs = {b: (oids[f"{ref_prefix}{base}"], oids[f"{ref_prefix}{b}"]) for b, base, _ in rows
-                 if f"{ref_prefix}{base}" in oids and f"{ref_prefix}{b}" in oids}
+        oids = _oids_for(git_dir, _listed(listing, exclude), run=bounded)
+        pairs = {}
+        for pr, own, base, path in rows:
+            head = _head_ref(pr, ref_prefix)
+            where[own, path] = None if pr.get("fork") and head not in oids else f"{head}:{path}"
+            if f"{ref_prefix}{base}" in oids and head in oids:
+                pairs[own] = (oids[f"{ref_prefix}{base}"], oids[head])
         starts = merge_bases(git_dir, pairs, run=bounded)
-        where.update({(b, path, START): f"{starts[b]}:{path}" for b, _, path in rows if b in starts})
-        got = definitions_at(git_dir, sorted(set(where.values())), run=bounded)
+        where.update({(own, path, START): f"{starts[own]}:{path}" for _, own, _, path in rows if own in starts})
+        got = definitions_at(git_dir, sorted({spec for spec in where.values() if spec}), run=bounded)
     except (OSError, subprocess.SubprocessError):
         got = None
     if got is None:
         return None
     out: dict[tuple, frozenset | None] = {}
     for key, spec in where.items():
+        if spec is None:
+            out[key] = None
+            continue
         defs = got.get(spec)
         out[key] = frozenset() if defs is None else (frozenset(d[0] for d in defs) or None)
     return out
@@ -795,11 +849,11 @@ def overlaps(listing: list[dict], text: str, *, exclude=(), held: dict | None = 
             if touched or not _named_path(path, named["files"]):
                 continue
             asked = named["functions"] & ((held or {}).get((pr.get("base") or "main", path)) or frozenset())
-            mine = (held or {}).get((pr.get("branch") or "", path))
+            mine = (held or {}).get((_asked_as(pr), path))
             if not asked or mine is None:
                 out.append({**row, "function": ""})
                 continue
-            began = (held or {}).get((pr.get("branch") or "", path, START))
+            began = (held or {}).get((_asked_as(pr), path, START))
             if gone := (asked - mine if began is None else (asked - mine) & began):
                 out += [{**row, "function": fn, "gone": True} for fn in gone]
             else:

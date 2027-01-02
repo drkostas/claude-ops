@@ -1,0 +1,1 @@
+`claude-ops pr-changes` reads a pull request from a fork by its own commit (`--fetch` gets it from `refs/pull/<number>/head`), so its branch is never taken for one of origin with the same name, and the `git fetch` it advises works.

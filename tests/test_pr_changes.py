@@ -945,3 +945,134 @@ def test_touching_spends_one_clock_on_both_reads_and_the_clone_goes_first(repo):
                       deadline_s=5, cache=None)
     assert [r["number"] for r in got["live"]] == [12]
     assert got["open"] == [] and got["unread"] and all(pc.UNREAD in line for line in got["unread"])
+
+
+def fork_head(repo, number, path, text):
+    """A commit on top of main that no branch of `repo` holds, offered as refs/pull/<number>/head; its id."""
+    git(repo, "checkout", "-q", "--detach", "main")
+    (repo / path).write_text(text)
+    git(repo, "commit", "-q", "-am", f"fork {number}")
+    git(repo, "update-ref", f"refs/pull/{number}/head", "HEAD")
+    sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+    git(repo, "checkout", "-q", "main")
+    return sha
+
+
+def cloned(repo, tmp_path):
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", "-q", str(repo), str(clone))
+    return clone
+
+
+def listed(number, branch, head, fork):
+    return {"number": number, "headRefName": branch, "baseRefName": "main", "title": f"Number {number}",
+            "headRefOid": head, "isCrossRepository": fork}
+
+
+def answering(listing):
+    def run(argv, **kw):
+        if argv[:3] == ["gh", "pr", "list"]:
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(listing), stderr="")
+        return subprocess.run(argv, **kw)
+    return run
+
+
+def test_a_pull_request_from_a_fork_is_read_by_its_own_commit(repo, tmp_path):
+    clone = cloned(repo, tmp_path)
+    own = git(repo, "rev-parse", "fix/keep").stdout.strip()
+    sha = fork_head(repo, 30, "chain.sh", SH.replace('echo "$1"', 'echo "$2"'))
+    board = fork_head(repo, 31, "app.ts", TS.replace("  render() {}", "  render() { return 2; }"))
+    notes = fork_head(repo, 32, "NOTES.md", "notes\nfrom a fork\n")
+    listing = [listed(12, "fix/keep", own, False), listed(30, "main", sha, True),
+               listed(31, "fix/keep", board, True), listed(32, "fix/keep", notes, True)]
+
+    def read(**kw):
+        rows = pc.changes("o/r", str(clone), run=answering(listing), cache=None, **kw)
+        return {r["number"]: r for r in rows}
+
+    refs = git(clone, "for-each-ref").stdout
+    reason = read()[30].get("unread")
+    assert reason == f"{sha} is not in {clone} (git fetch origin refs/pull/30/head)"
+    git(clone, *reason[reason.index("(") + 1:-1].split()[1:])
+    by = read()
+    assert by[30]["files"] == {"chain.sh": ["tell"]} and by[30].get("unread") is None
+    assert by[31].get("unread")
+    by = read(fetch=True)
+    assert [by[n].get("unread") for n in (12, 30, 31, 32)] == [None] * 4
+    assert by[12]["files"]["chain.sh"] == ["settle_taken"]
+    assert [by[n]["files"] for n in (30, 31, 32)] == [{"chain.sh": ["tell"]}, {"app.ts": ["Board"]}, {"NOTES.md": []}]
+    assert git(clone, "for-each-ref").stdout == refs
+    moved = fork_head(repo, 30, "chain.sh", SH.replace("echo taken", "echo moved"))
+    listing[1] = listed(30, "main", moved, True)
+    assert read()[30].get("unread") == f"{moved} is not in {clone} (git fetch origin refs/pull/30/head)"
+    assert read(fetch=True)[30]["files"] == {"chain.sh": ["settle_taken"]}
+
+
+def test_a_fork_origin_cannot_give_does_not_cost_the_other_branches(repo, tmp_path):
+    clone = cloned(repo, tmp_path)
+    git(repo, "checkout", "-q", "-b", "feat/late")
+    (repo / "chain.sh").write_text(SH.replace('echo "$1"', 'echo "$2"'))
+    git(repo, "commit", "-q", "-am", "late")
+    late = git(repo, "rev-parse", "HEAD").stdout.strip()
+    git(repo, "checkout", "-q", "main")
+    listing = [listed(40, "fix/outside", "1" * 40, True), listed(14, "feat/late", late, False)]
+    rows = pc.changes("o/r", str(clone), run=answering(listing), cache=None, fetch=True)
+    assert [bool(r.get("unread")) for r in rows] == [True, False]
+    assert rows[1]["files"] == {"chain.sh": ["tell"]}
+
+
+def test_a_forks_functions_are_its_own(repo, tmp_path):
+    clone = cloned(repo, tmp_path)
+    own = git(repo, "rev-parse", "fix/keep").stdout.strip()
+    gone = fork_head(repo, 31, "chain.sh", SH.replace('tell() {\n  echo "$1"\n}\n', ""))
+    listing = [listed(12, "fix/keep", own, False), listed(31, "fix/keep", gone, True)]
+    lines = pc.warnings("chain.sh tell()", repo="o/r", git_dir=str(clone), run=answering(listing), cache=None, fetch=True)
+    assert "open pull request #31 (Number 31) already changes chain.sh, and its branch has no tell there" in lines
+    assert [line for line in lines if "but not tell" in line and "#12" in line and "#31" not in line]
+    absent = [{"number": 40, "branch": "main", "base": "main", "title": "", "head": "1" * 40, "fork": True,
+               "files": {"chain.sh": ["settle_taken"]}}]
+    held = pc.functions_held(absent, "chain.sh tell()", git_dir=str(clone))
+    assert pc.overlaps(absent, "chain.sh tell()", held=held) == [{"number": 40, "title": "", "path": "chain.sh", "function": ""}]
+
+
+def test_a_reading_kept_before_forks_were_told_apart_is_read_again(repo, tmp_path):
+    clone = cloned(repo, tmp_path)
+    cache = tmp_path / "cache.json"
+    sha = fork_head(repo, 30, "chain.sh", SH.replace('echo "$1"', 'echo "$2"'))
+    old = listed(30, "main", sha, True)
+    del old["isCrossRepository"]
+    first = pc.changes("o/r", str(clone), run=answering([old]), cache=cache, now=lambda: 1000.0)
+    assert first[0]["files"] == {} and not first[0].get("unread"), "read as origin's main"
+    later = pc.changes("o/r", str(clone), run=answering([listed(30, "main", sha, True)]), cache=cache,
+                       now=lambda: 1000.0 + pc.CACHE_S + 1, fetch=True)
+    assert later[0]["files"] == {"chain.sh": ["tell"]}
+
+
+def test_only_a_commit_the_clone_holds_stands_for_a_forks_head(repo, tmp_path):
+    """A head that is no commit here (absent, a file's id, a branch name, a shortened id) adds nothing, a row that is
+    not from a fork adds nothing, and a fork listed without its head is unread rather than read as origin's branch."""
+    clone = cloned(repo, tmp_path)
+    own = git(repo, "rev-parse", "fix/keep").stdout.strip()
+    blob = git(repo, "rev-parse", "main:NOTES.md").stdout.strip()
+    rows = [{"number": n, "branch": "main", "head": head, "fork": True}
+            for n, head in enumerate((own, "1" * 40, blob, "main", own[:12]), 1)]
+    refs = pc.ref_oids(str(clone))
+    assert pc._oids_for(str(clone), rows) == {**refs, own: own}
+    asked = []
+
+    def run(argv, **kw):
+        asked.append(argv[3])
+        return subprocess.run(argv, **kw)
+
+    assert pc._oids_for(str(clone), [{"number": 9, "branch": "x", "head": own}], run=run) == refs
+    assert asked == ["for-each-ref"]
+
+    def broken(argv, **kw):
+        if argv[3] == "cat-file":
+            raise subprocess.TimeoutExpired(argv, 1)
+        return subprocess.run(argv, **kw)
+
+    assert pc._oids_for(str(clone), rows, run=broken) == refs
+    headless = {"number": 7, "branch": "main", "base": "main", "title": "", "fork": True}
+    got = pc.changes(None, str(clone), prs=[headless], cache=None, fetch=True)
+    assert got[0]["files"] == {} and got[0]["unread"].startswith("refs/pull/7/head is not in ")
