@@ -47,10 +47,20 @@ def _answer(value):
     return value
 
 
+def _alike(one: str, other: str) -> bool:
+    """Whether two subjects are about one thing: they share two words of four letters or more, and half of the first's."""
+    first, second = ({w for w in re.findall(r"[^\W\d_]{4,}", t.lower())} for t in (one, other))
+    shared = len(first & second)
+    return shared >= 2 and 2 * shared >= len(first)
+
+
 def repeated(call: Call):
     found = _answer(call.payload.get("tool_response"))
     for part in str(call.settings.get("key", "")).split("."):
         found = found.get(part) if isinstance(found, dict) else None
+    field = call.settings.get("alike")
+    if field and isinstance(found, list):
+        found = sum(_alike(str(call.input.get(field, "")), str(x)) for x in found)
     if not isinstance(found, int) or isinstance(found, bool):
         return None
     if found < int(call.settings.get("from", 2)):

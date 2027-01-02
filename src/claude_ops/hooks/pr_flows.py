@@ -10,6 +10,8 @@
 
 `body` asks for every pattern of `words` (any case) in the body of a new or edited pull request. `repositories` (all
 when absent) limits it, and so does `paths`: then only a new pull request counts whose branch changes a matching file.
+`entries` names files, such as a change log entry, whose text counts like the body's when the branch of a new pull
+request adds them.
 Without `words` nothing is held, and neither is a body, a repository or a branch that cannot be read from here: a body
 with a command's output in it, for example, or a file that an earlier step of the line may have changed.
 """
@@ -212,15 +214,25 @@ def _by_api(words: list[str], cmd: dict, call: flows.Call) -> dict | None:
 
 def _changes(pr: dict, patterns: list[str]) -> bool:
     """Whether the branch of a new pull request changes a file that matches, as the folder's own git knows it."""
-    if not pr["new"] or (pr["slug"] and _slug_of(pr["folder"]) != pr["slug"]):
-        return False
-    bases = [f"origin/{pr['base']}"] if pr["base"] else ["origin/HEAD", "origin/main", "origin/master"]
+    return bool(_files(pr, patterns)[0])
+
+
+def _files(pr: dict, patterns: list[str], *only: str) -> tuple[list[str], str]:
+    """The matching files that the branch of a new pull request changes, and the branch's name in git."""
     head = str(pr["head"] or "HEAD").split(":")[-1]
-    for base in bases:
-        names = ask(pr["folder"], "-c", "core.quotePath=false", "diff", "--name-only", f"{base}...{head}", "--")
+    if not pr["new"] or (pr["slug"] and _slug_of(pr["folder"]) != pr["slug"]):
+        return [], head
+    for base in [f"origin/{pr['base']}"] if pr["base"] else ["origin/HEAD", "origin/main", "origin/master"]:
+        names = ask(pr["folder"], "-c", "core.quotePath=false", "diff", "--name-only", *only, f"{base}...{head}", "--")
         if names:
-            return any(fnmatch.fnmatch(n, p) for n in names.splitlines() for p in patterns)
-    return False
+            return [n for n in names.splitlines() if any(fnmatch.fnmatch(n, p) for p in patterns)], head
+    return [], head
+
+
+def _added_text(pr: dict, patterns: list[str]) -> str:
+    """What the matching files that the branch adds hold, in the commit and not in the folder."""
+    names, head = _files(pr, patterns, "--diff-filter=A")
+    return "\n".join(ask(pr["folder"], "show", f"{head}:{n}") or "" for n in names)
 
 
 def body(call: flows.Call):
@@ -240,6 +252,8 @@ def body(call: flows.Call):
         if pr["body"] is None:
             continue
         text = COMMENT.sub("", pr["body"])
+        if "entries" in call.settings:
+            text += "\n" + COMMENT.sub("", _added_text(pr, call.settings["entries"]))
         missing = [w for w in words if not re.search(w, text, re.I)]
         if missing:
             return flows.Hold(f"The body of this pull request lacks: {', '.join(missing)}. {call.settings.get('say', '')}".strip())
