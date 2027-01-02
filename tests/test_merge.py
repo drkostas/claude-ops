@@ -1,6 +1,9 @@
 """merge_when_green: merge only when every check on the head passed, in one step."""
 import json
+import os
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -1092,3 +1095,249 @@ def test_the_wider_reading_of_an_update_is_asked_for_by_the_caller(monkeypatch):
         assert code == 0, said
     assert merge.dependency_bump_review(BOT_PR, "minor", "", follow=True).ok
     assert asked == [False, True, True]
+
+
+# ---------------------------------------------------------------------------
+# the approval of the head, where the merge gate's settings ask for one
+# ---------------------------------------------------------------------------
+
+#: the exit of a head that is not approved, and the variable that names a settings file, as the documentation gives them
+NOT_APPROVED, SETTINGS_ENV = 11, "CLAUDE_OPS_MERGE_GATE_CONFIG"
+
+
+class NamedGh(FakeGh):
+    """gh that also says what GitHub calls the repository, as `repos/<name>` answers for an old name of it too."""
+    name = "owner/repo"
+
+    def __call__(self, args):
+        if args[0] == "api" and args[1] in ("repos/owner/repo", "repos/owner/old-name", "repos/{owner}/{repo}"):
+            self.calls.append(args)
+            return run(0 if self.name else 1, out=self.name + "\n", err="" if self.name else "HTTP 502")
+        return super().__call__(args)
+
+
+@pytest.fixture()
+def gate(tmp_path):
+    """Writes the settings at their default path: a list with owner/repo and a command that notes what it was asked
+    and then runs `answer`. Returns the file of the notes."""
+    from claude_ops.hooks import merge_gate
+    notes = tmp_path / "asked"
+
+    def write(answer="exit 0", repos=("Owner/Repo",), path=None, **more):
+        program = tmp_path / "approved.sh"
+        program.write_text(f'#!/bin/sh\necho "$@" >> {notes}\n{answer}\n')
+        program.chmod(0o755)
+        where = Path(path or merge_gate.DEFAULT_CONFIG)
+        where.write_text(json.dumps({"approval": {"repositories": list(repos), "command": [str(program)], **more}}))
+        return notes
+    return write
+
+
+def merged(gh):
+    return any(c[:2] == ["pr", "merge"] for c in gh.calls)
+
+
+def test_without_settings_nothing_is_asked_and_it_merges_as_before():
+    gh = NamedGh([[check_run("a")]])
+    code, said = go(gh)
+    assert code == 0 and merged(gh), said
+    assert ["api", "repos/owner/repo", "--jq", ".full_name"] not in gh.calls
+
+
+def test_an_approved_head_merges_and_the_command_was_asked_for_exactly_that_head(gate):
+    notes, gh = gate(), NamedGh([[check_run("a")]])
+    code, said = go(gh)
+    assert code == 0 and merged(gh), said
+    assert notes.read_text().split() == ["owner/repo", "7", HEAD]
+
+
+@pytest.mark.parametrize("answer, words", [
+    ("echo 'ask the reviewer first' >&2; exit 2", "ask the reviewer first"),
+    ("exit 3", "exited 3"),
+    ("exec sleep 30", "did not answer within"),
+])
+def test_a_command_that_says_no_fails_or_is_silent_refuses(gate, answer, words):
+    gate(answer, timeout=0.3, message="Ask for an approval.")
+    gh = NamedGh([[check_run("a")]])
+    code, said = go(gh)
+    assert code == NOT_APPROVED and words in said and "Ask for an approval." in said
+    assert not merged(gh)
+
+
+def test_a_command_that_is_missing_or_not_set_refuses(gate):
+    for command in (["/no/such/program"], []):
+        gate(command=command)
+        gh = NamedGh([[check_run("a")]])
+        assert go(gh)[0] == NOT_APPROVED and not merged(gh)
+
+
+def test_a_repository_that_is_not_listed_merges_without_an_approval(gate):
+    notes, gh = gate("exit 2", repos=("owner/other",)), NamedGh([[check_run("a")]])
+    code, said = go(gh)
+    assert code == 0 and merged(gh) and not notes.exists(), said
+
+
+@pytest.mark.parametrize("text", ["{", "[]", '{"approval": []}', '{"approval": {"repositories": "owner/repo"}}',
+                                  '{"approval": {"command": ["true"]}}', '{"approval": {"repositories": [7]}}'])
+def test_settings_that_are_there_and_cannot_be_read_refuse_every_merge(text):
+    from claude_ops.hooks import merge_gate
+    Path(merge_gate.DEFAULT_CONFIG).write_text(text)
+    gh = NamedGh([[check_run("a")]])
+    code, said = go(gh)
+    assert code == NOT_APPROVED and "cannot" in said and not merged(gh)
+
+
+def test_a_link_that_leads_nowhere_and_a_named_file_that_is_missing_refuse(monkeypatch, tmp_path):
+    from claude_ops.hooks import merge_gate
+    link = Path(merge_gate.DEFAULT_CONFIG)
+    link.symlink_to(tmp_path / "gone.json")
+    assert go(NamedGh([[check_run("a")]]))[0] == NOT_APPROVED
+    link.unlink()
+    assert go(NamedGh([[check_run("a")]]))[0] == 0
+    monkeypatch.setenv(SETTINGS_ENV, str(tmp_path / "gone.json"))
+    code, said = go(NamedGh([[check_run("a")]]))
+    assert code == NOT_APPROVED and "is not there" in said
+
+
+def test_settings_with_a_list_for_the_ship_script_alone_ask_nothing():
+    from claude_ops.hooks import merge_gate
+    Path(merge_gate.DEFAULT_CONFIG).write_text('{"repositories": ["owner/repo"]}')
+    assert go(NamedGh([[check_run("a")]]))[0] == 0
+
+
+def test_the_variable_adds_a_file_and_never_hides_the_one_at_the_default_path(gate, monkeypatch, tmp_path):
+    from claude_ops.hooks import merge_gate
+    gate("exit 2")
+    (tmp_path / "other.json").write_text("{}")
+    monkeypatch.setenv(SETTINGS_ENV, str(tmp_path / "other.json"))
+    assert go(NamedGh([[check_run("a")]]))[0] == NOT_APPROVED
+    Path(merge_gate.DEFAULT_CONFIG).unlink()
+    gate("exit 2", path=tmp_path / "other.json")
+    assert go(NamedGh([[check_run("a")]]))[0] == NOT_APPROVED
+    monkeypatch.delenv(SETTINGS_ENV)
+    env = {**os.environ, SETTINGS_ENV: str(tmp_path / "other.json")}
+    assert go(NamedGh([[check_run("a")]]), env=env)[0] == NOT_APPROVED
+
+
+def test_another_home_does_not_hide_the_settings_of_the_account(monkeypatch, tmp_path):
+    from claude_ops.hooks import merge_gate
+    monkeypatch.setattr(merge_gate, "DEFAULT_CONFIG", "~/.config/claude-ops/merge-gate.json")
+    monkeypatch.setattr(merge_gate.pwd, "getpwuid", lambda uid: type("Account", (), {"pw_dir": "/account"}))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert merge_gate.settings_files() == [f"{tmp_path}/.config/claude-ops/merge-gate.json", "/account/.config/claude-ops/merge-gate.json"]
+
+
+def test_an_old_name_and_no_name_are_judged_by_the_name_github_gives(gate):
+    gate("exit 2")
+    for repo in ("owner/old-name", None):
+        gh = NamedGh([[check_run("a")]])
+        code, said = merge.merge_when_green("7", repo, gh=gh, poll_s=0, settle_s=0, sleep=lambda s: None)
+        assert code == NOT_APPROVED and not merged(gh), said
+    gh = NamedGh([[check_run("a")]])
+    gh.name = ""
+    code, said = go(gh)
+    assert code == NOT_APPROVED and "which repository" in said and not merged(gh)
+
+
+def test_a_cascade_asks_for_each_and_stops_at_the_one_that_is_not_approved(gate):
+    gate("exit 2")
+    gh = NamedGh([[check_run("a")]])
+    assert merge.not_approved("7", "owner/repo", HEAD, gh) != ""
+    asked = []
+
+    def one(n, repo, **kw):
+        asked.append(n)
+        return NOT_APPROVED, "not merged: not approved"
+    states = lambda args: run(out=json.dumps({"number": 1, "state": "OPEN", "mergeable": "MERGEABLE",   # noqa: E731
+                                              "mergeStateStatus": "CLEAN", "headRefOid": HEAD}))
+    code, said = merge.cascade(["1", "2"], "owner/repo", gh=states, merge_one=one, sleep=lambda s: None)
+    assert code == 3 and asked == ["1"] and "not approved" in said
+
+
+def test_a_merge_that_a_script_runs_is_asked_too(gate, tmp_path):
+    """The hook judges the calls of a session and never sees what a script starts, so this runs one: a shell script, a
+    python and a gh of its own, with the settings where a machine keeps them."""
+    home = tmp_path / "home"
+    (home / ".config" / "claude-ops").mkdir(parents=True)
+    settings = home / ".config" / "claude-ops" / "merge-gate.json"
+    log = tmp_path / "gh.log"
+    gh = tmp_path / "bin" / "gh"
+    gh.parent.mkdir()
+    checks = json.dumps({"check_runs": [{"id": 1, "name": "a", "status": "completed", "conclusion": "success"}]})
+    gh.write_text(f"""#!/bin/sh
+echo "$*" >> {log}
+case "$*" in
+  *"pr merge"*) touch {tmp_path}/done ;;
+  *"--jq .full_name"*) echo owner/repo ;;
+  *pulls/7*) if [ -e {tmp_path}/done ]; then echo '{json.dumps(rest_pr(merged=True))}'; else echo '{json.dumps(rest_pr())}'; fi ;;
+  *check-runs*) echo '{checks}' ;;
+  *actions/runs*) echo '{{"workflow_runs": []}}' ;;
+  *status*) echo '{{"statuses": [], "total_count": 0}}' ;;
+  *) exit 1 ;;
+esac
+""")
+    gh.chmod(0o755)
+    script = tmp_path / "release.sh"
+    script.write_text(f"""#!/bin/sh
+{sys.executable} -c "
+import pwd, sys, types
+pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_dir='{home}')
+from claude_ops import merge
+code, said = merge.merge_when_green('7', 'owner/repo', poll_s=0, settle_s=0)
+print(said)
+sys.exit(code)"
+""")
+
+    def release():
+        return subprocess.run(["sh", str(script)], capture_output=True, text=True, timeout=60,
+                              env={"PATH": f"{gh.parent}:/usr/bin:/bin", "HOME": str(tmp_path / "elsewhere"),
+                                   "PYTHONPATH": str(Path(merge.__file__).parents[1])})
+    gate("echo no >&2; exit 2", path=settings)
+    r = release()
+    assert r.returncode == 11 and "not approved (no)" in r.stdout, r
+    assert "pr merge" not in log.read_text()
+    gate("exit 0", path=settings)
+    r = release()
+    assert r.returncode == 0 and "merged" in r.stdout and "pr merge" in log.read_text(), r
+
+
+def test_a_home_of_the_account_that_this_program_may_not_look_into_is_passed_over(gate, monkeypatch, tmp_path):
+    """A sandbox with a HOME of its own gets a permission error there, and that alone is no reason to refuse every merge."""
+    from claude_ops.hooks import merge_gate
+    closed = "/account/.config/claude-ops/merge-gate.json"
+    monkeypatch.setattr(merge_gate, "DEFAULT_CONFIG", "~/.config/claude-ops/merge-gate.json")
+    monkeypatch.setattr(merge_gate.pwd, "getpwuid", lambda uid: type("Account", (), {"pw_dir": "/account"}))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    real = os.lstat
+
+    def lstat(path, *a, **k):
+        if str(path) == closed:
+            raise PermissionError(13, "Permission denied", closed)
+        return real(path, *a, **k)
+    monkeypatch.setattr(merge_gate.os, "lstat", lstat)
+    gh = NamedGh([[check_run("a")]])
+    assert go(gh)[0] == 0 and merged(gh)
+    mine = tmp_path / ".config" / "claude-ops" / "merge-gate.json"
+    mine.parent.mkdir(parents=True)
+    gate("exit 2", path=mine)
+    assert go(NamedGh([[check_run("a")]]))[0] == NOT_APPROVED        # the settings of this HOME still count
+    mine.unlink()
+    monkeypatch.setenv(SETTINGS_ENV, closed)
+    assert go(NamedGh([[check_run("a")]]))[0] == NOT_APPROVED        # and a file that is named has to be read
+    monkeypatch.delenv(SETTINGS_ENV)
+    monkeypatch.setenv("HOME", "/account")
+    assert go(NamedGh([[check_run("a")]]))[0] == NOT_APPROVED        # as has the one under HOME
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every file")
+def test_a_file_in_the_home_of_the_account_that_is_there_and_closed_still_refuses(gate, monkeypatch, tmp_path):
+    from claude_ops.hooks import merge_gate
+    monkeypatch.setattr(merge_gate, "DEFAULT_CONFIG", "~/.config/claude-ops/merge-gate.json")
+    monkeypatch.setattr(merge_gate.pwd, "getpwuid", lambda uid: type("Account", (), {"pw_dir": str(tmp_path / "account")}))
+    monkeypatch.setenv("HOME", str(tmp_path / "other"))
+    there = tmp_path / "account" / ".config" / "claude-ops" / "merge-gate.json"
+    there.parent.mkdir(parents=True)
+    gate("exit 0", path=there)
+    there.chmod(0)
+    code, said = go(NamedGh([[check_run("a")]]))
+    assert code == NOT_APPROVED and "cannot be read" in said

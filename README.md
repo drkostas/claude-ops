@@ -151,7 +151,16 @@ with nothing merged (`--follow-head` merges whatever head is green at the end in
 the merge commit of the command's own `update-branch` counts as the same head.
 Exit codes: 0 merged, 2 still running or no checks, 3 a check failed, 4 the merge was refused or
 GitHub could not be read, 5 not open, 6 not the dependency update asked for, 8 the head moved while
-it waited, 9 it conflicts with its base.
+it waited, 9 it conflicts with its base, 11 its head is not approved.
+
+On a machine whose `merge-gate` settings hold an `approval` list (see the `merge-gate` hook below), it runs that list's
+command itself right before it merges, for the exact head, so a merge inside a script is asked as well. It finds the
+settings at `~/.config/claude-ops/merge-gate.json` and at the path in `CLAUDE_OPS_MERGE_GATE_CONFIG`. If you keep the file
+elsewhere and give the hook `--config`, link the default path to it. Without a settings file nothing is asked. A file that
+is there and cannot be read refuses the merge, and so does a command that fails or does not answer.
+
+The list names repositories as GitHub names them now. After you rename or move a repository, change its name in the list
+too. A merge is compared by the present name and by the name you gave, so an old name in the list stops matching.
 
 It also reads whether GitHub can merge the pull request at all. A conflict with the base ends the wait after two
 looks and names the base, because no waiting changes that. Where a rule asks for up-to-date branches, a pull request
