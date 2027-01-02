@@ -237,7 +237,35 @@ F3 = [
     (False, [edit(PAGE)], "The page is not fixed yet."),
     (False, [edit(PAGE)], "Done, but not checked by eye."),
     (False, [], "Done."),
+    # a run of the changed script, what CI said, a release, and words that say the checks have not answered
+    (False, [edit("/work/tools/fix.py"), sh("cd /work/tools && python3 fix.py", "ok")], "Done."),
+    (False, [edit("/work/tools/poll.sh"), sh("bash -n poll.sh && bash /work/tools/poll.sh", "")], "Done."),
+    (True, [edit("/work/tools/poll.sh"), sh("bash -n /work/tools/poll.sh", "")], "Done."),
+    (True, [edit("/work/tools/fix.py"), sh("grep -n x fix.py", "x")], "Done."),
+    (True, [edit("/work/tools/fix.py"), sh("python3 prefix.py; python3 fix.py.bak", "ok")], "Done."),
+    (False, [edit(CODE), sh("gh pr checks 5 --watch", "all passed")], "Done."),
+    (False, [edit(CODE), sh("cd x && ./ship.sh 5", "merged")], "It is live."),
+    (True, [edit(PAGE), sh("gh pr checks 5", "all passed")], "Done."),
+    (True, [edit(CODE), sh("echo gh pr checks", "gh pr checks")], "Done."),
+    (False, [edit(CODE)], "It is fixed and the full tests are running now."),
+    (False, [edit(CODE)], "I fixed that and queued the tests again."),
+    (True, [edit(CODE)], "Done. The service is running."),
 ]
+
+
+def test_a_file_outside_any_repository_needs_no_proof(tmp_path):
+    loose, inside = tmp_path / "loose", tmp_path / "repo"
+    loose.mkdir()
+    (inside / ".git").mkdir(parents=True)
+    # the folder of temporary files is never counted, so look at these as if they stood elsewhere
+    real = proof_flows.SCRATCH
+    proof_flows.SCRATCH = ("/nowhere/",)
+    try:
+        for folder, held in ((loose, False), (inside, True)):
+            found = proof_flows.moments(None, "s", None, write(tmp_path, [edit(str(folder / "a.py"))], "Done."))
+            assert bool(found) is held, folder
+    finally:
+        proof_flows.SCRATCH = real
 
 
 @pytest.mark.parametrize("held,calls,said", F3)

@@ -213,7 +213,9 @@ def _events(name: str, tool_input: dict, cwd: str, result: dict, root: str | Non
     if error and NOT_RUN.search(output[:600]):
         return []
     if name == "Bash":
-        return _bash(str(tool_input.get("command", "")), cwd, output, error, root)
+        command = str(tool_input.get("command", ""))
+        # after what the line did, so that a line that edits a script and runs it reads in that order
+        return _bash(command, cwd, output, error, root) + ([] if error else [("ran", command)])
     if error:
         return []
     path = str(tool_input.get("file_path") or tool_input.get("notebook_path") or "")
@@ -909,9 +911,30 @@ NO_CLAIM = re.compile(r"\b(?:not|no|nothing|none|never|yet|once|when|until|after
 UNCHECKED = re.compile(r"\b(?:not|un)[ -]?(?:checked|verified|tested)\b|\bcould not (?:check|verify|test)\b", re.I)
 
 
+#: words that say the checks have not answered yet, so the words are no claim that the work is proven
+STILL = re.compile(r"\b(?:tests?|suites?|checks|ci)\b[^.\n]{0,40}\b(?:running|queued|still run)\b|"
+                   r"\b(?:running|queued)\b[^.\n]{0,30}\b(?:tests?|suites?|checks|ci)\b", re.I)
+#: a command that reads what CI said, or that releases and so runs the tests on its way
+ELSEWHERE = re.compile(r"(?:^|[;&|(]\s*)(?:gh\s+(?:pr\s+(?:checks|merge)|run\s+(?:view|watch))|claude-ops\s+(?:checks|merge)|"
+                       r"(?:\S*/)?(?:ship|release|deploy)[\w-]*\.sh)\b", re.M)
+
+
+def _ran(command: str, path: str) -> bool:
+    """Whether the line runs the script at `path`. A syntax check (`bash -n`) runs nothing."""
+    name = re.escape(os.path.basename(path))
+    return bool(re.search(rf"(?:^|[;&|(]\s*|\s)(?:python[\d.]*|bash|sh|zsh|node|source)\s+(?:(?!-n\b)-[\w-]+\s+)*['\"]?(?:[^\s'\";|&]*/)?{name}(?![\w.-])|"
+                          rf"(?:^|[;&|(]\s*)[^\s'\";|&]*/{name}(?![\w.-])", command, re.M))
+
+
+def _outside(path: str) -> bool:
+    """A file that is in no repository. A folder that is not there says nothing, so it does not count as outside."""
+    folder = os.path.dirname(path)
+    return os.path.isdir(folder) and _root(folder) is None
+
+
 def claims_done(text: str) -> bool:
     text = re.sub(r"```.*?```|`[^`\n]*`|^>.*$", " ", text, flags=re.S | re.M)
-    if UNCHECKED.search(text):
+    if UNCHECKED.search(text) or STILL.search(text):
         return False
     return any(CLAIM.search(s) and not NO_CLAIM.search(s) for s in re.split(r"(?<=[.!?])\s+|\n+", text))
 
@@ -929,7 +952,7 @@ def moments(conn, session, since, transcript) -> list[dict]:
     changed: dict[str, str] = {}  # kind -> the file of the last edit that has no proof yet
     opened, taken, last = [], {}, None
     for kind, at, value, ident in events:
-        if kind == "edit" and _counts(value):
+        if kind == "edit" and _counts(value) and not _outside(value):
             name = next((n for n, rx, _p in KINDS if rx.search(value)), None)
             if name:
                 changed[name] = value
@@ -948,6 +971,10 @@ def moments(conn, session, since, transcript) -> list[dict]:
             for name, _rx, proofs in KINDS:
                 if kind in proofs:
                     changed.pop(name, None)
+        if kind == "ran":
+            released = ELSEWHERE.search(value)
+            for name in [n for n, path in changed.items() if _ran(value, path) or (released and n != "screen")]:
+                del changed[name]
         if kind == "text":
             last = (value, ident) if claims_done(value) else None
     if not (last and changed):

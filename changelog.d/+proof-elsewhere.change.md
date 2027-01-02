@@ -1,0 +1,1 @@
+The proof check at the end of a turn no longer asks for a run of a script that the turn ran, for a test that CI or a release ran, when the words say the tests still run, or for a file outside any repository.
