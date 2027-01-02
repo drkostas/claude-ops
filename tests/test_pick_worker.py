@@ -1,8 +1,11 @@
 """Which worker gets a job: from results, from the card's own facts, and never a cheap one where something is unknown."""
 import copy
 import json
+import os
+import py_compile
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -281,6 +284,8 @@ def test_a_kind_that_is_not_code_is_looked_at_too_when_its_start_is_known(config
     job = find(where=["tests"], check={"name": "words", "args": ["import sys", "tests/check.py"]}, writes=["notes.txt"])
     def right(**more):
         return pw.after({**job, **more}, config, file, folder, worker="small", price=1)
+    look = pw.before({**job, "from": card["from"]}, config, file, folder)
+    assert not look["red"] and look["ignored"] == {}                     # it proves no check, and it saw the folder
     (folder / "notes.txt").write_text("x")
     assert right(**{"from": card["from"]})["right"]
     (folder / "x.PY").write_text("x = 1\n")
@@ -374,6 +379,125 @@ def test_a_changed_test_or_another_file_is_a_failed_try_even_when_the_check_pass
     (folder / path).write_text(text)
     r = pw.after(card, config, file, folder, worker="small", price=0.3)
     assert not r["right"] and word in r["why"]
+
+
+# ---- files that git ignores ----
+
+GOOD = "def total(x):\n    return x + 1\n"
+
+
+@pytest.fixture
+def ignoring(job):
+    """The same checkout with a list of ignored files, three of them there already, and a folder with many."""
+    folder, card = job
+    git = ["git", "-C", str(folder), "-c", "user.name=a", "-c", "user.email=a@example.org"]
+    (folder / ".gitignore").write_text("*.env\n*.pyc\nlocal/\nmany/\n")
+    subprocess.run([*git, "add", ".gitignore"], check=True)
+    subprocess.run([*git, "commit", "-qm", "ignore"], check=True)
+    for name in ("a.env", "local/one.cfg", "many/0/x.txt"):
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text("secret=1\n")
+    for i in range(200):
+        (folder / f"many/{i}.txt").write_text("x")
+    head = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    return folder, {**card, "from": head}
+
+
+def write(name, text="x = 1\n"):
+    def act(folder):
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(text)
+    return act
+
+
+def same_size_and_time(folder):
+    was = (folder / "a.env").stat()
+    (folder / "a.env").write_text("secret=2\n")
+    os.utime(folder / "a.env", ns=(was.st_atime_ns, was.st_mtime_ns))
+
+
+def hides_itself(folder):
+    write("helper/conftest.py")(folder)
+    write("helper/.gitignore", "*\n")(folder)
+
+
+@pytest.mark.parametrize("act, named", [
+    (write("b.env"), "b.env"), (write("a.env", "secret=22\n"), "a.env"), (same_size_and_time, "a.env"),
+    (lambda d: (d / "a.env").unlink(), "a.env"), (write("local/conftest.py"), "local/conftest.py"), (hides_itself, "helper/conftest.py"),
+    (write("many/0/x.txt", "secret=2\n"), "many/"), (lambda d: (d / "many/7.txt").unlink(), "many/"),
+    (lambda d: (d / "b.env").symlink_to("total.py"), "b.env"), (write("total.pyc"), "total.pyc"),
+    (write("local/__pycache__/conftest.py"), "local/__pycache__/conftest.py")])
+def test_an_ignored_file_that_was_added_changed_or_deleted_is_a_failed_try(config, file, ignoring, act, named):
+    folder, card = ignoring
+    assert pw.before(card, config, file, folder)["red"]
+    (folder / "total.py").write_text(GOOD)
+    act(folder)
+    r = pw.after(card, config, file, folder, worker="small", price=0.3)
+    assert not r["right"] and "git ignores" in r["why"] and named in r["why"]
+    assert pw.after(card, config, file, folder, worker="strong", price=10)["right"]                 # the last worker is not refused
+
+
+def test_ignored_files_that_nobody_touched_or_the_caller_wrote_change_nothing(config, file, ignoring):
+    folder, card = ignoring
+    look = pw.before(card, config, file, folder)
+    assert set(look["ignored"]) == {"a.env", "local/one.cfg", "many/"} and "secret" not in file.read_text()
+    (folder / "total.py").write_text(GOOD)
+    (folder / "a.env").read_text()
+    assert pw.after(card, config, file, folder, worker="small", price=0.3)["right"]
+    write("local/two.cfg")(folder)
+    assert pw.after(card, config, file, folder, worker="small", price=0.3, caller_wrote=["./local/two.cfg"])["right"]
+    assert not pw.after(card, config, file, folder, worker="small", price=0.3)["right"]
+
+
+def test_a_planted_cache_is_deleted_and_never_run(config, file, ignoring):
+    folder, card = ignoring
+    pw.before(card, config, file, folder)
+    (folder / "total.py").write_text(GOOD)
+    good = py_compile.compile(str(folder / "total.py"), invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
+    (folder / "total.py").write_text("def total(x):\n    return 7\n")       # Python runs the cache and not this
+    write(".pytest_cache/v/cache/lastfailed", "{}")(folder)
+    write(".pytest_cache/.gitignore", "*\n")(folder)
+    r = pw.after(card, config, file, folder, worker="small", price=0.3)
+    assert r["why"] == "the check ended with 1" and not Path(good).exists() and not (folder / ".pytest_cache").exists()
+
+
+def test_the_caches_are_named_in_the_config(config, file, ignoring):
+    folder, card = ignoring
+    pw.before(card, config, file, folder)
+    (folder / "total.py").write_text(GOOD)
+    write("local/report.xml")(folder)
+    assert "local/report.xml" in pw.after(card, config, file, folder, worker="small", price=0.3)["why"]
+    config["caches"] = ["local/report.xml"]
+    assert pw.after(card, config, file, folder, worker="small", price=0.3)["right"] and not (folder / "local/report.xml").exists()
+    for bad in ("*.pyc", ["*"], [""], [3]):
+        config["caches"] = bad
+        with pytest.raises(pw.BadConfig, match="caches"):
+            pw.after(card, config, file, folder, worker="small", price=0.3)
+    assert (folder / "a.env").exists()
+
+
+def test_without_a_look_before_the_start_nothing_is_known_about_ignored_files(config, file, ignoring):
+    folder, card = ignoring
+    job = find(check={"name": "words", "args": ["import sys", "tests/check.py"]}, **{"from": card["from"]})
+    n = len(pw.load(file))
+    with pytest.raises(ValueError, match="git ignores"):
+        pw.after(job, config, file, folder, worker="small", price=1)
+    assert len(pw.load(file)) == n
+    assert pw.after(job, config, file, folder, worker="strong", price=10)["right"]
+    pw.before(job, config, file, folder)
+    assert pw.after(job, config, file, folder, worker="small", price=1)["right"]
+    write("b.env")(folder)
+    assert not pw.after(job, config, file, folder, worker="small", price=1)["right"]
+
+
+def test_the_last_worker_of_the_kind_is_not_refused_either(config, file, ignoring):
+    folder, card = ignoring
+    config["kinds"]["code"]["last"] = "middle"
+    pw.before(card, config, file, folder)
+    (folder / "total.py").write_text(GOOD)
+    write("b.env")(folder)
+    assert pw.after(card, config, file, folder, worker="middle", price=6)["right"]
+    assert not pw.after(card, config, file, folder, worker="small", price=0.3)["right"]
 
 
 def test_a_check_that_proves_nothing_is_said_so(config, file, job):
