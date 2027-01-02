@@ -24,10 +24,11 @@ command that opened it, since the shell expands it after that command's words:
   file did not already have is refused;
 - text a Bash command writes into such a file (a here-document, `echo` or `printf` redirected, piped
   into `tee`, or the replacement of a `sed -i` or `perl -i -p` substitution), read by `commandline`,
-  shared with the other hooks.
+  shared with the other hooks;
+- a foreground Bash command line itself (including a here-document it runs as shell commands), where
+  the refusal names only the shape and never quotes text from the command.
 
-The command line given to the Bash tool is not read for this, with one exception below. Single quotes, a
-quoted here-document, a comment
+Single quotes, a quoted here-document, a comment
 and an escaped `\\$?` are text. `rc=$?` on its own statement, a plain `"$?"`, a `$?` before the
 substitution, a `$?` inside a substitution of its own and a `$?` inside `$(( ... ))` with no substitution
 before it go through. Text with no `$?` or `${?` in it (a Write's, or the file's after an Edit) is not
@@ -807,6 +808,26 @@ def piped_status_why(shape: str) -> str:
     )
 
 
+def substituted_status(command: str) -> bool:
+    """Whether a typed command reads `$?` after a command substitution in the same simple command,
+    directly or inside a here-document that runs as shell commands."""
+    if not any(r in command for r in READS):
+        return False
+    return bool(stale_lines(command) or any(stale_lines(body) for body in _bodies_that_run(command)))
+
+
+def substituted_status_why() -> str:
+    """Refusal for a foreground Bash command line that reads `$?` after a command substitution.
+    Like `piped_status_why`, it names only the shape and never quotes any text from the command."""
+    return (
+        "this command reads $? after a command substitution in the same command. "
+        "The substitution runs first, so $? is its status (0 for $(date)), not the status of the command "
+        "before it. Save the status on its own statement first, cmd; rc=$? and then use $rc. "
+        "If you meant the status of the substitution itself, save it the same way, out=$(cmd); rc=$? "
+        "(This refusal names only the shape it found, never any text from the command.)"
+    )
+
+
 def background_refusal(payload: dict) -> str | None:
     """Why a Bash call run in the background is refused for a gate whose exit it hides, or None."""
     if payload.get("tool_name") != "Bash":
@@ -834,14 +855,16 @@ def check(payload: dict) -> str | None:
     """Why this tool call is refused, or None."""
     hits = findings(payload)
     if not hits:
-        # ⛔ A STATUS READ AFTER A PIPE IN A PLAIN TYPED COMMAND. This is the one check here that reads a
-        # foreground Bash command line, and it was switched on deliberately after a case where a gate was
-        # checked with a piped command, its status read on the next line, and the check reported success for
-        # a command that had failed. The other checks read files, so they may quote the line; this one reads
-        # whatever anybody types, so piped_status returns a SHAPE and the reason quotes nothing.
-        if (payload.get("tool_name") or "") == "Bash" and not payload.get("tool_input", {}).get("run_in_background"):
-            if (shape := piped_status(payload.get("tool_input", {}).get("command") or "")):
+        # ⛔ PLAIN TYPED FOREGROUND COMMANDS. Unlike the file checks above, these read whatever anybody
+        # types, so they may meet secrets on the command line; both refusals name only the shape and never
+        # quote any text from the command.
+        ti = payload.get("tool_input") or {}
+        if (payload.get("tool_name") or "") == "Bash" and not ti.get("run_in_background"):
+            command = str(ti.get("command") or "")
+            if (shape := piped_status(command)):
                 return piped_status_why(shape)
+            if substituted_status(command):
+                return substituted_status_why()
         return background_refusal(payload)
     path, n, line = hits[0]
     shown = line.strip()
