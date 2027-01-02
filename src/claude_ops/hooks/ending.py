@@ -9,7 +9,8 @@ that looks exactly like a call it judged and found nothing in. So every judging 
         ...
 
 An error nobody expected gives an `Unjudged`, which is the exit code 0 for a hook that runs alone. The hook chain
-(`claude_ops.hooks.chain`) knows it, leaves a note, and refuses the calls the hook's `when_broken` names.
+(`claude_ops.hooks.chain`) knows it, leaves a note, and refuses the calls the hook's `when_broken` names. `kind` names
+such an error by its type, with the file and the line where it was raised for the note.
 
 `fault` is for something the hook can go on without, a rule whose pattern does not compile for example. The hook
 judges the call with all it has. When that refuses nothing, the call counts as not judged.
@@ -19,12 +20,47 @@ nobody reads a note, and 0 would mean "checked" or "this is the whole list". `en
 that ask for such an answer. An error then leaves the program as it is, and a `fault` is printed and exits 1."""
 from __future__ import annotations
 
+import contextlib
 import functools
 import os
+import re
 import sys
 from collections.abc import Callable
 
 _fault: str | None = None
+
+
+class Kind(str):
+    """The name of an error's type, and `where` it was raised, as "file.py:12" or "" when that is not known. It compares
+    and prints as the bare name, and only the note of the hook chain adds the place."""
+    where: str = ""
+
+
+def kind(error: BaseException, below: int = 0) -> Kind:
+    """The kind of `error`. The place is the deepest line inside this package, else the deepest line of all, because a
+    line of the standard library says little about the input that broke it. `below` leaves out that many of the outermost
+    lines, for a caller that only runs somebody else's code. Nothing else of the error is read, because its
+    message and the values around it can hold the call. Never raises."""
+    said = Kind(type(error).__name__)
+    with contextlib.suppress(Exception):
+        tb, place = error.__traceback__, None
+        for _ in range(below):
+            tb = tb.tb_next or tb if tb else None
+        inside = False
+        while tb is not None:
+            ours = _of_this_package(tb.tb_frame.f_globals)
+            if ours or not inside:
+                place, inside = (tb.tb_frame.f_code.co_filename, tb.tb_lineno), ours
+            tb = tb.tb_next
+        if place and isinstance(place[1], int):
+            said.where = f"{re.sub(r'[^A-Za-z0-9_.-]', '_', os.path.basename(place[0]))[:60]}:{place[1]}"
+    return said
+
+
+def _of_this_package(names: dict) -> bool:
+    """By the module's name and not its path. A module run with `-m` is called __main__, and its spec has the real name."""
+    name = getattr(names.get("__spec__"), "name", None) or names.get("__name__")
+    return str(name).partition(".")[0] == __name__.partition(".")[0]
 
 
 class Unjudged(int):
@@ -84,6 +120,6 @@ def ends(main: Callable[..., int] | None = None, *, by_hand: tuple[str, ...] = (
         try:
             rc = main(*args, **kwargs)
         except Exception as e:  # noqa: BLE001 - the one place where a judging hook catches what it did not expect
-            return Unjudged(type(e).__name__)
+            return Unjudged(kind(e, below=1))
         return Unjudged(_fault) if _fault and not rc else rc
     return ended

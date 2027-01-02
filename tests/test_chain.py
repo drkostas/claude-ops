@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import re
 import signal
 import stat
 import subprocess
@@ -10,7 +11,7 @@ import time
 
 import pytest
 
-from claude_ops.hooks import chain
+from claude_ops.hooks import chain, ending
 
 ALLOW = '''
 import json, sys
@@ -207,11 +208,83 @@ def test_a_skipped_step_leaves_a_note_that_never_holds_the_call(hooks, tmp_path)
     for _ in range(2):
         assert chain.chain(call("a very private word"), steps, str(state)) == (0, "", "")
     got = notes(state)
-    assert {n: b["why"] for n, b in got.items()} == {
+    assert {n: b["why"].partition(" at ")[0] for n, b in got.items()} == {
         "h_broken": "RuntimeError", "h_exit2": "exit 2 without a reason", "no_such_module": "ModuleNotFoundError",
         "gone": "FileNotFoundError", "slow.sh": "TimeoutExpired"}
     assert all(b["broken"] and b["skipped"] == b["hour"] == 2 for b in got.values())
     assert "private" not in "".join(p.read_text() for p in state.iterdir())
+
+
+PRIVATE = "a-very-private-word"
+PARSES = '''
+import json, sys
+from claude_ops.hooks import ending
+def deep(words):
+    raise IndexError("no word in " + words)
+def main(argv=None):
+    deep(json.load(sys.stdin)["tool_input"]["command"])
+'''
+
+
+@pytest.mark.parametrize("ends", ["", "@ending.ends\n"], ids=["plain", "through ending"])
+def test_a_note_says_where_a_step_raised_and_nothing_of_the_call(hooks, tmp_path, ends):
+    state = tmp_path / "state"
+    (hooks[0] / "h_parses.py").write_text(PARSES.replace("def main", ends + "def main"))
+    step = {"module": "h_parses", "when_broken": {"input": "push"}}
+    assert chain.chain(call(f"ls {PRIVATE}"), [step], str(state)) == (0, "", "")
+    assert notes(state)["h_parses"]["why"] == "IndexError at h_parses.py:5"
+    rc, _, err = chain.chain(call(f"git push {PRIVATE}"), [step], str(state))
+    assert rc == 2 and err.startswith("Blocked: the check h_parses cannot run (IndexError), and this call")
+    kept = "".join(p.read_text() for p in state.iterdir())
+    assert PRIVATE not in kept and "no word in" not in kept and "deep" not in kept and "git push" not in kept
+
+
+def test_the_place_is_the_deepest_line_of_this_package(hooks, tmp_path):
+    """The line of the standard library that raised says little, and the line here that called it says much."""
+    (hooks[0] / "h_reads.py").write_text("from claude_ops.hooks import chain\n"
+                                         "def main(argv=None):\n    chain._every_step('no json')\n")
+    state = str(tmp_path / "state")
+    chain.chain(call(), [{"module": "h_reads"}], state)
+    line = chain._every_step.__code__.co_firstlineno + 1
+    assert notes(state)["h_reads"]["why"] == f"JSONDecodeError at chain.py:{line}"
+
+
+def test_a_place_that_cannot_be_read_leaves_the_kind_alone(tmp_path):
+    class Odd(Exception):
+        @property
+        def __traceback__(self):
+            raise RuntimeError(PRIVATE)
+    for error in (Odd(PRIVATE), ValueError(PRIVATE)):                 # the second was never raised, so it has no lines
+        got = ending.kind(error)
+        assert got == type(error).__name__ and got.where == ""
+    chain.note(str(tmp_path / "s"), "x", ending.kind(ValueError(PRIVATE)))
+    assert notes(tmp_path / "s")["x"]["why"] == "ValueError"
+
+
+def test_an_error_of_the_chain_itself_says_where(hooks, tmp_path, monkeypatch):
+    state, f = tmp_path / "state", tmp_path / "chain.json"
+    f.write_text('{"steps": []}')
+    monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
+
+    def breaks(*_):
+        raise KeyError(PRIVATE)
+    monkeypatch.setattr(chain, "chain", breaks)
+    assert chain.main(["--config", str(f), "--state", str(state)]) == 0
+    assert re.fullmatch(r"KeyError at chain\.py:\d+", notes(state)["chain"]["why"])
+    f.write_text("no json")
+    chain.config(["--config", str(f)], str(state))
+    assert re.fullmatch(r"JSONDecodeError at chain\.py:\d+", notes(state)["config"]["why"])
+
+
+def test_the_chain_as_a_program_knows_its_own_lines(hooks, tmp_path):
+    """Run with -m the module is called __main__, and its lines are still lines of this package."""
+    state, f = tmp_path / "state", tmp_path / "chain.json"
+    f.write_text(json.dumps({"steps": [{"command": ["/nowhere/gone"]}]}))
+    p = subprocess.run([sys.executable, "-m", "claude_ops.hooks.chain", "--config", str(f), "--state", str(state)],
+                       input=call(PRIVATE), capture_output=True, text=True, timeout=60,
+                       env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+    assert (p.returncode, p.stdout, p.stderr) == (0, "", "")
+    assert re.fullmatch(r"FileNotFoundError at chain\.py:\d+", notes(state)["gone"]["why"])
 
 
 def test_a_step_that_works_again_says_so_once_and_its_note_goes_after_a_week(hooks, tmp_path):
@@ -223,7 +296,7 @@ def test_a_step_that_works_again_says_so_once_and_its_note_goes_after_a_week(hoo
     for _ in range(3):
         chain.chain(call(), [{"module": "h_mended"}], str(state))
     note = state / "h_mended.log"
-    assert [ln.split(" ", 1)[1] for ln in note.read_text().splitlines()] == ["ModuleNotFoundError", chain.WORKS]
+    assert [ln.split(" ")[1] for ln in note.read_text().splitlines()] == ["ModuleNotFoundError", chain.WORKS]
     got = notes(state)["h_mended"]
     assert not got["broken"] and got["hour"] == 1
     old = int(note.read_text().split()[0]) - chain.NOTE_KEEP_S - 60

@@ -365,7 +365,7 @@ def main(argv: list[str] | None = None) -> int:
         repos, message = config(argv)
         why = check(payload, repos)
     except Exception as e:  # noqa: BLE001 - the approval list below is judged all the same
-        ending.fault(type(e).__name__)
+        ending.fault(ending.kind(e))
         why = None
     if why:
         print(f"Blocked: {why}. This repository merges only through its ship script, which runs the "
@@ -376,7 +376,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         gate = approval_config(argv)
     except Exception as e:  # noqa: BLE001 - no list can be read, so none is set
-        ending.fault(type(e).__name__)
+        ending.fault(ending.kind(e))
         gate = None
     if not gate:
         return 0
