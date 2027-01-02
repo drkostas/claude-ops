@@ -695,8 +695,9 @@ def run_cases(config: dict, path: str) -> int:
 
 def past_calls(root: str, since: str, until: str, stops: bool = False):
     """Each tool call of the conversation files under `root`, once, as a payload. With `stops` also a `Stop` payload at
-    each end of a turn: `transcript_path`, `last_assistant_message`, and `transcript_lines`, how many lines the file
-    had then, past which a function must not read."""
+    each end of a turn, with `last_assistant_message`. Both name the conversation: `transcript_path`, and
+    `transcript_lines`, how many lines the file had then, past which a function must not read. A call in a helper's
+    file also has `agent_id`, as a live call of a helper does."""
     seen: set[str] = set()
     stopped: set[str] = set()  # a resumed or copied conversation holds the same turns again
     try:
@@ -704,7 +705,8 @@ def past_calls(root: str, since: str, until: str, stops: bool = False):
     except ValueError:
         oldest = 0.0
     for path in glob.iglob(os.path.join(os.path.expanduser(root), "**", "*.jsonl"), recursive=True):
-        turns = stops and f"{os.sep}subagents{os.sep}" not in path  # a helper's turn is no turn of a session
+        helper = f"{os.sep}subagents{os.sep}" in path
+        turns = stops and not helper                                # a helper's turn is no turn of a session
         said = None  # the last words of the session in this turn, and where they stand
 
         def stop(last):
@@ -745,7 +747,9 @@ def past_calls(root: str, since: str, until: str, stops: bool = False):
                         if block.get("type") == "tool_use" and block.get("id") not in seen:
                             seen.add(block.get("id"))
                             yield {"hook_event_name": BEFORE, "tool_name": block.get("name"),
-                                   "tool_input": block.get("input"), "cwd": entry.get("cwd")}
+                                   "tool_input": block.get("input"), "cwd": entry.get("cwd"),
+                                   "transcript_path": path, "transcript_lines": number,
+                                   **({"agent_id": os.path.basename(path)[:-len(".jsonl")]} if helper else {})}
         except OSError:
             continue
         if said and since <= said[2] < until and said[4] not in stopped:
