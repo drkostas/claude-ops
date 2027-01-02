@@ -40,10 +40,10 @@ with `say`. A `moment` takes the conditions of `claude_ops.hooks.rule_moments` (
   All flows of one call share `total_seconds`, 3 by default. The flows that hold run first, each group in the file's
   order, and the ones that only count get what is left of it, together at most 1 second. A flow that got no time is logged
   with `skipped`.
-- `once`: minutes, for a flow on a message that must never be lost. When the same session was held at the same tool
-  within that time, by any flow, this one lets the call through and the log says `held_before`. It also lets it
-  through when the log cannot be read or written, or nobody knows which session calls, because then a second hold could
-  not be told from the first.
+- `once`: minutes, for a flow on a message that must never be lost. When a flow with `once` refused the same
+  session at the same tool within that time (at most 1440), this one lets the call through and the log says
+  `held_before`. It also lets it through while it is broken, when the log cannot be read or written, and when nobody
+  knows which session calls, because then a second hold could not be told from the first.
 - `broken`: what happens while it cannot run, `passes` (the default) or `holds`. With `holds` it refuses only the
   calls that `when_broken` names, as in a hook chain: `{"tools": "Bash", "input": "\\\\bgit push\\\\b"}`. Every entry
   needs an `input` pattern. Without one the flow passes while broken and is listed as broken.
@@ -469,7 +469,7 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
                     said = None
             else:
                 result = "held" if holds else "would_hold"
-                if holds and "once" in spec:
+                if holds and "once" in spec and call.event == BEFORE:
                     if _held_lately(log, session, call.tool, float(spec["once"])):
                         result = "held_before"
                     else:
@@ -481,19 +481,21 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
             raise
         except BaseException as e:  # noqa: BLE001 - one broken flow, also one that exits, must not stop the others
             result = "broken"
-            if isinstance(spec, dict) and spec.get("broken") == "holds" and spec.get("mode") == "holds" \
+            if isinstance(spec, dict) and spec.get("broken") == "holds" and spec.get("mode") == "holds" and "once" not in spec \
                     and not (alarm or (commented and exit_by_comment)) and _guards(spec, call):
                 refusals.append(f"{name}: the check cannot run ({type(e).__name__})")
                 exits.append(exit_by_comment)
         lines.append({"at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "session": session,
                       "flow": name,
                       "tool": call.tool, "result": result, "ms": round((time.monotonic() - began) * 1000, 1)})
+        if result == "held" and "once" in spec and call.event == BEFORE:
+            lines[-1]["once"] = True
         if skipped:  # never run, which is not the same fault as a flow that failed
             lines[-1]["skipped"] = "holds" if holds else "counts"
     if not _write(log, lines) and once:
         # a hold that nobody can remember would come again at each try
         refusals, exits = ([x for n, x in enumerate(kept) if n not in once] for kept in (refusals, exits))
-    elif refusals and len(once) == len(refusals):
+    elif once and len(once) == len(refusals):
         refusals.append("Repair it and send it again. It is held only once.")
     # the sentence about the comment is for a call that the comment would let pass whole
     if refusals and all(exits) and call.event == BEFORE and call.tool == "Bash":
@@ -520,17 +522,19 @@ def _write(log: str, lines: list[dict]) -> bool:
             for old in glob.glob(f"{glob.escape(stem)}-????-??-??{end}"):
                 if old < oldest:
                     os.unlink(old)
-        with open(path, "a", encoding="utf-8") as f:
-            f.write("".join(json.dumps(x) + "\n" for x in lines))
+        with open(path, "ab+") as f:
+            # a line that a full disk or an ended writer cut would swallow the first one of these
+            cut = f.seek(0, os.SEEK_END) and (f.seek(-1, os.SEEK_END), f.read(1))[1] != b"\n"
+            f.write(("\n" if cut else "").encode() + "".join(json.dumps(x) + "\n" for x in lines).encode())
         return True
     except (OSError, TypeError, ValueError):
         return False  # a log that cannot be written stops no call
 
 
 def _held_lately(log: str, session: str, tool: str, minutes: float) -> bool:
-    """Whether this session was held at this tool in the last minutes, and also True when nobody can know it."""
-    if not minutes > 0:
-        raise ValueError("`once` is a number of minutes")
+    """Whether a flow with `once` refused this session at this tool in the last minutes, and also True when nobody can know it."""
+    if not 0 < minutes <= 24 * 60:
+        raise ValueError("`once` is a number of minutes, at most a day")
     if not session:
         return True
     now = datetime.datetime.now().astimezone()
@@ -550,11 +554,11 @@ def _held_lately(log: str, session: str, tool: str, minutes: float) -> bool:
             try:
                 x = json.loads(row)
                 if datetime.datetime.fromisoformat(x["at"]) < since:
-                    older = True
-                    break
-                if x["result"] == "held" and x["session"] == session and x["tool"] == tool:
+                    older = True  # no end of the search: a clock that was wrong for a moment leaves such a row
+                    continue
+                if x["result"] == "held" and x.get("once") and x["session"] == session and x["tool"] == tool:
                     return True
-            except (ValueError, KeyError, TypeError):
+            except (ValueError, KeyError, TypeError, AttributeError):
                 continue
         if size > LOG_TAIL and not older:
             return True
