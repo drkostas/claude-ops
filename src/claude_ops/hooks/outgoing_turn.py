@@ -7,7 +7,7 @@ conversation (`transcript_path` of the payload), 4 million bytes unless the sett
   `Read` of the file, or a tool whose answer showed a picture and whose call names the file.
 - `page_seen`: a page that the session stored and now sends, when it saw no picture at all since the page last changed.
 - `sourced`: a sentence that says what state a named thing is in ("#12 is merged", "app.py is fixed") while no result,
-  call or message of the conversation names that thing, an address that stands nowhere in it, and a sentence that only
+  call or message of the conversation names that thing, an address that stands nowhere in its newest 40 million bytes, and a sentence that only
   announces a check.
   With `turn` in its settings a state needs a reading since the newest message to the session.
 - `counted`: a number that stands nowhere in the conversation, and a percentage that does not say of what.
@@ -26,6 +26,7 @@ conversation (`transcript_path` of the payload), 4 million bytes unless the sett
     "kinds": {"look": {"type": "reader", "model": "haiku"}, "other": {}}     a kind stands before a colon in `description`,
                                                        and the model "*" means that one has to be named.
                                                        `type` may be a list
+    "built": ["https://maps.example.org/search?"]          starts of addresses that are made from words, and read nowhere
     "own_model": ["web-reader"]                            types of helpers that bring their model with them
     "asked": {"Workflow": "\\\\brun a workflow\\\\b"}          what the user must have written before this tool starts
 
@@ -35,6 +36,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import html
 import json
 import os
 import re
@@ -83,6 +85,8 @@ _PERCENT = re.compile(r"(?<!\b100)(?<!\b100 )(?<=\d)\s?(?:%|percent\b|per cent\b
 _BASE = re.compile(r"\b(?:of|from|than|between|by|over|above|below)\b|\b(?:at|to)\s+(?=\d)", re.I)
 #: unknown numbers after which a text is judged by what was found so far
 MOST_LOOKED = 50
+#: addresses of one text that are judged, and the unknown ones among them that are searched far back
+MOST_LINKS, MOST_FAR = 1000, 25
 #: smaller numbers are counted by eye, and stand in nearly every result anyway
 SMALL = 12
 
@@ -141,7 +145,10 @@ def read_before(found: list[dict], call: flows.Call) -> str:
         for b in _blocks(record):
             kind = b.get("type")
             if kind == "tool_result":
-                parts.append(_text(b.get("content")))
+                # a send that these checks refused gets its own words back
+                words = _text(b.get("content"))
+                if "nothing you read" not in words or not _refused(b):
+                    parts.append(words)
             elif kind == "tool_use" and str(b.get("name")) not in call.settings.get("texts", {}):
                 parts.append(json.dumps(b.get("input"), ensure_ascii=False))
             elif kind == "text" and record.get("type") == "user":
@@ -359,16 +366,41 @@ def _names(read: str, thing: str) -> bool:
 
 
 def _opened(read: str, address: str) -> bool:
-    """Whether what was read holds this address, with or without its last slash or what stands after a question mark."""
-    address = address.rstrip("/")
-    if "/" not in address.partition("://")[2]:
-        return address in read
+    """Whether what was read holds this address, with or without its last slash and the place on its page."""
     at = read.find(address)
+    bare = "/" not in address
     while at >= 0:
-        if re.match(r"/?(?![\w/=&%#-])", read[at + len(address):at + len(address) + 2] + " "):
+        before, after = read[max(0, at - 4):at], read[at + len(address):at + len(address) + 2]
+        whole = before.endswith("://") or before.lower() == "www." or not re.search(r"[\w./-]\Z", before)
+        if whole and (re.match(r"(?![\w-]|\.\w)", after + " ") if bare else re.match(r"/?(?![\w/=&%-])", after + " ")):
             return True
         at = read.find(address, at + 1)
     return False
+
+
+def _spelled(text: str) -> str:
+    """Text whose addresses are written in one way, however a tool escaped them."""
+    text = text.replace("\\/", "/").replace("\\u0026", "&")
+    for _ in range(2):
+        text = html.unescape(text)
+    # %20 and its like stay, because a space or a comma would end the address there
+    text = re.sub(r"(?:%[89A-Fa-f][0-9A-Fa-f])+", lambda m: urllib.parse.unquote(m.group(0)), text)
+    text = re.sub(r"://[\w.:@-]*[A-Z][\w.:@-]*", lambda m: m.group(0).lower(), text)
+    return re.sub(r"/(?=[#?])", "", text)
+
+
+def _page(address: str) -> str:
+    """An address in that one way, without `https://www.`. The place on its page stays when it names a thing of its own
+    (#comment-1234, #inbox/a) and goes when it is a heading or a line (#step-2, #L120)."""
+    page, _, place = _spelled(re.sub(r"\A(?:https?://)?(?:www\.)?", "", address, flags=re.I)).partition("#")
+    host, slash, rest = page.rstrip("/").partition("/")
+    return host.lower() + slash + rest + (f"#{place}" if re.search(r"[/!]|\d{3}", place) and not re.match(r"L\d+(?:-L?\d+)?\Z", place) else "")
+
+
+def _piece(page: str) -> str:
+    """The longest plain word of an address, which stands the same way in every spelling of it, or its host."""
+    host, _, rest = page.partition("/")
+    return max(re.findall(r"[A-Za-z0-9_-]+", re.sub(r"%\w\w", " ", rest)), key=len, default="") or host
 
 
 def _claims(s: str, state: re.Match) -> bool:
@@ -388,7 +420,9 @@ def sourced(call: flows.Call):
     lately, source = ("lately", found) if turn is None else ("in this turn", turn)
     worked = any(transcript.is_tool_result(x) for x in source)
     told = " ".join(_told(_said_to_it(x)) for x in source)
-    read, before, faults = None, None, []
+    read, faults, linked, unread = None, [], {}, []
+    built = call.settings.get("built")
+    built = tuple(x for x in built if isinstance(x, str) and x) if isinstance(built, list) else ()
     for _name, where, text in parts:
         for s in outgoing.sentences(outgoing.own(text)):
             if m := _ANNOUNCES.search(s):
@@ -408,10 +442,22 @@ def sourced(call: flows.Call):
                     faults.append(f"{where} says what state {t} is in, and nothing you read {lately} names {t}. Read it now and write what it says.")
         for m in outgoing._URL.finditer(text):
             address = m.group(0).rstrip(".,;:!?*_")
-            before = read_before(found, call) if before is None else before
-            if len(faults) < MOST_NAMED and not _opened(before, address):
-                faults.append(f"{where} has the address {outgoing._shown(address, 90)}, which stands in nothing you read lately. Open it, or "
-                              "take the one that a tool gave you.")
+            if len(linked) < MOST_LINKS and not address.startswith(built):
+                linked.setdefault(_page(address), (address, where))
+    if linked:
+        before = read_before(found, call)
+        unread = [p for p in linked if not _opened(before, p)]
+    if unread:
+        before = _spelled(before)
+        unread = [p for p in unread if not _opened(before, p)][:MOST_FAR]
+    if unread:
+        # only now the long way back and every spelling: a page that was read hours ago is still one that was read
+        pieces = {_piece(p) for p in unread}
+        hosts = [x for x in pieces if x in unread]
+        far = _spelled(read_before(records(call, FAR, lambda line: any(x in line for x in pieces) or bool(hosts) and any(
+            x in line.lower() for x in hosts)) or [], call))
+        faults += [f"{linked[p][1]} has the address {outgoing._shown(linked[p][0], 90)}, which stands in nothing you read. Open it, or take the "
+                   "one that a tool gave you." for p in unread if not _opened(far, p)]
     return _answer(faults[:MOST_NAMED])
 
 
