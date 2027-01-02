@@ -37,30 +37,39 @@ THE CONFIG is one JSON object:
   same lists about the files that were really changed
 - `unclear`: who gets a card without a known kind or check, or with something missing. Whoever wrote it knows why (else `last`)
 - `waited`: {"right": 8, "of": 10}, what a worker needs in real jobs before it may do one that somebody waits for
-- `caches`: patterns of files that a tool writes for itself and can always write again. `after` deletes them and never trusts them,
-  so name nothing here that you would miss. The list takes the place of the default, which is `CACHES`
+- `caches`: patterns of hidden files that may change, in place of the default, `CACHES`. Name only what no check can read. With []
+  nothing may change, which suits a worker that starts no program
 - `newer` (0.9): what a result is worth once the next one is there. `again_every` (10): a worker that was left out gets one job again
 
 `needs` names conditions such as "helpers-are-checked". The caller says which hold (`held`), and one nobody spoke of does not hold.
 Whatever is unknown, missing or wrong in a card never sends the job to a cheap worker.
 
-FILES THAT GIT IGNORES, such as .env or a local setting, show in no diff, and a check can read them all the same. So `before` keeps
-what lies there, and `after` calls a try wrong when one of them is new, changed or gone. What is kept is each path with a digest of
-the file's size, times and number on the disk. The content is never opened, so no secret and no digest of one reaches the results.
-A folder with more than `MANY` such files is kept as one digest. The list is taken after the check ran once, so what the check wrote
-itself is in it. A check that writes other ignored files each time needs a fresh copy, and a new `before`, for each try.
-Caches are no exception that is trusted. Python runs a planted .pyc whose header fits its source, and pytest, mypy and ruff believe
-what their caches say, so `after` deletes `caches` before the check runs. Any other name, also inside __pycache__, counts as a change.
-When no `before` saw the folder, nothing is known about these files, and `after` raises an error and keeps no result.
-Nothing of this holds for the last worker of the kind or of the config.
+HIDDEN FILES. A file that git ignores, such as .env, shows in no diff, and a check can read it all the same. So can one in a
+repository inside the folder, in a submodule, or one that the index is told to leave alone. `before` keeps a digest of every file that
+git does not list, and `after` calls a try wrong when one is new, changed or gone. The digest covers the size, times and number on
+the disk. The content is never opened, so no secret and no digest of one reaches the results. Above `MANY` files the largest folders
+are kept as one digest each. The list is taken after the check ran once. A check that writes other hidden files each time needs a
+fresh copy, and a new `before`, for each try.
+A try is also wrong when .git is not as `before` saw it: its hooks, its info folder, or a setting that holds there. Such a setting can
+name a program that git starts, so this is looked at first, and git runs here without hooks and without a file watcher.
+The folder has to be the top of its checkout, and `after` has to run in the folder that `before` saw. Otherwise nothing is known about
+these files, and `after` raises an error and keeps no result. A second `before` for a job does not take a changed folder for a new start.
+Nothing of this refuses the last worker of the kind or of the config.
+
+CACHES. Python runs a planted .pyc whose header fits its source, and pytest, mypy and ruff believe what their caches say. So the check
+runs with an environment that sends all four to an empty temporary folder, and a cache in the folder may change because nobody reads
+it. Nothing in the folder is deleted.
 
 NOT COVERED, so look at it yourself:
 
+- A check that drops its environment, such as python -I or env -i, reads the caches of the folder again. Set `caches` to [] for it.
+- A worker's own code can open a cache in the folder by its name, and it can do anything while the check runs it.
 - A job of a kind without `test_first` whose card names no `from`. Nobody can see what was changed there, so only its check counts.
 - A folder named like a file. `choose` takes shop.d in `writes` for a file, so a guarded file in such a folder does not keep the job
   from a cheap worker. `after` still finds the guarded file when it was changed, if the start of the job is known.
-- What lies outside the folder, also behind a link, in its .git folder, or ignored inside a submodule.
-- What the worker's own code does while the check runs it.
+- What lies outside the folder, also behind a link, and the settings of a submodule. The hooks and the info folder of a linked
+  worktree lie outside too.
+- A forged index or object in .git, and what an earlier job left in a folder that is used again.
 
 THE CHOICE. For each order of cheap workers it adds the price of the first, the price of the second times how often the first is
 wrong, and so on to the last worker, and takes the lowest sum. How likely a worker is right comes from `expected`, and `learn`
@@ -79,16 +88,19 @@ import itertools
 import json
 import os
 import re
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import unicodedata
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-#: what a tool writes for itself and can always write again. `after` deletes these files before the check
+#: hidden files that may change, because `_elsewhere` keeps every tool from reading them
 CACHES = ("__pycache__/*.pyc", ".pytest_cache/*", ".mypy_cache/*", ".ruff_cache/*")
-#: a folder that git ignores and that holds more files than this is kept as one digest
+#: how many hidden files are kept one by one
 MANY = 200
 #: how many jobs of a trial count beside the real results, at most
 TRIAL_WEIGHS = 10
@@ -495,8 +507,25 @@ def to_read(config: dict, file: "Path | str") -> list[dict]:
 
 # ---- the check, before and after ----
 
+def _elsewhere(env: "dict | None", place: str) -> dict:
+    """The environment for a check, in which Python, pytest, mypy and ruff keep their caches in `place` and read none in the folder."""
+    env = dict(os.environ if env is None else env)
+    options = [env.get("PYTEST_ADDOPTS", ""), "-o", shlex.quote(f"cache_dir={place}/pytest")]
+    return {**env, "PYTHONPYCACHEPREFIX": f"{place}/python", "MYPY_CACHE_DIR": f"{place}/mypy", "RUFF_CACHE_DIR": f"{place}/ruff",
+            "PYTEST_ADDOPTS": " ".join(x for x in options if x)}
+
+
 def _run(argv: list[str], folder: Path, seconds: float, env: "dict | None") -> "int | None":
-    """The check's exit code, or None when it did not end in time. It and what it started are ended then."""
+    """The check's exit code, or None when it did not end in time. It starts with empty caches in a temporary folder."""
+    place = tempfile.mkdtemp(prefix="pick-worker-")
+    try:
+        return _wait(argv, folder, seconds, _elsewhere(env, place))
+    finally:
+        shutil.rmtree(place, ignore_errors=True)
+
+
+def _wait(argv: list[str], folder: Path, seconds: float, env: dict) -> "int | None":
+    """The exit code, or None when it did not end in time. It and what it started are ended then."""
     p = subprocess.Popen(argv, cwd=folder, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
     try:
@@ -509,8 +538,17 @@ def _run(argv: list[str], folder: Path, seconds: float, env: "dict | None") -> "
 
 
 def _git(folder: Path, *args: str) -> str:
-    return subprocess.run(["git", "-C", str(folder), *args], check=True, capture_output=True, text=True,
-                          errors="surrogateescape").stdout
+    """What git says. It starts no hook and no file watcher, and it writes nothing."""
+    safe = ("core.fsmonitor=false", "core.untrackedCache=false", f"core.hooksPath={os.devnull}")
+    return subprocess.run(["git", "-C", str(folder), *(x for c in safe for x in ("-c", c)), *args], check=True, capture_output=True,
+                          text=True, errors="surrogateescape",
+                          env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1"}).stdout
+
+
+def _not_the_top(folder: Path) -> str:
+    """Why this folder is not the top of its checkout, or "". git names its files from the top, so below it every path would be wrong."""
+    top = _git(folder, "rev-parse", "--show-toplevel").rstrip("\n")
+    return "" if os.path.realpath(top) == os.path.realpath(folder) else "the folder is not the top of its checkout"
 
 
 def _hashes(folder: Path, paths: list[str]) -> dict[str, "str | None"]:
@@ -527,17 +565,20 @@ def before(card: dict, config: dict, file: "Path | str", folder: "Path | str", *
            env: "dict | None" = None) -> dict:
     """Run the check in the untouched folder. It has to fail with one of the codes in `red`, because a check that passes
     already, or that cannot even start, says nothing about the job. Do it again in every fresh copy. It also keeps what lies in the
-    files that git ignores (`ignored`), for every kind of job, when the folder is clean and at the commit that the card names."""
+    files that git does not show (`hidden`), for every kind of job, when the folder is clean and at the commit that the card names."""
     if strange := unclear(card, config):
         raise ValueError(strange)
     folder, argv, how = Path(folder), command(card, config), config["checks"][card["check"]["name"]]
-    tests, why, commit, ignored = _hashes(folder, card.get("tests", [])), "", None, None
+    tests, why, commit, hidden = _hashes(folder, card.get("tests", [])), "", None, None
     try:
         commit = _git(folder, "rev-parse", "HEAD").strip()
         if len(start := card.get("from", "")) < 7 or not commit.startswith(start):
             unfit = f"the folder is at {commit[:12]} and the card starts from {start or 'nowhere'}"
-        else:
-            unfit = "the folder already has changes" if _changed(folder, commit) else ""
+        elif not (unfit := _not_the_top(folder)):
+            if _changed(folder, commit):
+                unfit = "the folder already has changes"
+            elif (earlier := _looked(load(file), card, folder)) and _differs(earlier, _hidden(folder, config, list(earlier["folders"]))):
+                unfit = "files that git does not show changed since the last look, so this needs a fresh copy"
     except (subprocess.CalledProcessError, OSError):
         unfit = "the folder is no git checkout, so nobody could see what a worker changes"
     if missing := [p for p, h in tests.items() if h is None]:
@@ -555,11 +596,11 @@ def before(card: dict, config: dict, file: "Path | str", folder: "Path | str", *
                    "" if code in how.get("red", [1]) else f"the check ended with {code}, which is no failed test")
     if not unfit:
         try:
-            ignored = _ignored(folder, config)[0]
+            hidden = _hidden(folder, config)
         except (subprocess.CalledProcessError, OSError) as e:
-            why = why or f"the files that git ignores could not be listed ({type(e).__name__})"
+            why = why or f"the files that git does not show could not be listed ({type(e).__name__})"
     return _add(file, {"event": "before", "id": card["id"], "kind": card["kind"], "red": not why, "why": why, "exit": code,
-                       "commit": commit, "check": argv, "tests": tests, "ignored": ignored})
+                       "commit": commit, "check": argv, "tests": tests, "hidden": hidden})
 
 
 def _changed(folder: Path, commit: str) -> list[str]:
@@ -571,7 +612,7 @@ def _is_cache(config: dict):
     """A function that says whether a path is one of `caches`, in any folder."""
     globs = config.get("caches", CACHES)
     if not isinstance(globs, (list, tuple)) or not all(isinstance(g, str) and re.search(r"\w", g) for g in globs):
-        raise BadConfig("caches is a list of patterns, and each has to name something, because these files are deleted")
+        raise BadConfig("caches is a list of patterns, and each has to name something, because these files may change unseen")
     if not globs:
         return lambda path: False
     return re.compile("|".join(fnmatch.translate(x) for g in globs for x in (g, f"*/{g}"))).match
@@ -589,7 +630,7 @@ def _state(path: Path) -> str:
 
 def _under(folder: Path, name: str):
     """Every file below this folder as a path from `folder`. A link counts as a file and is not followed. A folder that cannot be
-    opened is named itself."""
+    opened is named itself. The checkout's own .git folder is not among them."""
     try:
         with os.scandir(folder / name) as entries:
             found = sorted((e.name, e.is_dir(follow_symlinks=False)) for e in entries)
@@ -597,57 +638,87 @@ def _under(folder: Path, name: str):
         yield name
         return
     for n, is_folder in found:
-        if is_folder:
+        if is_folder and name + n != ".git":
             yield from _under(folder, f"{name}{n}/")
-        else:
+        elif not is_folder:
             yield name + n
 
 
-def _ignored(folder: Path, config: dict, whole: "set[str] | None" = None) -> tuple[dict[str, str], list[str]]:
-    """({path: digest} of what git ignores, the caches there). A large folder is one entry that ends with a slash. `whole` names the
-    folders that an earlier look kept so, because the two can only be compared when they are kept alike."""
-    is_cache, out, caches = _is_cache(config), {}, []
-    for line in _git(folder, "--no-optional-locks", "status", "--porcelain", "-z", "--no-renames", "--ignored=matching", "-uall").split("\0"):
-        if not line.startswith("!! "):
-            continue
-        name, files = line[3:], {}
-        for p in _under(folder, name) if name.endswith("/") else [name]:
-            if is_cache(p):
-                caches.append(p)
-            else:
-                files[p] = _state(folder / p)
-        if name.endswith("/") and (len(files) > MANY if whole is None else name in whole):
-            files = {name: hashlib.sha256(b"\0".join(os.fsencode(f"{p}\0{h}") for p, h in files.items())).hexdigest()[:32]}
-        out.update(files)
-    return out, caches
+def _which(folder: Path) -> str:
+    """A digest that tells this folder from every copy of it."""
+    s = folder.stat()
+    return hashlib.sha256(repr((os.path.realpath(folder), s.st_dev, s.st_ino)).encode()).hexdigest()[:32]
 
 
-def _delete(folder: Path, files: list[str]) -> list[str]:
-    """Delete these files and the folders that are empty then, or a tool would take an empty cache for its own. Answers what is left."""
-    left = []
-    for p in files:
-        try:
-            (folder / p).unlink()
-        except OSError:
-            left.append(p)
-    for d in sorted({d for p in files for d in Path(p).parents if d != Path(".")}, key=lambda d: -len(d.parts)):
-        with contextlib.suppress(OSError):
-            (folder / d).rmdir()
-    return left
+def _git_state(folder: Path) -> str:
+    """A digest of what in .git decides which programs git starts and which files it shows. The branches' own settings are left out,
+    because other worktrees of a repository write them all the time. `git config` starts nothing that a setting names."""
+    dot, names = folder / ".git", [".git"]
+    if dot.is_dir() and not dot.is_symlink():
+        names = [".git/config", ".git/config.worktree", ".git/commondir"]
+        names += [p for d in ("info", "hooks") if (dot / d).is_dir() for p in _under(folder, f".git/{d}/") if p != ".git/info/refs"]
+    said = [x for x in _git(folder, "config", "--list", "-z").split("\0") if not x.startswith("branch.")]
+    return hashlib.sha256(repr(([(p, _state(folder / p)) for p in names], said)).encode(errors="surrogateescape")).hexdigest()[:32]
 
 
-def _ignored_change(card: dict, config: dict, lines: list[dict], folder: Path, others: set[str]) -> str:
-    """What is wrong with the files that git ignores, or "". It deletes the caches. Raises when no look before the start saw them."""
-    was = next((x for x in reversed(lines) if x.get("event") == "before" and x["id"] == card["id"]), None)
-    if not was or was.get("ignored") is None:
-        raise ValueError("nobody saw the files that git ignores before the start (`before`), so nothing is known about them")
-    try:
-        now, caches = _ignored(folder, config, {p for p in was["ignored"] if p.endswith("/")})
-    except (subprocess.CalledProcessError, OSError) as e:
-        raise ValueError("the files that git ignores could not be listed, so nothing is known about the work") from e
-    changed = [p for p in sorted({*was["ignored"], *now}) if was["ignored"].get(p) != now.get(p) and one_form(p) not in others]
-    changed += _delete(folder, [p for p in caches if one_form(p) not in others])
-    return f"it changed files that git ignores and the check can read: {', '.join(changed[:5])}" if changed else ""
+def _fold(files: list[str]) -> list[str]:
+    """The folders to keep as one digest, so that at most about `MANY` entries are left. "" is the whole folder."""
+    folds, left = [], files
+    while len(left) + len(folds) > MANY:
+        if len(folds) == 50:
+            return [""]
+        inside, at = left, ""
+        while True:
+            below: dict[str, list[str]] = {}
+            for p in inside:
+                if "/" in p[len(at):]:
+                    below.setdefault(p[:p.index("/", len(at)) + 1], []).append(p)
+            most = max(below, key=lambda d: len(below[d]), default=None)
+            if most is None or at and len(below[most]) * 2 <= len(inside):
+                break
+            inside, at = below[most], most
+        if not at:
+            return [""]
+        folds, left = [f for f in folds if not f.startswith(at)] + [at], [p for p in left if not p.startswith(at)]
+    return folds
+
+
+def _hidden(folder: Path, config: dict, folds: "list[str] | None" = None, others: "set[str] | frozenset[str]" = frozenset()) -> dict:
+    """{"folder", "git", "files": {path: digest}, "folders": {path: digest}} of what stands in the folder and git does not list. `folds`
+    names the folders that an earlier look kept as one, because two looks can only be compared when they are kept alike. The
+    caches and `others` are left out."""
+    is_cache, listed, found = _is_cache(config), set(), {}
+    for line in _git(folder, "ls-files", "-z", "-v", "-c", "-o", "--exclude-standard").split("\0"):
+        if line[:1] == "?" or line[:1].isupper() and line[0] != "S":       # git looks at no change of the others
+            listed.add(line[2:])
+    for p in _under(folder, ""):
+        if p not in listed and p != ".git" and not is_cache(p) and one_form(p) not in others:
+            found[p] = _state(folder / p)
+    folds, files = _fold(list(found)) if folds is None else list(folds), {}
+    kept: dict[str, list[str]] = {f: [] for f in folds}
+    for p, state in found.items():
+        home = next((f for f in folds if p.startswith(f)), None)
+        if home is None:
+            files[p] = state
+        else:
+            kept[home].append(f"{p}\0{state}")
+    return {"folder": _which(folder), "git": _git_state(folder), "files": files,
+            "folders": {f: hashlib.sha256(b"\0".join(os.fsencode(x) for x in v)).hexdigest()[:32] for f, v in kept.items()}}
+
+
+def _differs(was: dict, now: dict, others: "set[str] | frozenset[str]" = frozenset()) -> list[str]:
+    """The hidden files and folders that are not the same in two looks."""
+    out = [".git"] if was["git"] != now["git"] else []
+    for part in ("files", "folders"):
+        out += [p or "the folder" for p in sorted({*was[part], *now[part]}) if was[part].get(p) != now[part].get(p) and one_form(p) not in others]
+    return out
+
+
+def _looked(lines: list[dict], card: dict, folder: Path) -> "dict | None":
+    """The newest look at the hidden files of this job in this very folder."""
+    which = _which(folder)
+    return next((x["hidden"] for x in reversed(lines) if x.get("event") == "before" and x["id"] == card["id"]
+                 and (x.get("hidden") or {}).get("folder") == which), None)
 
 
 def _inside(path: str, where: list[str]) -> bool:
@@ -670,10 +741,10 @@ def after(card: dict, config: dict, file: "Path | str", folder: "Path | str", *,
     """Run the check on what the worker left in the folder and keep the result. For a kind with `test_first`, a changed test or a
     change outside `writes` is wrong before the check even runs. So is, for every kind, a changed file that stays with the last
     worker, whatever the card says. That is seen in the folder when `before` ran there or the card names `from`.
-    A file that git ignores and that is new, changed or gone since `before` makes the try of anyone but the last worker wrong, and
-    the caches there are deleted before the check runs.
-    `caller_wrote` names files that whoever gave the job wrote there, which are no work of this worker. In an ignored folder with
-    more than `MANY` files it cannot be told apart, and the try is wrong."""
+    A file that git does not show and that is new, changed or gone since `before` makes the try of anyone but the last worker wrong.
+    So does a change of what .git says.
+    `caller_wrote` names files that whoever gave the job wrote there, which are no work of this worker. In a folder that
+    `before` kept as one digest this holds for new files only."""
     folder, why, argv = Path(folder), "", command(card, config)
     if argv is None:
         raise ValueError("the card names no check that this program knows")
@@ -682,9 +753,22 @@ def after(card: dict, config: dict, file: "Path | str", folder: "Path | str", *,
     first, was = spec.get("test_first"), _proved(lines, card, config)
     if first and not was:
         raise ValueError("nobody saw this check fail before the start (`before`), so it can prove nothing now")
+    others, cheap, look = {one_form(p) for p in caller_wrote}, worker not in (config["last"], spec.get("last")), None
     if commit := _start(was, card):
-        others = {one_form(p) for p in caller_wrote}
         try:
+            if cheap:
+                if (look := _looked(lines, card, folder)) is None:
+                    raise ValueError("nobody saw the files that git does not show in this folder before the start (`before`), so "
+                                     "nothing is known about them")
+                try:
+                    same = _git_state(folder) == look["git"]
+                except subprocess.CalledProcessError:          # `before` could read it
+                    same = False
+                if not same:                                   # git is not asked anything more
+                    return record(file, card, worker=worker, right=False, price=price, seconds=took,
+                                  why="it changed .git, which decides what git starts and what it shows")
+            if why := _not_the_top(folder):
+                raise ValueError(f"{why}, so nothing is known about the work")
             changed = [p for p in _changed(folder, commit) if one_form(p) not in others]
         except (subprocess.CalledProcessError, OSError) as e:
             raise ValueError(f"what was changed since {commit[:12]} could not be seen, so nothing is known about the work") from e
@@ -699,8 +783,12 @@ def after(card: dict, config: dict, file: "Path | str", folder: "Path | str", *,
         outside = [p for p in changed if p not in was["tests"] and not _inside(p, card["writes"])]
         why = (f"it changed the test {', '.join(tests)}" if tests else why or
                (f"it changed files outside the card: {', '.join(outside[:5])}" if outside else ""))
-    if not why and commit and worker not in (config["last"], spec.get("last")):
-        why = _ignored_change(card, config, lines, folder, others)
+    if not why and look:
+        try:
+            hidden = _differs(look, _hidden(folder, config, list(look["folders"]), others), others)
+        except (subprocess.CalledProcessError, OSError) as e:
+            raise ValueError("the files that git does not show could not be listed, so nothing is known about the work") from e
+        why = f"it changed files that git does not show and the check can read: {', '.join(hidden[:5])}" if hidden else ""
     if not why:
         try:
             code = _run(argv, folder, seconds or how.get("seconds", 600), env)
@@ -804,7 +892,7 @@ def main(argv: "list[str] | None" = None) -> int:
         return 0
     if a.do == "before":
         out = before(card, config, file, a.folder, seconds=a.timeout)
-        print(json.dumps({k: v for k, v in out.items() if k != "ignored"}))
+        print(json.dumps({k: v for k, v in out.items() if k != "hidden"}))
         return 0 if out["red"] else 1
     if a.price is None:
         ap.error("after needs --price")

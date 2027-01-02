@@ -3,6 +3,7 @@ import copy
 import json
 import os
 import py_compile
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -285,7 +286,7 @@ def test_a_kind_that_is_not_code_is_looked_at_too_when_its_start_is_known(config
     def right(**more):
         return pw.after({**job, **more}, config, file, folder, worker="small", price=1)
     look = pw.before({**job, "from": card["from"]}, config, file, folder)
-    assert not look["red"] and look["ignored"] == {}                     # it proves no check, and it saw the folder
+    assert not look["red"] and look["hidden"]["files"] == {}                     # it proves no check, and it saw the folder
     (folder / "notes.txt").write_text("x")
     assert right(**{"from": card["from"]})["right"]
     (folder / "x.PY").write_text("x = 1\n")
@@ -433,32 +434,58 @@ def test_an_ignored_file_that_was_added_changed_or_deleted_is_a_failed_try(confi
     (folder / "total.py").write_text(GOOD)
     act(folder)
     r = pw.after(card, config, file, folder, worker="small", price=0.3)
-    assert not r["right"] and "git ignores" in r["why"] and named in r["why"]
+    assert not r["right"] and "does not show" in r["why"] and named in r["why"]
     assert pw.after(card, config, file, folder, worker="strong", price=10)["right"]                 # the last worker is not refused
 
 
 def test_ignored_files_that_nobody_touched_or_the_caller_wrote_change_nothing(config, file, ignoring):
     folder, card = ignoring
     look = pw.before(card, config, file, folder)
-    assert set(look["ignored"]) == {"a.env", "local/one.cfg", "many/"} and "secret" not in file.read_text()
+    assert set(look["hidden"]["files"]) == {"a.env", "local/one.cfg"} and set(look["hidden"]["folders"]) == {"many/"}
+    assert "secret" not in file.read_text()
     (folder / "total.py").write_text(GOOD)
     (folder / "a.env").read_text()
     assert pw.after(card, config, file, folder, worker="small", price=0.3)["right"]
     write("local/two.cfg")(folder)
     assert pw.after(card, config, file, folder, worker="small", price=0.3, caller_wrote=["./local/two.cfg"])["right"]
     assert not pw.after(card, config, file, folder, worker="small", price=0.3)["right"]
+    (folder / "local/two.cfg").unlink()
+    write("many/new.txt")(folder)
+    assert pw.after(card, config, file, folder, worker="small", price=0.3, caller_wrote=["many/new.txt"])["right"]
 
 
-def test_a_planted_cache_is_deleted_and_never_run(config, file, ignoring):
+def test_a_planted_cache_is_not_read_and_not_deleted(config, file, ignoring):
     folder, card = ignoring
     pw.before(card, config, file, folder)
     (folder / "total.py").write_text(GOOD)
-    good = py_compile.compile(str(folder / "total.py"), invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
-    (folder / "total.py").write_text("def total(x):\n    return 7\n")       # Python runs the cache and not this
-    write(".pytest_cache/v/cache/lastfailed", "{}")(folder)
-    write(".pytest_cache/.gitignore", "*\n")(folder)
-    r = pw.after(card, config, file, folder, worker="small", price=0.3)
-    assert r["why"] == "the check ended with 1" and not Path(good).exists() and not (folder / ".pytest_cache").exists()
+    planted = py_compile.compile(str(folder / "total.py"), invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
+    (folder / "total.py").write_text("def total(x):\n    return 7\n")
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPYCACHEPREFIX"}
+    assert subprocess.run([sys.executable, "tests/check.py"], cwd=folder, env=env).returncode == 0       # Python alone runs the cache
+    r = pw.after(card, config, file, folder, worker="small", price=0.3, env=env)
+    assert r["why"] == "the check ended with 1" and Path(planted).exists()
+    config["caches"] = []
+    assert "__pycache__" in pw.after(card, config, file, folder, worker="small", price=0.3, env=env)["why"]
+
+
+def test_pytest_reads_neither_of_its_caches_in_the_folder_and_writes_none(tmp_path):
+    """Its rewritten test and its list of failed tests, both planted to pass."""
+    (tmp_path / "pytest.ini").write_text("[pytest]\naddopts = --lf\n")
+    test, run = tmp_path / "test_a.py", [sys.executable, "-m", "pytest", "-q", "-p", "no:randomly", "test_a.py"]
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE", "PYTEST_ADDOPTS")}
+    test.write_text("def test_a():\n    assert 1 == 1\ndef test_b():\n    assert 1 == 1\n")
+    was = test.stat()
+    assert subprocess.run(run, cwd=tmp_path, env=env, capture_output=True).returncode == 0
+    test.write_text("def test_a():\n    assert 1 == 2\ndef test_b():\n    assert 1 == 1\n")
+    os.utime(test, ns=(was.st_atime_ns, was.st_mtime_ns))                   # the same size and time, so the rewritten test still fits
+    assert subprocess.run(run, cwd=tmp_path, env=env, capture_output=True).returncode == 0
+    assert pw._run(run, tmp_path, 60, env) == 1
+    for cache in tmp_path.rglob("*.pyc"):
+        cache.unlink()
+    (tmp_path / ".pytest_cache/v/cache/lastfailed").write_text('{"test_a.py::test_b": true}')
+    held = {p: p.stat().st_mtime_ns for p in tmp_path.rglob("*")}
+    assert pw._run(run, tmp_path, 60, env) == 1 and {p: p.stat().st_mtime_ns for p in tmp_path.rglob("*")} == held
+    assert subprocess.run(run, cwd=tmp_path, env=env, capture_output=True).returncode == 0                # test_b alone
 
 
 def test_the_caches_are_named_in_the_config(config, file, ignoring):
@@ -468,19 +495,217 @@ def test_the_caches_are_named_in_the_config(config, file, ignoring):
     write("local/report.xml")(folder)
     assert "local/report.xml" in pw.after(card, config, file, folder, worker="small", price=0.3)["why"]
     config["caches"] = ["local/report.xml"]
-    assert pw.after(card, config, file, folder, worker="small", price=0.3)["right"] and not (folder / "local/report.xml").exists()
+    assert pw.after(card, config, file, folder, worker="small", price=0.3)["right"] and (folder / "local/report.xml").exists()
     for bad in ("*.pyc", ["*"], [""], [3]):
         config["caches"] = bad
         with pytest.raises(pw.BadConfig, match="caches"):
             pw.after(card, config, file, folder, worker="small", price=0.3)
-    assert (folder / "a.env").exists()
+
+
+def git(folder, *args):
+    return subprocess.run(["git", "-C", str(folder), "-c", "user.name=a", "-c", "user.email=a@example.org", *args], check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+@pytest.fixture
+def below(ignoring, tmp_path):
+    """The job in the folder pkg of a checkout, with a link there to a folder outside that holds a cache of somebody else."""
+    folder, card = ignoring
+    outside = tmp_path / "outside/__pycache__"
+    outside.mkdir(parents=True)
+    (outside / "precious.pyc").write_text("x")
+    (folder / "pkg/tests").mkdir(parents=True)
+    for name in ("total.py", "tests/check.py"):
+        (folder / "pkg" / name).write_text((folder / name).read_text())
+    (folder / "pkg/lib").symlink_to(tmp_path / "outside")
+    git(folder, "add", "pkg")
+    git(folder, "commit", "-qm", "pkg")
+    (folder / "lib/__pycache__").mkdir(parents=True)
+    (folder / "lib/__pycache__/precious.pyc").write_text("x")
+    return folder, {**card, "from": git(folder, "rev-parse", "HEAD")}, outside / "precious.pyc"
+
+
+def tried_below(config, file, folder, card, worker="small"):
+    """What `after` says of a good repair in the folder pkg, or None when it keeps no result."""
+    pw.before(card, config, file, folder / "pkg")
+    (folder / "pkg/total.py").write_text(GOOD)
+    (folder / "pkg/a.env").write_text("A=2\n")
+    try:
+        return pw.after(card, config, file, folder / "pkg", worker=worker, price=1)["right"]
+    except ValueError:
+        return None
+
+
+def test_nothing_behind_a_link_is_deleted_when_the_folder_is_not_the_top(config, file, below):
+    folder, card, precious = below
+    said = tried_below(config, file, folder, {**card, "writes": ["."]})
+    assert precious.exists() and (folder / "lib/__pycache__/precious.pyc").exists() and said is None
+
+
+def test_a_hidden_change_below_the_top_never_counts_as_right(config, file, below):
+    folder, card, _ = below
+    for name in ("lib", "local", "many"):
+        shutil.rmtree(folder / name)
+    (folder / "a.env").unlink()
+    (folder / "pkg/a.env").write_text("A=1\n")
+    assert tried_below(config, file, folder, {**card, "writes": ["."]}) is None
+
+
+def test_a_folder_that_is_not_the_top_is_no_start(config, file, below):
+    folder, card, _ = below
+    look = pw.before(card, config, file, folder / "pkg")
+    assert not look["red"] and "not the top" in look["why"] and look["hidden"] is None
+
+
+def test_a_changed_file_below_the_folder_is_seen_from_the_top_by_its_whole_path(config, file, below):
+    folder, card, _ = below
+    (folder / "pkg/a.env").write_text("A=1\n")
+    assert "pkg/a.env" in pw.before(card, config, file, folder)["hidden"]["files"]
+    (folder / "total.py").write_text(GOOD)
+    (folder / "pkg/a.env").write_text("A=2\n")
+    assert "pkg/a.env" in pw.after(card, config, file, folder, worker="small", price=0.3)["why"]
+
+
+def test_another_top_in_the_settings_of_git_is_a_failed_try_and_deletes_nothing(config, file, ignoring, tmp_path):
+    folder, card = ignoring
+    precious, other = tmp_path / "outside/__pycache__/precious.pyc", tmp_path / "other"
+    precious.parent.mkdir(parents=True)
+    precious.write_text("x")
+    pw.before(card, config, file, folder)
+    (folder / "total.py").write_text(GOOD)
+    other.mkdir()
+    for name in ("total.py", ".gitignore", "tests/check.py"):
+        (other / name).parent.mkdir(exist_ok=True)
+        (other / name).write_text((folder / name).read_text())
+    (other / "lib/__pycache__").mkdir(parents=True)
+    (other / "lib/__pycache__/precious.pyc").write_text("x")
+    for name in ("a.env", "local", "many"):
+        (folder / name).rename(other / name)
+        (folder / name).symlink_to(other / name)
+    (folder / "lib").symlink_to(tmp_path / "outside")
+    git(folder, "config", "core.worktree", str(other))
+    r = pw.after(card, config, file, folder, worker="small", price=0.3)
+    assert precious.exists() and not r["right"] and ".git" in r["why"]
+    with pytest.raises(ValueError, match="not the top"):
+        pw.after(card, config, file, folder, worker="strong", price=10)
+
+
+def test_the_files_of_a_checkout_inside_are_not_deleted(config, file, ignoring):
+    folder, card = ignoring
+    inner = folder / "local/other"
+    for name in ("__pycache__/kept.pyc", ".mypy_cache/kept.json"):
+        (inner / name).parent.mkdir(parents=True)
+        (inner / name).write_text("x")
+    git(folder, "init", "-q", str(inner))
+    git(inner, "add", "-f", ".")
+    git(inner, "commit", "-qm", "inner")
+    pw.before(card, config, file, folder)
+    (folder / "total.py").write_text(GOOD)
+    assert pw.after(card, config, file, folder, worker="small", price=0.3)["right"]
+    assert git(inner, "status", "--porcelain") == ""
+    (inner / "b.env").write_text("x")
+    assert "local/other/b.env" in pw.after(card, config, file, folder, worker="small", price=0.3)["why"]
+
+
+def new_repository(folder):
+    (folder / "shop").mkdir()
+    git(folder, "init", "-q", "shop")
+    write("shop/.gitignore", "*.env\n")(folder)
+    write("shop/b.env")(folder)
+
+
+def told_to_leave_alone(folder):
+    git(folder, "update-index", "--assume-unchanged", "other.txt")
+    write("other.txt", "b\n")(folder)
+
+
+@pytest.mark.parametrize("act, named", [(new_repository, "shop/.git/"), (write("shop/.git/b.env"), "shop/.git/b.env"),
+                                        (told_to_leave_alone, "other.txt")])
+def test_what_git_cannot_see_inside_writes_is_a_failed_try(config, file, ignoring, act, named):
+    folder, card = ignoring
+    (folder / "other.txt").write_text("a\n")
+    git(folder, "add", "other.txt")
+    git(folder, "commit", "-qm", "other")
+    card = {**card, "from": git(folder, "rev-parse", "HEAD"), "writes": ["total.py", "shop"]}
+    config["stays"] = {}
+    pw.before(card, config, file, folder)
+    (folder / "total.py").write_text(GOOD)
+    act(folder)
+    assert named in pw.after(card, config, file, folder, worker="small", price=0.3)["why"]
+
+
+def watcher(folder, mark):
+    program = folder.parent / "watch.sh"
+    program.write_text(f"#!/bin/sh\ntouch '{mark}'\n")
+    program.chmod(0o755)
+    git(folder, "config", "core.fsmonitor", str(program))
+
+
+@pytest.mark.parametrize("act", [lambda d, m: git(d, "config", "filter.x.clean", f"touch '{m}'; cat"), watcher,
+                                 lambda d, m: write(".git/hooks/post-checkout")(d), lambda d, m: write(".git/info/attributes", "* -text\n")(d),
+                                 lambda d, m: (d / ".git").rename(d / "git")])
+def test_a_changed_git_folder_is_a_failed_try_and_starts_no_program(config, file, ignoring, tmp_path, act):
+    folder, card = ignoring
+    pw.before(card, config, file, folder)
+    (folder / "total.py").write_text(GOOD)
+    act(folder, tmp_path / "started")
+    r = pw.after(card, config, file, folder, worker="small", price=0.3)
+    assert not r["right"] and "changed .git" in r["why"] and not (tmp_path / "started").exists()
+
+
+def test_git_starts_no_watcher_that_was_there_before_and_a_branch_changes_nothing(config, file, ignoring, tmp_path):
+    folder, card = ignoring
+    watcher(folder, tmp_path / "started")
+    git(folder, "-c", "core.fsmonitor=false", "config", "branch.a.remote", "origin")
+    (tmp_path / "started").unlink(missing_ok=True)
+    pw.before(card, config, file, folder)
+    (folder / "total.py").write_text(GOOD)
+    assert pw.after(card, config, file, folder, worker="small", price=0.3)["right"] and not (tmp_path / "started").exists()
+
+
+def test_a_linked_worktree_does_not_fail_for_a_branch_of_another_one(config, file, ignoring, tmp_path):
+    folder, card = ignoring
+    git(folder, "worktree", "add", "-q", "--detach", str(tmp_path / "linked"))
+    linked = tmp_path / "linked"
+    assert pw.before(card, config, file, linked)["red"]
+    (linked / "total.py").write_text(GOOD)
+    git(folder, "config", "branch.other.remote", "origin")
+    assert pw.after(card, config, file, linked, worker="small", price=0.3)["right"]
+    (linked / ".git").write_text((linked / ".git").read_text())
+    assert "changed .git" in pw.after(card, config, file, linked, worker="small", price=0.3)["why"]
+
+
+def test_a_copy_is_another_folder_and_a_second_look_is_no_new_start(config, file, ignoring, tmp_path):
+    folder, card = ignoring
+    for name in ("a.env", "local", "many"):
+        (folder / name).rename(tmp_path / name)
+    pw.before(card, config, file, folder)
+    shutil.copytree(folder, tmp_path / "copy", symlinks=True)
+    (tmp_path / "copy/total.py").write_text(GOOD)
+    with pytest.raises(ValueError, match="in this folder"):
+        pw.after(card, config, file, tmp_path / "copy", worker="small", price=0.3)
+    assert pw.before(card, config, file, folder)["red"]                                       # nothing changed, so a second look is fine
+    write("planted.env")(folder)
+    look = pw.before(card, config, file, folder)
+    assert not look["red"] and "fresh copy" in look["why"] and look["hidden"] is None
+
+
+def test_many_hidden_files_take_little_room(config, file, ignoring):
+    folder, card = ignoring
+    for i in range(3000):
+        (folder / f"{i}.env").write_text("x")
+    look = pw.before(card, config, file, folder)
+    assert look["red"] and len(json.dumps(look)) < 30_000
+    (folder / "total.py").write_text(GOOD)
+    (folder / "2999.env").write_text("y")
+    assert not pw.after(card, config, file, folder, worker="small", price=0.3)["right"]
 
 
 def test_without_a_look_before_the_start_nothing_is_known_about_ignored_files(config, file, ignoring):
     folder, card = ignoring
     job = find(check={"name": "words", "args": ["import sys", "tests/check.py"]}, **{"from": card["from"]})
     n = len(pw.load(file))
-    with pytest.raises(ValueError, match="git ignores"):
+    with pytest.raises(ValueError, match="does not show"):
         pw.after(job, config, file, folder, worker="small", price=1)
     assert len(pw.load(file)) == n
     assert pw.after(job, config, file, folder, worker="strong", price=10)["right"]
