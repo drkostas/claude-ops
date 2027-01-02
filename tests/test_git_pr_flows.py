@@ -326,4 +326,12 @@ def test_an_older_base_and_a_commit_on_the_same_line(tmp_path):
     settings = {"words": COST["words"], "entries": ["entries/*.md"]}
     ask = lambda command: answer(pr_flows.body, "Bash", {"command": command}, tmp_path, settings)
     assert ask("gh pr create -t x --body y") == "held"
-    assert ask("git commit -qm n && gh pr create -t x --body y") == "passed"
+    assert ask("git commit -qm n && gh pr create -t x --body y") == "held"
+    assert ask("echo x > entries/next.md && git add entries && git commit -qm n && gh pr create -t x --body y") == "passed"
+    (tmp_path / "entries" / "next.md").write_text("Measured: none.\n")
+    assert ask("git add entries && git commit -qm n && gh pr create -t x --body y") == "held"
+    (tmp_path / "entries" / "next.md").write_text("before after memory\n")
+    assert ask("git add entries && git commit -qm n && gh pr create -t x --body y") == "passed"
+    (tmp_path / "entries" / "next.md").write_text("Cost per run: none.\n")
+    settings["instead"] = ["(?m)^Cost per run"]
+    assert ask("git add entries && git commit -qm n && gh pr create -t x --body y") == "passed"

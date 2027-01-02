@@ -61,3 +61,23 @@ def test_a_conversation_that_cannot_be_read_holds_nothing(tmp_path):
     got = outcome("ask_first", "Bash", {"command": "look"}, settings, transcript_path=str(tmp_path / "none"))
     assert got == "broken"
     assert route_flows.ask_first
+
+
+FAULTS = ["service dev.example.sync is down", "port 8787 does not answer", "disk is almost full"]
+
+
+@pytest.mark.parametrize("command, want", [
+    ("launchctl print gui/501/dev.example.sync", "held"), ("launchctl list | grep dev.example.sync", "held"),
+    ("lsof -nP -iTCP:8787", "held"), ("lsof -ti:8787", "held"), ("lsof -i :8787", "held"),
+    ("lsof -nP -iTCP:878", "passed"), ("ps aux | grep other-thing", "passed"), ("ps aux | grep -v grep", "none"),
+    ("lsof -p 8787", "none"), ("launchctl list", "none"), ("echo lsof -i:8787", "none")])
+def test_a_known_fault_about_what_is_looked_at_is_shown(command, want, tmp_path):
+    listing = tmp_path / "faults"
+    listing.write_text("\n".join(FAULTS) + "\n")
+    settings = {"commands": r"launchctl (?:list|print)|ps |lsof ", "list": ["cat", str(listing)]}
+    assert outcome("known_faults", "Bash", {"command": command}, settings) == want
+
+
+def test_a_list_of_faults_that_is_not_given_holds_nothing():
+    settings = {"commands": "lsof ", "list": ["false"]}
+    assert outcome("known_faults", "Bash", {"command": "lsof -i:8787"}, settings) == "broken"

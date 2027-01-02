@@ -11,7 +11,8 @@
 `body` asks for every pattern of `words` (any case) in the body of a new or edited pull request. `repositories` (all
 when absent) limits it, and so does `paths`: then only a new pull request counts whose branch changes a matching file.
 `entries` names files, such as a change log entry, whose text counts like the body's when the branch of a new pull
-request adds them.
+request adds them. Where the same line commits, a new file of `entries` that is still only in the folder counts too.
+`instead` lists patterns of which any one stands for all of `words`.
 Without `words` nothing is held, and neither is a body, a repository or a branch that cannot be read from here: a body
 with a command's output in it, for example, or a file that an earlier step of the line may have changed.
 """
@@ -239,6 +240,27 @@ def _commits(call: flows.Call) -> bool:
     return any(os.path.basename(cmd["words"][0]) == "git" and "commit" in cmd["words"][1:] for cmd, _ in call.steps())
 
 
+def _waiting_text(pr: dict, patterns: list[str]) -> str:
+    """What the matching files hold that are new in the folder and in no commit yet."""
+    top = (ask(pr["folder"], "rev-parse", "--show-toplevel") or "").strip()
+    text = ""
+    for row in (ask(pr["folder"], "-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all") or "").splitlines():
+        name = row[3:]
+        if top and row[:2] in ("??", "A ", "AM") and any(fnmatch.fnmatch(name, p) for p in patterns):
+            with open(os.path.join(top, name), encoding="utf-8", errors="replace") as f:
+                text += "\n" + f.read(100_000)
+    return text
+
+
+def _unwritten(call: flows.Call, pr: dict, patterns: list[str]) -> bool:
+    """Whether the line names a matching file that is not there yet."""
+    top = (ask(pr["folder"], "rev-parse", "--show-toplevel") or "").strip() or pr["folder"]
+    for word in re.findall(r"[\w./+-]+", call.command or ""):
+        if any(fnmatch.fnmatch(word, p) for p in patterns) and not os.path.exists(os.path.join(top, word)):
+            return True
+    return False
+
+
 def body(call: flows.Call):
     """The body of a pull request says what the settings ask for."""
     words = call.settings.get("words")
@@ -258,10 +280,13 @@ def body(call: flows.Call):
         text = COMMENT.sub("", pr["body"])
         missing = [w for w in words if not re.search(w, text, re.I)]
         if missing and "entries" in call.settings:
-            if _commits(call):
-                continue  # the entry may be committed by this very line, so nobody can read it yet
-            text += "\n" + COMMENT.sub("", _added_text(pr, call.settings["entries"]))
+            patterns, commits = call.settings["entries"], _commits(call)
+            if commits and _unwritten(call, pr, patterns):
+                continue  # this very line writes the entry, so nobody can read it yet
+            text += "\n" + COMMENT.sub("", _added_text(pr, patterns) + (_waiting_text(pr, patterns) if commits else ""))
             missing = [w for w in words if not re.search(w, text, re.I)]
+        if any(re.search(w, text, re.I) for w in call.settings.get("instead", [])):
+            missing = []
         if missing:
             return flows.Hold(f"The body of this pull request lacks: {', '.join(missing)}. {call.settings.get('say', '')}".strip())
     return flows.Pass() if moment else None

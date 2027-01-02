@@ -6,6 +6,10 @@
   path to the number in the answer (`same_file.open`), and the words come from `settings.from` on (2 by default).
 - `ask_first`: the first command that looks for a fault, while a tool that already knows faults was not asked.
   `settings.commands` is a pattern that a command of the line must begin with, `settings.tool` the tool's name.
+- `known_faults`: after a command that looks for a fault, the faults already known about what it names. The names are
+  the labels of a `launchctl` line, the ports of `lsof -i` and what `grep` or `pgrep` search for. `settings.list` is a
+  program, with its arguments, that prints one open fault a line. `settings.commands` is as above. It says nothing
+  when no line holds one of the names.
 """
 from __future__ import annotations
 
@@ -13,7 +17,7 @@ import json
 import os
 import re
 
-from claude_ops.hooks.flows import Call, Hold, Pass
+from claude_ops.hooks.flows import Call, Hold, Pass, ended
 
 
 def parked_server(call: Call):
@@ -91,3 +95,45 @@ def ask_first(call: Call):
                 return Pass()
             rest = chunk[-len(mark):]
     return Hold(str(call.settings.get("say") or f"Ask {tool} first. It may already know what is wrong."))
+
+
+#: searched words that name no thing of their own
+_NOT_NAMES = {"grep", "python", "python3", "node", "bash", "zsh", "true", "false", "error", "running", "state", "listen"}
+
+
+def _named(call: Call) -> set[str]:
+    """What the looks of a line are about: launchd labels, ports and searched words."""
+    names = set()
+    for cmd, _ in call.steps():
+        words = cmd["words"]
+        if not words:
+            continue
+        program = os.path.basename(words[0])
+        rest = [w for w in words[1:] if not w.startswith("-")]
+        if program == "launchctl":
+            names |= {w.rsplit("/", 1)[-1] for w in rest if "." in w}
+        elif program == "lsof":
+            names |= {port for w in words[1:] for port in re.findall(r"^(?:-[a-z]*i[A-Z46]*)?:(\d{2,5})$", w)}
+        elif program in ("grep", "egrep", "pgrep", "rg") and rest:
+            names.add(rest[0])
+    return {n for n in names if (n.isdigit() or len(n) >= 4) and n.lower() not in _NOT_NAMES}
+
+
+def known_faults(call: Call):
+    pattern, program = call.settings.get("commands"), call.settings.get("list")
+    if not call.command or not pattern or not program:
+        return None
+    if not any(re.match(pattern, " ".join(cmd["words"])) for cmd, _ in call.steps()):
+        return None
+    names = _named(call)
+    if not names:
+        return None
+    got = ended([os.path.expanduser(str(w)) for w in program], text=True, timeout=float(call.settings.get("wait", 0.8)))
+    if got.returncode:
+        raise OSError("the list of open faults was not given")  # no answer is not "no fault"
+    wanted = re.compile("|".join(rf"(?<![\w-]){re.escape(n)}(?![\w-])" for n in sorted(names)), re.I)
+    found = [line.strip()[:200] for line in got.stdout.splitlines() if wanted.search(line)]
+    if not found:
+        return Pass()
+    more = f" ({len(found) - 3} more)" if len(found) > 3 else ""
+    return Hold(f"Already known about what you look at{more}: " + " / ".join(found[:3]))
