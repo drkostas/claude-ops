@@ -121,7 +121,18 @@ def _searched(words: list[str]) -> list[str]:
         elif not word.startswith("-"):
             patterns = patterns or [word]
             break
-    return [re.sub(r"\[(\w)\]", r"\1", part).strip("^$()") for pattern in patterns for part in re.split(r"\\?\|", pattern)]
+    parts = [part for pattern in patterns for part in re.split(r"\\?\|", pattern)]
+    return [name for part in parts if (name := _plain(part))]
+
+
+def _plain(part: str) -> str:
+    """One searched part as a plain name, or "" when it stays a pattern that nobody knows the meaning of. Of a path only
+    the last part counts."""
+    part = re.sub(r"\[(\w)\]", r"\1", part).strip("^$()")
+    part = re.sub(r"\\(\W)", "\\1", part)  # a backslash before a sign only says "this sign itself"
+    if re.search(r"[\\*+?\[\](){}|^$]", part):
+        return ""
+    return part.rstrip("/").rsplit("/", 1)[-1].removesuffix(".plist")
 
 
 def _ports(words: list[str]) -> set[str]:
