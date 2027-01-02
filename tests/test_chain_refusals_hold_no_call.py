@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -85,8 +86,16 @@ def stale(tmp, w):
 
 
 MAIL = {"subject": "s", "body": "b"}
-SOON = (dt.datetime.now() + dt.timedelta(minutes=5)).strftime("%H:%M")
+
+
+def soon():
+    """A time a little ahead, made when it is used: a whole run takes longer than it is ahead."""
+    return (dt.datetime.now() + dt.timedelta(minutes=5)).strftime("%H:%M")
+
+
 NOTES = {"tools": {"mcp__notes__add": ["text"]}}
+
+
 def flows(tmp, w):
     rule = {"moment": {"command": w}, "say": "Use the other command.", "mode": "holds"}
     return bash(f"sometool {w}"), {"log": str(tmp / "flows.jsonl"), "flows": {"a": rule}}
@@ -94,7 +103,7 @@ def flows(tmp, w):
 
 CASES = {
     "flows": flows,
-    "clock_ahead": lambda tmp, w: (tool(f"{w} read at {SOON} {w}"), NOTES),
+    "clock_ahead": lambda tmp, w: (tool(f"{w} read at {soon()} {w}"), NOTES),
     "rule_at_act": lambda tmp, w: ((tmp / "rules.json").write_text(json.dumps({"a": "Read it once more."})),
                                    ({**bash(f"notify {w}"), "session_id": "s-1"},
                                     {"rules": "rules.json", "moments": [{"name": "message", "bare": "^notify", "rules": ["a"]}]}))[1],
@@ -137,9 +146,19 @@ def test_every_check_that_can_refuse_is_here():
     assert says - {"chain"} == set(CASES)
 
 
+@pytest.fixture
+def noon(monkeypatch):
+    """A zone where it is about noon now, because a time ahead of the clock stands on the same day there."""
+    monkeypatch.setenv("TZ", f"NOON{dt.datetime.now(dt.timezone.utc).hour - 12:+d}")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
 @pytest.mark.parametrize("word", WORDS)
 @pytest.mark.parametrize("name", sorted(CASES))
-def test_no_line_of_a_refusal_holds_a_part_of_the_call(name, word, tmp_path, monkeypatch):
+def test_no_line_of_a_refusal_holds_a_part_of_the_call(name, word, tmp_path, monkeypatch, noon):
     if name == "public_voice":
         from claude_ops.hooks import public_voice as pv
         monkeypatch.setattr(pv, "repo_visibility", lambda slug: "PUBLIC")
