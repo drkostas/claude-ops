@@ -2,10 +2,15 @@
 
     {"flows": {
       "failed-tests": {"function": "claude_ops.hooks.proof_flows:tests_before_commit", "tools": "Bash", "seconds": 1},
+      "ungated-tests": {"function": "claude_ops.hooks.proof_flows:ungated_tests", "tools": "Bash", "seconds": 1,
+                        "once": 10, "settings": {"red": true}},
       "seen-change": {"function": "claude_ops.hooks.proof_flows:picture_after_edit", "tools": "Bash|",
                       "events": ["PreToolUse", "Stop"], "seconds": 2}}}
 
 - `tests_before_commit`: at a `git commit`, the last run of tests after the last edit in that repository failed.
+- `ungated_tests`: the last run of tests failed in that same sense, and the line of the `git commit` runs tests whose
+  result does not decide the commit (a pipe, `;`, `||`, `&`), or runs them only after it. A line with no run of tests
+  passes. Setting `red`: false judges the form alone, whatever the last run was, to count how often it occurs.
 - `picture_after_edit`: a file that changes what can be seen was edited, and no picture was taken and opened after
   that. At a `git commit`, and at the end of a turn for the edits of that turn. Setting `visual`: the file endings.
 - `moments`: a plain function for another program that runs at the end of a turn. It answers when the words say done
@@ -47,6 +52,12 @@ FAILED = re.compile(r"\b[1-9]\d* (?:failed|errors?)\b|^FAILED\b|^--- FAIL\b|^FAI
 COUNTED = re.compile(r"\b\d+ (?:passed|passing)\b|^Ran \d+ tests?\b|^Tests:\s+\d+|^ok\s+\S+|test result: ok", re.M)
 #: the closing line of a run, also when it is read later from a file
 SUMMARY = re.compile(r"^(?:=+ )?\d+ (?:passed|failed|errors?)\b[^\n]*\bin [\d.]+ ?s|^Ran \d+ tests? in |^Tests:\s+\d+", re.M)
+#: what reads the exit status of a command, and of one command of a pipe
+STATUS = re.compile(r"\$\?")
+PIPE_STATUS = re.compile(r"\$\{?(?:PIPESTATUS|pipestatus)\b")
+#: what can stop a line on a status that was kept
+GATES = {"[", "[[", "test", "exit", "return"}
+BLOCK_OPENS, BLOCK_CLOSES = {"{", "if", "for", "while", "until", "case", "select"}, {"}", "fi", "done", "esac"}
 NOT_RUN = re.compile(r"hook error|^Blocked:|doesn't want to proceed|Permission to use")
 
 
@@ -298,20 +309,14 @@ def _readable(call: flows.Call) -> str | None:
     return call.payload.get("transcript_path") or call.payload.get("past_transcript")  # the second is a replayed call
 
 
-def tests_before_commit(call: flows.Call):
-    commits, root = _commit_root(call)
-    path = _readable(call)
-    if not commits or not path:
-        return None
-    for cmd, _here in call.steps():
-        if _is_test(cmd["words"]) and cmd["after"] == "&&":
-            return flows.Pass()  # the line runs the tests itself and commits only when they pass
+def _last_run(call: flows.Call, path: str, root: str | None) -> bool | None:
+    """Whether the last run of tests after the last edit failed. None when nobody can tell."""
     green, elsewhere = None, False               # the call whose run passed, and a red run from nobody knows where
     for kind, _at, value, ident in history(path, call.payload.get("transcript_lines"), root):
         if green is not None and ident != green:
-            return flows.Pass()
+            return False
         if kind == "edit" and _counts(value) and _inside(value, root):
-            return None if elsewhere else flows.Pass()
+            return None if elsewhere else False
         if kind != "test":
             continue
         passed, folder, _counted = value
@@ -326,9 +331,220 @@ def tests_before_commit(call: flows.Call):
         elif folder is None:
             elsewhere = True
         else:
-            return flows.Hold("The last run of tests after the last edit failed. Repair it and run the tests again, "
-                              "then commit.")
-    return flows.Pass() if green is not None else None
+            return True
+    return False if green is not None else None
+
+
+def tests_before_commit(call: flows.Call):
+    commits, root = _commit_root(call)
+    path = _readable(call)
+    if not commits or not path:
+        return None
+    for cmd, _here in call.steps():
+        if _is_test(cmd["words"]) and cmd["after"] == "&&":
+            return flows.Pass()  # the line runs the tests itself and commits only when they pass
+    red = _last_run(call, path, root)
+    if red:
+        return flows.Hold("The last run of tests after the last edit failed. Repair it and run the tests again, "
+                          "then commit.")
+    return None if red is None else flows.Pass()
+
+
+# --- tests that do not decide the commit ---------------------------------------------------------------------------
+
+def _front(cmd: dict) -> list[str]:
+    """The words in front of the program of a command (`if`, `!`, `{`), with the program or the closing word."""
+    words = cmd["words"]
+    return words[:len(words) - len(commandline.unwrap(words)) + 1]
+
+
+def _program(cmd: dict) -> str:
+    return (commandline.unwrap(cmd["words"]) or [""])[0]
+
+
+class _Line:
+    """The commands of a line, for the question whether one of them decides that the commit at `commit` happens."""
+
+    def __init__(self, cmds: list[dict], commit: int):
+        self.cmds, self.commit = cmds, commit
+
+    def option(self, at: int, short: str, long: str) -> bool:
+        """Whether a `set` before command `at`, in its shell or one around it, has switched the option on."""
+        on = False
+        for cmd in self.cmds[:at]:
+            words = commandline.unwrap(cmd["words"])
+            if words[:1] != ["set"] or self.cmds[at]["frames"][:len(cmd["frames"])] != cmd["frames"]:
+                continue
+            for flag, value in zip(words[1:], [*words[2:], ""]):
+                if flag[:1] in ("-", "+") and (short and short in flag[1:] or flag.endswith("o") and value == long):
+                    on = flag[0] == "-"
+        return on
+
+    def block(self, at: int, before: int) -> int | None:
+        """The last command of the group or subshell that begins at `at`, None when none begins there."""
+        depth = len(self.cmds[before]["frames"])
+        frames = self.cmds[at]["frames"]
+        if len(frames) > depth:
+            end = at
+            while end + 1 < len(self.cmds) and self.cmds[end + 1]["frames"][:depth + 1] == frames[:depth + 1]:
+                end += 1
+            return end
+        if not BLOCK_OPENS & set(_front(self.cmds[at])):
+            return None
+        open_ = 0
+        for end in range(at, len(self.cmds)):
+            front = _front(self.cmds[end])
+            open_ += sum(w in BLOCK_OPENS for w in front) - sum(w in BLOCK_CLOSES for w in front)
+            if open_ <= 0:
+                return end
+        return len(self.cmds) - 1
+
+    def exits(self, first: int, last: int) -> bool:
+        return any(_program(c) in ("exit", "return") for c in self.cmds[first:last + 1])
+
+    def branch(self, at: int) -> bool:
+        """The same for a command that is the condition of an `if`."""
+        negated = _front(self.cmds[at]).count("!") % 2 == 1
+        k = at
+        while self.cmds[k]["after"] == "&&" or self.cmds[k]["after"] == "|" and self.option(at, "", "pipefail"):
+            k += 1
+        then = k + 1
+        if then >= len(self.cmds) or "then" not in _front(self.cmds[then]):
+            return False
+        open_, other, fi = 0, None, len(self.cmds)
+        for n in range(then, len(self.cmds)):
+            front = _front(self.cmds[n])
+            if open_ == 0 and other is None and {"else", "elif"} & set(front):
+                other = n
+            if open_ == 0 and "fi" in front:
+                fi = n
+                break
+            open_ += sum(w in BLOCK_OPENS for w in front) - sum(w in BLOCK_CLOSES for w in front)
+        yes, no = (then, (fi if other is None else other) - 1), None if other is None else (other, fi - 1)
+        passes, fails = (no, yes) if negated else (yes, no)
+        if passes and passes[0] <= self.commit <= passes[1]:
+            return True
+        return self.commit > fi and fails is not None and self.exits(*fails)
+
+    def chain(self, at: int, gate: bool) -> bool:
+        """Whether a failure of command `at` keeps the commit from happening, by what joins the commands after it.
+        `gate`: the command compares a status that was kept, so `&& exit` stops the line on it as well."""
+        k, alone = at, True                          # alone: nothing is joined behind its pipe with && yet
+        while True:
+            while self.cmds[k]["after"] == "|":
+                if k + 1 >= self.commit or not (gate or self.option(at, "", "pipefail")):
+                    return False
+                k += 1
+            op, n = self.cmds[k]["after"], k + 1
+            if n >= len(self.cmds):
+                return False
+            if op == "&&":
+                if n == self.commit:
+                    return True
+                alone = False
+                end = self.block(n, k)
+                if gate and self.exits(n, n if end is None else end):
+                    return True
+                if end is not None and n <= self.commit <= end:
+                    return True
+                k = n if end is None else end
+            elif op == "||":
+                end = self.block(n, k)
+                last = n if end is None else end
+                if not self.exits(n, last):
+                    return False
+                if not self.cmds[n]["frames"]:
+                    return True
+                k, alone = last, False               # it leaves the subshell only, which then has failed
+            elif op in (";", "\n") and self.cmds[n]["words"][0] == "}":
+                k = n
+            else:
+                return op in (";", "\n") and alone and self.option(at, "e", "errexit")
+
+    def kept(self, at: int) -> bool:
+        """Whether the line reads the status of command `at` afterwards and stops before the commit on it."""
+        k = at
+        while self.cmds[k]["after"] == "|":
+            k += 1
+        n = k + 1
+        if self.cmds[k]["after"] not in (";", "\n", "||") or n >= self.commit:
+            return False
+        readers = [PIPE_STATUS] if k > at else [STATUS]
+        if k > at and self.option(at, "", "pipefail"):
+            readers.append(STATUS)
+        words = self.cmds[n]["words"]
+        if not any(r.search(w) for r in readers for w in words):
+            return False
+        names = commandline.assignments(words, {})
+        if names is None:
+            gates = [n]
+        else:
+            reads = re.compile(r"\$\{?(?:%s)\b" % "|".join(map(re.escape, names)))
+            gates = [g for g in range(n + 1, self.commit) if any(reads.search(w) for w in self.cmds[g]["words"])]
+        for g in gates:
+            if _program(self.cmds[g]) not in GATES:
+                continue
+            if _program(self.cmds[g]) in ("exit", "return"):
+                return True
+            if self.branch(g) if "if" in _front(self.cmds[g]) else self.chain(g, True):
+                return True
+        return False
+
+    def decides(self, at: int) -> bool:
+        front = _front(self.cmds[at])
+        if {"if", "elif"} & set(front):
+            return self.branch(at)
+        return "!" not in front and self.chain(at, False) or self.kept(at)
+
+
+def _runs_tests(words: list[str]) -> bool:
+    # a program that prints text has the names of runners in its patterns, and runs none of them
+    name = os.path.basename(words[0])
+    return name not in commandline.PRINTS_ITS_FILES | {"echo", "printf"} and (_is_test(words) or _may_test(words))
+
+
+def ungated_tests(call: flows.Call):
+    if "commit" not in call.command:
+        return None
+    commits, runs = [], []
+    for cmd, here in call.steps():
+        words = cmd["words"]
+        if os.path.basename(words[0]) == "git":
+            inv = commandline.parse_git(words[1:], here, cmd.get("names"))
+            if inv and commandline.commit_plan(inv) is not None:
+                commits.append(cmd["at"])
+        elif _runs_tests(words):
+            runs.append(cmd["at"])
+    if not commits or not runs:
+        return None
+    cmds = commandline.parse(call.command)
+    gated, loose, late = set(), False, False
+    for at in runs:
+        commit = next((c for c in commits if c > at), None)
+        if commit is None:
+            late = True
+        elif _Line(cmds, commit).decides(at):
+            gated.add(commit)
+        else:
+            loose = True
+    late = late and commits[0] not in gated          # a second run behind a gated commit holds nothing back
+    if not (loose or late):
+        return flows.Pass()
+    if call.settings.get("red", True):
+        path = _readable(call)
+        if not path:
+            return None
+        root = _commit_root(call)[1]
+        if root is None:
+            raise OSError("the repository of the commit cannot be read")
+        red = _last_run(call, path, root)
+        if not red:
+            return None if red is None else flows.Pass()
+    if loose:
+        return flows.Hold("This line commits whatever its tests say, so run the tests without the pipe and join them "
+                          "to the commit with &&.")
+    return flows.Hold("This line runs its tests only after the commit, so put the tests in front of the commit and "
+                      "join them with &&.")
 
 
 def _seen(at: float, opened: list[str], taken: bool, shown: bool) -> bool:
