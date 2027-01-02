@@ -69,6 +69,8 @@ RULES = hashlib.sha1(repr((SECRETS, IBAN.pattern, CARD.pattern, DRAWING.pattern,
 
 #: a longer file cannot be scanned in full, so it is not saved
 SCAN_LIMIT = 30_000_000
+#: what a path raises when it went away after its folder was listed
+GONE = (FileNotFoundError, NotADirectoryError)
 
 
 def load(path: str | Path) -> dict:
@@ -117,20 +119,38 @@ def left_out(rel: str, patterns: list[str]) -> bool:
     return False
 
 
+def _still_there(folder: Path) -> None:
+    """Raise when the saved folder itself has gone, as then everything in it would look deleted."""
+    folder.stat()
+
+
 def walk(folder: Path):
     """(relative path, stat) of every plain file, with no links and nothing inside a `.git`."""
     stack = [""]
     while stack:
         base = stack.pop()
-        with os.scandir(folder / base) as entries:
+        try:
+            listing = os.scandir(folder / base)
+        except GONE:
+            if not base:
+                raise
+            _still_there(folder)
+            continue
+        with listing as entries:
             for e in entries:
                 rel = f"{base}{e.name}"
-                if e.name == ".git" or e.is_symlink():
+                try:
+                    if e.name == ".git" or e.is_symlink():
+                        continue
+                    below = e.is_dir()
+                    st = e.stat() if not below and e.is_file() else None
+                except GONE:
+                    _still_there(folder)
                     continue
-                if e.is_dir():
+                if below:
                     stack.append(rel + "/")
-                elif e.is_file():
-                    yield rel, e.stat()
+                elif st is not None:
+                    yield rel, st
 
 
 def blob_id(data: bytes) -> str:
@@ -181,7 +201,11 @@ def files(cfg: dict) -> tuple[dict, dict]:
         if old and old[0] == key:
             kinds, sha = old[1], old[2]
         else:
-            data, text = _read(cfg["folder"] / rel)
+            try:
+                data, text = _read(cfg["folder"] / rel)
+            except GONE:
+                _still_there(cfg["folder"])
+                continue
             kinds = None if text is None else _kinds(cfg, rel, data, text)
             sha = None if data is None else blob_id(data)
         seen[rel] = [key, kinds, sha]
@@ -200,7 +224,11 @@ def scan(cfg: dict) -> dict:
     """Every text file of the folder, left out or not, that shows a kind of secret: path -> kinds."""
     out = {}
     for rel, _ in walk(cfg["folder"]):
-        data, text = _read(cfg["folder"] / rel)
+        try:
+            data, text = _read(cfg["folder"] / rel)
+        except GONE:
+            _still_there(cfg["folder"])
+            continue
         kinds = [] if text is None else _kinds(cfg, rel, data, text)
         if text is None:
             kinds = kinds_in(os.path.basename(rel), "")
@@ -257,7 +285,11 @@ def commit(cfg: dict) -> dict:
         mode = "100755" if st.st_mode & 0o100 else "100644"
         if have.get(rel) == (mode, sha):
             continue
-        data = (cfg["folder"] / rel).read_bytes()
+        try:
+            data = (cfg["folder"] / rel).read_bytes()
+        except GONE:
+            _still_there(cfg["folder"])
+            continue
         if blob_id(data) != sha:
             continue                                  # written since its scan: the next run takes it
         git(cfg, "hash-object", "-w", "--stdin", data=data)
@@ -334,7 +366,11 @@ def check(cfg: dict, now: float | None = None) -> dict:
     for rel, (st, _) in save.items():
         if now - max(st.st_mtime, st.st_ctime) < cfg["late_after_minutes"] * 60:
             continue
-        data = (cfg["folder"] / rel).read_bytes()
+        try:
+            data = (cfg["folder"] / rel).read_bytes()
+        except GONE:
+            _still_there(cfg["folder"])
+            continue
         if blob_id(data) != saved.get(rel):
             late.append(rel)
     up = waiting(cfg) if cfg["remote"] and saved else []

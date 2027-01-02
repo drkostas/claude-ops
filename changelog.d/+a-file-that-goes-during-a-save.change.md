@@ -1,0 +1,1 @@
+`claude-ops folder-history` no longer ends with an error when a file or folder is deleted while it reads. It leaves that path out of the pass. It still ends with an error when the saved folder itself has gone.
