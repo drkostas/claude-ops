@@ -12,6 +12,7 @@ address. This module is the one reading, and its tests hold every form.
     slug(address)                -> "owner/name" or None, the pure reading of one address
     read(folder, remote="origin") -> ("owner/name", "") or (None, why), from git
     of_folder(folder)             -> "owner/name" or None, the same without the reason
+    ask(folder)                   -> as read, and raises NoAnswer when git gave no answer
     named_in(text)                -> ["owner/name", ...], every repository a text links, each once
 
 The rule. An address is either a URL (`https://`, `http://`, `ssh://`, `git://`, `git+ssh://`,
@@ -115,15 +116,30 @@ def named_in(text: str | None) -> list[str]:
     return list(found.values())
 
 
+class NoAnswer(Exception):
+    """git did not say what the remote is: it took too long, a signal ended it, or it did not start."""
+
+
 def read(folder: str, remote: str = "origin", *, env: dict | None = None, run=subprocess.run,
          timeout_s: float = TIMEOUT_S, host: str = HOST) -> tuple[str | None, str]:
     """(`owner/name`, "") of the repository the folder's `remote` names, or (None, why): git could not
     run or read the folder, the remote does not exist, or its address is not one on `host`."""
     try:
+        return ask(folder, remote, env=env, run=run, timeout_s=timeout_s, host=host)
+    except NoAnswer as e:
+        return None, str(e)
+
+
+def ask(folder: str, remote: str = "origin", *, env: dict | None = None, run=subprocess.run,
+        timeout_s: float = TIMEOUT_S, host: str = HOST) -> tuple[str | None, str]:
+    """As `read`, for a caller that must not take no answer for "no repository": NoAnswer is raised then."""
+    try:
         p = run(["git", "-C", str(folder), "remote", "get-url", remote], capture_output=True, text=True,
                 timeout=timeout_s, env=env)
     except (OSError, subprocess.SubprocessError, ValueError) as e:
-        return None, f"git could not read the remote {remote} of {folder}: {e}"
+        raise NoAnswer(f"git could not read the remote {remote} of {folder}: {e}") from e
+    if p.returncode < 0:
+        raise NoAnswer(f"git could not read the remote {remote} of {folder}: signal {-p.returncode} ended it")
     if p.returncode != 0:
         said = ((p.stderr or "").strip().splitlines() or [f"git exited {p.returncode}"])[0]
         return None, f"git could not read the remote {remote} of {folder}: {said}"
@@ -146,5 +162,6 @@ def shown(address: str) -> str:
 
 def of_folder(folder: str, remote: str = "origin", *, env: dict | None = None, run=subprocess.run,
               timeout_s: float = TIMEOUT_S, host: str = HOST) -> str | None:
-    """`owner/name` of the repository the folder's `remote` names, or None (`read` says why)."""
+    """`owner/name` of the repository the folder's `remote` names, or None (`read` says why, and `ask` tells no answer
+    from no repository)."""
     return read(folder, remote, env=env, run=run, timeout_s=timeout_s, host=host)[0]

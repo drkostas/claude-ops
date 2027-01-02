@@ -213,7 +213,7 @@ def test_public_voice_says_when_a_term_list_or_a_pattern_is_missing(place, monke
     assert rc == 2
 
 
-def test_a_git_or_github_that_does_not_answer_in_time_is_said_and_another_error_is_not(place, monkeypatch, capsys):
+def test_a_git_or_github_that_does_not_answer_is_said(place, monkeypatch, capsys):
     """What a commit holds is read through git. A slow git left the hook with nothing to read, which passed as clean."""
     call, settings = bash("git -C {tmp}/repo commit -am x"), {"terms": ["quuxcorp"], "visibility_cache": "{tmp}/vis.json"}
     real, asked = subprocess.run, []
@@ -227,8 +227,9 @@ def test_a_git_or_github_that_does_not_answer_in_time_is_said_and_another_error_
     error = subprocess.TimeoutExpired("git", 15)
     rc, _ = run("public_voice", call, settings, place, monkeypatch, capsys)
     assert isinstance(rc, ending.Unjudged) and rc.why == "git did not answer in time", (rc, asked)
-    error = FileNotFoundError("a folder the same line makes")
-    assert not isinstance(run("public_voice", call, settings, place, monkeypatch, capsys)[0], ending.Unjudged)
+    error = FileNotFoundError("git")
+    rc, _ = run("public_voice", call, settings, place, monkeypatch, capsys)
+    assert isinstance(rc, ending.Unjudged) and rc.why == "git did not start"
     error = subprocess.TimeoutExpired("gh", 6)
     os.remove(os.path.join(place, "vis.json"))
     rc, _ = run("public_voice", CASES["public_voice"][1], settings, place, monkeypatch, capsys)

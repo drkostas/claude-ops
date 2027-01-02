@@ -11,8 +11,9 @@ names. `writes` gives the text a line writes into files through here-documents, 
 `perl -i -p` (`in_place`), and `push_plans` with `pushed` give what a `git push` would publish: the
 commits no remote-tracking ref has yet.
 
-Everything here fails soft: a line that cannot be read gives nothing, and a git call that fails,
-or takes longer than GIT_TIMEOUT_S, gives nothing.
+Everything here fails soft: a line that cannot be read gives nothing, and a git call that fails gives
+nothing. When git gave no answer (it took longer than GIT_TIMEOUT_S, a signal ended it, or it did not
+start), the hook that asked has not judged the call (`ending.fault`).
 """
 from __future__ import annotations
 
@@ -1556,13 +1557,19 @@ class Git:
         return [shutil.which("git") or "/usr/bin/git", "--no-pager", *self.globals, "-c", "core.quotePath=false", *args]
 
     def run(self, *args: str, ok: tuple = (0,)) -> bytes | None:
-        """git's output, or None when it ended with an exit not in `ok`, took too long or could not start."""
+        """git's output, or None when it says no, which is an exit not in `ok` or a folder that is not there yet or that
+        nobody may enter. No answer gives None too, and the hook that asked has then not judged the call (`ending.fault`)."""
         try:
             p = subprocess.run(self.argv(*args), cwd=self.cwd, capture_output=True, timeout=GIT_TIMEOUT_S)
         except subprocess.TimeoutExpired:
             ending.fault("git did not answer in time")
             return None
         except (OSError, subprocess.SubprocessError, ValueError):
+            if os.path.isdir(self.cwd) and os.access(self.cwd, os.X_OK):
+                ending.fault("git did not start")
+            return None
+        if p.returncode < 0:
+            ending.fault("git was ended before it answered")
             return None
         return p.stdout[:DIFF_LIMIT] if p.returncode in ok else None
 
@@ -1587,6 +1594,17 @@ class Git:
         """The paths a diff touches."""
         out = self.run("diff", "--name-only", "-z", *args)
         return [p for p in out.decode(errors="replace").split("\0") if p] if out else []
+
+
+def origin_slug(folder: str) -> str | None:
+    """`owner/name` of the GitHub repository the folder's `origin` names, or None when it names none. No answer from git
+    gives None too, and the hook that asked has then not judged the call (`ending.fault`)."""
+    from .. import github_remote  # only the hooks that ask for a repository need it
+    try:
+        return github_remote.ask(folder, timeout_s=GIT_TIMEOUT_S)[0]
+    except github_remote.NoAnswer:
+        ending.fault("git did not say which repository the folder belongs to")
+        return None
 
 
 def added_lines(diff: bytes) -> list[Row]:

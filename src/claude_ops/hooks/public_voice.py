@@ -72,7 +72,8 @@ program prints holds them, so a CI check of a public repository never gets a cop
 allow list, one per line, for a CI check that reads the same lists from a secret. The configuration
 is `--config`, else `CLAUDE_OPS_PUBLIC_VOICE_CONFIG`, else `~/.config/claude-ops/public-voice.json`.
 On anything unexpected the call goes through: a broken hook must never stop work.
-It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`) and refuses the calls that the
+step's `when_broken` names. A git or a GitHub that gives no answer is said the same way, and never counts as "not public".
 
 A refusal for text read from a file the command names says the file was read as it is before the
 command runs, so a command that rewrites the file and sends it in the same call is refused again for
@@ -92,7 +93,7 @@ from . import ending
 from .. import github_remote
 from .commandline import (
     GIT_TIMEOUT_S, GRAPHQL, PATH_WORD, READ_LIMIT, UNREAD_TARGET, commit_plan, commit_repos, expand, git_invocations, hidden_commit,
-    hidden_commit_dirs, push_plans, push_url, pushed, read_note, recorded, steps, unescape, without_sent_files,
+    hidden_commit_dirs, origin_slug, push_plans, push_url, pushed, read_note, recorded, steps, unescape, without_sent_files,
     writes,
 )
 # what a command sends is read in commandline, for every hook that needs it, and these names stay importable here
@@ -107,6 +108,8 @@ CONFIG_ENV = "CLAUDE_OPS_PUBLIC_VOICE_CONFIG"
 DEFAULT_CACHE = "~/.cache/claude-ops/public-voice-visibility.json"
 #: how long a repository's visibility is trusted before it is asked again
 TTL_S = 6 * 3600
+#: how long GitHub may take to say whether a repository is public, in seconds
+GH_TIMEOUT_S = 6
 #: keys of a GitHub MCP call that name its target rather than carry text (a branch name is
 #: published, so it is text)
 GITHUB_TARGET_KEYS = {"owner", "repo", "path", "sha"}
@@ -240,7 +243,8 @@ def offending(text: str, terms: list[str], allow: list[str]) -> str | None:
 # --- which repository, and is it public ----------------------------------------------------------
 
 def slug_of(directory: str) -> str | None:
-    """owner/repo of the GitHub `origin` remote of the git work tree holding `directory`."""
+    """owner/repo of the GitHub `origin` remote of the git work tree holding `directory`, or None. When git gives no
+    answer, the call was not judged (`commandline.origin_slug`)."""
     d = directory
     while d and not os.path.isdir(d):
         parent = os.path.dirname(d)
@@ -249,21 +253,31 @@ def slug_of(directory: str) -> str | None:
         d = parent
     if not d:
         return None
-    return github_remote.of_folder(d, timeout_s=GIT_TIMEOUT_S)
+    return origin_slug(d)
+
+
+#: what gh prints when GitHub answered that it knows no such repository, or none that this login may see
+NO_SUCH_REPOSITORY = "Could not resolve to a Repository"
 
 
 def repo_visibility(slug: str) -> str | None:
-    """PUBLIC, PRIVATE or INTERNAL as GitHub answers for owner/repo, or None when it did not."""
+    """PUBLIC, PRIVATE or INTERNAL as GitHub answers for owner/repo, or None when GitHub knows no such repository. No
+    answer (no network, no login, a limit, no gh) gives None too, and the call was then not judged (`ending.fault`)."""
     try:
         r = subprocess.run(["gh", "repo", "view", slug, "--json", "visibility", "-q", ".visibility"],
-                           capture_output=True, text=True, timeout=6)
+                           capture_output=True, text=True, timeout=GH_TIMEOUT_S)
     except subprocess.TimeoutExpired:
         ending.fault("GitHub did not say in time whether the repository is public")
         return None
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, ValueError):
+        ending.fault("gh could not ask GitHub whether the repository is public")
         return None
     vis = r.stdout.strip()
-    return vis if vis in ("PUBLIC", "PRIVATE", "INTERNAL") else None
+    if vis in ("PUBLIC", "PRIVATE", "INTERNAL"):
+        return vis
+    if r.returncode <= 0 or NO_SUCH_REPOSITORY not in r.stderr:
+        ending.fault("GitHub did not say whether the repository is public")
+    return None
 
 
 def visibility(slug: str, cache_file: str, ttl_s: float) -> str | None:
@@ -292,7 +306,8 @@ def visibility(slug: str, cache_file: str, ttl_s: float) -> str | None:
 
 
 def is_public(slug: str | None, cfg: Config) -> bool:
-    """owner/repo is public on GitHub. Cached for TTL_S; an unknown answer is False (fail open)."""
+    """owner/repo is public on GitHub. Cached for TTL_S. False when GitHub knows no such repository, and when it gave no
+    answer, which `repo_visibility` has then said to `ending`."""
     return bool(slug) and visibility(slug, cfg.visibility_cache, TTL_S) == "PUBLIC"
 
 

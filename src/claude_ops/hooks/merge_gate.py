@@ -26,7 +26,8 @@ The repositories (owner/name, any case) and the message come from `--repo` (repe
 The file is `--config`, else `CLAUDE_OPS_MERGE_GATE_CONFIG`, else
 `~/.config/claude-ops/merge-gate.json`. With no repositories nothing is refused. On anything
 unexpected the call goes through: a broken hook must never stop work.
-It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`) and refuses the calls that the
+step's `when_broken` names. A git that does not say which repository a merge is for is said the same way.
 
 The file may also hold a second list, of repositories whose pull requests merge by hand but only
 once someone approved the head being merged:
@@ -67,7 +68,6 @@ import subprocess
 import sys
 
 from . import commandline, ending
-from .. import github_remote
 
 DEFAULT_CONFIG = "~/.config/claude-ops/merge-gate.json"
 #: the merge endpoint of the REST API
@@ -153,8 +153,9 @@ def approval_config(argv: list[str]) -> dict | None:
 def repo_of(folder: str) -> str | None:
     """owner/name of the GitHub remote `origin` of the clone at `folder`, in lower case, or None. The
     reading is github_remote's, and the lower case is this hook's own: it compares the name with its
-    configured lists, which it keeps in lower case, and GitHub matches a repository's name in any case."""
-    found = github_remote.of_folder(folder, timeout_s=commandline.GIT_TIMEOUT_S)
+    configured lists, which it keeps in lower case, and GitHub matches a repository's name in any case.
+    When git gives no answer, the merge was not judged (`commandline.origin_slug`)."""
+    found = commandline.origin_slug(folder)
     return found.lower() if found else None
 
 
