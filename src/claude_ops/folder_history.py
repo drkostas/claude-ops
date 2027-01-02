@@ -297,7 +297,7 @@ def commit(cfg: dict) -> dict:
     gone = [n for n in _names(git(cfg, "ls-files", "-z")) if not os.path.lexists(cfg["folder"] / n)]
     _top(cfg["folder"], top)
     if gone:
-        git(cfg, "update-index", "--remove", "-z", "--stdin", data=_nul(gone))
+        git(cfg, "update-index", "--force-remove", "-z", "--stdin", data=_nul(gone))
     changed = _names(git(cfg, "diff", "--cached", "--name-only", "--no-renames", "-z"))
     if changed:
         first = ", ".join(changed[:3]) + (" and more" if len(changed) > 3 else "")

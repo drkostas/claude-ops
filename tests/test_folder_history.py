@@ -401,3 +401,23 @@ def test_a_file_that_became_a_folder_still_ends_the_pass(made, monkeypatch):
     after_files(monkeypatch, lambda: (a.unlink(), a.mkdir()))
     with pytest.raises(IsADirectoryError):
         fh.commit(cfg)
+
+
+def test_a_file_written_again_during_its_removal_is_not_saved_unscanned(made, monkeypatch):
+    folder, _, cfg = made
+    a = put(folder, "a.md", "one\n")
+    put(folder, "kept.md", "k\n")
+    fh.run(cfg, private=yes)
+    a.unlink()
+    real, wrote = fh.git, []
+
+    def git(cfg, *args, **kw):
+        if args[0] == "update-index" and kw.get("data") == b"a.md\0":
+            wrote.append(put(folder, "a.md", "-----BEGIN PRIVATE KEY-----\n"))
+        return real(cfg, *args, **kw)
+
+    monkeypatch.setattr(fh, "git", git)
+    fh.commit(cfg)
+    assert wrote and in_history(cfg) == {"kept.md"}
+    assert "PRIVATE KEY" not in git_out("--git-dir", str(cfg["history"]), "log", "-p", "--all")
+    assert set(fh.commit(cfg)["held"]) == {"a.md"} and in_history(cfg) == {"kept.md"}
