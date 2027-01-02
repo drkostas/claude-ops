@@ -474,10 +474,14 @@ def test_pytest_reads_neither_of_its_caches_in_the_folder_and_writes_none(tmp_pa
     test, run = tmp_path / "test_a.py", [sys.executable, "-m", "pytest", "-q", "-p", "no:randomly", "test_a.py"]
     env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE", "PYTEST_ADDOPTS")}
     test.write_text("def test_a():\n    assert 1 == 1\ndef test_b():\n    assert 1 == 1\n")
-    was = test.stat()
     assert subprocess.run(run, cwd=tmp_path, env=env, capture_output=True).returncode == 0
+    (rewritten,) = tmp_path.rglob("*.pyc")
+    passes = rewritten.read_bytes()
+    rewritten.unlink()                                                      # an older pytest would take it again within one second
     test.write_text("def test_a():\n    assert 1 == 2\ndef test_b():\n    assert 1 == 1\n")
-    os.utime(test, ns=(was.st_atime_ns, was.st_mtime_ns))                   # the same size and time, so the rewritten test still fits
+    assert subprocess.run(run, cwd=tmp_path, env=env, capture_output=True).returncode == 1
+    # the first 16 bytes say which source it fits, by time and size or by a hash of it, as the version of pytest wants it
+    rewritten.write_bytes(rewritten.read_bytes()[:16] + passes[16:])
     assert subprocess.run(run, cwd=tmp_path, env=env, capture_output=True).returncode == 0
     assert pw._run(run, tmp_path, 60, env) == 1
     for cache in tmp_path.rglob("*.pyc"):
