@@ -265,19 +265,21 @@ def _in_folder(pr: dict, patterns: list[str]) -> str:
 _READ_ONLY = {"git", "gh", "cat", "ls", "grep", "head", "tail", "echo", "printf", "wc"}
 #: calls in inline code that act on a file and put no text into it, which `commandline` counts as writes
 _NO_TEXT = re.compile(r"""(?<![\w/-])(?:remove|unlink|rmdir|removedirs|rmtree|rm|rm_rf|delete|chmod|chown|utime|"""
-                      r"""copymode|copystat|mkdir|mkdir_p|makedirs|touch|truncate)(?:Sync)?(?=\s*[('"])""")
+                      r"""copymode|copystat|mkdir|mkdir_p|makedirs|touch|truncate|"""
+                      r"""rename|renames|replace|move|mv|link|symlink|symlink_to|hardlink_to)(?:Sync)?(?=\s*[('"])""")
 
 
 def _writes_entry(call: flows.Call, pr: dict, patterns: list[str]) -> bool:
     """Whether the line itself may write a matching file: a redirection to one, a program that names one and may write
     it, a script on the line that names the entries' folder, a copy or move that puts one into a folder, or inline
-    code that writes one. Code that only removes it or changes its mode puts no text into it and does not count. Code
-    that moves it away still counts, as mv does."""
+    code that writes one. Code that only removes, moves or links it or changes its mode does not count, and
+    neither does code that moves a finished file into its place: the line does not show that text."""
     top = os.path.realpath(_top(pr))
     folders = [p.split("*")[0] for p in patterns]
     in_repo = lambda path: os.path.relpath(os.path.realpath(path), top)
     paths = [os.path.join(here, path) for program, code, here in commandline.inline_programs(call.command, call.cwd)
-             for path in commandline.code_write_targets(program, _NO_TEXT.sub("_", code))]
+             for path in commandline.code_write_targets(program, _NO_TEXT.sub("_", code))
+             if not commandline.unknown_start(path)]
     for cmd, here in call.steps():
         words = cmd["words"]
         program = os.path.basename(words[0]) if words else ""
