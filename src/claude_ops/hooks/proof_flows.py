@@ -215,7 +215,8 @@ def _events(name: str, tool_input: dict, cwd: str, result: dict, root: str | Non
     if name == "Bash":
         command = str(tool_input.get("command", ""))
         # after what the line did, so that a line that edits a script and runs it reads in that order
-        return _bash(command, cwd, output, error, root) + ([] if error else [("ran", command)])
+        ran = [] if error else [("ran", [cmd["words"] for cmd, _here in commandline.steps(command, cwd)])]
+        return _bash(command, cwd, output, error, root) + ran
     if error:
         return []
     path = str(tool_input.get("file_path") or tool_input.get("notebook_path") or "")
@@ -912,18 +913,53 @@ UNCHECKED = re.compile(r"\b(?:not|un)[ -]?(?:checked|verified|tested)\b|\bcould 
 
 
 #: words that say the checks have not answered yet, so the words are no claim that the work is proven
-STILL = re.compile(r"\b(?:tests?|suites?|checks|ci)\b[^.\n]{0,40}\b(?:running|queued|still run)\b|"
-                   r"\b(?:running|queued)\b[^.\n]{0,30}\b(?:tests?|suites?|checks|ci)\b", re.I)
-#: a command that reads what CI said, or that releases and so runs the tests on its way
-ELSEWHERE = re.compile(r"(?:^|[;&|(]\s*)(?:gh\s+(?:pr\s+(?:checks|merge)|run\s+(?:view|watch))|claude-ops\s+(?:checks|merge)|"
-                       r"(?:\S*/)?(?:ship|release|deploy)[\w-]*\.sh)\b", re.M)
+STILL = re.compile(r"\b(?:tests?|suites?|checks|ci)\b(?:\s+(?:are|is|still|now|all|again)){0,3}\s+(?:running|queued|still run)\b|"
+                   r"\b(?:running|queued)\s+(?:(?:the|all|full)\s+){0,2}(?:tests|suites|checks)\b", re.I)
+#: what reads what CI said, and what releases and so runs the tests on its way
+CI_READS = {"gh": {("pr", "checks"), ("pr", "merge"), ("run", "view"), ("run", "watch")},
+            "claude-ops": {("checks",), ("merge",)}}
+RELEASE_SCRIPT = re.compile(r"(?:ship|release|deploy)[\w-]*\.sh")
+SHELLS = {"bash", "sh", "zsh", "source", "."}
 
 
-def _ran(command: str, path: str) -> bool:
-    """Whether the line runs the script at `path`. A syntax check (`bash -n`) runs nothing."""
-    name = re.escape(os.path.basename(path))
-    return bool(re.search(rf"(?:^|[;&|(]\s*|\s)(?:python[\d.]*|bash|sh|zsh|node|source)\s+(?:(?!-n\b)-[\w-]+\s+)*['\"]?(?:[^\s'\";|&]*/)?{name}(?![\w.-])|"
-                          rf"(?:^|[;&|(]\s*)[^\s'\";|&]*/{name}(?![\w.-])", command, re.M))
+def _program(words: list[str]) -> tuple[str, str]:
+    """The script or program that a simple command runs, as it was written, and its name. A syntax check, a module and a
+    text given to `-c` run no script."""
+    words = commandline.unwrap(words)
+    if not words:
+        return "", ""
+    first = os.path.basename(words[0])
+    if not (first in SHELLS or first == "node" or re.fullmatch(r"python[\d.]*", first)):
+        return words[0], first
+    for word in words[1:]:
+        if word.startswith("--check") or word in ("-c", "-m") or first in SHELLS and re.fullmatch(r"-\w*n\w*", word):
+            return "", ""
+        if not word.startswith("-"):
+            return word, os.path.basename(word)
+    return "", ""
+
+
+def _ran(commands: list[list[str]], path: str) -> bool:
+    """Whether one of these commands runs the script at `path`. A command that only names it runs nothing."""
+    for words in commands:
+        written, name = _program(words)
+        # a bare name is a program of the system, unless a shell or an interpreter was given it
+        if name == os.path.basename(path) and ("/" in written or written != os.path.basename(commandline.unwrap(words)[0])):
+            return True
+    return False
+
+
+def _released(commands: list[list[str]]) -> bool:
+    for words in commands:
+        rest = commandline.unwrap(words)
+        if not rest:
+            continue
+        said = tuple(w for w in rest[1:] if not w.startswith("-"))
+        if any(said[:len(read)] == read for read in CI_READS.get(os.path.basename(rest[0]), ())):
+            return True
+        if RELEASE_SCRIPT.fullmatch(_program(words)[1]):
+            return True
+    return False
 
 
 def _outside(path: str) -> bool:
@@ -972,7 +1008,7 @@ def moments(conn, session, since, transcript) -> list[dict]:
                 if kind in proofs:
                     changed.pop(name, None)
         if kind == "ran":
-            released = ELSEWHERE.search(value)
+            released = _released(value)
             for name in [n for n, path in changed.items() if _ran(value, path) or (released and n != "screen")]:
                 del changed[name]
         if kind == "text":

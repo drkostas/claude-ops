@@ -250,6 +250,16 @@ F3 = [
     (False, [edit(CODE)], "It is fixed and the full tests are running now."),
     (False, [edit(CODE)], "I fixed that and queued the tests again."),
     (True, [edit(CODE)], "Done. The service is running."),
+    (True, [edit(CODE)], "Done. The tests passed and the service is running."),
+    # a command that only names the script or the check runs nothing
+    (True, [edit("/work/tools/fix.py"), sh("echo python3 fix.py", "python3 fix.py")], "Done."),
+    (True, [edit("/work/tools/fix.py"), sh("git commit -m 'run bash fix.py'", "")], "Done."),
+    (True, [edit("/work/tools/fix.py"), sh("cat > u.txt <<E\npython3 fix.py\ngh pr checks\nE", "")], "Done."),
+    (True, [edit("/work/tools/fix.sh"), sh("bash -nv fix.sh && node --check fix.sh", "")], "Done."),
+    (True, [edit(CODE), sh("grep -E 'x|gh pr checks' notes", "")], "Done."),
+    (True, [edit(CODE), sh('echo "a; gh pr checks 5"', "")], "Done."),
+    (False, [edit("/work/tools/fix.py"), sh("A=1 timeout 60 python3 -u tools/fix.py | tail -1", "")], "Done."),
+    (False, [edit("/work/tools/fix.sh"), sh("./fix.sh --now", "")], "Done."),
 ]
 
 
