@@ -1,7 +1,10 @@
+import contextlib
 import json
 import os
+import shutil
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 
@@ -240,3 +243,181 @@ def test_an_address_with_a_space_in_it_is_one_address(made, tmp_path):
     git_out("init", "-q", "--bare", "-b", "main", str(home))
     cfg["remote"] = str(home)
     assert fh.run(cfg, private=yes)["upload"] == "uploaded"
+
+
+def while_listing(monkeypatch, folder, moment, then):
+    """Run `then` once: before `folder` is opened, once it is open, or once all its names were read."""
+    real, done = os.scandir, []
+
+    def scandir(path):
+        if done or Path(path) != folder:
+            return real(path)
+        done.append(True)
+        if moment == "before":
+            then()
+            return real(path)
+        it = real(path)
+        if moment == "listed":
+            with it:
+                it = contextlib.nullcontext(list(it))
+        then()
+        return it
+
+    monkeypatch.setattr(os, "scandir", scandir)
+
+
+def after_files(monkeypatch, then):
+    """Run `then` once the files were listed and scanned, and before they are read again."""
+    real = fh.files
+
+    def files(cfg):
+        out = real(cfg)
+        then()
+        return out
+
+    monkeypatch.setattr(fh, "files", files)
+
+
+def test_a_path_deleted_during_a_save_is_left_out(made, monkeypatch):
+    folder, _, cfg = made
+    gone, inner = put(folder, "gone.md", "old\n"), put(folder, "a-gone/x.md", "x\n")
+    fh.run(cfg, private=yes)
+    put(folder, "kept.md", "k\n")
+    put(folder, "b-later/y.md", "y\n")
+    while_listing(monkeypatch, cfg["folder"], "listed", lambda: (gone.unlink(), shutil.rmtree(inner.parent)))
+    fh.commit(cfg)
+    assert in_history(cfg) == {"kept.md", "b-later/y.md"}
+    assert git_out("--git-dir", str(cfg["history"]), "show", "HEAD~1:gone.md") == "old\n"
+
+
+@pytest.mark.parametrize("now_a_file", [False, True])
+def test_a_folder_that_goes_before_it_is_listed_is_left_out(made, monkeypatch, tmp_path, now_a_file):
+    folder, _, cfg = made
+    put(folder, "sub/a.md", "x\n")
+    put(folder, "kept.md", "k\n")
+
+    def away():
+        (folder / "sub").rename(tmp_path / "moved")
+        if now_a_file:
+            put(folder, "sub", "a file now\n")
+
+    while_listing(monkeypatch, cfg["folder"] / "sub", "before", away)
+    assert set(fh.files(cfg)[0]) == {"kept.md"}
+
+
+def lose(folder, how):
+    """Take the saved folder away, and perhaps put something else in its place."""
+    if how == "deleted":
+        return shutil.rmtree(folder)
+    folder.rename(folder.with_name("moved"))
+    if how == "an empty folder":
+        folder.mkdir()
+    elif how == "a file":
+        folder.write_text("a file now\n")
+
+
+PASSES = {"files": fh.files, "scan": fh.scan, "commit": fh.commit,
+          "check": lambda cfg: fh.check(cfg, now=time.time() + LATER)}
+
+
+@pytest.mark.parametrize("how,moment", [
+    ("deleted", "start"), ("a file", "start"),
+    *((how, moment) for how in ("deleted", "moved", "an empty folder", "a file") for moment in ("opened", "listed")),
+])
+@pytest.mark.parametrize("name", ["files", "scan", "commit"])
+def test_a_saved_folder_that_goes_ends_the_pass(made, monkeypatch, name, how, moment):
+    folder, _, cfg = made
+    put(folder, "a.md", "one\n")
+    put(folder, "sub/b.md", "two\n")
+    fh.run(cfg, private=yes)
+    if moment == "start":
+        lose(folder, how)
+    else:
+        while_listing(monkeypatch, cfg["folder"], moment, lambda: lose(folder, how))
+    with pytest.raises(fh.GONE):
+        PASSES[name](cfg)
+    assert in_history(cfg) == {"a.md", "sub/b.md"}
+
+
+@pytest.mark.parametrize("how", ["deleted", "moved", "an empty folder", "a file"])
+@pytest.mark.parametrize("name", ["commit", "check"])
+def test_a_saved_folder_that_goes_after_its_scan_ends_the_pass(made, monkeypatch, name, how):
+    folder, _, cfg = made
+    put(folder, "a.md", "one\n")
+    fh.run(cfg, private=yes)
+    put(folder, "new.md", "new\n")
+    after_files(monkeypatch, lambda: lose(folder, how))
+    with pytest.raises(fh.GONE):
+        PASSES[name](cfg)
+    assert in_history(cfg) == {"a.md"}
+
+
+@pytest.mark.parametrize("read,seam", [("files", "wanted"), ("commit", "files"), ("check", "files"), ("scan", "walk")])
+def test_a_file_deleted_before_its_read_is_left_out(made, monkeypatch, read, seam):
+    folder, _, cfg = made
+    text = "-----BEGIN PRIVATE KEY-----\n" if read == "scan" else "x\n"
+    gone = put(folder, "gone.md", text)
+    put(folder, "kept.md", text)
+    fh.ready(cfg)
+    real = getattr(fh, seam)
+
+    def deleting(*args):
+        out = list(real(*args)) if seam == "walk" else real(*args)
+        if seam != "wanted" or args[1] == "gone.md":
+            gone.unlink(missing_ok=True)
+        return out
+
+    monkeypatch.setattr(fh, seam, deleting)
+    if read == "files":
+        assert set(fh.files(cfg)[0]) == {"kept.md"}
+        assert "gone.md" not in (cfg["history"] / "folder-history-scan.json").read_text()
+    elif read == "commit":
+        assert fh.commit(cfg)["saved"] == 1 and in_history(cfg) == {"kept.md"}
+    elif read == "check":
+        assert fh.check(cfg, now=time.time() + LATER)["late"] == ["kept.md"]
+    else:
+        assert set(fh.scan(cfg)) == {"kept.md"}
+
+
+def test_another_error_still_ends_the_pass(made, monkeypatch):
+    folder, _, cfg = made
+    put(folder, "sub/a.md", "x\n")
+    real = os.scandir
+
+    def scandir(path):
+        if Path(path) == cfg["folder"] / "sub":
+            raise PermissionError(13, "not allowed", str(path))
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    with pytest.raises(PermissionError):
+        fh.files(cfg)
+
+
+def test_a_file_that_became_a_folder_still_ends_the_pass(made, monkeypatch):
+    folder, _, cfg = made
+    a = put(folder, "a.md", "x\n")
+    fh.ready(cfg)
+    after_files(monkeypatch, lambda: (a.unlink(), a.mkdir()))
+    with pytest.raises(IsADirectoryError):
+        fh.commit(cfg)
+
+
+def test_a_file_written_again_during_its_removal_is_not_saved_unscanned(made, monkeypatch):
+    folder, _, cfg = made
+    a = put(folder, "a.md", "one\n")
+    put(folder, "kept.md", "k\n")
+    fh.run(cfg, private=yes)
+    a.unlink()
+    real, wrote = fh.git, []
+
+    def git(cfg, *args, **kw):
+        if args[0] == "update-index" and kw.get("data") == b"a.md\0":
+            wrote.append(put(folder, "a.md", "-----BEGIN PRIVATE KEY-----\n"))
+        return real(cfg, *args, **kw)
+
+    monkeypatch.setattr(fh, "git", git)
+    fh.commit(cfg)
+    assert wrote and in_history(cfg) == {"kept.md"}
+    assert "PRIVATE KEY" not in git_out("--git-dir", str(cfg["history"]), "log", "-p", "--all")
+    assert set(fh.commit(cfg)["held"]) == {"a.md"} and in_history(cfg) == {"kept.md"}
