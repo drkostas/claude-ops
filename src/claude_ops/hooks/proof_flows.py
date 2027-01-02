@@ -8,6 +8,7 @@
                       "events": ["PreToolUse", "Stop"], "seconds": 2}}}
 
 - `tests_before_commit`: at a `git commit`, the last run of tests after the last edit in that repository failed.
+  A line that is gated by its own tests passes: each commit on it happens only when the tests in front of it pass.
 - `ungated_tests`: the last run of tests failed in that same sense, and the line of the `git commit` runs tests whose
   result does not decide the commit (a pipe, `;`, `||`, `&`), or runs them only after it. A line with no run of tests
   passes. Setting `red`: false judges the form alone, whatever the last run was, to count how often it occurs.
@@ -365,6 +366,8 @@ def tests_before_commit(call: flows.Call):
             return flows.Pass()  # the line runs the tests itself and commits only when they pass
     red = _last_run(call, path, root)
     if red:
+        if _gated(call):
+            return flows.Pass()
         return flows.Hold("The last run of tests after the last edit failed. Repair it and run the tests again, "
                           "then commit.")
     return None if red is None else flows.Pass()
@@ -656,6 +659,110 @@ def _commits_anyway(cmds: list[dict], runs: list[int], commits: list[int]) -> bo
     return any(next((c for c in commits if c > at), None) in line.reached for at in runs)
 
 
+#: tests that an empty value can pass. bash fills PIPESTATUS and zsh fills pipestatus, and the other name is empty
+NOT_EMPTY = re.compile(r"\s-(?:eq|ne|lt|le|gt|ge)\s|!=|(?:\[|\btest)\s+!|\bexit\s+[\"']?\$")
+
+
+class _Gate(_Failing):
+    """The same walk for the opposite question: `came` gets every commit that may happen, so whatever can go either way
+    does. Nothing is known of a program that mostly succeeds, nor inside a loop or a `case`, where a step may run never
+    or twice. `set -e` ends nothing here, because the shell ignores it in places such as `{ ...; } || true`."""
+
+    def __init__(self, runs: set, commits: set, unknown: set):
+        super().__init__(runs, commits, unknown)
+        self.came: set[int] = set()
+        self.loops = 0
+        self.ends = False                                # whether a `set -e` may end a subshell early
+
+    def child(self, run, sure: bool):
+        status = super().child(run, sure)
+        self.pipe = [None]
+        return None if status and self.ends else status
+
+    def andor(self, andor: list, sure: bool):
+        status = super().andor(andor, sure)
+        # when the last pipe did not run, PIPESTATUS still holds the statuses of an earlier one
+        if len(andor) > 1:
+            alone = all(joined != "||" and len(units) == 1 and units[0][0] in ("run", "sub") and not negated
+                        for joined, (negated, units) in andor[:-1])
+            chain = alone and andor[-1][0] == "&&"       # there the earlier one failed
+            self.pipe = [False if chain and s is False else None for s in self.pipe]
+        return status
+
+    def pipeline(self, pipeline: tuple, sure: bool):
+        status = super().pipeline(pipeline, sure)
+        if len(pipeline[1]) == 1 and pipeline[1][0][0] not in ("run", "sub"):
+            self.pipe = [None]                           # the shell keeps what the last pipe inside gave
+        return status
+
+    def node(self, node: tuple, sure: bool):
+        if node[0] not in ("maybe", "while"):
+            return super().node(node, sure)
+        self.loops += 1
+        super().node(node, sure)
+        self.loops -= 1
+        return None
+
+    def value(self, word: str):
+        return None if self.loops else super().value(word)
+
+    def command(self, at: int, words: list[str], compared: bool, sure: bool):
+        if at in self.commits:
+            self.came.add(at)
+        plain = commandline.unwrap(words)
+        name = os.path.basename(plain[0]) if plain else ""
+        if name == "return" or name == "exit" and words[0] != "exit":
+            self.stopped = self.stopped or None          # outside a function, or behind `timeout`, the line goes on
+            return None
+        before = self.pipefail
+        status = super().command(at, words, compared, sure)
+        if not sure:                                     # an option that is set only perhaps is not relied on
+            self.pipefail = before and self.pipefail
+        if self.errexit:
+            self.errexit, self.ends = False, True
+        if self.loops or status and name not in ("", "true", ":", "[", "[[", "test"):
+            return None
+        return status
+
+
+def _gated(call: flows.Call) -> bool:
+    """Whether each commit of the line has a run of tests in front of it in its repository, and none of them can happen
+    when one such run fails."""
+    if DEFINES.search(commandline.without_quoted(commandline.without_heredoc_bodies(call.command))):
+        return False
+    if re.search("pipestatus", call.command, re.I) and NOT_EMPTY.search(call.command):
+        return False
+    commits, runs = {}, {}
+    for cmd, here in call.steps():
+        words = cmd["words"]
+        inv = commandline.parse_git(words[1:], here, cmd.get("names")) if os.path.basename(words[0]) == "git" else None
+        if inv and commandline.commit_plan(inv) is not None:
+            commits[cmd["at"]] = _root(inv["dir"]) or inv["dir"]
+        elif _is_test(words) and _runs_tests(words):
+            runs[cmd["at"]] = here
+    cmds = commandline.parse(call.command)
+    for at, cmd in enumerate(cmds):
+        text = " ".join([*cmd["words"], cmd["heredoc"] or "", *cmd.get("inside", [])])
+        if at not in commits and re.search(r"\bgit\b", text) and re.search(r"\bcommit\b", text):
+            return False                                 # a commit that another program makes is not walked
+        front = cmd["words"][:next((n for n, w in enumerate(cmd["words"]) if w not in KEYWORDS), None)]
+        if "!" in front and set(cmd["frames"]) - set(cmds[at - 1]["frames"] if at else ()):
+            return False                                 # whether the `!` stands in or before the bracket is not told
+    tree, unknown = _tree(_tokens_of(cmds), 0, set())[0], _written_names(cmds)
+
+    def came(failing: set) -> set[int]:
+        line = _Gate(failing, set(commits), unknown)
+        line.list_(tree, True)
+        return line.came
+
+    # a commit that the walk does not find even when nothing is known is one it cannot judge
+    fronts = {c: [r for r, here in runs.items() if r < c and _inside(here, root)] for c, root in commits.items()}
+    if not all(fronts.values()) or came(set()) != set(commits):
+        return False
+    found = {r: came({r}) for r in {r for front in fronts.values() for r in front}}
+    return not any(c in found[r] for c, front in fronts.items() for r in front)
+
+
 def _runs_tests(words: list[str]) -> bool:
     # a program that prints text has the names of runners in its patterns, and runs none of them
     name = os.path.basename(words[0])
@@ -844,6 +951,19 @@ def _carried(call: flows.Call) -> set[str] | None:
     return carried
 
 
+def _takes(carried: set[str], path: str) -> bool:
+    """Whether the commit takes the file, also under another name of it (where letter case does not count)."""
+    if os.path.realpath(path) in carried:
+        return True
+    for other in carried:
+        try:
+            if os.path.samefile(path, other):
+                return True
+        except OSError:                           # one of the two is not there, as after a deletion
+            continue
+    return False
+
+
 def _of_tests(path: str) -> bool:
     # from the top of its repository, so that a folder above it that is called `tests` says nothing
     top = _root(os.path.dirname(path))
@@ -883,7 +1003,7 @@ def picture_after_edit(call: flows.Call):
                 return flows.Pass()
             if commits:
                 carried = _carried(call) if carried is ... else carried
-                if carried is not None and os.path.realpath(value) not in carried:
+                if carried is not None and not _takes(carried, value):
                     left = True
                     continue                      # an older edit of a file that the commit does take still counts
             return flows.Hold(f"{os.path.basename(value)} changes what can be seen, and no picture was taken and opened "

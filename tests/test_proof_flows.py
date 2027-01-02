@@ -1,5 +1,6 @@
 """The flows that ask for a proof younger than the change."""
 import json
+import os
 import subprocess
 
 import pytest
@@ -543,3 +544,92 @@ def test_a_git_that_refuses_is_broken(tmp_path, shown):
     path = red_run(tmp_path, shown, edit("/work/app/page.tsx"))      # a folder that is no repository to git
     with pytest.raises(OSError):
         seen(shown, path, "git commit -m x")
+
+
+# --- a line gated by its own tests, after a red run -----------------------------------------------------------------
+
+R, G = "pytest -q; rc=$?", "[ $rc = 0 ] && git commit -m x"
+GATED = [
+    f"{R}; {G}",
+    "if pytest -q; then git commit -m x; fi",
+    "pytest -q || exit 1; git commit -m x",
+    f"pytest -q | tail -3; rc=${{PIPESTATUS[0]}}; {G}",
+    f"rc=0; pytest -q a || rc=1; pytest -q b || rc=1; {G}",
+    f"set -e; {R}; {G}",
+    f"cd . && pytest -q | tail -3; rc=${{PIPESTATUS[0]}}; {G}",
+    f"{R}; echo $rc; git add a.py; {G}",
+    "pytest -q || { echo red; exit 1; }; git commit -m x; git commit -m y",
+]
+NOT_GATED = [
+    "git commit -m x",
+    f"{R}; [ $rc = 0 ] && echo ok; git commit -m x",
+    "pytest -q | grep passed && git commit -m x",
+    f"pytest -q a; pytest -q b; rc=$?; {G}",
+    f"{R}; {G}; git commit -m y",
+    f"git commit -m y; {R}; {G}",
+    f"{R}; {G}; bash -c 'git commit -m y'",
+    f"{R}; {G}; bash <<E\ngit commit -m y\nE",
+    f"{R}; {G}; echo a | xargs git commit -m",
+    f"pytest --help; rc=$?; {G}",
+    f"make check; rc=$?; {G}",
+    "set -e; { pytest -q; git commit -m x; } || true",
+    f"f() {{ pytest -q; }}; {R}; {G}",
+    f"cd {{other}} && {R}; cd {{repo}}; {G}",
+    # a step that is thought to succeed can fail, and a stop can be none
+    "pytest -q || cat log || git commit -m x",
+    "pytest -q || return 1; git commit -m x",
+    "pytest -q || timeout 5 exit 1; git commit -m x",
+    "pytest -q; exec git commit -m x",
+    "(set -e; pytest -q; true); rc=$?; [ $rc != 0 ] && git commit -m x",
+    "(! pytest -q; [ $? = 0 ] && git commit -m x)",
+    "rc=1; pytest -q || { (set -e; false; true); rc=$?; }; [ $rc != 0 ] && git commit -m x",
+    # the run may not happen, or happens again and passes
+    f"[ -f skip ] || {R}; {G}",
+    f"[ -f skip ] || pytest -q | tail -3; rc=${{PIPESTATUS[0]}}; {G}",
+    f"rc=1; for d in a b; do pytest -q $d; rc=$?; done; {G}",
+    "for d in a b; do if pytest -q $d; then git commit -m x; fi; done",
+    "pytest -q; for d in a b; do [ $? = 0 ] && git commit -m x; echo; done",
+    f"rc=1; pytest -q; for d in a b; do rc=$?; done; {G}",
+    # an option that is set only perhaps, and a name that is empty in the other shell
+    f"[ -f x ] && set -o pipefail; pytest -q | tail -3; rc=$?; {G}",
+    "pytest -q | tail -3; rc=${PIPESTATUS[0]}; if [ $rc -ne 0 ]; then exit 1; fi; git commit -m x",
+    'pytest -q | tail -3; rc=${PIPESTATUS[0]}; [ "$rc" -eq 0 ] && git commit -m x',
+    "pytest -q | tail -3; rc=${PIPESTATUS[0]}; (exit $rc) && git commit -m x",
+    # the status of a pipe is that of the last one the shell waited for
+    f"pytest -q | tail -3; sleep 1 & rc=${{PIPESTATUS[0]}}; {G}",
+    f"{{{{ true | pytest -q; }}}}; rc=${{PIPESTATUS[0]}}; {G}",
+]
+
+
+@pytest.mark.parametrize("want, command", [("passed", c) for c in GATED] + [("held", c) for c in NOT_GATED])
+def test_after_a_red_run_a_line_passes_when_its_own_tests_gate_every_commit(tmp_path, repo, want, command):
+    other = tmp_path / "other"
+    (other / ".git").mkdir(parents=True)
+    command = command.replace("{other}", str(other)).replace("{repo}", repo).replace("{{", "{").replace("}}", "}")
+    path = red_run(tmp_path, repo, edit(CODE), RED)
+    assert ask(proof_flows.tests_before_commit, path, f"cd {repo}; {command}") == want
+
+
+def test_a_gated_line_needs_no_repository_that_can_be_found(tmp_path):
+    path = write(tmp_path, [edit(CODE), RED])
+    assert ask(proof_flows.tests_before_commit, path, f"{R}; {G}") == "passed"
+    assert ask(proof_flows.tests_before_commit, path, f"cd /work/other && {R}; cd /work/app; {G}") == "held"
+
+
+@pytest.mark.parametrize("want, committed, command", [
+    ("held", False, "git add page.tsx && git commit -m x"),
+    ("passed", False, "git add a.py && git commit -m x"),
+    ("held", True, "git commit -am x"),
+])
+def test_an_edited_file_is_found_under_its_other_name(tmp_path, shown, want, committed, command):
+    path = changed(tmp_path, shown, [edit("/work/app/Page.tsx")])
+    app = tmp_path / "app"
+    if not (app / "Page.tsx").exists():              # where letter case counts, a second name for the same file
+        os.link(app / "page.tsx", app / "Page.tsx")
+    if committed:
+        git(shown, "add", "page.tsx", "a.css", "a.py", "other.py")     # not the linked name
+        git(shown, "commit", "-qm", "first")
+        (app / "page.tsx").write_text("y\n")
+        (app / "a.css").unlink()
+        (app / "other.py").unlink()
+    assert seen(shown, path, command) == want
