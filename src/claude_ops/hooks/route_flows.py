@@ -47,11 +47,17 @@ def _answer(value):
     return value
 
 
+#: words that say nothing about what a subject is about
+_COMMON = {"this", "that", "with", "from", "when", "then", "than", "into", "after", "before", "does", "says", "have", "been",
+           "what", "which", "while", "still", "again", "only", "also"}
+
+
 def _alike(one: str, other: str) -> bool:
     """Whether two subjects are about one thing: they share two words of four letters or more, and half of the first's."""
-    first, second = ({w for w in re.findall(r"[^\W\d_]{4,}", t.lower())} for t in (one, other))
+    one, other = " ".join(one.lower().split()), " ".join(other.lower().split())
+    first, second = ({w for w in re.findall(r"[^\W\d_]{4,}", t)} - _COMMON for t in (one, other))
     shared = len(first & second)
-    return shared >= 2 and 2 * shared >= len(first)
+    return bool(one) and (other == one or other.endswith(" " + one)) or shared >= 2 and 2 * shared >= len(first)
 
 
 def repeated(call: Call):

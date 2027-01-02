@@ -222,17 +222,21 @@ def _files(pr: dict, patterns: list[str], *only: str) -> tuple[list[str], str]:
     head = str(pr["head"] or "HEAD").split(":")[-1]
     if not pr["new"] or (pr["slug"] and _slug_of(pr["folder"]) != pr["slug"]):
         return [], head
-    for base in [f"origin/{pr['base']}"] if pr["base"] else ["origin/HEAD", "origin/main", "origin/master"]:
-        names = ask(pr["folder"], "-c", "core.quotePath=false", "diff", "--name-only", *only, f"{base}...{head}", "--")
-        if names:
-            return [n for n in names.splitlines() if any(fnmatch.fnmatch(n, p) for p in patterns)], head
-    return [], head
+    bases = [f"origin/{pr['base']}"] if pr["base"] else ["origin/HEAD", "origin/main", "origin/master"]
+    # the first base there is, also when nothing differs from it: an older one would show what it has long had
+    base = next((b for b in bases if ask(pr["folder"], "rev-parse", "--verify", "-q", b)), None)
+    names = ask(pr["folder"], "-c", "core.quotePath=false", "diff", "--name-only", *only, f"{base}...{head}", "--") if base else ""
+    return [n for n in names.splitlines() if any(fnmatch.fnmatch(n, p) for p in patterns)], head
 
 
 def _added_text(pr: dict, patterns: list[str]) -> str:
     """What the matching files that the branch adds hold, in the commit and not in the folder."""
     names, head = _files(pr, patterns, "--diff-filter=A")
     return "\n".join(ask(pr["folder"], "show", f"{head}:{n}") or "" for n in names)
+
+
+def _commits(call: flows.Call) -> bool:
+    return any(os.path.basename(cmd["words"][0]) == "git" and "commit" in cmd["words"][1:] for cmd, _ in call.steps())
 
 
 def body(call: flows.Call):
@@ -252,9 +256,12 @@ def body(call: flows.Call):
         if pr["body"] is None:
             continue
         text = COMMENT.sub("", pr["body"])
-        if "entries" in call.settings:
-            text += "\n" + COMMENT.sub("", _added_text(pr, call.settings["entries"]))
         missing = [w for w in words if not re.search(w, text, re.I)]
+        if missing and "entries" in call.settings:
+            if _commits(call):
+                continue  # the entry may be committed by this very line, so nobody can read it yet
+            text += "\n" + COMMENT.sub("", _added_text(pr, call.settings["entries"]))
+            missing = [w for w in words if not re.search(w, text, re.I)]
         if missing:
             return flows.Hold(f"The body of this pull request lacks: {', '.join(missing)}. {call.settings.get('say', '')}".strip())
     return flows.Pass() if moment else None

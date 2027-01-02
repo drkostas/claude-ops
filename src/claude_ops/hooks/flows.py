@@ -97,6 +97,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 from typing import NamedTuple
 
 from claude_ops.hooks import commandline, ending, rule_moments
@@ -440,11 +441,13 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
     ordered = sorted(config["flows"].items(),
                      key=lambda x: not (isinstance(x[1], dict) and x[1].get("mode") == "holds"))
     counting_began = None
-    marks = _marks(log)
-    try:
-        failing = set(os.listdir(marks))
-    except OSError:
-        failing = set()
+    try:  # a setting or a folder that cannot be used costs the marks and never the answer
+        marks = _marks(log)
+    except (TypeError, ValueError):
+        marks = None
+    failing = set()
+    with contextlib.suppress(OSError, ValueError):
+        failing = set(os.listdir(marks)) if marks else set()
     for name, spec in ordered:
         began = time.monotonic()
         answer = None
@@ -474,7 +477,8 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
             if "word" in spec and said is None:
                 said = _said(call)
             answer = _run(spec, payload, seconds, read, said, left())
-            if answer is None and _mark(name) not in failing:
+            # no word in the call means that the flow did not run, which says nothing about whether it can
+            if answer is None and (_mark(name) not in failing or "word" in spec and not _has_word(spec, said)):
                 continue
             if answer is None:  # a quiet run after a broken one leaves a line, or it would read as broken for a day
                 result = "ran"
@@ -510,8 +514,8 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
                     and not (alarm or (commented and exit_by_comment)) and _guards(spec, call):
                 refusals.append(f"{name}: the check cannot run ({type(e).__name__})")
                 exits.append(exit_by_comment)
-        if (result == "broken") != (_mark(name) in failing):
-            with contextlib.suppress(OSError):  # a mark that cannot be written changes no answer
+        if marks and (result == "broken") != (_mark(name) in failing):
+            with contextlib.suppress(OSError, ValueError):  # a mark that cannot be written changes no answer
                 if result == "broken":
                     os.makedirs(marks, exist_ok=True)
                     open(os.path.join(marks, _mark(name)), "w").close()
@@ -543,7 +547,8 @@ def _marks(log: str) -> str:
 
 
 def _mark(name: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_-]", "_", str(name))[:120]
+    """A file name of its own for each flow, also for two names that differ only in their signs."""
+    return f"{re.sub(r'[^A-Za-z0-9_-]', '_', str(name))[:80]}-{zlib.crc32(str(name).encode(errors='replace')):08x}"
 
 
 def _day_file(log: str, day: datetime.date) -> str:

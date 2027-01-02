@@ -34,7 +34,9 @@ def test_a_repeated_raise_is_counted(answer, want):
 @pytest.mark.parametrize("newest, want", [
     (["1a2b the nightly backup fails", "3c4d nightly backup still fails"], "held"),
     (["1a2b the nightly backup fails", "3c4d a wake named a closed request"], "passed"),
-    (["1a2b the login page is slow", "3c4d colours of the header"], "passed")])
+    (["1a2b the login page is slow", "3c4d colours of the header"], "passed"),
+    (["1a2b The nightly backup fails again", "3c4d the nightly backup fails again"], "held"),
+    (["1a2b what fails when this runs again", "3c4d this fails again when that does"], "passed")])
 def test_only_earlier_raises_with_a_like_subject_count(newest, want):
     got = outcome("repeated", "mcp__notes__add", {"subject": "The nightly backup fails again"}, {"key": "same.newest", "alike": "subject"},
                   hook_event_name="PostToolUse", tool_response={"same": {"newest": newest}})

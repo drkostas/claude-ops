@@ -309,3 +309,21 @@ def test_an_entry_that_the_branch_adds_counts_like_the_body(entry, body, want, t
     got = answer(pr_flows.body, "Bash", {"command": f"gh pr create -t x --body {body}"}, tmp_path,
                  {**COST, "entries": ["entries/*.md"]})
     assert got == want
+
+
+def test_an_older_base_and_a_commit_on_the_same_line(tmp_path):
+    git(tmp_path, "init", "-q", "-b", "main")
+    git(tmp_path, "remote", "add", "origin", GITHUB)
+    (tmp_path / "a.txt").write_text("a\n")
+    git(tmp_path, "add", "a.txt")
+    git(tmp_path, "commit", "-q", "-m", "a")
+    git(tmp_path, "update-ref", "refs/remotes/origin/master", "HEAD")  # left behind
+    (tmp_path / "entries").mkdir()
+    (tmp_path / "entries" / "old.md").write_text("before after memory\n")
+    git(tmp_path, "add", "entries")
+    git(tmp_path, "commit", "-q", "-m", "b")
+    git(tmp_path, "update-ref", "refs/remotes/origin/main", "HEAD")
+    settings = {"words": COST["words"], "entries": ["entries/*.md"]}
+    ask = lambda command: answer(pr_flows.body, "Bash", {"command": command}, tmp_path, settings)
+    assert ask("gh pr create -t x --body y") == "held"
+    assert ask("git commit -qm n && gh pr create -t x --body y") == "passed"
