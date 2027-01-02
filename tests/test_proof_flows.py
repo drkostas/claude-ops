@@ -179,7 +179,7 @@ def test_a_commit_is_held_only_when_it_carries_the_file(tmp_path, shown, want, s
 
 
 @pytest.mark.parametrize("want, command", [("held", "git commit -am x"), ("passed", "git commit -m x"),
-                                           ("passed", "git add -u a.py && git commit -m x")])
+                                           ("passed", "git add a.py && git commit -m x")])
 def test_a_commit_of_all_takes_the_changed_tracked_files(tmp_path, shown, want, command):
     repo = shown
     path = changed(tmp_path, repo, [edit("/work/app/page.tsx")])
@@ -463,3 +463,45 @@ def test_late_false_passes_a_line_whose_only_runs_stand_behind_the_commit(tmp_pa
 def test_late_false_still_holds_a_run_in_front_that_decides_nothing(tmp_path, repo):
     path = red_run(tmp_path, repo, edit(CODE), RED)
     assert judged(repo, path, LOOSE[0], late=False).tag == "front"
+
+
+@pytest.mark.parametrize("command", [
+    "echo page.tsx | xargs git add && git commit -m x",
+    "find . -name page.tsx -exec git add {} + && git commit -m x",
+    "git add -p && git commit -m x",
+    "git add --pathspec-from-file=list && git commit -m x",
+    "git add '*.tsx' && git commit -m x",
+    "git reset -q && git add a.py && git commit -m x",
+    "git stash pop && git commit -m x",
+    "git merge --no-commit other && git commit -m x",
+    "git checkout other -- page.tsx && git commit -m x",
+    "./stage.sh && git commit -m x",
+    "git add $(cat list) && git commit -m x",
+    "echo x >> page.tsx && git commit -am x",
+    "git commit --amend --no-edit",
+    "git commit -p -m x",
+    "git commit --interactive",
+])
+def test_the_hold_stays_when_the_line_does_not_tell_what_it_commits(tmp_path, shown, command):
+    assert seen(shown, changed(tmp_path, shown, [edit("/work/app/page.tsx")]), command) == "held"
+
+
+@pytest.mark.parametrize("command", [
+    "echo go && ls && grep -c x a.py; git status && git add a.py && git commit -qm x",
+    "pytest -q && git add a.py && git commit --message=x",
+])
+def test_steps_that_cannot_stage_keep_it_certain(tmp_path, shown, command):
+    assert seen(shown, changed(tmp_path, shown, [edit("/work/app/page.tsx")]), command) == "passed"
+
+
+def test_a_relative_diff_setting_hides_no_staged_file(tmp_path, shown):
+    path = changed(tmp_path, shown, [edit("/work/app/page.tsx")], ["page.tsx", "sub/a.py"])
+    git(shown, "config", "diff.relative", "true")
+    git(shown, "add", "page.tsx")
+    assert seen(shown, path, "cd sub && git commit -m x") == "held"
+
+
+def test_a_git_that_refuses_is_broken(tmp_path, shown):
+    path = red_run(tmp_path, shown, edit("/work/app/page.tsx"))      # a folder that is no repository to git
+    with pytest.raises(subprocess.CalledProcessError):
+        seen(shown, path, "git commit -m x")

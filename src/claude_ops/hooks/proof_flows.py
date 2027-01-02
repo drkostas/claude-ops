@@ -14,7 +14,7 @@
   Setting `late`: false passes a line whose only runs of tests stand behind the commit. The `tag` of a hold is `front`
   (a run in front of the commit does not decide it) or `behind` (the only runs stand behind it).
 - `picture_after_edit`: a file that changes what can be seen was edited, and no picture was taken and opened after
-  that. At a `git commit` that carries the file, and at the end of a turn for the edits of that turn. A file of tests is
+  that. At a `git commit`, unless it is certain that the commit does not take the file, and at the end of a turn for the edits of that turn. A file of tests is
   nothing that can be seen. Setting `visual`: the file endings.
 - `moments`: a plain function for another program that runs at the end of a turn. It answers when the words say done
   and the proof that fits the kind of the changed files is missing.
@@ -27,6 +27,7 @@ import datetime
 import json
 import os
 import re
+import subprocess
 
 from claude_ops import transcript
 from claude_ops.hooks import commandline, flows
@@ -729,41 +730,105 @@ def ungated_tests(call: flows.Call):
                       "join them with &&.", tag="behind")
 
 
-def _carried(call: flows.Call) -> set[str]:
+#: programs that cannot change what is staged, and the subcommands of git that only read it
+NO_STAGING = {"echo", "printf", "true", ":", "pwd", "ls", "grep", "cat", "head", "tail", "wc", "date", "sleep"}
+GIT_LOOKS = {"status", "log", "diff", "show"}
+#: the options of a `git commit` that take nothing else into it: long ones, and the letters of short ones
+COMMIT_LONG = {"--message", "--file", "--all", "--include", "--only", "--quiet", "--verbose", "--signoff", "--no-verify",
+               "--allow-empty", "--no-edit", "--author", "--date", "--no-gpg-sign"}
+COMMIT_SHORT = set("amFioqvsn")
+#: what makes a path more than the one name it spells
+NOT_LITERAL = re.compile(r"[*?\[\]{}~]|^:")
+
+
+def _plain_commit(args: list[str], plan: dict) -> bool:
+    words = args[:args.index("--")] if "--" in args else args
+    message = False                               # whether this word is the value of the option before it
+    for word in words:
+        if message:
+            message = False
+        elif word.startswith("--"):
+            name, joined, _ = word.partition("=")
+            if name not in COMMIT_LONG:
+                return False
+            message = not joined and name in ("--message", "--file", "--author", "--date")
+        elif word.startswith("-"):
+            for at, letter in enumerate(word[1:], 1):
+                if letter not in COMMIT_SHORT:
+                    return False
+                if letter in "mF":
+                    message = at == len(word) - 1
+                    break
+    return not any(NOT_LITERAL.search(p) for p in plan["paths"])
+
+
+def _staging(call: flows.Call) -> list[tuple[dict, dict | None, dict | None]] | None:
+    """The `add` and `commit` steps of the line up to its last commit, as (invocation, add plan, commit plan). None when
+    a step there is not one whose effect on the commit is known for certain."""
+    line = call.command
+    if any(x in line for x in ("$", "`", "<(", ">(", "=(", "GIT_")) or DEFINES.search(commandline.without_quoted(line)):
+        return None
+    written = commandline.parse(line)
+    found, last, known = [], 0, True
+    for cmd, here in call.steps():
+        words = cmd["words"]
+        name = os.path.basename(words[0])
+        # a wrapper such as `xargs` is not seen in the unwrapped words
+        plain = written[cmd["at"]]["words"] == words and set(cmd["writes"]) <= commandline.NOT_FILES
+        inv = commandline.parse_git(words[1:], here, cmd.get("names")) if name == "git" else None
+        add = commit = None
+        if inv and inv["sub"] == "commit":
+            commit = commandline.commit_plan(inv)
+            plain = plain and not inv["globals"] and (commit is None or _plain_commit(inv["args"], commit))
+        elif inv and inv["sub"] == "add":
+            add = commandline.add_plan(inv)
+            plain = plain and not inv["globals"] and all(
+                a == "--" or not (a.startswith("-") or NOT_LITERAL.search(a)) for a in inv["args"])
+        elif inv:
+            plain = plain and not inv["globals"] and inv["sub"] in GIT_LOOKS
+        else:
+            plain = plain and (name in NO_STAGING or _is_test(words))
+        known = known and plain
+        if add or commit:
+            found.append((inv, add, commit))
+        if commit:
+            if not known:
+                return None
+            last = len(found)
+    return found[:last] if last else None
+
+
+def _carried(call: flows.Call) -> set[str] | None:
     """The files that the commits of the line take: what is staged already, what an `add` before them stages, and what
-    `-a` or a path of the commit itself names. git that gives no answer raises."""
-    from claude_ops.hooks.git_flows import ask  # only a commit with an unseen change needs git
+    `-a` or a path of the commit itself names. None when the line does not tell it for certain. git that refuses or
+    gives no answer raises."""
+    steps = _staging(call)
+    if steps is None:
+        return None
+    from claude_ops.hooks.git_flows import GIT_SECONDS  # only a commit with an unseen change needs git
 
     staged: dict[str, set[str]] = {}          # by repository, what the line has added so far
     carried: set[str] = set()
-    for inv in commandline.git_invocations(call.command, call.cwd):
-        add = commandline.add_plan({**inv, "sub": "add"}) if inv["sub"] in ("add", "stage") else None
-        commit = commandline.commit_plan(inv)
-        if add is None and commit is None:
-            continue
+    for inv, add, commit in steps:
 
         def git(*args: str) -> str:
-            return ask(inv["dir"], *inv["globals"], *args)
+            argv = ["git", "--no-optional-locks", *args]
+            p = flows.ended(argv, cwd=inv["dir"], timeout=GIT_SECONDS)
+            if p.returncode != 0:
+                raise subprocess.CalledProcessError(p.returncode, argv)
+            return p.stdout.decode(errors="replace").strip()
 
         def named(specs: list[str], *args: str) -> set[str]:
-            specs = [commandline.expand(s, inv["names"]) for s in specs]
-            if any(re.search(r"[$`{]", s) for s in specs):
-                specs = [":/"]                    # which files it names the line does not tell
             return {p for p in git(*args, "-z", *(["--", *specs] if specs else [])).split("\0") if p}
 
         top = git("rev-parse", "--show-toplevel")
-        if not top:
-            raise OSError("the repository of the commit cannot be read")
-        changed, cached = ("diff", "--name-only"), ("diff", "--cached", "--name-only")
+        changed = ("diff", "--name-only", "--no-relative")
+        cached = ("diff", "--cached", "--name-only", "--no-relative")
         new = ("ls-files", "--full-name", "--others", "--exclude-standard")
         lined = staged.setdefault(top, set())
         if add is not None:
-            update = any(a == "--update" or re.fullmatch(r"-[a-zA-Z]*u[a-zA-Z]*", a) for a in inv["args"])
-            specs = add["paths"] or ([":/"] if add["sweeping"] else [])
-            if specs:
-                lined |= named(specs, *changed)
-                if not update:
-                    lined |= named(specs, *(new[:-1] if add["force"] else new))
+            if add["paths"]:
+                lined |= named(add["paths"], *changed) | named(add["paths"], *new)
             continue
         taken: set[str] = set()
         if commit["paths"]:
@@ -803,7 +868,7 @@ def picture_after_edit(call: flows.Call):
     # a plain look through the text first: most conversations name no such file, and this is far cheaper than reading it
     if not any(e in line for line in _lines(path, call.payload.get("transcript_lines")) for e in endings):
         return None
-    opened, taken, shown, carried = [], False, False, None
+    opened, taken, shown, carried, left = [], False, False, ..., False
     for kind, at, value, _id in history(path, call.payload.get("transcript_lines")):
         if kind == "open":
             opened.append(value)
@@ -815,13 +880,14 @@ def picture_after_edit(call: flows.Call):
             if _seen(at, opened, taken, shown):
                 return flows.Pass()
             if commits:
-                carried = _carried(call) if carried is None else carried
-                if os.path.realpath(value) not in carried:
+                carried = _carried(call) if carried is ... else carried
+                if carried is not None and os.path.realpath(value) not in carried:
+                    left = True
                     continue                      # an older edit of a file that the commit does take still counts
             return flows.Hold(f"{os.path.basename(value)} changes what can be seen, and no picture was taken and opened "
                               "after that edit. Take one, open it and look at it. When no picture can be taken, say in "
                               "your answer that the change was not checked by eye.")
-    return None if carried is None else flows.Pass()
+    return flows.Pass() if left else None
 
 
 # --- done without proof -------------------------------------------------------------------------------------------
