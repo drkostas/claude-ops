@@ -44,9 +44,15 @@ Checks say what was true of the base they ran on. With `refresh_after_s` (two ho
 whose checks began longer ago than that, and whose base has gained commits since, is brought up to date once and waits
 for new checks. Otherwise the last line says how old the checks were and how many commits the base gained.
 
+A repository on the approval list of the merge gate's settings (hooks/merge_gate.py) merges only when its approval command
+says yes to the very head being merged. The gate's hook asks that command for the calls of a session. This asks it again right
+before the merge, so a merge that a script starts is asked too. Without a settings file nothing is asked. A settings file
+that is there and cannot be read, and a command that fails or does not answer, refuse the merge.
+
 Exit codes: 0 merged, 2 checks still running at the timeout (or none reported), 3 a check did not
 pass, 4 gh refused the merge or GitHub could not be read, 5 the pull request is not open, 6 not the
-dependency update asked for, 8 its head moved while it waited, 9 it conflicts with its base. The cascade uses 0 all merged, 2 some
+dependency update asked for, 8 its head moved while it waited, 9 it conflicts with its base,
+11 its head is not approved. The cascade uses 0 all merged, 2 some
 still not ready at the timeout, 3 one refused (a moved head among the reasons), 7 the production
 confirmation did not pass.
 """
@@ -91,6 +97,8 @@ FINAL = {401, 403, 404, 410, 422}
 REFUSED_LOOKS = 3
 #: the exits of a pull request that conflicts with its base, and of one behind it (the second never leaves this module)
 CONFLICT, BEHIND = 9, 10
+#: the exit of a pull request whose head the approval command did not approve
+NOT_APPROVED = 11
 
 
 def _gh(args: list[str], env: dict | None = None) -> subprocess.CompletedProcess:
@@ -487,6 +495,24 @@ def allowed_methods(repo: str | None, gh) -> list[str]:
     return [m for m, k in keys if got.get(k)]
 
 
+def not_approved(number: str, repo: str | None, head: str, gh, env: dict | None = None) -> str:
+    """Why this head may not be merged by the approval lists of this machine (hooks/merge_gate.py `gates`), or "". The
+    repository is asked for by the name GitHub gives it, because an old name still reaches a renamed one and would be on no
+    list."""
+    from .hooks import merge_gate   # noqa: PLC0415 - the hooks read a good part of the package, and only a merge asks
+    try:
+        found = merge_gate.gates(env)
+    except merge_gate.Unreadable as e:
+        return f"{e}, so nothing says whether this merge needs an approval"
+    if not found:
+        return ""
+    r = gh(["api", f"repos/{_rest_where(repo)}", "--jq", ".full_name"])
+    name = r.stdout.strip() if r.returncode == 0 else ""
+    if "/" not in name:
+        return f"GitHub did not say which repository this is ({(r.stderr or r.stdout or '').strip()[:200]}), so nothing says whether it needs an approval"
+    return merge_gate.unapproved_merge({name, repo or name}, int(number), head, found, env)
+
+
 def merge_when_green(number: str, repo: str | None = None, *, method: str = "merge",
                      timeout_s: float = 1800, poll_s: float = 20, settle_s: float = 60,
                      allow_no_checks: bool = False, dependency_bump: str | None = None,
@@ -516,6 +542,9 @@ def merge_when_green(number: str, repo: str | None = None, *, method: str = "mer
     to date (`gh pr update-branch`) and waits for the checks of the commit that made, which must sit on the head it
     may merge. It writes to the pull request's branch, so a caller asks for it. `timeout_s` covers all of it. The line it
     returns then names both commits, the one it was asked for and the one it merged.
+
+    The head it is about to merge, an updated one too, has to be approved where the merge gate's settings ask for that
+    (`not_approved`), and ends with 11 otherwise.
 
     `refresh_after_s` does the same, once, for a green pull request whose checks began longer ago than that when its
     base has gained commits since (see `_base_moved`). A time that cannot be read counts as old. When the base moves
@@ -581,6 +610,8 @@ def merge_when_green(number: str, repo: str | None = None, *, method: str = "mer
     if code != 0:
         return code, f"{said}. It was not merged on its old checks: {why}" if why else said
     head = pr["headRefOid"]
+    if (unapproved := not_approved(number, repo, head, gh, env)):
+        return NOT_APPROVED, f"not merged: {unapproved}"
     while True:
         r = gh(["pr", "merge", str(number), f"--{method}", "--match-head-commit", head]
                + (["--repo", repo] if repo else []))

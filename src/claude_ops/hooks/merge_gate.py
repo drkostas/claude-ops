@@ -55,12 +55,22 @@ A merge that would take a head other than the one approved is refused in these r
 --follow-head`, and GraphQL's `enablePullRequestAutoMerge`, whose pull request id does not say the
 repository, so it is refused in any repository while an approval list is set.
 
+The hook sees the calls of a session, and a merge that a script runs is none of them. So `claude-ops merge`
+asks the same command itself, right before it merges (`unapproved_merge`). It is started by programs that
+know nothing of this hook's `--config`, so it looks in every place a machine may keep the file (`gates`):
+the file that `CLAUDE_OPS_MERGE_GATE_CONFIG` names, and always `~/.config/claude-ops/merge-gate.json` as
+well, under `HOME` and in the account's own home when `HOME` says another. Every list found has to say yes.
+Whoever keeps the file elsewhere and passes `--config` to the hook puts a link to it at the default path.
+For that command a file that is there and cannot be read, or whose approval list has another shape than the
+one above, refuses the merge.
+
     python3 -P -m claude_ops.hooks.merge_gate [--repo OWNER/NAME ...] [--message TEXT] [--config FILE]
 """
 from __future__ import annotations
 
 import json
 import os
+import pwd
 import re
 import shlex
 import shutil
@@ -70,6 +80,8 @@ import sys
 from . import commandline, ending
 
 DEFAULT_CONFIG = "~/.config/claude-ops/merge-gate.json"
+#: the variable that names the file when it is not at the default path
+CONFIG_ENV = "CLAUDE_OPS_MERGE_GATE_CONFIG"
 #: the merge endpoint of the REST API
 MERGE_PATH = re.compile(r"(?:^|/)repos/([^/]+)/([^/]+)/pulls/(\d+)/merge/?$")
 #: a pull request's address, as `gh pr merge` takes it
@@ -135,7 +147,12 @@ def _config_file(argv: list[str]) -> dict | None:
 def approval_config(argv: list[str]) -> dict | None:
     """The file's approval list: {repositories (lower case), command (argv), message, timeout}, or None
     when the file has none. A list without a command is kept, and every merge in it is refused."""
-    data = (_config_file(argv) or {}).get("approval")
+    return approval_of(_config_file(argv) or {})
+
+
+def approval_of(settings: dict) -> dict | None:
+    """Pure. approval_config's answer for the settings of one file."""
+    data = settings.get("approval")
     if not isinstance(data, dict):
         return None
     repos = {str(r).strip().lower() for r in data.get("repositories") or [] if r and "/" in str(r)}
@@ -148,6 +165,67 @@ def approval_config(argv: list[str]) -> dict | None:
     except (TypeError, ValueError):
         timeout = APPROVAL_TIMEOUT_S
     return {"repositories": repos, "command": cmd, "message": str(data.get("message") or ""), "timeout": timeout}
+
+
+class Unreadable(Exception):
+    """A settings file that is there and cannot be used, with the reason in words."""
+
+
+def settings_files(env: dict | None = None) -> list[str]:
+    """Every place that may hold this machine's settings, each once: the file the variable names, in this process or in
+    `env` (the environment a caller hands on), and the default path under HOME and in the account's home."""
+    named = [e[CONFIG_ENV] for e in (os.environ, env or {}) if e.get(CONFIG_ENV)]
+    try:
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:                       # an account with no entry, as in some containers, has HOME alone
+        home = "~"
+    return list(dict.fromkeys(os.path.expanduser(p) for p in (*named, DEFAULT_CONFIG, DEFAULT_CONFIG.replace("~", home, 1))))
+
+
+def gates(env: dict | None = None) -> list[dict]:
+    """The approval list of each settings file of this machine (`settings_files`), for a program that no hook judges.
+    None of them there gives an empty list. Raises Unreadable for one that is there and cannot be read or has another
+    shape, and for a missing one that the variable names, because then nobody knows which repositories are on it. When HOME is
+    another folder, as in a sandbox, a home of the account that this program may not look into holds nothing it could read, and that
+    place is passed over."""
+    named = {os.path.expanduser(e[CONFIG_ENV]) for e in (os.environ, env or {}) if e.get(CONFIG_ENV)}
+    out = []
+    for path in settings_files(env):
+        try:
+            os.lstat(path)                 # a link that leads nowhere is there, and the open below refuses it
+        except (FileNotFoundError, NotADirectoryError):
+            if path in named:
+                raise Unreadable(f"{CONFIG_ENV} names a settings file that is not there ({path})") from None
+            continue
+        except PermissionError as e:
+            if path in named or path == os.path.expanduser(DEFAULT_CONFIG):
+                raise Unreadable(f"the settings file {path} cannot be read ({type(e).__name__})") from e
+            continue                       # a program with a HOME of its own may not look into the account's home at all
+        except OSError as e:
+            raise Unreadable(f"the settings file {path} cannot be read ({type(e).__name__})") from e
+        try:
+            with open(path) as f:
+                data = json.load(f)
+        except (OSError, ValueError) as e:
+            raise Unreadable(f"the settings file {path} cannot be read ({type(e).__name__})") from e
+        approval = data.get("approval", {}) if isinstance(data, dict) else None
+        listed = approval.get("repositories", None if approval else []) if isinstance(approval, dict) else None
+        if not isinstance(listed, list) or not all(isinstance(r, str) and "/" in r for r in listed):
+            raise Unreadable(f"the settings file {path} has an approval list this cannot read")
+        if (gate := approval_of(data)):
+            out.append(gate)
+    return out
+
+
+def unapproved_merge(names: set[str], number: int, sha: str, found: list[dict], env: dict | None = None) -> str:
+    """Why a merge of pull request `number` at `sha` is not approved by the lists in `found`, or "". `names` are the
+    names of its repository, in any case. Every list that holds one of them has to say yes."""
+    names = {n.lower() for n in names}
+    for gate in found:
+        for repo in sorted(names & gate["repositories"]):
+            if (why := not_approved(gate, repo, number, sha, lambda *a: ask(*a, env=env))):
+                return f"{why}. {gate['message']}".strip() if gate["message"] else why
+    return ""
 
 
 def repo_of(folder: str) -> str | None:
@@ -291,11 +369,11 @@ def _last_line(text: str) -> str:
     return lines[-1][:300] if lines else ""
 
 
-def ask(command: list[str], repo: str, number: int, sha: str, timeout: float) -> tuple[bool, str]:
+def ask(command: list[str], repo: str, number: int, sha: str, timeout: float, *, env: dict | None = None) -> tuple[bool, str]:
     """(whether the approval command says yes for this head, its last line or why it gave no answer)."""
     argv = [os.path.expanduser(command[0]), *command[1:], repo, str(int(number)), sha]
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         return False, f"the approval command did not answer within {timeout:g} s"
     except (OSError, subprocess.SubprocessError, ValueError) as e:
@@ -304,6 +382,14 @@ def ask(command: list[str], repo: str, number: int, sha: str, timeout: float) ->
     if p.returncode == 0:
         return True, said
     return False, said or f"the approval command exited {p.returncode}"
+
+
+def not_approved(gate: dict, repo: str, number: int, sha: str, answer=ask) -> str:
+    """Why `gate` does not approve this head, or "": its command says no or gives no answer, or there is none."""
+    if not gate.get("command"):
+        return f"{repo}#{number} needs an approval, and no approval command is set"
+    ok, said = answer(gate["command"], repo, number, sha, gate["timeout"])
+    return "" if ok else f"{repo}#{number} at {sha[:12]}, a head that is not approved ({said})"
 
 
 def approve(payload: dict, gate: dict | None, *, head=None, answer=None) -> str | None:
@@ -327,14 +413,11 @@ def approve(payload: dict, gate: dict | None, *, head=None, answer=None) -> str 
             return (f"{what} merges a pull request in {repo} without naming its number, so its approval "
                     "cannot be checked. Name the pull request by its number")
         for n in numbers:
-            if not gate.get("command"):
-                return f"{what} merges {repo}#{n}, which needs an approval, and no approval command is set"
-            sha, err = head(repo, n)
-            if not sha:
+            sha, err = head(repo, n) if gate.get("command") else ("", "")
+            if not sha and gate.get("command"):
                 return f"{what} merges {repo}#{n}, and its head could not be read from GitHub ({err})"
-            ok, said = answer(gate["command"], repo, n, sha, gate["timeout"])
-            if not ok:
-                return f"{what} merges {repo}#{n} at {sha[:12]}, a head that is not approved ({said})"
+            if (why := not_approved(gate, repo, n, sha or "", answer)):
+                return f"{what} merges {why}"
     return None
 
 

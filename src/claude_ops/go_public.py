@@ -52,7 +52,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import open_pr
+from . import merge, open_pr
 
 #: the check's files, in every repository that runs it, and in the reference copy
 FILES = (".github/workflows/private-terms.yml", ".github/scripts/check_terms.py")
@@ -497,7 +497,8 @@ def add_files(repo: str, branch: str, reference: str, *, files: tuple[str, ...] 
               body: str = BODY, message: str = MESSAGE, run=sh, wait=time.sleep) -> str:
     """Copy `files` from `reference` onto a new branch of `repo`, open a pull request with `title`
     and `body`, wait for `workflow`'s checks on it, merge it with --merge and return the pull
-    request's address. Only that workflow
+    request's address. Where the merge gate's settings ask for an approval of `repo`, its head needs one
+    (`merge.not_approved`), and without it the pull request stays open and this raises. Only that workflow
     counts: a repository's own older CI may be long broken, and that is not what this pull request
     changes. The defaults install the private-terms check; `add_fork_guard` passes the fork guard's."""
     head = run(["gh", "api", f"repos/{repo}/git/ref/heads/{branch}", "--jq", ".object.sha"]).stdout.strip()
@@ -525,6 +526,7 @@ def add_files(repo: str, branch: str, reference: str, *, files: tuple[str, ...] 
         raise Refused(f"the pull request that installs the check was opened, but its address could "
                       f"not be read, so its checks cannot be followed: {said}")
     number = url.rsplit("/", 1)[-1]
+    made = run(["gh", "api", f"repos/{repo}/git/ref/heads/{ci_branch}", "--jq", ".object.sha"]).stdout.strip()
     # the check registers a few seconds after the push, so "none yet" is waiting, never a pass
     for _ in range(60):
         r = run(["gh", "pr", "checks", number, "-R", repo, "--json", "workflow,bucket"], check=False)
@@ -539,7 +541,11 @@ def add_files(repo: str, branch: str, reference: str, *, files: tuple[str, ...] 
         wait(10)
     else:
         raise Refused(f"the {workflow} check did not finish on {url} within ten minutes")
-    run(["gh", "pr", "merge", number, "-R", repo, "--merge", "--delete-branch"])
+    # a merge inside a program is seen by no hook, so the merge gate's approval list is asked here, for this head alone
+    if (why := merge.not_approved(number, repo, made, lambda args: run(["gh", *args], check=False))):
+        raise Refused(f"the pull request that installs the check waits for its approval: {why}. Once it is approved, merge "
+                      f"{url} and run this again")
+    run(["gh", "pr", "merge", number, "-R", repo, "--merge", "--delete-branch", "--match-head-commit", made])
     return url
 
 

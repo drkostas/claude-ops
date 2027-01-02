@@ -41,6 +41,15 @@ def _no_real_hook_notes(tmp_path_factory):
         os.environ["CLAUDE_OPS_HOOK_CHAIN_STATE"] = saved
 
 
+@pytest.fixture(autouse=True)
+def _no_real_merge_gate(monkeypatch, tmp_path_factory):
+    """No test asks the approval command of the person running the suite. `claude-ops merge` reads the settings of the
+    merge gate at their default path, so that path leads to a file no test wrote, until a test writes its own."""
+    from claude_ops.hooks import merge_gate
+    monkeypatch.delenv("CLAUDE_OPS_MERGE_GATE_CONFIG", raising=False)
+    monkeypatch.setattr(merge_gate, "DEFAULT_CONFIG", str(tmp_path_factory.mktemp("merge-gate") / "merge-gate.json"))
+
+
 @pytest.fixture(autouse=True, scope="session")
 def _no_real_tmux():
     """No test reaches the tmux server of the person running the suite. Inside a tmux pane, tmux

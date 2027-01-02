@@ -581,3 +581,36 @@ def test_nothing_is_sent_when_github_does_not_say_or_the_branch_names_who_may_pu
 def test_a_guard_that_does_not_stand_afterwards_is_refused():
     with pytest.raises(g.Refused, match="does not stand"):
         g.guard_branch("example/app", run=BranchWorld(keeps=False))
+
+
+def _asks(monkeypatch, answer):
+    """The merge gate's settings with an approval list for example/repo, whose command ends with `answer`."""
+    from claude_ops.hooks import merge_gate
+    monkeypatch.setenv("CLAUDE_OPS_MERGE_GATE_CONFIG", "")
+    Path(merge_gate.DEFAULT_CONFIG).write_text(json.dumps(
+        {"approval": {"repositories": ["example/repo"], "command": ["sh", "-c", answer, "approve"]}}))
+
+
+class NamedForkGuardWorld(ForkGuardWorld):
+    def __call__(self, args, **k):
+        if args == ["gh", "api", "repos/example/repo", "--jq", ".full_name"]:
+            self.cmds.append(args)
+            return subprocess.CompletedProcess(args, 0, "example/repo\n", "")
+        return super().__call__(args, **k)
+
+
+def test_a_pull_request_it_opens_waits_for_the_approval_of_its_head(monkeypatch, tmp_path):
+    asked = tmp_path / "asked"
+    _asks(monkeypatch, f'echo "$@" > {asked}; echo ask the reviewer first >&2; exit 2')
+    world = NamedForkGuardWorld()
+    with pytest.raises(g.Refused, match="waits for its approval.*ask the reviewer first"):
+        g.add_fork_guard("example/repo", "main", REFERENCE, run=world, wait=lambda s: None)
+    assert not world.merged and asked.read_text() == "example/repo 9 abc123\n"
+
+
+def test_an_approved_one_is_merged_at_that_head_alone(monkeypatch):
+    _asks(monkeypatch, "exit 0")
+    world = NamedForkGuardWorld()
+    g.add_fork_guard("example/repo", "main", REFERENCE, run=world, wait=lambda s: None)
+    merge = next(c for c in world.cmds if c[:3] == ["gh", "pr", "merge"])
+    assert world.merged and merge[-2:] == ["--match-head-commit", "abc123"]
