@@ -205,3 +205,49 @@ def test_ask_raises_where_read_gives_a_reason(ask, tmp_path, how):
 def test_ask_gives_a_no_like_read(tmp_path):
     assert github_remote.ask(str(tmp_path / "gone")) == github_remote.read(str(tmp_path / "gone"))
     assert github_remote.ask(str(tmp_path / "gone"))[0] is None
+
+
+PERSONAL = {**VOICE, "terms": ["zorblax"], "terms_except_personal": ["quuxcorp"], "personal_repositories": ["example-org/service"]}
+
+
+@pytest.mark.parametrize("command", ["git commit -m x", "git push", "echo quuxcorp > w.txt", "gh pr create -t x --body quuxcorp"])
+def test_github_is_asked_only_when_its_answer_decides(ask, command):
+    """A term that a personal repository may hold is fine there, public or not."""
+    ask.program("gh", NO_GITHUB["has no network"])
+    rc = ask("public_voice", PERSONAL, command)
+    assert rc == 0 and not isinstance(rc, ending.Unjudged)
+    assert isinstance(ask("public_voice", {**PERSONAL, "terms": ["quuxcorp"]}, command), ending.Unjudged)
+
+
+@pytest.mark.parametrize("how", [h for h in NO_GITHUB if h != "takes too long"])
+@pytest.mark.parametrize("last, judged", [("PRIVATE", True), ("PUBLIC", False)])
+def test_the_last_answer_counts_when_github_is_silent_and_it_was_private(ask, how, last, judged):
+    ask.program("gh", NO_GITHUB[how])
+    kept = json.dumps({"example-org/service": [last, 1000.0]})
+    ask.cache.write_text(kept)
+    rc = ask("public_voice", VOICE, "git commit -m x")
+    assert rc == 0 and isinstance(rc, ending.Unjudged) != judged
+    assert ask.cache.read_text() == kept
+
+
+def test_a_github_that_takes_too_long_is_said_whatever_it_said_before(ask, monkeypatch):
+    ask.program("gh", NO_GITHUB["takes too long"])
+    monkeypatch.setattr(public_voice, "GH_TIMEOUT_S", 0.3)
+    ask.cache.write_text(json.dumps({"example-org/service": ["PRIVATE", 1000.0]}))
+    assert isinstance(ask("public_voice", VOICE, "git commit -m x"), ending.Unjudged)
+
+
+def test_an_old_private_does_not_stand_against_an_answer(ask):
+    ask.cache.write_text(json.dumps({"example-org/service": ["PRIVATE", 1000.0]}))
+    assert ask("public_voice", VOICE, "git commit -m x") == 2
+
+
+@pytest.mark.parametrize("how", SILENT)
+def test_a_label_in_a_repository_git_did_not_name_is_refused_or_said(ask, monkeypatch, how):
+    rules = {"rules": [{"labels": ["queue:first"], "repositories": ["example-org/service"]}]}
+    command = "gh pr edit 5 --add-label queue:first"
+    assert ask("guarded_labels", rules, command) == 2
+    ask.program("git", SILENT[how])
+    monkeypatch.setattr(commandline, "GIT_TIMEOUT_S", 0.2)
+    rc = ask("guarded_labels", rules, command)
+    assert rc == 2 or isinstance(rc, ending.Unjudged)

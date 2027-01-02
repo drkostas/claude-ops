@@ -260,28 +260,33 @@ def slug_of(directory: str) -> str | None:
 NO_SUCH_REPOSITORY = "Could not resolve to a Repository"
 
 
+class NoAnswer(Exception):
+    """GitHub did not say whether a repository is public. The words say how, and name nothing of the call."""
+
+
 def repo_visibility(slug: str) -> str | None:
     """PUBLIC, PRIVATE or INTERNAL as GitHub answers for owner/repo, or None when GitHub knows no such repository. No
-    answer (no network, no login, a limit, no gh) gives None too, and the call was then not judged (`ending.fault`)."""
+    answer (no network, no login, a limit, no gh) raises NoAnswer. One that did not come in time gives None, and the
+    call was then not judged (`ending.fault`), whatever GitHub said before."""
     try:
         r = subprocess.run(["gh", "repo", "view", slug, "--json", "visibility", "-q", ".visibility"],
                            capture_output=True, text=True, timeout=GH_TIMEOUT_S)
     except subprocess.TimeoutExpired:
         ending.fault("GitHub did not say in time whether the repository is public")
         return None
-    except (OSError, subprocess.SubprocessError, ValueError):
-        ending.fault("gh could not ask GitHub whether the repository is public")
-        return None
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        raise NoAnswer("gh could not ask GitHub whether the repository is public") from e
     vis = r.stdout.strip()
     if vis in ("PUBLIC", "PRIVATE", "INTERNAL"):
         return vis
     if r.returncode <= 0 or NO_SUCH_REPOSITORY not in r.stderr:
-        ending.fault("GitHub did not say whether the repository is public")
+        raise NoAnswer("GitHub did not say whether the repository is public")
     return None
 
 
 def visibility(slug: str, cache_file: str, ttl_s: float) -> str | None:
-    """What `repo_visibility` says, kept in `cache_file` for `ttl_s`. An unknown answer (None) is not kept."""
+    """What `repo_visibility` says, kept in `cache_file` for `ttl_s`. An unknown answer (None) is not kept. When GitHub
+    gives no answer, a last answer of PRIVATE still counts. Without one the call was not judged (`ending.fault`)."""
     try:
         with open(cache_file) as f:
             cache = json.load(f)
@@ -292,7 +297,13 @@ def visibility(slug: str, cache_file: str, ttl_s: float) -> str | None:
     hit = cache.get(slug)
     if isinstance(hit, list) and len(hit) == 2 and time.time() - hit[1] < ttl_s:
         return hit[0]
-    vis = repo_visibility(slug)
+    try:
+        vis = repo_visibility(slug)
+    except NoAnswer as e:
+        if isinstance(hit, list) and hit[:1] == ["PRIVATE"]:
+            return "PRIVATE"
+        ending.fault(str(e))
+        return None
     if vis is None:
         return None
     cache[slug] = [vis, time.time()]
@@ -307,7 +318,7 @@ def visibility(slug: str, cache_file: str, ttl_s: float) -> str | None:
 
 def is_public(slug: str | None, cfg: Config) -> bool:
     """owner/repo is public on GitHub. Cached for TTL_S. False when GitHub knows no such repository, and when it gave no
-    answer, which `repo_visibility` has then said to `ending`."""
+    answer, which `visibility` has then said to `ending`."""
     return bool(slug) and visibility(slug, cfg.visibility_cache, TTL_S) == "PUBLIC"
 
 
@@ -368,21 +379,16 @@ def not_published(path: str) -> bool:
 def _hit(texts: list[str], slug: str | None, cfg: Config, path: str | None = None,
          known_public: bool = False) -> str | None:
     """The first term TEXTS carry when SLUG is a public repository, else None. Visibility is asked
-    only when some term matched, so clean text costs no call to GitHub. A PATH that is never
+    only when a term matched that this repository may not hold, so no other text costs a call to GitHub. A PATH that is never
     published (inside .git, or ignored) carries nothing."""
     widest = cfg.checked_for(personal=False)
     if not any(offending(t, widest, cfg.allow) for t in texts if t):
         return None
     if path and not_published(path):
         return None
-    if not known_public and not is_public(slug, cfg):
-        return None
     terms = cfg.checked_for(cfg.is_personal(slug))
-    for t in texts:
-        hit = offending(t, terms, cfg.allow)
-        if hit:
-            return hit
-    return None
+    hit = next((h for t in texts for h in [offending(t, terms, cfg.allow)] if h), None)
+    return hit if hit and (known_public or is_public(slug, cfg)) else None
 
 
 def _commit_hit(command: str, cwd: str, cfg: Config) -> str | None:
@@ -401,11 +407,9 @@ def _commit_hit(command: str, cwd: str, cfg: Config) -> str | None:
         if not any(offending(t, widest, cfg.allow) for _, _, t in items):
             continue
         slug = slug_of(top)
-        if not is_public(slug, cfg):
-            continue
         terms = cfg.checked_for(cfg.is_personal(slug))
         hits = [(p, n, h) for p, n, t in sorted(items) for h in [offending(t, terms, cfg.allow)] if h]
-        if hits:
+        if hits and is_public(slug, cfg):
             path, line, hit = hits[0]
             where = f"{path}:{line}" if line else f"the file name {path}"
             more = f" (and {len(hits) - 1} more)" if len(hits) > 1 else ""
@@ -424,15 +428,12 @@ def _push_hit(command: str, cwd: str, cfg: Config) -> str | None:
         if not any(offending(t, widest, cfg.allow) for _, _, t in items):
             continue
         slug = github_remote.slug(push_url(plan))
-        if not is_public(slug, cfg):
-            continue
         terms = cfg.checked_for(cfg.is_personal(slug))
-        for path, line, text in items:
-            hit = offending(text, terms, cfg.allow)
-            if hit:
-                where = ("a commit message" if line < 0 else f"{path}:{line}" if line
-                         else f"the file name {path}")
-                return f"{hit!r} in {where}, which this push would publish"
+        first = next(((p, n, h) for p, n, t in items for h in [offending(t, terms, cfg.allow)] if h), None)
+        if first and is_public(slug, cfg):
+            path, line, hit = first
+            where = "a commit message" if line < 0 else f"{path}:{line}" if line else f"the file name {path}"
+            return f"{hit!r} in {where}, which this push would publish"
     return None
 
 
