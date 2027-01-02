@@ -1,5 +1,6 @@
 """The flows that ask for a proof younger than the change."""
 import json
+import subprocess
 
 import pytest
 
@@ -115,10 +116,98 @@ def test_one_answer_for_runs_in_two_folders(tmp_path, want, command, out):
 
 
 @pytest.mark.parametrize("want,calls", SEEN)
-def test_picture_after_edit(tmp_path, want, calls):
-    path = write(tmp_path, calls)
-    assert ask(proof_flows.picture_after_edit, path) == want
-    assert ask(proof_flows.picture_after_edit, path, event="Stop") == want
+def test_picture_after_edit(tmp_path, shown, want, calls):
+    repo = shown
+    path = changed(tmp_path, repo, calls)
+    assert seen(repo, path, "git add -A && git commit -m x") == want
+    assert seen(repo, path, event="Stop") == want
+
+
+def git(repo, *args):
+    subprocess.run(["git", "-C", repo, "-c", "user.name=a", "-c", "user.email=a@example.org", *args], check=True,
+                   capture_output=True)
+
+
+@pytest.fixture
+def shown(repo, monkeypatch):
+    monkeypatch.setattr(proof_flows, "SCRATCH", ())          # where a test's own folder is
+    return repo
+
+
+def changed(tmp_path, repo, calls, names=("page.tsx", "a.css", "a.py", "other.py")):
+    """A real repository with those files new in it, and a conversation that names it."""
+    git(repo, "init", "-q")
+    for name in names:
+        file = tmp_path / "app" / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("x\n")
+    return red_run(tmp_path, repo, *calls)
+
+
+def seen(repo, path, command="", event="PreToolUse"):
+    payload = {"hook_event_name": event, "transcript_path": path, "cwd": repo,
+               "tool_name": "Bash" if command else "", "tool_input": {"command": command} if command else {}}
+    got = proof_flows.picture_after_edit(flows.Call(payload))
+    return "held" if isinstance(got, flows.Hold) else "passed" if isinstance(got, flows.Pass) else "none"
+
+
+@pytest.mark.parametrize("name", ["x.test.tsx", "x.spec.tsx", "tests/x.tsx", "src/__tests__/x.tsx", "test/x.css"])
+def test_a_file_of_tests_is_nothing_to_see(tmp_path, shown, name):
+    repo = shown
+    path = changed(tmp_path, repo, [edit(f"/work/app/{name}")], [name])
+    assert seen(repo, path, "git add -A && git commit -m x") == "none"
+    assert seen(repo, path, event="Stop") == "none"
+
+
+@pytest.mark.parametrize("want, staged, command", [
+    ("passed", [], "git commit -m x"),
+    ("passed", ["a.py"], "git commit -m x"),
+    ("passed", [], "git add a.py && git commit -m x"),
+    ("passed", ["page.tsx"], "git commit -m x a.py"),
+    ("held", ["page.tsx"], "git commit -m x"),
+    ("held", ["page.tsx"], "git commit -i a.py -m x"),
+    ("held", [], "git add page.tsx && git commit -m x"),
+    ("held", [], "git add . && git commit -m x"),
+    ("held", [], "git add page.tsx && git commit -m x page.tsx"),
+])
+def test_a_commit_is_held_only_when_it_carries_the_file(tmp_path, shown, want, staged, command):
+    repo = shown
+    path = changed(tmp_path, repo, [edit("/work/app/page.tsx")])
+    if staged:
+        git(repo, "add", *staged)
+    assert seen(repo, path, command) == want
+
+
+@pytest.mark.parametrize("want, command", [("held", "git commit -am x"), ("passed", "git commit -m x"),
+                                           ("passed", "git add a.py && git commit -m x")])
+def test_a_commit_of_all_takes_the_changed_tracked_files(tmp_path, shown, want, command):
+    repo = shown
+    path = changed(tmp_path, repo, [edit("/work/app/page.tsx")])
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "first")
+    (tmp_path / "app" / "page.tsx").write_text("y\n")
+    assert seen(repo, path, command) == want
+
+
+def test_an_older_change_that_the_commit_carries_still_holds(tmp_path, shown):
+    repo = shown
+    path = changed(tmp_path, repo, [edit("/work/app/page.tsx"), edit("/work/app/a.css")])
+    git(repo, "add", "page.tsx")
+    got = proof_flows.picture_after_edit(flows.Call({"transcript_path": path, "cwd": repo, "tool_name": "Bash",
+                                                     "tool_input": {"command": "git commit -m x"}}))
+    assert isinstance(got, flows.Hold) and got.say.startswith("page.tsx")
+
+
+def test_a_git_without_an_answer_is_broken(tmp_path, shown, monkeypatch):
+    repo = shown
+    path = changed(tmp_path, repo, [edit("/work/app/page.tsx")])
+
+    def late(argv, **how):
+        raise subprocess.TimeoutExpired(argv, 1)
+
+    monkeypatch.setattr(flows, "ended", late)
+    with pytest.raises(subprocess.TimeoutExpired):
+        seen(repo, path, "git commit -m x")
 
 
 @pytest.mark.parametrize("command", ["git status", "git log --grep commit", "echo git commit"])
@@ -362,3 +451,57 @@ def test_what_cannot_be_read_passes_and_is_logged_as_broken(tmp_path, repo, lost
     else:
         repo = str(tmp_path)
     assert judge(tmp_path, repo, path) == ([], ["broken"])
+
+
+@pytest.mark.parametrize("command", AFTER)
+def test_late_false_passes_a_line_whose_only_runs_stand_behind_the_commit(tmp_path, repo, command):
+    path = red_run(tmp_path, repo, edit(CODE), RED)
+    assert isinstance(judged(repo, path, command, late=False), flows.Pass)
+    assert judged(repo, path, command).tag == "behind"
+
+
+def test_late_false_still_holds_a_run_in_front_that_decides_nothing(tmp_path, repo):
+    path = red_run(tmp_path, repo, edit(CODE), RED)
+    assert judged(repo, path, LOOSE[0], late=False).tag == "front"
+
+
+@pytest.mark.parametrize("command", [
+    "echo page.tsx | xargs git add && git commit -m x",
+    "find . -name page.tsx -exec git add {} + && git commit -m x",
+    "git add -p && git commit -m x",
+    "git add --pathspec-from-file=list && git commit -m x",
+    "git add '*.tsx' && git commit -m x",
+    "git reset -q && git add a.py && git commit -m x",
+    "git stash pop && git commit -m x",
+    "git merge --no-commit other && git commit -m x",
+    "git checkout other -- page.tsx && git commit -m x",
+    "./stage.sh && git commit -m x",
+    "git add $(cat list) && git commit -m x",
+    "echo x >> page.tsx && git commit -am x",
+    "git commit --amend --no-edit",
+    "git commit -p -m x",
+    "git commit --interactive",
+])
+def test_the_hold_stays_when_the_line_does_not_tell_what_it_commits(tmp_path, shown, command):
+    assert seen(shown, changed(tmp_path, shown, [edit("/work/app/page.tsx")]), command) == "held"
+
+
+@pytest.mark.parametrize("command", [
+    "echo go && ls && grep -c x a.py; git status && git add a.py && git commit -qm x",
+    "pytest -q && git add a.py && git commit --message=x",
+])
+def test_steps_that_cannot_stage_keep_it_certain(tmp_path, shown, command):
+    assert seen(shown, changed(tmp_path, shown, [edit("/work/app/page.tsx")]), command) == "passed"
+
+
+def test_a_relative_diff_setting_hides_no_staged_file(tmp_path, shown):
+    path = changed(tmp_path, shown, [edit("/work/app/page.tsx")], ["page.tsx", "sub/a.py"])
+    git(shown, "config", "diff.relative", "true")
+    git(shown, "add", "page.tsx")
+    assert seen(shown, path, "cd sub && git commit -m x") == "held"
+
+
+def test_a_git_that_refuses_is_broken(tmp_path, shown):
+    path = red_run(tmp_path, shown, edit("/work/app/page.tsx"))      # a folder that is no repository to git
+    with pytest.raises(OSError):
+        seen(shown, path, "git commit -m x")
