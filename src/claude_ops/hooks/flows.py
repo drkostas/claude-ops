@@ -40,6 +40,10 @@ with `say`. A `moment` takes the conditions of `claude_ops.hooks.rule_moments` (
   All flows of one call share `total_seconds`, 3 by default. The flows that hold run first, each group in the file's
   order, and the ones that only count get what is left of it, together at most 1 second. A flow that got no time is logged
   with `skipped`.
+- `once`: minutes, for a flow on a message that must never be lost. When the same session was held at the same tool
+  within that time, by any flow, this one lets the call through and the log says `held_before`. It also lets it
+  through when the log cannot be read or written, or nobody knows which session calls, because then a second hold could
+  not be told from the first.
 - `broken`: what happens while it cannot run, `passes` (the default) or `holds`. With `holds` it refuses only the
   calls that `when_broken` names, as in a hook chain: `{"tools": "Bash", "input": "\\\\bgit push\\\\b"}`. Every entry
   needs an `input` pattern. Without one the flow passes while broken and is listed as broken.
@@ -57,7 +61,7 @@ that program is its single command. The answer never comes from words in a text.
 
 The log has one file for each day (`flows-2026-01-31.jsonl` for `flows.jsonl`), kept for 14 days, and one line for
 each moment: the time, the session, the flow, the tool, the result and the milliseconds. It never holds a word of the
-call. The results are `passed`, `held`, `changed`, `would_hold`, `would_change`, `alarm`, `meant` and `broken`.
+call. The results are `passed`, `held`, `changed`, `would_hold`, `would_change`, `alarm`, `meant`, `held_before` and `broken`.
 
 A program that is no hook, a tool server for example, calls `judge(load(path), payload)` with the same shape of
 payload and gets the refusals, the words about a change and the changed input. It may put more keys into the payload,
@@ -100,6 +104,7 @@ LOG_DAYS = 14
 TOTAL_SECONDS = 3.0
 COUNTING_SECONDS = 1.0  # all flows that only count, together, so that a hanging one costs a call this much
 BEFORE = "PreToolUse"
+LOG_TAIL = 1_000_000  # the newest part of the log that is searched for an earlier hold
 _MEANT = re.compile(r"(?:^|[\s;&|()])#[ \t]*meant so:[ \t]*\S")
 
 
@@ -408,6 +413,8 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
     except (TypeError, ValueError):
         total = TOTAL_SECONDS
     session = str(payload.get("session_id") or "")
+    once: list[int] = []  # the places of the refusals that may come only once
+    log = config.get("log") or LOG
     read: dict = {}
     said: list[str] | None = None  # the texts of the call, gathered when a flow first asks for them
     # the flows that hold run first, whatever their place, each group in the file's order (a flow that writes a call
@@ -462,7 +469,12 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
                     said = None
             else:
                 result = "held" if holds else "would_hold"
-                if holds:
+                if holds and "once" in spec:
+                    if _held_lately(log, session, call.tool, float(spec["once"])):
+                        result = "held_before"
+                    else:
+                        once.append(len(refusals))
+                if result == "held":
                     refusals.append(f"{name}: {answer.say}")
                     exits.append(exit_by_comment)
         except KeyboardInterrupt:
@@ -478,7 +490,11 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
                       "tool": call.tool, "result": result, "ms": round((time.monotonic() - began) * 1000, 1)})
         if skipped:  # never run, which is not the same fault as a flow that failed
             lines[-1]["skipped"] = "holds" if holds else "counts"
-    _write(config.get("log") or LOG, lines)
+    if not _write(log, lines) and once:
+        # a hold that nobody can remember would come again at each try
+        refusals, exits = ([x for n, x in enumerate(kept) if n not in once] for kept in (refusals, exits))
+    elif refusals and len(once) == len(refusals):
+        refusals.append("Repair it and send it again. It is held only once.")
     # the sentence about the comment is for a call that the comment would let pass whole
     if refusals and all(exits) and call.event == BEFORE and call.tool == "Bash":
         refusals.append("When this call is right as it is, add the comment `# meant so: <why>` to it.")
@@ -490,9 +506,10 @@ def _day_file(log: str, day: datetime.date) -> str:
     return f"{stem}-{day.isoformat()}{end}"
 
 
-def _write(log: str, lines: list[dict]) -> None:
+def _write(log: str, lines: list[dict]) -> bool:
+    """Whether the lines stand in the log now."""
     if not lines:
-        return
+        return True
     try:
         today = datetime.date.today()
         path = _day_file(log, today)
@@ -505,8 +522,43 @@ def _write(log: str, lines: list[dict]) -> None:
                     os.unlink(old)
         with open(path, "a", encoding="utf-8") as f:
             f.write("".join(json.dumps(x) + "\n" for x in lines))
+        return True
     except (OSError, TypeError, ValueError):
-        pass  # a log that cannot be written stops no call
+        return False  # a log that cannot be written stops no call
+
+
+def _held_lately(log: str, session: str, tool: str, minutes: float) -> bool:
+    """Whether this session was held at this tool in the last minutes, and also True when nobody can know it."""
+    if not minutes > 0:
+        raise ValueError("`once` is a number of minutes")
+    if not session:
+        return True
+    now = datetime.datetime.now().astimezone()
+    since = now - datetime.timedelta(minutes=minutes)
+    for day in sorted({now.date(), since.date()}, reverse=True):
+        try:
+            with open(_day_file(log, day), "rb") as f:
+                size = f.seek(0, os.SEEK_END)
+                f.seek(max(0, size - LOG_TAIL))
+                rows = f.read().splitlines()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        older = False
+        for row in reversed(rows):
+            try:
+                x = json.loads(row)
+                if datetime.datetime.fromisoformat(x["at"]) < since:
+                    older = True
+                    break
+                if x["result"] == "held" and x["session"] == session and x["tool"] == tool:
+                    return True
+            except (ValueError, KeyError, TypeError):
+                continue
+        if size > LOG_TAIL and not older:
+            return True
+    return False
 
 
 def failed(log: str, now: datetime.datetime | None = None) -> dict:
