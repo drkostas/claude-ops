@@ -17,6 +17,8 @@ COMMIT = "git add -A && git commit -m x"
 CLAIM = {"claim_tool": "mcp__tracker__claim", "repositories": ["example-org/service"]}
 BODY = {"repositories": ["example-org/service"], "words": ["part of"]}
 COST = {"paths": ["hooks/*.py"], "words": ["before"]}
+LAYER = {"repositories": "example-org/", "base": "origin/main", "files": ["*.py"], "names": "general code",
+         "say": "Say where general code went."}
 PR = "gh pr create -t x --body y"
 
 #: flow, settings, call (a command, or None for an edit of a.txt), what the flow says when git answers, and a word of
@@ -32,6 +34,7 @@ ASKS = [
     ("git_flows:push_local", {"branches": ["main"]}, "git switch -c b && git switch - && git push", "held", ["symbolic-ref"]),
     ("pr_flows:body", BODY, PR, "held", ["get-url"]),
     ("pr_flows:body", COST, f"{PR} -R example-org/service", "held", ["get-url", "diff"]),
+    ("steps_before:layer_named", LAYER, PR, "held", ["get-url", "diff"]),
     ("content_flows:repo_files", {}, COMMIT, "held", ["rev-parse", "diff", "ls-files", "MERGE_HEAD", "get-url"]),
     ("content_flows:repo_files", {}, f"git init -q sub && cd sub && {COMMIT}", "passed", ["init", "hash-object"]),
     ("content_flows:repo_files", {}, "git add -A && git commit --amend -m x", "held", ["HEAD^2", "HEAD^"]),
@@ -104,8 +107,9 @@ def test_git_that_answers(judge, flow, settings, command, want, words):
 @pytest.mark.parametrize("how", SILENT)
 @pytest.mark.parametrize("flow, settings, command, want, words", ASKS)
 def test_git_that_gives_no_answer(judge, flow, settings, command, want, words, how):
-    # the questions of git_flows have a limit of their own, and the others end with the limit of the flow
-    seconds = 30 if flow.startswith(("git_flows", "pr_flows")) else 1
+    # the questions of git_flows, pr_flows and steps_before have a limit of their own, and the others end with the limit
+    # of the flow
+    seconds = 30 if flow.startswith(("git_flows", "pr_flows", "steps_before")) else 1
     assert judge(flow, settings, command, SILENT[how], seconds) == "broken"
 
 
