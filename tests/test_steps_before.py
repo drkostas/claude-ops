@@ -43,6 +43,72 @@ def test_a_conversation_nobody_read_is_held(tmp_path, calls):
     assert read_first(transcript(tmp_path / "t", *calls)) == flows.Hold("Read the conversation first.")
 
 
+T, A, B = "thread-0001", "ana@example.org", "ben@example.org"
+BOTH = [f"{A}, {B}", f"{A}; Ben <{B}>", f"{A}, Ben {B}", [A, B]]
+
+
+def searches(path, *reads):
+    return transcript(path, *(("search_mail", {"query": r}, "nothing found") for r in reads))
+
+
+@pytest.mark.parametrize("to, reads, passes", [
+    *((to, [A], True) for to in (f"Ana <{A}>", f'"Doe, Ana" <{A}>', f"{A} <{A}>", "Ana <ANA@EXAMPLE.ORG>")),
+    (f"Ana <{A}>", [B], False),
+    (f'"{B}" <{A}>', [A], True),                            # the name is another address
+    (f'"{B}" <{A}>', [B], False),
+    *((to, [one], False) for to in BOTH for one in (A, B)),
+    *((to, [A, B], True) for to in BOTH),
+    *((to, [T], True) for to in BOTH),
+    ("Ana Smith", ["Ana Smith"], True),
+    ("Ana Smith", [A], False),
+])
+def test_each_address_of_a_field_must_have_been_read(tmp_path, to, reads, passes):
+    answer = read_first(searches(tmp_path / "t", *reads), {**MAIL, "to": to})
+    assert answer == (flows.Pass() if passes else flows.Hold("Read the conversation first."))
+
+
+def test_a_thread_id_that_looks_like_an_address_is_read_as_one(tmp_path):
+    given = {**MAIL, "thread_id": "<m1@mail.example.org>"}
+    assert read_first(searches(tmp_path / "t", "<m1@mail.example.org>"), given) == flows.Pass()
+
+
+@pytest.mark.parametrize("to, reads, passes", [
+    (f"{B} <{A}>", [A], True),                              # a name without quotes
+    (f"'{A}' <{A}>", [A], True),
+    (f"<mailto:{A}>", [A], True),
+    (f"Team: {A}, {B};", [A, B], True),
+    (f"Ben <{B}> Ana <{A}>", [A], False),                   # no comma between them
+    (f"{B} Ana <{A}>", [A], False),
+    (f"{A}\n<{B}>", [B], False),                            # one address on each line
+    (f"{A}/{B}", [A], False),
+    (f"{B} <Ben>, {A}", [A], False),                        # no address in the brackets, so the one before them is no name
+    (f'"{B}", "Ana" <{A}>', [A], False),
+    (f'5" {B}, "Ana" <{A}>', [A], False),                   # a quote that nobody closed
+    (f'"ben b"@example.org, {A}', [A], False),
+    (["a@b", A], [A], False),                               # as short as an address can be
+    ([f"Ana <{A}>", "Ben"], [A], True),
+    (["Ana Smith", "Ben Smith"], ["Ben Smith"], True),
+    ("@ana", ["@ana"], True),
+])
+def test_no_address_is_lost_and_no_name_is_taken_for_one(tmp_path, to, reads, passes):
+    answer = read_first(searches(tmp_path / "t", *reads), {**MAIL, "to": to})
+    assert answer == (flows.Pass() if passes else flows.Hold("Read the conversation first."))
+
+
+def test_two_fields_that_were_each_read_in_part_are_held(tmp_path):
+    given = {**MAIL, "thread_id": [A, "cy@example.org"], "to": [B, "di@example.org"]}
+    assert read_first(searches(tmp_path / "t", A, B), given) == flows.Hold("Read the conversation first.")
+
+
+def test_an_address_read_before_the_part_that_was_looked_at_is_not_known(tmp_path):
+    path = transcript(tmp_path / "t", ("search_mail", {"query": A}, "nothing found"), ("other", {}, "x" * 5000),
+                      ("search_mail", {"query": B}, "nothing found"))
+    given = {**MAIL, "to": [A, B]}
+    assert read_first(path, given, most_bytes=2000) is None
+    assert read_first(path, given, most_bytes=2000, older="holds") == flows.Hold("Read the conversation first.")
+    assert read_first(path, given) == flows.Pass()
+
+
 def test_nothing_is_said_when_it_cannot_be_known(tmp_path):
     path = transcript(tmp_path / "t", ("read_mail", {"id": "thread-0001"}, "Hello"), ("other", {}, "x" * 5000))
     assert read_first(path, most_bytes=2000) is None           # the read stands before the part that was looked at

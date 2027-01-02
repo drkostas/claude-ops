@@ -19,6 +19,11 @@ With `only`, a call counts when its fields have these values. Of a long transcri
 value is not in them, the read may stand before them, and nothing is said. With `"older": "holds"` such a call is held
 too, for a session that no longer remembers what it read so long ago.
 
+Each field is judged alone, and one that was read is enough. Mail addresses are taken out of a field, so of
+`Ana <ana@example.org>` only the address is looked for. The name beside it does not count, also when the name is an
+address itself. Of several addresses in one field each must have been read, in one call or in several. A field without an
+address was read when one of its texts was found whole.
+
 `asked_well` reads the field `questions`, a list of objects with `text` and `choices`, and a choice is a string or an object
 with `title` and `text`. `mark` is the sign of a recommended choice, and a question that matches one of `empty` asks for nothing.
 
@@ -42,9 +47,10 @@ def _said_in(block) -> str:
     return block if isinstance(block, str) else json.dumps(block, ensure_ascii=False)
 
 
-def was_read(path: str, values: list[str], tools: str, most: int = MOST_BYTES) -> bool | None:
-    """Whether a call of one of `tools` in this transcript, or its answer, holds one of `values`. None when it is not in
-    the part that was read and more stands before it, or when there is no transcript to read."""
+def was_read(path: str, groups: list[list[str]], tools: str, most: int = MOST_BYTES) -> bool | None:
+    """Whether the calls of `tools` in this transcript and their answers hold every value of one of `groups`, together or
+    in several calls. None when no group is complete in the part that was read and more stands before it, or when there is
+    no transcript to read."""
     try:
         size = os.path.getsize(path)
         with open(path, "rb") as f:
@@ -53,7 +59,7 @@ def was_read(path: str, values: list[str], tools: str, most: int = MOST_BYTES) -
     except OSError:
         return None
     calls: set[str] = set()
-    wanted = [v.casefold() for v in values]
+    missing = [{v.casefold() for v in g} for g in groups]
     for line in lines[1:] if size > most else lines:
         if b'"tool_use"' not in line and b'"tool_result"' not in line:
             continue
@@ -71,7 +77,9 @@ def was_read(path: str, values: list[str], tools: str, most: int = MOST_BYTES) -
                 said = _said_in(b.get("content"))
             else:
                 continue
-            if any(v in said.casefold() for v in wanted):
+            said = said.casefold()
+            missing = [{v for v in g if v not in said} for g in missing]
+            if not all(missing):
                 return True
     return None if size > most else False
 
@@ -80,10 +88,20 @@ def read_first(call: flows.Call):
     s = call.settings
     if any(call.input.get(k) != v for k, v in s.get("only", {}).items()):
         return None
-    values = [v.strip() for k in s["keys"] for v in _each(call.input.get(k)) if len(v.strip()) > 3]
-    if not values:
+    # An address ends at a space, a comma, a semicolon, a colon, a bracket or a double quote. Two addresses joined by any
+    # other sign, as in a@x.org/b@x.org, stay one value. A read of only one of them does not match it, so the call is held.
+    address = r'(?:"(?:\\.|[^"\\])*"|(?<![^\s<>()\[\],;:"])[^\s<>()\[\],;:"]+)@(?:\[[^\]\s]*\]|[^\s<>()\[\],;:"]+)'
+    # A text in quotes, or an address, is a name when an address in angle brackets comes straight after it.
+    name = rf'(?:"(?:\\.|[^"\\])*"(?!@)|{address})([ \t]*<\s*(?:mailto:)?{address}\s*>)?'
+    groups = []
+    for k in s["keys"]:
+        texts = _each(call.input.get(k))
+        bare = [re.sub(name, lambda m: m[1] or m[0], t, flags=re.I) for t in texts]
+        found = [a.lstrip("'").rstrip("'.") for t in bare for a in re.findall(address, t)]
+        groups += [found] if found else [[t.strip()] for t in texts if len(t.strip()) > 3]
+    if not groups:
         return None
-    read = was_read(str(call.payload.get("transcript_path") or ""), values, s["reads"], int(s.get("most_bytes", MOST_BYTES)))
+    read = was_read(str(call.payload.get("transcript_path") or ""), groups, s["reads"], int(s.get("most_bytes", MOST_BYTES)))
     if read is None and not (s.get("older") == "holds" and os.path.isfile(str(call.payload.get("transcript_path") or ""))):
         return None
     return flows.Pass() if read else flows.Hold(s["say"])
