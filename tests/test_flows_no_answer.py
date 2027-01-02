@@ -128,7 +128,7 @@ def test_a_claim_without_an_answer_is_asked_for_again(judge):
 
 def test_a_claim_without_an_answer_is_asked_for_only_so_often(judge):
     hangs = f"#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = get-url ] && exec /bin/sleep 20; done\nexec '{GIT}' \"$@\"\n"
-    assert [judge("first_edit_flows:claim", CLAIM, None, hangs, 1) for _ in range(4)] == ["broken", "broken", "none", "none"]
+    assert [judge("first_edit_flows:claim", CLAIM, None, hangs, 1) for _ in range(4)] == ["broken", "broken", "ran", "none"]  # "ran": the first quiet run after a failed one
 
 
 def test_edits_before_git_tracks_a_file_use_up_no_claim(judge, tmp_path):

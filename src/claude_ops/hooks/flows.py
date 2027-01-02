@@ -65,7 +65,7 @@ that program is its single command. The answer never comes from words in a text.
 
 The log has one file for each day (`flows-2026-01-31.jsonl` for `flows.jsonl`), kept for 14 days, and one line for
 each moment: the time, the session, the flow, the tool, the result and the milliseconds, and the `tag` of a hold that
-has one. It never holds a word of the call. The results are `passed`, `held`, `changed`, `would_hold`, `would_change`, `alarm`, `meant`, `held_before` and `broken`.
+has one. It never holds a word of the call. The results are `passed`, `held`, `changed`, `would_hold`, `would_change`, `alarm`, `meant`, `held_before`, `broken` and `ran` (a run without an answer after a broken one).
 
 A program that is no hook, a tool server for example, calls `judge(load(path), payload)` with the same shape of
 payload and gets the refusals, the words about a change and the changed input. It may put more keys into the payload,
@@ -97,6 +97,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 from typing import NamedTuple
 
 from claude_ops.hooks import commandline, ending, rule_moments
@@ -440,6 +441,13 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
     ordered = sorted(config["flows"].items(),
                      key=lambda x: not (isinstance(x[1], dict) and x[1].get("mode") == "holds"))
     counting_began = None
+    try:  # a setting or a folder that cannot be used costs the marks and never the answer
+        marks = _marks(log)
+    except (TypeError, ValueError):
+        marks = None
+    failing = set()
+    with contextlib.suppress(OSError, ValueError):
+        failing = set(os.listdir(marks)) if marks else set()
     for name, spec in ordered:
         began = time.monotonic()
         answer = None
@@ -469,9 +477,12 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
             if "word" in spec and said is None:
                 said = _said(call)
             answer = _run(spec, payload, seconds, read, said, left())
-            if answer is None:
+            # no word in the call means that the flow did not run, which says nothing about whether it can
+            if answer is None and (_mark(name) not in failing or "word" in spec and not _has_word(spec, said)):
                 continue
-            if isinstance(answer, Pass):
+            if answer is None:  # a quiet run after a broken one leaves a line, or it would read as broken for a day
+                result = "ran"
+            elif isinstance(answer, Pass):
                 result = "passed"
             elif overridden:
                 result = "meant"
@@ -503,6 +514,13 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
                     and not (alarm or (commented and exit_by_comment)) and _guards(spec, call):
                 refusals.append(f"{name}: the check cannot run ({type(e).__name__})")
                 exits.append(exit_by_comment)
+        if marks and (result == "broken") != (_mark(name) in failing):
+            with contextlib.suppress(OSError, ValueError):  # a mark that cannot be written changes no answer
+                if result == "broken":
+                    os.makedirs(marks, exist_ok=True)
+                    open(os.path.join(marks, _mark(name)), "w").close()
+                else:
+                    os.unlink(os.path.join(marks, _mark(name)))
         lines.append({"at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "session": session,
                       "flow": name,
                       "tool": call.tool, "result": result, "ms": round((time.monotonic() - began) * 1000, 1)})
@@ -521,6 +539,16 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
     if refusals and all(exits) and call.event == BEFORE and call.tool == "Bash":
         refusals.append("When this call is right as it is, add the comment `# meant so: <why>` to it.")
     return refusals, changes, changed
+
+
+def _marks(log: str) -> str:
+    """The folder with one empty file for each flow whose latest run failed."""
+    return os.path.splitext(os.path.expanduser(log))[0] + "-failing"
+
+
+def _mark(name: str) -> str:
+    """A file name of its own for each flow, also for two names that differ only in their signs."""
+    return f"{re.sub(r'[^A-Za-z0-9_-]', '_', str(name))[:80]}-{zlib.crc32(str(name).encode(errors='replace')):08x}"
 
 
 def _day_file(log: str, day: datetime.date) -> str:
@@ -588,7 +616,8 @@ def _held_lately(log: str, session: str, tool: str, minutes: float) -> bool:
 
 
 def failed(log: str, now: datetime.datetime | None = None) -> dict:
-    """The flows that were broken in the last day: how often, when last, and whether the newest line is still so."""
+    """The flows that were broken in the last day: how often, when last, and how each stands now. `broken` is True when the
+    latest run failed, False when a later run did not, and "no line since" when the log cannot tell."""
     now = now or datetime.datetime.now().astimezone()
     since = now - datetime.timedelta(days=1)
     out: dict[str, dict] = {}
@@ -611,6 +640,9 @@ def failed(log: str, now: datetime.datetime | None = None) -> dict:
                 entry.update(times=entry["times"] + 1, last=x["at"], broken=True)
             elif flow in out:
                 out[flow]["broken"] = False
+    for flow, entry in out.items():
+        if entry["broken"] and not os.path.exists(os.path.join(_marks(log), _mark(flow))):
+            entry["broken"] = "no line since"
     return out
 
 

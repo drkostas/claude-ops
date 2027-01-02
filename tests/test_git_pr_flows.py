@@ -283,3 +283,47 @@ def test_without_words_no_body_is_held(place):
 def test_a_repository_that_works_on_its_main_branch(place):
     assert answer(git_flows.commit_on_main, "Bash", {"command": "git commit -m x"}, place / "main",
                   {"direct": ["example-org/*"]}) == "passed"
+
+
+@pytest.mark.parametrize("entry, body, want", [
+    ("Before 3 ms, after 2 ms, memory the same.\n", "y", "passed"),
+    ("Nothing measured here.\n", "y", "held"),
+    (None, "y", "held"),
+])
+def test_an_entry_that_the_branch_adds_counts_like_the_body(entry, body, want, tmp_path):
+    git(tmp_path, "init", "-q", "-b", "main")
+    git(tmp_path, "remote", "add", "origin", GITHUB)
+    (tmp_path / "entries").mkdir()
+    (tmp_path / "entries" / "old.md").write_text("before after memory\n")  # not added by the branch
+    git(tmp_path, "add", "entries")
+    git(tmp_path, "commit", "-q", "-m", "a")
+    git(tmp_path, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(tmp_path, "checkout", "-q", "-b", "feat/a")
+    (tmp_path / "hooks").mkdir()
+    (tmp_path / "hooks" / "a.py").write_text("a = 1\n")
+    git(tmp_path, "add", "hooks")
+    if entry:
+        (tmp_path / "entries" / "new.md").write_text(entry)
+        git(tmp_path, "add", "entries/new.md")
+    git(tmp_path, "commit", "-q", "-m", "b")
+    got = answer(pr_flows.body, "Bash", {"command": f"gh pr create -t x --body {body}"}, tmp_path,
+                 {**COST, "entries": ["entries/*.md"]})
+    assert got == want
+
+
+def test_an_older_base_and_a_commit_on_the_same_line(tmp_path):
+    git(tmp_path, "init", "-q", "-b", "main")
+    git(tmp_path, "remote", "add", "origin", GITHUB)
+    (tmp_path / "a.txt").write_text("a\n")
+    git(tmp_path, "add", "a.txt")
+    git(tmp_path, "commit", "-q", "-m", "a")
+    git(tmp_path, "update-ref", "refs/remotes/origin/master", "HEAD")  # left behind
+    (tmp_path / "entries").mkdir()
+    (tmp_path / "entries" / "old.md").write_text("before after memory\n")
+    git(tmp_path, "add", "entries")
+    git(tmp_path, "commit", "-q", "-m", "b")
+    git(tmp_path, "update-ref", "refs/remotes/origin/main", "HEAD")
+    settings = {"words": COST["words"], "entries": ["entries/*.md"]}
+    ask = lambda command: answer(pr_flows.body, "Bash", {"command": command}, tmp_path, settings)
+    assert ask("gh pr create -t x --body y") == "held"
+    assert ask("git commit -qm n && gh pr create -t x --body y") == "passed"

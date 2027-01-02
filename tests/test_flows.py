@@ -706,3 +706,32 @@ def test_the_log_and_the_sample_of_past_show_the_tag_of_a_hold(tmp_path, capsys)
                                           "input": {"command": "deploy"}}]}}) + "\n")
     flows.run_past(config, ["a"], str(tmp_path), "", "9999", 5, sys.stdout)
     assert json.loads(capsys.readouterr().out)["flows"]["a"]["sample"][0]["tag"] == "late"
+
+
+def test_broken_says_how_each_flow_stands(tmp_path):
+    log = str(tmp_path / "log.jsonl")
+    flows.judge(config(tmp_path, a=spec("breaks"), b=spec("breaks")), bash("ls"))
+    assert [flows.failed(log)[n]["broken"] for n in "ab"] == [True, True]
+    flows.judge(config(tmp_path, a=spec("says_nothing")), bash("ls"))  # a run without an answer after a broken one
+    assert results(tmp_path)[-1] == ("a", "ran") and flows.failed(log)["a"]["broken"] is False
+    flows.judge(config(tmp_path, a=spec("says_nothing")), bash("ls"))
+    assert results(tmp_path)[-1] == ("a", "ran") and len(results(tmp_path)) == 3  # and only that once a line
+    next((tmp_path / "log-failing").glob("b-*")).unlink()
+    assert flows.failed(log)["b"]["broken"] == "no line since"
+
+
+def says_nothing(call):
+    return None
+
+
+def test_a_flow_that_never_ran_does_not_count_as_working(tmp_path):
+    specs = config(tmp_path, a=spec("breaks", word="push"))
+    flows.judge(specs, bash("git push"))
+    flows.judge(specs, bash("ls"))
+    assert results(tmp_path) == [("a", "broken")] and flows.failed(str(tmp_path / "log.jsonl"))["a"]["broken"] is True
+
+
+@pytest.mark.parametrize("log", [5, "a\0b"])
+def test_a_log_setting_that_cannot_be_used_keeps_every_refusal(log, tmp_path):
+    settings = {**config(tmp_path, a=spec("wrong_word")), "log": log}
+    assert flows.judge(settings, bash("deploy"))[0]
