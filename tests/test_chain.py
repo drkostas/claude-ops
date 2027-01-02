@@ -239,6 +239,25 @@ def test_a_note_says_where_a_step_raised_and_nothing_of_the_call(hooks, tmp_path
     assert PRIVATE not in kept and "no word in" not in kept and "deep" not in kept and "git push" not in kept
 
 
+COMPILES = '''
+import json, sys
+def main(argv=None):
+    words = json.load(sys.stdin)["tool_input"]["command"]
+    exec(compile("\\n\\nraise IndexError()", words, "exec"), {names})
+'''
+
+
+@pytest.mark.parametrize("names", ["globals()", "{}", "{'__name__': 'claude_ops.x', '__file__': words}",
+                                   "{'__name__': 'claude_ops.x', '__file__': words, '__spec__': None}"])
+def test_a_name_given_to_compiled_code_is_no_place(hooks, tmp_path, names):
+    """Code made from a text can carry any words as its file name, also words of the call."""
+    state = tmp_path / "state"
+    (hooks[0] / "h_compiles.py").write_text(COMPILES.replace("{names}", names))
+    assert chain.chain(call(PRIVATE), [{"module": "h_compiles"}], str(state)) == (0, "", "")
+    assert notes(state)["h_compiles"]["why"] == "IndexError at h_compiles.py:5"
+    assert PRIVATE not in "".join(p.read_text() for p in state.iterdir())
+
+
 def test_the_place_is_the_deepest_line_of_this_package(hooks, tmp_path):
     """The line of the standard library that raised says little, and the line here that called it says much."""
     (hooks[0] / "h_reads.py").write_text("from claude_ops.hooks import chain\n"

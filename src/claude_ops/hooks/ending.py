@@ -26,6 +26,8 @@ import os
 import re
 import sys
 from collections.abc import Callable
+from importlib.machinery import ModuleSpec
+from types import FrameType
 
 _fault: str | None = None
 
@@ -38,9 +40,9 @@ class Kind(str):
 
 def kind(error: BaseException, below: int = 0) -> Kind:
     """The kind of `error`. The place is the deepest line inside this package, else the deepest line of all, because a
-    line of the standard library says little about the input that broke it. `below` leaves out that many of the outermost
-    lines, for a caller that only runs somebody else's code. Nothing else of the error is read, because its
-    message and the values around it can hold the call. Never raises."""
+    line of the standard library says little about the input that broke it. Only code loaded from a file counts.
+    `below` leaves out that many of the outermost lines, for a caller that only runs somebody else's code. Nothing else
+    of the error is read, because its message and the values around it can hold the call. Never raises."""
     said = Kind(type(error).__name__)
     with contextlib.suppress(Exception):
         tb, place = error.__traceback__, None
@@ -48,19 +50,23 @@ def kind(error: BaseException, below: int = 0) -> Kind:
             tb = tb.tb_next or tb if tb else None
         inside = False
         while tb is not None:
-            ours = _of_this_package(tb.tb_frame.f_globals)
-            if ours or not inside:
-                place, inside = (tb.tb_frame.f_code.co_filename, tb.tb_lineno), ours
+            file, module = tb.tb_frame.f_code.co_filename, _module_of(tb.tb_frame)
+            ours = module is not None and module.partition(".")[0] == __name__.partition(".")[0]
+            if ours or (module and not inside):
+                place, inside = (file, tb.tb_lineno), ours
             tb = tb.tb_next
         if place and isinstance(place[1], int):
             said.where = f"{re.sub(r'[^A-Za-z0-9_.-]', '_', os.path.basename(place[0]))[:60]}:{place[1]}"
     return said
 
 
-def _of_this_package(names: dict) -> bool:
-    """By the module's name and not its path. A module run with `-m` is called __main__, and its spec has the real name."""
-    name = getattr(names.get("__spec__"), "name", None) or names.get("__name__")
-    return str(name).partition(".")[0] == __name__.partition(".")[0]
+def _module_of(frame: FrameType) -> str | None:
+    """The name of the module this frame's code belongs to, or None when the import system did not load that code from
+    the file it names. Code made by `compile` can carry any words as its file name, also words of the call. The name is
+    the spec's, because a module run with `-m` is called __main__."""
+    spec = frame.f_globals.get("__spec__")
+    known = isinstance(spec, ModuleSpec) and spec.has_location and spec.origin == frame.f_code.co_filename
+    return spec.name if known else None
 
 
 class Unjudged(int):
