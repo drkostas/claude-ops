@@ -119,6 +119,21 @@ def test_a_new_file_of_code_needs_its_layer(repo):
     assert isinstance(layer(folder, "A change", more=" -R garden/shed"), flows.Hold)
 
 
+def test_a_no_of_git_holds_no_pull_request(repo):
+    folder, git = repo
+    (folder / "clock.py").write_text("")
+    git("add", ".")
+    git("commit", "-qm", "two")
+    assert isinstance(layer(folder, "A change"), flows.Hold)
+    assert layer(folder / "missing", "A change") is None
+    git("branch", "-m", "base", "gone")
+    assert layer(folder, "A change") is None                 # the base does not exist
+    git("branch", "-m", "gone", "base")
+    assert isinstance(layer(folder, "A change", repositories=""), flows.Hold)
+    git("remote", "remove", "origin")
+    assert layer(folder, "A change", repositories="") is None    # no origin, although an empty pattern matches every text
+
+
 def test_other_commands_are_not_looked_at(repo):
     folder, _ = repo
     for command in ("gh pr view 3", "echo gh pr create", "git status"):

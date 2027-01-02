@@ -31,7 +31,6 @@ import fnmatch
 import json
 import os
 import re
-import subprocess
 
 from claude_ops.hooks import commandline, flows
 
@@ -140,8 +139,11 @@ def _named_repository(words: list[str]) -> str:
     return ""
 
 
-def _git(folder: str, *args: str) -> str:
-    return subprocess.run(["git", "-C", folder, *args], capture_output=True, text=True, timeout=5, check=True).stdout
+def _git(folder: str, *args: str) -> str | None:
+    """What git prints, which can be empty, or None when git says no (any exit code but 0). When git gives no answer (it
+    takes over 5 seconds, is killed or does not start), flows.ended raises, and the flow is logged as broken."""
+    p = flows.ended(["git", "-C", folder, *args], text=True, timeout=5)
+    return p.stdout if p.returncode == 0 else None
 
 
 def layer_named(call: flows.Call):
@@ -150,14 +152,16 @@ def layer_named(call: flows.Call):
         if words[:3] != ["gh", "pr", "create"]:
             continue
         s = call.settings
-        try:
-            origin, named = _git(folder, "remote", "get-url", "origin").strip(), _named_repository(words)
-            if not re.search(s.get("repositories", ""), origin) or (named and named.lower() not in origin.lower()):
-                return None
-            added = _git(folder, "diff", "--name-only", "--diff-filter=A", f"{s.get('base', 'origin/HEAD')}...HEAD").split("\n")
-        except (OSError, subprocess.SubprocessError):
+        origin, named = _git(folder, "remote", "get-url", "origin"), _named_repository(words)
+        if origin is None:
             return None
-        new = [f for f in added if any(fnmatch.fnmatch(f, p) for p in s["files"]) and not any(fnmatch.fnmatch(f, p) for p in s.get("but", []))]
+        origin = origin.strip()
+        if not re.search(s.get("repositories", ""), origin) or (named and named.lower() not in origin.lower()):
+            return None
+        added = _git(folder, "diff", "--name-only", "--diff-filter=A", f"{s.get('base', 'origin/HEAD')}...HEAD")
+        if added is None:
+            return None
+        new = [f for f in added.split("\n") if any(fnmatch.fnmatch(f, p) for p in s["files"]) and not any(fnmatch.fnmatch(f, p) for p in s.get("but", []))]
         if not new:
             return None
         text = "\n".join(t[-1] for t in commandline.published(call.command, call.cwd))

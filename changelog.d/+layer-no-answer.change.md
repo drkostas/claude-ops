@@ -1,0 +1,1 @@
+- `layer_named` in `claude_ops.hooks.steps_before` is logged as `broken` when git gives no answer. Before, the pull request passed as if the check did not apply.
