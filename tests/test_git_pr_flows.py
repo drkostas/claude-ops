@@ -359,8 +359,16 @@ def test_a_repaired_entry_and_one_the_line_writes(tmp_path):
     for write in ("echo before after memory > 'entries/a b.md'", "cd entries && echo x >> n.md && cd ..",
                   "echo x > ./entries/n.md", f"echo x | tee {tmp_path}/entries/n.md",
                   "F=entries/n.md; echo x > $F", "cp /tmp/draft entries/n.md", "sed -i '' s/a/b/ entries/n.md",
-                  "python3 write.py entries/n.md", "python3 - <<'E'\nopen('entries/n.md', 'w')\nE\n"):
+                  "python3 write.py entries/n.md", "python3 - <<'E'\nopen('entries/n.md', 'w')\nE\n",
+                  "cp /tmp/n.md entries/ && git add -A", "mv /tmp/n.md entries", "cp /tmp/a.txt /tmp/n.md entries/",
+                  "cd entries && cp /tmp/n.md . && cd ..", "F=/tmp/n.md; D=entries; cp $F $D/",
+                  "python3 -c \"open('entries/n.md', 'w').write('x')\" && git add -A",
+                  "cd entries && python3 -c \"open('n.md', 'w').write('x')\" && cd .."):
         assert ask(f"{write} && {line}") == "passed", write
+    for other in ("cp /tmp/n.txt entries/", "cp /tmp/n.md /tmp/entries/", "cp -r entries /tmp/b", "mkdir -p entries",
+                  "python3 -c \"print(open('entries/n.md').read())\"", "python3 -c \"open('/tmp/entries/n.md', 'w')\"",
+                  "python3 -c \"open('entries/n.txt', 'w')\""):
+        assert ask(f"{other} && {line}") == "held", other
     (tmp_path / "entries" / "a b.md").write_text("before after memory\n")
     assert ask(line) == "passed"
     assert ask("gh pr create -t x --body y") == "held"  # repaired and not committed
