@@ -101,6 +101,10 @@ TESTS += [
     ("held", [edit(CODE), sh("pytest -q", "FAILED tests/a_test.py::test_x - AssertionError: expected FAILED, got PASSED", True)]),
     ("held", [edit(CODE), sh("npx vitest run | tail -3", "\u2713 10 checks, 2 failed")]),
     ("held", [edit(CODE), sh("./run_tests.sh | tail -1", "PASS: 8 ok, 2 failed")]),
+    ("held", [edit(CODE), sh("./run_tests.sh | tail -1", "2 failed, 8 PASSED")]),
+    ("held", [edit(CODE), sh("./run_tests.sh | tail -1", "\u2714 passed 8, 2 failed")]),
+    ("held", [edit(CODE), sh("./run_tests.sh | tail -1", "PASS (8), 2 failed")]),
+    ("held", [edit(CODE), sh("./run_tests.sh | tail -1", "ok - 10 run, 2 failed")]),
 ]
 
 SEEN = [

@@ -49,8 +49,8 @@ COUNTED = re.compile(r"\b\d+ (?:passed|passing)\b|^Ran \d+ tests?\b|^Tests:\s+\d
 SUMMARY = re.compile(r"^(?:=+ )?\d+ (?:passed|failed|errors?)\b[^\n]*\bin [\d.]+ ?s|^Ran \d+ tests? in |^Tests:\s+\d+", re.M)
 #: a line that marks one check as passed, so the words of failure in it are the name of that check. A line with a tally
 #: behind the mark (`PASS 10, 2 failed`) is a count of the run and stays
-PASSED_LINE = re.compile(r"^(?!FAIL)(?:[ \t]*(?:(?:ok|PASS(?:ED)?)\b|[✓✔])(?![ \t:=]*\d+(?:[ \t]*(?:[,;/|]|pass|tests?\b|$)|\b[^\n]*\b[1-9]\d* (?:failed|errors?)\b))"
-                         r"(?![^\n]*\b\d+ pass(?:ed|ing)\b)[^\n]*$|[^\n]*(?: \.\.\. ok| PASSED(?: +\[ *\d+%\])?)$)", re.M)
+PASSED_LINE = re.compile(r"^(?!FAIL)(?![^\n]*,[ \t]*[1-9]\d* (?:failed|errors?)\b)(?:[ \t]*(?:(?:ok|PASS(?:ED)?)\b|[✓✔])(?![ \t:=]*\d+(?:[ \t]*(?:[,;/|]|pass|tests?\b|$)|\b[^\n]*\b[1-9]\d* (?:failed|errors?)\b))"
+                         r"(?![^\n]*\b\d+ pass(?:ed|ing)\b)[^\n]*$|(?![^\n]*\b[1-9]\d* (?:failed|errors?)\b)[^\n]*(?: \.\.\. ok| PASSED(?: +\[ *\d+%\])?)$)", re.M)
 #: programs that never run what follows their `--`, which is the name of a file to them
 NOT_CARRIERS = commandline.READERS | {"less", "rm", "cp", "mv", "chmod", "touch"}
 NOT_RUN = re.compile(r"hook error|^Blocked:|doesn't want to proceed|Permission to use")
