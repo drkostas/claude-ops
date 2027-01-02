@@ -166,6 +166,12 @@ def test_a_rerun_through_another_runner_is_seen_as_a_possible_test(command):
 # --- tests that do not decide the commit ----------------------------------------------------------------------------
 
 LOOSE = [
+    'pytest -q; rc=$?; (exit $rc); git commit -m x',
+    'pytest -q; rc=$?; false && exit $rc; git commit -m x',
+    'pytest -q; rc=$?; if [ $rc -ne 0 ]; then git commit -m x; fi',
+    'pytest -q; rc=$?; [ $rc != 0 ] && git commit -m x',
+    'pytest -q; rc=$?; [ $rc = 0 ] && exit 1; git commit -m x',
+    'pytest -q; rc=$?; [ $rc -ne 0 ] || exit 1; git commit -m x',
     "pytest -q | tail -3 && git commit -m x",
     "pytest -q | tail -3; git commit -m x",
     "pytest -q; git commit -m x",
@@ -195,6 +201,23 @@ LOOSE = [
     "pytest -q && ruff check; pytest -q a | tail -1; git commit -m x",
 ]
 DECIDES = [
+    'pytest -q; rc=$?; if [ $rc -ne 0 ]; then exit 1; fi; git commit -m x',
+    'pytest -q; if [ $? -ne 0 ]; then exit 1; fi; git commit -m x',
+    'pytest -q | tail -3; if [ ${PIPESTATUS[0]} -ne 0 ]; then exit 1; fi; git commit -m x',
+    'pytest -q; rc=$?; if [[ $rc != 0 ]]; then echo bad; else git commit -m x; fi',
+    'pytest -q; rc=$?; [ $rc -ne 0 ] || git commit -m x',
+    'if cd . && pytest -q; then git commit -m x; fi',
+    'if (cd . && pytest -q); then git commit -m x; fi',
+    '(if pytest -q; then git commit -m x; fi)',
+    'pytest -q a; a=$?; pytest -q b; b=$?; if [ $a = 0 ] && [ $b = 0 ]; then git commit -m x; fi',
+    'pytest -q; rc=$?; (( rc == 0 )) && git commit -m x',
+    'pytest -q | tail -3; pytest -q && git commit -m x',
+    'f() { pytest -q; }; f && git commit -m x',
+    'function f { pytest -q; }; f && git commit -m x',
+    'pytest -q > /tmp/log; grep -q passed /tmp/log && git commit -m x',
+    'until pytest -q; do sleep 1; done; git commit -m x',
+    'for d in a b; do pytest -q || exit 1; done; git commit -m x',
+    'out=$(pytest -q) && git commit -m x',
     "pytest -q && git commit -m x",
     "pytest -q > /tmp/log 2>&1 && git add a.py && git commit -m x",
     "pytest -q &&\n git commit -m x",
@@ -308,11 +331,13 @@ def test_the_same_call_passes_the_second_time(tmp_path, repo):
     assert refusals == [] and logged == ["held", "held_before"]
 
 
-@pytest.mark.parametrize("lost", ["transcript", "repository"])
+@pytest.mark.parametrize("lost", ["transcript", "unreadable", "repository"])
 def test_what_cannot_be_read_passes_and_is_logged_as_broken(tmp_path, repo, lost):
     path = red_run(tmp_path, repo, edit(CODE), RED)
     if lost == "transcript":
         path = str(tmp_path / "absent")
+    elif lost == "unreadable":
+        path = str(tmp_path)                                     # a folder, which nobody can read as a file
     else:
         repo = str(tmp_path)
     assert judge(tmp_path, repo, path) == ([], ["broken"])

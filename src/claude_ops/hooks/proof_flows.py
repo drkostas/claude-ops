@@ -52,12 +52,18 @@ FAILED = re.compile(r"\b[1-9]\d* (?:failed|errors?)\b|^FAILED\b|^--- FAIL\b|^FAI
 COUNTED = re.compile(r"\b\d+ (?:passed|passing)\b|^Ran \d+ tests?\b|^Tests:\s+\d+|^ok\s+\S+|test result: ok", re.M)
 #: the closing line of a run, also when it is read later from a file
 SUMMARY = re.compile(r"^(?:=+ )?\d+ (?:passed|failed|errors?)\b[^\n]*\bin [\d.]+ ?s|^Ran \d+ tests? in |^Tests:\s+\d+", re.M)
-#: what reads the exit status of a command, and of one command of a pipe
-STATUS = re.compile(r"\$\?")
-PIPE_STATUS = re.compile(r"\$\{?(?:PIPESTATUS|pipestatus)\b")
-#: what can stop a line on a status that was kept
-GATES = {"[", "[[", "test", "exit", "return"}
+#: the words in front of a command that shape the line, and those of them that open something which is closed again
+KEYWORDS = {"!", "{", "}", "if", "then", "elif", "else", "fi", "while", "until", "for", "select", "do", "done", "case",
+            "esac"}
 BLOCK_OPENS, BLOCK_CLOSES = {"{", "if", "for", "while", "until", "case", "select"}, {"}", "fi", "done", "esac"}
+#: programs of which a line can be sure enough that they succeed. Of any other, nothing is known
+SUCCEEDS = {"echo", "printf", "true", ":", "cd", "pwd", "tail", "head", "cat", "tee", "date", "sleep", "ls", "wc",
+            "sort", "mkdir", "cp", "rm", "git", "set", "export", "local"}
+#: a word that is one variable, and one that is the status of a command of a pipe
+VARIABLE_WORD = re.compile(r"\$\{?([A-Za-z_]\w*)(?::-\d+)?\}?")
+PIPE_WORD = re.compile(r"\$\{?(PIPESTATUS|pipestatus)(?:\[(\d+)\])?\}?")
+#: a line that defines a function, whose body runs where it is called and not where it stands
+DEFINES = re.compile(r"[\w-]+[ \t]*\([ \t]*\)\s*[{(]|(?:^|[;&|\n])[ \t]*function[ \t]+[\w-]+")
 NOT_RUN = re.compile(r"hook error|^Blocked:|doesn't want to proceed|Permission to use")
 
 
@@ -352,149 +358,277 @@ def tests_before_commit(call: flows.Call):
 
 # --- tests that do not decide the commit ---------------------------------------------------------------------------
 
-def _front(cmd: dict) -> list[str]:
-    """The words in front of the program of a command (`if`, `!`, `{`), with the program or the closing word."""
-    words = cmd["words"]
-    return words[:len(words) - len(commandline.unwrap(words)) + 1]
+def _tokens_of(cmds: list[dict]) -> list[tuple]:
+    """The commands of a line as a flat row of (kind, value): `word` a keyword or a subshell bracket, `run` a command
+    with its place, `op` what follows."""
+    out, open_, frames = [], [], []
+    for cmd in cmds:  # the brackets of `(( ))` are no subshell
+        frames.append((frames[-1] if frames else ()) if cmd.get("compared") else cmd["frames"])
+    for at, cmd in enumerate(cmds):
+        words, front = list(cmd["words"]), []
+        while words and words[0] in KEYWORDS:
+            front.append(words.pop(0))
+            if front[-1] in ("for", "select", "case"):
+                words = []                               # the head of the loop or the `case` runs nothing
+        new = [f for f in frames[at] if f not in open_]
+        inside = False                                   # whether the subshell holds the whole of what the words open
+        if new and front[:1] and front[0] in BLOCK_OPENS:
+            span = [w for c, f in zip(cmds[at:], frames[at:]) if new[0] in f for w in c["words"][:2]]
+            inside = sum(w in BLOCK_OPENS for w in span) <= sum(w in BLOCK_CLOSES for w in span)
+        keywords = [("word", w) for w in front]
+        brackets = [("word", "(")] * len(new)
+        out += brackets + keywords if inside else keywords + brackets
+        open_ += new
+        if words and commandline.SUBSTITUTED.match(words[0]) and new:
+            words = words[1:]
+        if words:
+            out.append(("run", (at, words, bool(cmd.get("compared")))))
+        following = frames[at + 1] if at + 1 < len(cmds) else ()
+        while open_ and open_[-1] not in following:
+            open_.pop()
+            out.append(("word", ")"))
+        if cmd["after"]:
+            out.append(("op", cmd["after"]))
+    return out
 
 
-def _program(cmd: dict) -> str:
-    return (commandline.unwrap(cmd["words"]) or [""])[0]
+def _tree(tokens: list[tuple], at: int, ends: set) -> tuple[list, int]:
+    """(the list of commands up to one of the words `ends`, the place of that word). A list is [(and-or, separator)],
+    an and-or [(operator, pipeline)], a pipeline (negated, [node])."""
+    found, andor, units, negated, joined = [], [], [], False, ""
+
+    def word(i: int) -> str:
+        return tokens[i][1] if i < len(tokens) and tokens[i][0] == "word" else ""
+
+    def close_pipeline() -> None:
+        nonlocal units, negated
+        if units:
+            andor.append((joined, (negated, units)))
+        units, negated = [], False
+
+    while at < len(tokens) and word(at) not in ends:
+        kind, value = tokens[at]
+        node = None
+        if kind == "op":
+            if value != "|":
+                close_pipeline()
+                if value in ("&&", "||"):
+                    joined = value
+                else:
+                    if andor:
+                        found.append((andor, value))
+                    andor, joined = [], ""
+        elif kind == "run":
+            node = ("run", value)
+        elif value == "!":
+            negated = not negated
+        elif value in ("(", "{"):
+            body, at = _tree(tokens, at + 1, {")" if value == "(" else "}"})
+            node = ("sub" if value == "(" else "group", body)
+        elif value == "if":
+            clauses, otherwise = [], None
+            while word(at) in ("if", "elif"):
+                condition, at = _tree(tokens, at + 1, {"then"})
+                body, at = _tree(tokens, at + 1, {"elif", "else", "fi"})
+                clauses.append((condition, body))
+            if word(at) == "else":
+                otherwise, at = _tree(tokens, at + 1, {"fi"})
+            node = ("if", clauses, otherwise)
+        elif value in ("while", "until"):
+            condition, at = _tree(tokens, at + 1, {"do"})
+            body, at = _tree(tokens, at + 1, {"done"})
+            node = ("while", condition, body)
+        elif value in ("for", "select", "case"):
+            body, at = _tree(tokens, at + 1, {"esac" if value == "case" else "done"})
+            node = ("maybe", body)
+        if node:
+            units.append(node)
+        at += 1
+    close_pipeline()
+    if andor:
+        found.append((andor, ""))
+    return found, at
 
 
-class _Line:
-    """The commands of a line, for the question whether one of them decides that the commit at `commit` happens."""
+class _Failing:
+    """A line walked as the shell walks it, with every run of tests on it failing. A status is True (success), False
+    or None when nobody can tell. `reached` gets the commits that happen for certain all the same."""
 
-    def __init__(self, cmds: list[dict], commit: int):
-        self.cmds, self.commit = cmds, commit
+    def __init__(self, runs: set, commits: set):
+        self.runs, self.commits, self.reached = runs, commits, set()
+        self.status, self.pipe, self.names = True, [True], {}
+        self.errexit = self.pipefail = False
+        self.stopped = False                             # None when the line may have ended
 
-    def option(self, at: int, short: str, long: str) -> bool:
-        """Whether a `set` before command `at`, in its shell or one around it, has switched the option on."""
-        on = False
-        for cmd in self.cmds[:at]:
-            words = commandline.unwrap(cmd["words"])
-            if words[:1] != ["set"] or self.cmds[at]["frames"][:len(cmd["frames"])] != cmd["frames"]:
-                continue
-            for flag, value in zip(words[1:], [*words[2:], ""]):
-                if flag[:1] in ("-", "+") and (short and short in flag[1:] or flag.endswith("o") and value == long):
-                    on = flag[0] == "-"
-        return on
+    def _scope(self) -> tuple:
+        return dict(self.names), self.errexit, self.pipefail, self.stopped
 
-    def block(self, at: int, before: int) -> int | None:
-        """The last command of the group or subshell that begins at `at`, None when none begins there."""
-        depth = len(self.cmds[before]["frames"])
-        frames = self.cmds[at]["frames"]
-        if len(frames) > depth:
-            end = at
-            while end + 1 < len(self.cmds) and self.cmds[end + 1]["frames"][:depth + 1] == frames[:depth + 1]:
-                end += 1
-            return end
-        if not BLOCK_OPENS & set(_front(self.cmds[at])):
-            return None
-        open_ = 0
-        for end in range(at, len(self.cmds)):
-            front = _front(self.cmds[end])
-            open_ += sum(w in BLOCK_OPENS for w in front) - sum(w in BLOCK_CLOSES for w in front)
-            if open_ <= 0:
-                return end
-        return len(self.cmds) - 1
+    def child(self, run, sure: bool):
+        """`run` in a shell of its own, whose `exit` and variables stay in it."""
+        before = self._scope()
+        status = run(sure)
+        maybe = self.stopped is None and before[3] is False
+        self.names, self.errexit, self.pipefail, self.stopped = before
+        return None if maybe else status
 
-    def exits(self, first: int, last: int) -> bool:
-        return any(_program(c) in ("exit", "return") for c in self.cmds[first:last + 1])
-
-    def branch(self, at: int) -> bool:
-        """The same for a command that is the condition of an `if`."""
-        negated = _front(self.cmds[at]).count("!") % 2 == 1
-        k = at
-        while self.cmds[k]["after"] == "&&" or self.cmds[k]["after"] == "|" and self.option(at, "", "pipefail"):
-            k += 1
-        then = k + 1
-        if then >= len(self.cmds) or "then" not in _front(self.cmds[then]):
-            return False
-        open_, other, fi = 0, None, len(self.cmds)
-        for n in range(then, len(self.cmds)):
-            front = _front(self.cmds[n])
-            if open_ == 0 and other is None and {"else", "elif"} & set(front):
-                other = n
-            if open_ == 0 and "fi" in front:
-                fi = n
+    def list_(self, items: list, sure: bool):
+        for andor, separator in items:
+            if self.stopped is True:
                 break
-            open_ += sum(w in BLOCK_OPENS for w in front) - sum(w in BLOCK_CLOSES for w in front)
-        yes, no = (then, (fi if other is None else other) - 1), None if other is None else (other, fi - 1)
-        passes, fails = (no, yes) if negated else (yes, no)
-        if passes and passes[0] <= self.commit <= passes[1]:
-            return True
-        return self.commit > fi and fails is not None and self.exits(*fails)
-
-    def chain(self, at: int, gate: bool) -> bool:
-        """Whether a failure of command `at` keeps the commit from happening, by what joins the commands after it.
-        `gate`: the command compares a status that was kept, so `&& exit` stops the line on it as well."""
-        k, alone = at, True                          # alone: nothing is joined behind its pipe with && yet
-        while True:
-            while self.cmds[k]["after"] == "|":
-                if k + 1 >= self.commit or not (gate or self.option(at, "", "pipefail")):
-                    return False
-                k += 1
-            op, n = self.cmds[k]["after"], k + 1
-            if n >= len(self.cmds):
-                return False
-            if op == "&&":
-                if n == self.commit:
-                    return True
-                alone = False
-                end = self.block(n, k)
-                if gate and self.exits(n, n if end is None else end):
-                    return True
-                if end is not None and n <= self.commit <= end:
-                    return True
-                k = n if end is None else end
-            elif op == "||":
-                end = self.block(n, k)
-                last = n if end is None else end
-                if not self.exits(n, last):
-                    return False
-                if not self.cmds[n]["frames"]:
-                    return True
-                k, alone = last, False               # it leaves the subshell only, which then has failed
-            elif op in (";", "\n") and self.cmds[n]["words"][0] == "}":
-                k = n
+            if separator == "&":
+                self.child(lambda s, a=andor: self.andor(a, s), sure)
+                self.status = True
             else:
-                return op in (";", "\n") and alone and self.option(at, "e", "errexit")
+                self.andor(andor, sure)
+        return self.status
 
-    def kept(self, at: int) -> bool:
-        """Whether the line reads the status of command `at` afterwards and stops before the commit on it."""
-        k = at
-        while self.cmds[k]["after"] == "|":
-            k += 1
-        n = k + 1
-        if self.cmds[k]["after"] not in (";", "\n", "||") or n >= self.commit:
-            return False
-        readers = [PIPE_STATUS] if k > at else [STATUS]
-        if k > at and self.option(at, "", "pipefail"):
-            readers.append(STATUS)
-        words = self.cmds[n]["words"]
-        if not any(r.search(w) for r in readers for w in words):
-            return False
-        names = commandline.assignments(words, {})
-        if names is None:
-            gates = [n]
-        else:
-            reads = re.compile(r"\$\{?(?:%s)\b" % "|".join(map(re.escape, names)))
-            gates = [g for g in range(n + 1, self.commit) if any(reads.search(w) for w in self.cmds[g]["words"])]
-        for g in gates:
-            if _program(self.cmds[g]) not in GATES:
+    def andor(self, andor: list, sure: bool):
+        status, last = None, False
+        for n, (joined, pipeline) in enumerate(andor):
+            if self.stopped is True:
+                break
+            need = joined == "&&"
+            if joined and status is (not need):
+                last = False
                 continue
-            if _program(self.cmds[g]) in ("exit", "return"):
-                return True
-            if self.branch(g) if "if" in _front(self.cmds[g]) else self.chain(g, True):
-                return True
-        return False
+            certain = not joined or status is need
+            got = self.pipeline(pipeline, sure and certain)
+            status = got if certain or got is (not need) else None
+            self.status = status
+            last = n == len(andor) - 1 and not pipeline[0]
+        if self.errexit and last and status is False and self.stopped is False:
+            self.stopped = True if sure else None
+        return status
 
-    def decides(self, at: int) -> bool:
-        front = _front(self.cmds[at])
-        if {"if", "elif"} & set(front):
-            return self.branch(at)
-        return "!" not in front and self.chain(at, False) or self.kept(at)
+    def pipeline(self, pipeline: tuple, sure: bool):
+        negated, units = pipeline
+        if len(units) == 1:
+            statuses = [self.node(units[0], sure)]
+            status = statuses[0]
+        else:
+            statuses = [self.child(lambda s, u=u: self.node(u, s), sure) for u in units]
+            status = statuses[-1]
+            if self.pipefail:
+                status = False if False in statuses else None if None in statuses else True
+        self.pipe = statuses
+        if negated and status is not None:
+            status = not status
+        self.status = status
+        return status
+
+    def node(self, node: tuple, sure: bool):
+        sure = sure and self.stopped is False
+        kind = node[0]
+        if kind == "run":
+            return self.command(*node[1], sure)
+        if kind == "group":
+            return self.list_(node[1], sure)
+        if kind == "sub":
+            return self.child(lambda s: self.list_(node[1], s), sure)
+        if kind == "maybe":
+            return self.list_(node[1], False)
+        if kind == "while":
+            if self.tests(node[1]):                      # it goes on only with what the tests say
+                self.stopped = self.stopped or None
+            self.list_(node[1], False)
+            self.list_(node[2], False)
+            return None
+        _, clauses, otherwise = node
+        unknown = False
+        for condition, body in clauses:
+            errexit, self.errexit = self.errexit, False
+            met = self.list_(condition, sure and not unknown)
+            self.errexit = errexit
+            if met is True:
+                status = self.list_(body, sure and not unknown)
+                return None if unknown else status
+            if met is None:
+                self.list_(body, False)
+                unknown = True
+        if otherwise is not None:
+            status = self.list_(otherwise, sure and not unknown)
+            return None if unknown else status
+        self.status = None if unknown else True
+        return self.status
+
+    def tests(self, items: list) -> bool:
+        return any(unit[0] == "run" and unit[1][0] in self.runs
+                   for andor, _ in items for _, (_, units) in andor for unit in units)
+
+    def value(self, word: str):
+        """Whether the status that a word stands for is success."""
+        if word in ("$?", "${?}"):
+            return self.status
+        piped = PIPE_WORD.fullmatch(word)
+        if piped:
+            at = int(piped.group(2) or 0) - (piped.group(1) == "pipestatus" and piped.group(2) is not None)
+            return self.pipe[at] if 0 <= at < len(self.pipe) else None
+        named = VARIABLE_WORD.fullmatch(word)
+        if named:
+            return self.names.get(named.group(1))
+        return word == "0" if word.isdigit() else None
+
+    def compare(self, words: list[str]):
+        args = words[1:] if words[0] == "test" else words[1:-1]
+        negated = args[:1] == ["!"]
+        args = args[negated:]
+        if len(args) != 3:
+            return None
+        left, op, right = args
+        if left.isdigit() and op in ("=", "==", "!=", "-eq", "-ne"):
+            left, right = right, left
+        ok = self.value(left) if left.startswith("$") else None
+        same = {("=", "0"), ("==", "0"), ("-eq", "0"), ("-lt", "1"), ("-le", "0")}
+        other = {("!=", "0"), ("-ne", "0"), ("-gt", "0"), ("-ge", "1")}
+        if ok is None or (op, right) not in same | other:
+            return None
+        return ok ^ ((op, right) in other) ^ negated
+
+    def command(self, at: int, words: list[str], compared: bool, sure: bool):
+        if compared:
+            return True if words[0].endswith("=") else None
+        assigned = commandline.assignments(words, {})
+        if assigned is not None:
+            pairs = [w.split("=", 1) for w in words if "=" in w]
+            self.names.update({name: self.value(value) for name, value in pairs})
+            return True
+        words = commandline.unwrap(words)
+        if not words:
+            return True
+        name = os.path.basename(words[0])
+        if at in self.runs:
+            return False
+        if at in self.commits:
+            if sure:
+                self.reached.add(at)
+            return True
+        if name in ("exit", "return"):
+            status = self.value(words[1]) if words[1:] else self.status
+            self.stopped = True if sure else None
+            return status
+        if name == "set":
+            for flag, value in zip(words[1:], [*words[2:], ""]):
+                if flag[:1] in ("-", "+") and flag[:2] != "--":
+                    on = flag[0] == "-"
+                    if "e" in flag[1:] or flag.endswith("o") and value == "errexit":
+                        self.errexit = on
+                    if flag.endswith("o") and value == "pipefail":
+                        self.pipefail = on
+            return True
+        if name == "false":
+            return False
+        if name in ("[", "[[", "test"):
+            return self.compare(words)
+        if name == "git" and "--quiet" in words:
+            return None
+        return True if name in SUCCEEDS else None
+
+
+def _commits_anyway(cmds: list[dict], runs: list[int], commits: list[int]) -> bool:
+    """Whether a commit that follows a run of tests happens also when the tests fail."""
+    line = _Failing(set(runs), set(commits))
+    line.list_(_tree(_tokens_of(cmds), 0, set())[0], True)
+    return any(next((c for c in commits if c > at), None) in line.reached for at in runs)
 
 
 def _runs_tests(words: list[str]) -> bool:
@@ -517,17 +651,10 @@ def ungated_tests(call: flows.Call):
             runs.append(cmd["at"])
     if not commits or not runs:
         return None
-    cmds = commandline.parse(call.command)
-    gated, loose, late = set(), False, False
-    for at in runs:
-        commit = next((c for c in commits if c > at), None)
-        if commit is None:
-            late = True
-        elif _Line(cmds, commit).decides(at):
-            gated.add(commit)
-        else:
-            loose = True
-    late = late and commits[0] not in gated          # a second run behind a gated commit holds nothing back
+    if DEFINES.search(commandline.without_quoted(commandline.without_heredoc_bodies(call.command))):
+        return flows.Pass()                          # where the tests of a function run cannot be told
+    loose = _commits_anyway(commandline.parse(call.command), runs, commits)
+    late = min(runs) > max(commits)
     if not (loose or late):
         return flows.Pass()
     if call.settings.get("red", True):
