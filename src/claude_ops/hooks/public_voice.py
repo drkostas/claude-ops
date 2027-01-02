@@ -72,7 +72,8 @@ program prints holds them, so a CI check of a public repository never gets a cop
 allow list, one per line, for a CI check that reads the same lists from a secret. The configuration
 is `--config`, else `CLAUDE_OPS_PUBLIC_VOICE_CONFIG`, else `~/.config/claude-ops/public-voice.json`.
 On anything unexpected the call goes through: a broken hook must never stop work.
-It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`).
+It says so to the hook chain, which leaves a note (`claude_ops.hooks.ending`) and refuses the calls that the
+step's `when_broken` names. A git or a GitHub that gives no answer is said the same way, and never counts as "not public".
 
 A refusal for text read from a file the command names says the file was read as it is before the
 command runs, so a command that rewrites the file and sends it in the same call is refused again for
@@ -92,7 +93,7 @@ from . import ending
 from .. import github_remote
 from .commandline import (
     GIT_TIMEOUT_S, GRAPHQL, PATH_WORD, READ_LIMIT, UNREAD_TARGET, commit_plan, commit_repos, expand, git_invocations, hidden_commit,
-    hidden_commit_dirs, push_plans, push_url, pushed, read_note, recorded, steps, unescape, without_sent_files,
+    hidden_commit_dirs, origin_slug, push_plans, push_url, pushed, read_note, recorded, steps, unescape, without_sent_files,
     writes,
 )
 # what a command sends is read in commandline, for every hook that needs it, and these names stay importable here
@@ -107,6 +108,8 @@ CONFIG_ENV = "CLAUDE_OPS_PUBLIC_VOICE_CONFIG"
 DEFAULT_CACHE = "~/.cache/claude-ops/public-voice-visibility.json"
 #: how long a repository's visibility is trusted before it is asked again
 TTL_S = 6 * 3600
+#: how long GitHub may take to say whether a repository is public, in seconds
+GH_TIMEOUT_S = 6
 #: keys of a GitHub MCP call that name its target rather than carry text (a branch name is
 #: published, so it is text)
 GITHUB_TARGET_KEYS = {"owner", "repo", "path", "sha"}
@@ -240,7 +243,8 @@ def offending(text: str, terms: list[str], allow: list[str]) -> str | None:
 # --- which repository, and is it public ----------------------------------------------------------
 
 def slug_of(directory: str) -> str | None:
-    """owner/repo of the GitHub `origin` remote of the git work tree holding `directory`."""
+    """owner/repo of the GitHub `origin` remote of the git work tree holding `directory`, or None. When git gives no
+    answer, the call was not judged (`commandline.origin_slug`)."""
     d = directory
     while d and not os.path.isdir(d):
         parent = os.path.dirname(d)
@@ -249,25 +253,41 @@ def slug_of(directory: str) -> str | None:
         d = parent
     if not d:
         return None
-    return github_remote.of_folder(d, timeout_s=GIT_TIMEOUT_S)
+    return origin_slug(d)
+
+
+#: what gh prints when GitHub answered that it knows no such repository, or none that this login may see
+NO_SUCH_REPOSITORY = "Could not resolve to a Repository"
+
+
+class NoAnswer(Exception):
+    """GitHub did not say whether a repository is public. The words say how, and name nothing of the call."""
 
 
 def repo_visibility(slug: str) -> str | None:
-    """PUBLIC, PRIVATE or INTERNAL as GitHub answers for owner/repo, or None when it did not."""
+    """PUBLIC, PRIVATE or INTERNAL as GitHub answers for owner/repo, or None when GitHub knows no such repository. No
+    answer (no network, no login, a limit, no gh) raises NoAnswer. One that did not come in time gives None, and the
+    call was then not judged (`ending.fault`), whatever GitHub said before."""
     try:
         r = subprocess.run(["gh", "repo", "view", slug, "--json", "visibility", "-q", ".visibility"],
-                           capture_output=True, text=True, timeout=6)
+                           capture_output=True, text=True, timeout=GH_TIMEOUT_S)
     except subprocess.TimeoutExpired:
         ending.fault("GitHub did not say in time whether the repository is public")
         return None
-    except (OSError, subprocess.SubprocessError):
-        return None
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        raise NoAnswer("gh could not ask GitHub whether the repository is public") from e
     vis = r.stdout.strip()
-    return vis if vis in ("PUBLIC", "PRIVATE", "INTERNAL") else None
+    if vis in ("PUBLIC", "PRIVATE", "INTERNAL"):
+        return vis
+    if r.returncode <= 0 or NO_SUCH_REPOSITORY not in r.stderr:
+        raise NoAnswer("GitHub did not say whether the repository is public")
+    return None
 
 
-def visibility(slug: str, cache_file: str, ttl_s: float) -> str | None:
-    """What `repo_visibility` says, kept in `cache_file` for `ttl_s`. An unknown answer (None) is not kept."""
+def visibility(slug: str, cache_file: str, ttl_s: float, *, old_private: bool = False) -> str | None:
+    """What `repo_visibility` says, kept in `cache_file` for `ttl_s`. An unknown answer (None) is not kept. No answer from
+    GitHub gives None too, and the call was then not judged (`ending.fault`). With `old_private` a last answer of PRIVATE,
+    however old, counts in its place."""
     try:
         with open(cache_file) as f:
             cache = json.load(f)
@@ -278,7 +298,13 @@ def visibility(slug: str, cache_file: str, ttl_s: float) -> str | None:
     hit = cache.get(slug)
     if isinstance(hit, list) and len(hit) == 2 and time.time() - hit[1] < ttl_s:
         return hit[0]
-    vis = repo_visibility(slug)
+    try:
+        vis = repo_visibility(slug)
+    except NoAnswer as e:
+        if old_private and isinstance(hit, list) and hit[:1] == ["PRIVATE"]:
+            return "PRIVATE"
+        ending.fault(str(e))
+        return None
     if vis is None:
         return None
     cache[slug] = [vis, time.time()]
@@ -292,8 +318,9 @@ def visibility(slug: str, cache_file: str, ttl_s: float) -> str | None:
 
 
 def is_public(slug: str | None, cfg: Config) -> bool:
-    """owner/repo is public on GitHub. Cached for TTL_S; an unknown answer is False (fail open)."""
-    return bool(slug) and visibility(slug, cfg.visibility_cache, TTL_S) == "PUBLIC"
+    """owner/repo is public on GitHub. Cached for TTL_S. False when GitHub knows no such repository, and when it gave no
+    answer, which `visibility` has then said to `ending`."""
+    return bool(slug) and visibility(slug, cfg.visibility_cache, TTL_S, old_private=True) == "PUBLIC"
 
 
 # --- what a tool call would publish ---------------------------------------------------------------
@@ -353,21 +380,16 @@ def not_published(path: str) -> bool:
 def _hit(texts: list[str], slug: str | None, cfg: Config, path: str | None = None,
          known_public: bool = False) -> str | None:
     """The first term TEXTS carry when SLUG is a public repository, else None. Visibility is asked
-    only when some term matched, so clean text costs no call to GitHub. A PATH that is never
+    only when a term matched that this repository may not hold, so no other text costs a call to GitHub. A PATH that is never
     published (inside .git, or ignored) carries nothing."""
     widest = cfg.checked_for(personal=False)
     if not any(offending(t, widest, cfg.allow) for t in texts if t):
         return None
     if path and not_published(path):
         return None
-    if not known_public and not is_public(slug, cfg):
-        return None
     terms = cfg.checked_for(cfg.is_personal(slug))
-    for t in texts:
-        hit = offending(t, terms, cfg.allow)
-        if hit:
-            return hit
-    return None
+    hit = next((h for t in texts for h in [offending(t, terms, cfg.allow)] if h), None)
+    return hit if hit and (known_public or is_public(slug, cfg)) else None
 
 
 def _commit_hit(command: str, cwd: str, cfg: Config) -> str | None:
@@ -386,11 +408,9 @@ def _commit_hit(command: str, cwd: str, cfg: Config) -> str | None:
         if not any(offending(t, widest, cfg.allow) for _, _, t in items):
             continue
         slug = slug_of(top)
-        if not is_public(slug, cfg):
-            continue
         terms = cfg.checked_for(cfg.is_personal(slug))
         hits = [(p, n, h) for p, n, t in sorted(items) for h in [offending(t, terms, cfg.allow)] if h]
-        if hits:
+        if hits and is_public(slug, cfg):
             path, line, hit = hits[0]
             where = f"{path}:{line}" if line else f"the file name {path}"
             more = f" (and {len(hits) - 1} more)" if len(hits) > 1 else ""
@@ -409,15 +429,12 @@ def _push_hit(command: str, cwd: str, cfg: Config) -> str | None:
         if not any(offending(t, widest, cfg.allow) for _, _, t in items):
             continue
         slug = github_remote.slug(push_url(plan))
-        if not is_public(slug, cfg):
-            continue
         terms = cfg.checked_for(cfg.is_personal(slug))
-        for path, line, text in items:
-            hit = offending(text, terms, cfg.allow)
-            if hit:
-                where = ("a commit message" if line < 0 else f"{path}:{line}" if line
-                         else f"the file name {path}")
-                return f"{hit!r} in {where}, which this push would publish"
+        first = next(((p, n, h) for p, n, t in items for h in [offending(t, terms, cfg.allow)] if h), None)
+        if first and is_public(slug, cfg):
+            path, line, hit = first
+            where = "a commit message" if line < 0 else f"{path}:{line}" if line else f"the file name {path}"
+            return f"{hit!r} in {where}, which this push would publish"
     return None
 
 
