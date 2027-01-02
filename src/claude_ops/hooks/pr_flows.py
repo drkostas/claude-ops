@@ -11,7 +11,7 @@
 `body` asks for every pattern of `words` (any case) in the body of a new or edited pull request. `repositories` (all
 when absent) limits it, and so does `paths`: then only a new pull request counts whose branch changes a matching file.
 `entries` names files, such as a change log entry, whose text counts like the body's when the branch of a new pull
-request adds them. Where the same line commits, the entries count as they lie in the folder, and a line that writes one itself passes.
+request adds them. Where the same line commits, the entries count as they lie in the folder, and a line that may write one itself passes.
 `instead` lists patterns of which any one stands for all of `words`.
 Without `words` nothing is held, and neither is a body, a repository or a branch that cannot be read from here: a body
 with a command's output in it, for example, or a file that an earlier step of the line may have changed.
@@ -261,13 +261,25 @@ def _in_folder(pr: dict, patterns: list[str]) -> str:
     return text
 
 
+#: programs that name a file without writing it
+_READ_ONLY = {"git", "gh", "cat", "ls", "grep", "head", "tail", "echo", "printf", "wc"}
+
+
 def _writes_entry(call: flows.Call, pr: dict, patterns: list[str]) -> bool:
-    """Whether the line itself writes a matching file, through a redirection or `tee`."""
+    """Whether the line itself may write a matching file: a redirection to one, a program that names one and may write
+    it, or a script on the line that names the entries' folder."""
     top = os.path.realpath(_top(pr))
+    folders = [p.split("*")[0] for p in patterns]
     for cmd, here in call.steps():
         words = cmd["words"]
-        tee = [w for w in words[1:] if not w.startswith("-")] if words and os.path.basename(words[0]) == "tee" else []
-        for target in [*cmd["writes"], *cmd.get("appends", []), *tee]:
+        program = os.path.basename(words[0]) if words else ""
+        named = [*cmd["writes"], *cmd.get("appends", [])]
+        if program and program not in _READ_ONLY:
+            named += [w for w in words[1:] if not w.startswith("-")]
+            if any(f and f in str(cmd.get("heredoc") or "") for f in folders):
+                return True
+        for target in named:
+            target = commandline.expand(target, cmd["names"])
             name = os.path.relpath(os.path.realpath(os.path.join(here, target)), top)
             if any(fnmatch.fnmatch(name, p) for p in patterns):
                 return True

@@ -100,7 +100,8 @@ def ask_first(call: Call):
 
 #: searched words that name no thing of their own
 _NOT_NAMES = {"grep", "python", "python3", "node", "bash", "zsh", "true", "false", "error", "errors", "running", "state",
-              "listen", "service", "port", "full", "disk", "file", "down", "warn", "warning", "fail", "failed", "name"}
+              "listen", "service", "port", "full", "disk", "file", "down", "warn", "warning", "fail", "failed", "name",
+              "system", "user"}
 #: options of a search whose next word is their value
 _VALUED = {"-A", "-B", "-C", "-m", "-f", "-g", "-t", "-T", "-d", "-D", "-u", "-U", "-P", "-s", "-F"}
 
@@ -118,7 +119,7 @@ def _searched(words: list[str]) -> list[str]:
         elif not word.startswith("-"):
             patterns = patterns or [word]
             break
-    return [re.sub(r"\[(\w)\]", r"\1", part) for pattern in patterns for part in re.split(r"\\?\|", pattern)]
+    return [re.sub(r"\[(\w)\]", r"\1", part).strip("^$()") for pattern in patterns for part in re.split(r"\\?\|", pattern)]
 
 
 def _ports(words: list[str]) -> set[str]:

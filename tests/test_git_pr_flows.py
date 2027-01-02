@@ -355,8 +355,11 @@ def test_a_repaired_entry_and_one_the_line_writes(tmp_path):
     ask = lambda command: answer(pr_flows.body, "Bash", {"command": command}, tmp_path, settings)
     line = "git commit -qam n && gh pr create -t x --body y"
     assert ask(line) == "held"
+    assert ask(f"cat entries/n.md; echo see entries/n.md && {line}") == "held"
     for write in ("echo before after memory > 'entries/a b.md'", "cd entries && echo x >> n.md && cd ..",
-                  "echo x > ./entries/n.md", f"echo x | tee {tmp_path}/entries/n.md"):
+                  "echo x > ./entries/n.md", f"echo x | tee {tmp_path}/entries/n.md",
+                  "F=entries/n.md; echo x > $F", "cp /tmp/draft entries/n.md", "sed -i '' s/a/b/ entries/n.md",
+                  "python3 write.py entries/n.md", "python3 - <<'E'\nopen('entries/n.md', 'w')\nE\n"):
         assert ask(f"{write} && {line}") == "passed", write
     (tmp_path / "entries" / "a b.md").write_text("before after memory\n")
     assert ask(line) == "passed"
