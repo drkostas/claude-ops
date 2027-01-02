@@ -284,9 +284,10 @@ def repo_visibility(slug: str) -> str | None:
     return None
 
 
-def visibility(slug: str, cache_file: str, ttl_s: float) -> str | None:
-    """What `repo_visibility` says, kept in `cache_file` for `ttl_s`. An unknown answer (None) is not kept. When GitHub
-    gives no answer, a last answer of PRIVATE still counts. Without one the call was not judged (`ending.fault`)."""
+def visibility(slug: str, cache_file: str, ttl_s: float, *, old_private: bool = False) -> str | None:
+    """What `repo_visibility` says, kept in `cache_file` for `ttl_s`. An unknown answer (None) is not kept. No answer from
+    GitHub gives None too, and the call was then not judged (`ending.fault`). With `old_private` a last answer of PRIVATE,
+    however old, counts in its place."""
     try:
         with open(cache_file) as f:
             cache = json.load(f)
@@ -300,7 +301,7 @@ def visibility(slug: str, cache_file: str, ttl_s: float) -> str | None:
     try:
         vis = repo_visibility(slug)
     except NoAnswer as e:
-        if isinstance(hit, list) and hit[:1] == ["PRIVATE"]:
+        if old_private and isinstance(hit, list) and hit[:1] == ["PRIVATE"]:
             return "PRIVATE"
         ending.fault(str(e))
         return None
@@ -319,7 +320,7 @@ def visibility(slug: str, cache_file: str, ttl_s: float) -> str | None:
 def is_public(slug: str | None, cfg: Config) -> bool:
     """owner/repo is public on GitHub. Cached for TTL_S. False when GitHub knows no such repository, and when it gave no
     answer, which `visibility` has then said to `ending`."""
-    return bool(slug) and visibility(slug, cfg.visibility_cache, TTL_S) == "PUBLIC"
+    return bool(slug) and visibility(slug, cfg.visibility_cache, TTL_S, old_private=True) == "PUBLIC"
 
 
 # --- what a tool call would publish ---------------------------------------------------------------

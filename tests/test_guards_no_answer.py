@@ -10,7 +10,7 @@ import subprocess
 import pytest
 
 from claude_ops import github_remote
-from claude_ops.hooks import chain, commandline, ending, public_voice
+from claude_ops.hooks import chain, commandline, content_flows, ending, public_voice
 
 GIT = shutil.which("git")
 #: how a program gives no answer
@@ -251,3 +251,14 @@ def test_a_label_in_a_repository_git_did_not_name_is_refused_or_said(ask, monkey
     monkeypatch.setattr(commandline, "GIT_TIMEOUT_S", 0.2)
     rc = ask("guarded_labels", rules, command)
     assert rc == 2 or isinstance(rc, ending.Unjudged)
+
+
+@pytest.mark.parametrize("how", [h for h in NO_GITHUB if h != "takes too long"])
+def test_a_flow_takes_no_old_answer_for_a_silent_github(ask, tmp_path, how):
+    repo = str(tmp_path / "repo")
+    commit = content_flows.Commit(content_flows.Git(repo, []), repo, "HEAD", {}, set())
+    assert commit.slug == "example-org/service"
+    ask.program("gh", NO_GITHUB[how])
+    ask.cache.write_text(json.dumps({"example-org/service": ["PRIVATE", 1000.0]}))
+    with pytest.raises(content_flows.GitHubDidNotAnswer):
+        commit.public({"visibility_cache": str(ask.cache)})
