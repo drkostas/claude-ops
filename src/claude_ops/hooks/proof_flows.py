@@ -293,7 +293,9 @@ def _inside(path: str, root: str | None) -> bool:
 
 def _readable(call: flows.Call) -> str | None:
     # a helper's call names the conversation of the session that started it, which does not hold the helper's work
-    return None if call.payload.get("agent_id") else call.payload.get("transcript_path")
+    if call.payload.get("agent_id"):
+        return None
+    return call.payload.get("transcript_path") or call.payload.get("past_transcript")  # the second is a replayed call
 
 
 def tests_before_commit(call: flows.Call):

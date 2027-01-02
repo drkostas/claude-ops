@@ -695,9 +695,10 @@ def run_cases(config: dict, path: str) -> int:
 
 def past_calls(root: str, since: str, until: str, stops: bool = False):
     """Each tool call of the conversation files under `root`, once, as a payload. With `stops` also a `Stop` payload at
-    each end of a turn, with `last_assistant_message`. Both name the conversation: `transcript_path`, and
-    `transcript_lines`, how many lines the file had then, past which a function must not read. A call in a helper's
-    file also has `agent_id`, as a live call of a helper does."""
+    each end of a turn, with `last_assistant_message`. Both have `transcript_lines`, how many lines the conversation
+    file had then. A `Stop` names the file as `transcript_path`, and a tool call as `past_transcript`, so that only a
+    function that stops reading at that line opens it: a later line holds what the call did not know yet. A call in a
+    helper's file also has `agent_id`, as a live call of a helper does."""
     seen: set[str] = set()
     stopped: set[str] = set()  # a resumed or copied conversation holds the same turns again
     try:
@@ -748,8 +749,8 @@ def past_calls(root: str, since: str, until: str, stops: bool = False):
                             seen.add(block.get("id"))
                             yield {"hook_event_name": BEFORE, "tool_name": block.get("name"),
                                    "tool_input": block.get("input"), "cwd": entry.get("cwd"),
-                                   "transcript_path": path, "transcript_lines": number,
-                                   **({"agent_id": os.path.basename(path)[:-len(".jsonl")]} if helper else {})}
+                                   "past_transcript": path, "transcript_lines": number,
+                                   **({"agent_id": os.path.basename(path)[:-len(".jsonl")].removeprefix("agent-")} if helper else {})}
         except OSError:
             continue
         if said and since <= said[2] < until and said[4] not in stopped:
@@ -781,8 +782,9 @@ def run_past(config: dict, names: list[str], root: str, since: str, until: str, 
                     old = payload.get("tool_input", payload.get("last_assistant_message", ""))
                     old = old.get("command", old) if isinstance(old, dict) else old
                     entry = {"tool": payload.get("tool_name", "Stop"), "old": old, "say": hold.say}
-                    if "transcript_path" in payload:
-                        entry["at"] = f"{payload['transcript_path']}:{payload['transcript_lines']}"
+                    if "transcript_lines" in payload:
+                        path = payload.get("transcript_path") or payload["past_transcript"]
+                        entry["at"] = f"{path}:{payload['transcript_lines']}"
                     if hold.new_input is not None:
                         entry["new"] = hold.new_input.get("command", hold.new_input)
                     kept[slot:slot + 1] = [entry]

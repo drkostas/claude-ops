@@ -682,5 +682,6 @@ def test_a_replayed_call_names_the_conversation_it_came_from(tmp_path):
     use["message"]["content"][0]["id"] = "b"
     (tmp_path / "one" / "subagents" / "agent-x.jsonl").write_text(json.dumps(use) + "\n")
     calls = {c.get("agent_id"): c for c in flows.past_calls(str(tmp_path), "2026-03-01", "2026-03-02")}
-    assert calls[None]["transcript_path"] == str(tmp_path / "one.jsonl") and calls[None]["transcript_lines"] == 2
-    assert calls["agent-x"]["transcript_lines"] == 1
+    assert calls[None]["past_transcript"] == str(tmp_path / "one.jsonl") and calls[None]["transcript_lines"] == 2
+    assert calls["x"]["transcript_lines"] == 1
+    assert all("transcript_path" not in c for c in calls.values())   # a reader without a line limit gets nothing
