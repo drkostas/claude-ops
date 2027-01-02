@@ -1,0 +1,1 @@
+- `read_first` in `claude_ops.hooks.steps_before` takes the mail addresses out of a field, so `Ana <ana@example.org>` counts as read when that address was read. Of several addresses in one field each must have been read.
