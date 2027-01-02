@@ -213,7 +213,10 @@ def _events(name: str, tool_input: dict, cwd: str, result: dict, root: str | Non
     if error and NOT_RUN.search(output[:600]):
         return []
     if name == "Bash":
-        return _bash(str(tool_input.get("command", "")), cwd, output, error, root)
+        command = str(tool_input.get("command", ""))
+        # after what the line did, so that a line that edits a script and runs it reads in that order
+        ran = [] if error else [("ran", [cmd["words"] for cmd, _here in commandline.steps(command, cwd)])]
+        return _bash(command, cwd, output, error, root) + ran
     if error:
         return []
     path = str(tool_input.get("file_path") or tool_input.get("notebook_path") or "")
@@ -909,9 +912,65 @@ NO_CLAIM = re.compile(r"\b(?:not|no|nothing|none|never|yet|once|when|until|after
 UNCHECKED = re.compile(r"\b(?:not|un)[ -]?(?:checked|verified|tested)\b|\bcould not (?:check|verify|test)\b", re.I)
 
 
+#: words that say the checks have not answered yet, so the words are no claim that the work is proven
+STILL = re.compile(r"\b(?:tests?|suites?|checks|ci)\b(?:\s+(?:are|is|still|now|all|again)){0,3}\s+(?:running|queued|still run)\b|"
+                   r"\b(?:running|queued)\s+(?:(?:the|all|full)\s+){0,2}(?:tests|suites|checks)\b", re.I)
+#: what reads what CI said, and what releases and so runs the tests on its way
+CI_READS = {"gh": {("pr", "checks"), ("pr", "merge"), ("run", "view"), ("run", "watch")},
+            "claude-ops": {("checks",), ("merge",)}}
+RELEASE_SCRIPT = re.compile(r"(?:ship|release|deploy)[\w-]*\.sh")
+SHELLS = {"bash", "sh", "zsh", "source", "."}
+
+
+def _program(words: list[str]) -> tuple[str, str]:
+    """The script or program that a simple command runs, as it was written, and its name. A syntax check, a module and a
+    text given to `-c` run no script."""
+    words = commandline.unwrap(words)
+    if not words:
+        return "", ""
+    first = os.path.basename(words[0])
+    if not (first in SHELLS or first == "node" or re.fullmatch(r"python[\d.]*", first)):
+        return words[0], first
+    for word in words[1:]:
+        if word.startswith("--check") or word in ("-c", "-m") or first in SHELLS and re.fullmatch(r"-\w*n\w*", word):
+            return "", ""
+        if not word.startswith("-"):
+            return word, os.path.basename(word)
+    return "", ""
+
+
+def _ran(commands: list[list[str]], path: str) -> bool:
+    """Whether one of these commands runs the script at `path`. A command that only names it runs nothing."""
+    for words in commands:
+        written, name = _program(words)
+        # a bare name is a program of the system, unless a shell or an interpreter was given it
+        if name == os.path.basename(path) and ("/" in written or written != os.path.basename(commandline.unwrap(words)[0])):
+            return True
+    return False
+
+
+def _released(commands: list[list[str]]) -> bool:
+    for words in commands:
+        rest = commandline.unwrap(words)
+        if not rest:
+            continue
+        said = tuple(w for w in rest[1:] if not w.startswith("-"))
+        if any(said[:len(read)] == read for read in CI_READS.get(os.path.basename(rest[0]), ())):
+            return True
+        if RELEASE_SCRIPT.fullmatch(_program(words)[1]):
+            return True
+    return False
+
+
+def _outside(path: str) -> bool:
+    """A file that is in no repository. A folder that is not there says nothing, so it does not count as outside."""
+    folder = os.path.dirname(path)
+    return os.path.isdir(folder) and _root(folder) is None
+
+
 def claims_done(text: str) -> bool:
     text = re.sub(r"```.*?```|`[^`\n]*`|^>.*$", " ", text, flags=re.S | re.M)
-    if UNCHECKED.search(text):
+    if UNCHECKED.search(text) or STILL.search(text):
         return False
     return any(CLAIM.search(s) and not NO_CLAIM.search(s) for s in re.split(r"(?<=[.!?])\s+|\n+", text))
 
@@ -929,7 +988,7 @@ def moments(conn, session, since, transcript) -> list[dict]:
     changed: dict[str, str] = {}  # kind -> the file of the last edit that has no proof yet
     opened, taken, last = [], {}, None
     for kind, at, value, ident in events:
-        if kind == "edit" and _counts(value):
+        if kind == "edit" and _counts(value) and not _outside(value):
             name = next((n for n, rx, _p in KINDS if rx.search(value)), None)
             if name:
                 changed[name] = value
@@ -948,6 +1007,10 @@ def moments(conn, session, since, transcript) -> list[dict]:
             for name, _rx, proofs in KINDS:
                 if kind in proofs:
                     changed.pop(name, None)
+        if kind == "ran":
+            released = _released(value)
+            for name in [n for n, path in changed.items() if _ran(value, path) or (released and n != "screen")]:
+                del changed[name]
         if kind == "text":
             last = (value, ident) if claims_done(value) else None
     if not (last and changed):
