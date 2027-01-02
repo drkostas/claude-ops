@@ -63,8 +63,9 @@ def test_a_conversation_that_cannot_be_read_holds_nothing(tmp_path):
     assert route_flows.ask_first
 
 
-FAULTS = ["service dev.example.sync is down", "port 8787 does not answer", "disk is 80% full",
-          "backup of zebra-store took 3000 hours"]
+FAULTS = ["service://launchd/dev.example.sync\tservice is down", "node://box\tport 8787 does not answer",
+          "node://box\tdisk is 80% full", "service://backup/zebra-store\tbackup took 3000 hours",
+          "repository://github/example/site\tchecks are red"]
 
 
 @pytest.mark.parametrize("command, want", [

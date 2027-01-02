@@ -9,7 +9,8 @@
 - `known_faults`: after a command that looks for a fault, the faults already known about what it names. The names are
   the labels of a `launchctl` line, the ports of `lsof -i`, what `pgrep` searches for and what `grep` filters out of a
   `ps`, `launchctl` or `lsof` listing. `settings.ignore` lists words that name nothing here, such as the machine's own. `settings.list` is a
-  program, with its arguments, that prints one open fault a line. `settings.commands` is as above. It says nothing
+  program, with its arguments, that prints one open fault a line: its address (a path or a URI), a tab, and the words
+  to show. A searched name counts only when the address ends in it. `settings.commands` is as above. It says nothing
   when no line holds one of the names. A look that finds nothing ends with an error code, so the flow wants both
   events, `["PostToolUse", "PostToolUseFailure"]`. `settings.wait` (0.4 seconds) needs the flow's `seconds` above it.
 """
@@ -156,6 +157,15 @@ def _named(call: Call) -> set[str]:
     return {n for n in names if len(n) >= 4 and n.lower() not in skip} | ports
 
 
+def _is_about(name: str, address: str, line: str) -> bool:
+    """A port stands anywhere in the line, though not in a percentage or a version. Every other name has to end the
+    address of the fault: its last part, or a dotted label from one of its dots on."""
+    if name.isdigit():
+        return re.search(rf"(?<![\w.-]){name}(?![\w%-]|\.\w)", line) is not None
+    last, name = address.strip().rstrip("/").rsplit("/", 1)[-1].lower(), name.strip("/").lower()
+    return bool(name) and (last == name or last.endswith("." + name))
+
+
 def known_faults(call: Call):
     pattern, program = call.settings.get("commands"), call.settings.get("list")
     if not call.command or not pattern or not program:
@@ -168,10 +178,9 @@ def known_faults(call: Call):
     got = ended([os.path.expanduser(str(w)) for w in program], text=True, timeout=float(call.settings.get("wait", 0.4)))
     if got.returncode:
         raise OSError("the list of open faults was not given")  # no answer is not "no fault"
-    # a number is not a port when it stands in a percentage or a version
-    wanted = re.compile("|".join(rf"(?<![\w.-]){re.escape(n)}(?![\w%-]|\.\w)" if n.isdigit() else
-                                 rf"(?<![\w-]){re.escape(n)}(?![\w-])" for n in sorted(names)), re.I)
-    found = [line.strip()[:200] for line in got.stdout.splitlines() if wanted.search(line)]
+    found = [words.strip()[:200] for line in got.stdout.splitlines() if line.strip()
+             for address, words in [line.split("\t", 1) if "\t" in line else (line, line)]
+             if any(_is_about(n, address, line) for n in names)]
     if not found:
         return Pass()
     more = f" ({len(found) - 3} more)" if len(found) > 3 else ""
