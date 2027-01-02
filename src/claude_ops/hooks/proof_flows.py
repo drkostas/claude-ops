@@ -62,6 +62,13 @@ SUCCEEDS = {"echo", "printf", "true", ":", "cd", "pwd", "tail", "head", "cat", "
 #: a word that is one variable, and one that is the status of a command of a pipe
 VARIABLE_WORD = re.compile(r"\$\{?([A-Za-z_]\w*)(?::-\d+)?\}?")
 PIPE_WORD = re.compile(r"\$\{?(PIPESTATUS|pipestatus)(?:\[(\d+)\])?\}?")
+#: programs that write no variable of the shell, whatever words they are given
+READS = (SUCCEEDS - {"export", "local", "set"}) | {"[", "[[", "test", "exit", "return"}
+NAME = re.compile(r"[A-Za-z_]\w*")
+#: words with which a runner or `make` only tells of itself or of its tests, and programs that only look for a runner
+NO_RUN_WORDS = {"--help", "-h", "-V", "--version", "--collect-only", "--co"}
+NO_RUN_MAKE = {"-n", "--dry-run", "--just-print", "--recon", "-q", "--question"}
+LOOKS = {"which", "type", "whereis", "ls", "find", "cat", "grep", "pip", "pip3", "install", "-c"}
 #: a line that defines a function, whose body runs where it is called and not where it stands
 DEFINES = re.compile(r"[\w-]+[ \t]*\([ \t]*\)\s*[{(]|(?:^|[;&|\n])[ \t]*function[ \t]+[\w-]+")
 NOT_RUN = re.compile(r"hook error|^Blocked:|doesn't want to proceed|Permission to use")
@@ -454,8 +461,8 @@ class _Failing:
     """A line walked as the shell walks it, with every run of tests on it failing. A status is True (success), False
     or None when nobody can tell. `reached` gets the commits that happen for certain all the same."""
 
-    def __init__(self, runs: set, commits: set):
-        self.runs, self.commits, self.reached = runs, commits, set()
+    def __init__(self, runs: set, commits: set, unknown: set):
+        self.runs, self.commits, self.unknown, self.reached = runs, commits, unknown, set()
         self.status, self.pipe, self.names = True, [True], {}
         self.errexit = self.pipefail = False
         self.stopped = False                             # None when the line may have ended
@@ -496,8 +503,8 @@ class _Failing:
             status = got if certain or got is (not need) else None
             self.status = status
             last = n == len(andor) - 1 and not pipeline[0]
-        if self.errexit and last and status is False and self.stopped is False:
-            self.stopped = True if sure else None
+        if self.errexit and last and status is not True and self.stopped is False:
+            self.stopped = True if sure and status is False else None
         return status
 
     def pipeline(self, pipeline: tuple, sure: bool):
@@ -565,7 +572,7 @@ class _Failing:
             return self.pipe[at] if 0 <= at < len(self.pipe) else None
         named = VARIABLE_WORD.fullmatch(word)
         if named:
-            return self.names.get(named.group(1))
+            return None if named.group(1) in self.unknown else self.names.get(named.group(1))
         return word == "0" if word.isdigit() else None
 
     def compare(self, words: list[str]):
@@ -585,13 +592,19 @@ class _Failing:
         return ok ^ ((op, right) in other) ^ negated
 
     def command(self, at: int, words: list[str], compared: bool, sure: bool):
-        if compared:
+        if compared:  # `(( ))`, `$(( ))` or an array
             return True if words[0].endswith("=") else None
         assigned = commandline.assignments(words, {})
         if assigned is not None:
             pairs = [w.split("=", 1) for w in words if "=" in w]
-            self.names.update({name: self.value(value) for name, value in pairs})
+            for name, value in pairs:
+                got = self.value(value)
+                # a write that may not happen leaves the variable known only when both values agree
+                self.names[name] = got if sure or self.names.get(name) is got else None
             return True
+        if words[0] == "exec" and words[1:]:             # the shell ends with that program
+            self.stopped = True if sure else None
+            return None
         words = commandline.unwrap(words)
         if not words:
             return True
@@ -606,6 +619,11 @@ class _Failing:
             status = self.value(words[1]) if words[1:] else self.status
             self.stopped = True if sure else None
             return status
+        if name in ("source", ".") and words[-1].endswith("activate"):
+            return True                                  # of a virtual environment, which leaves the line as it is
+        if name in ("source", ".", "eval") or name == "trap" and {"ERR", "DEBUG"} & set(words):
+            self.stopped = self.stopped or None          # what it does to the line cannot be told
+            return None
         if name == "set":
             for flag, value in zip(words[1:], [*words[2:], ""]):
                 if flag[:1] in ("-", "+") and flag[:2] != "--":
@@ -626,7 +644,7 @@ class _Failing:
 
 def _commits_anyway(cmds: list[dict], runs: list[int], commits: list[int]) -> bool:
     """Whether a commit that follows a run of tests happens also when the tests fail."""
-    line = _Failing(set(runs), set(commits))
+    line = _Failing(set(runs), set(commits), _written_names(cmds))
     line.list_(_tree(_tokens_of(cmds), 0, set())[0], True)
     return any(next((c for c in commits if c > at), None) in line.reached for at in runs)
 
@@ -634,7 +652,40 @@ def _commits_anyway(cmds: list[dict], runs: list[int], commits: list[int]) -> bo
 def _runs_tests(words: list[str]) -> bool:
     # a program that prints text has the names of runners in its patterns, and runs none of them
     name = os.path.basename(words[0])
-    return name not in commandline.PRINTS_ITS_FILES | {"echo", "printf"} and (_is_test(words) or _may_test(words))
+    if name in commandline.PRINTS_ITS_FILES | {"echo", "printf"} or NO_RUN_WORDS & set(words):
+        return False
+    if name in TARGETS and NO_RUN_MAKE & set(words):
+        return False
+    if name in CARRIERS and LOOKS & {os.path.basename(w) for w in words[1:]}:
+        return False
+    return _is_test(words) or _may_test(words)
+
+
+def _written_names(cmds: list[dict]) -> set[str]:
+    """The variables that the line writes in a way the walk does not follow (arithmetic, `+=`, `let`, `read`, the
+    output of a command). What such a variable holds is never known."""
+    found: set[str] = set()
+    for cmd in cmds:
+        words = list(cmd["words"])
+        while words and words[0] in KEYWORDS - {"for", "select"}:
+            words.pop(0)
+        if not words:
+            continue
+        output = commandline.SUBSTITUTED.match(words[0])
+        if output:                                       # `name=$(...)`
+            found.add(output.group(1))
+        if not cmd.get("compared"):
+            if commandline.assignments(words, {}) is not None:
+                for name, value in (w.split("=", 1) for w in words if "=" in w):
+                    if not (value.isdigit() or value in ("$?", "${?}") or PIPE_WORD.fullmatch(value)
+                            or VARIABLE_WORD.fullmatch(value)):
+                        found.add(name)
+                continue
+            plain = commandline.unwrap(words)
+            if plain and os.path.basename(plain[0]) in READS and plain[:2] != ["printf", "-v"]:
+                continue
+        found.update(n for w in words for n in NAME.findall(w))
+    return found
 
 
 def ungated_tests(call: flows.Call):

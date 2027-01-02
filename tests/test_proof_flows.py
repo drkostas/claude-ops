@@ -166,6 +166,8 @@ def test_a_rerun_through_another_runner_is_seen_as_a_possible_test(command):
 # --- tests that do not decide the commit ----------------------------------------------------------------------------
 
 LOOSE = [
+    'source .venv/bin/activate; pytest -q | tail -3 && git commit -m x',
+    'set -e; . .venv/bin/activate; pytest -q | tail -3; git commit -m x',
     'pytest -q; rc=$?; (exit $rc); git commit -m x',
     'pytest -q; rc=$?; false && exit $rc; git commit -m x',
     'pytest -q; rc=$?; if [ $rc -ne 0 ]; then git commit -m x; fi',
@@ -201,6 +203,18 @@ LOOSE = [
     "pytest -q && ruff check; pytest -q a | tail -1; git commit -m x",
 ]
 DECIDES = [
+    'fail=0; pytest -q || fail=$((fail+1)); [ $fail -eq 0 ] && git commit -m x',
+    'fail=0; pytest -q || ((fail++)); [ $fail -eq 0 ] && git commit -m x',
+    'fail=0; pytest -q || ((fail+=1)); [ $fail -eq 0 ] && git commit -m x',
+    'fail=0; pytest -q || let fail=1; [ $fail -eq 0 ] && git commit -m x',
+    'fail=0; pytest -q || fail+=1; [ $fail -eq 0 ] && git commit -m x',
+    'fail=0; pytest -q || read fail; [ $fail -eq 0 ] && git commit -m x',
+    'fail=0; pytest -q || fail=$(echo 1); [ $fail -eq 0 ] && git commit -m x',
+    'rc=0; pytest -q; ((rc=$?)); [ $rc -eq 0 ] && git commit -m x',
+    'pytest -q; rc=$?; grep -q x notes && rc=0; [ $rc -eq 0 ] && git commit -m x',
+    'set -e; pytest -q & p=$!; wait $p; git commit -m x',
+    'pytest -q || exec false; git commit -m x',
+    "pytest -q || eval 'exit 1'; git commit -m x",
     'pytest -q; rc=$?; if [ $rc -ne 0 ]; then exit 1; fi; git commit -m x',
     'pytest -q; if [ $? -ne 0 ]; then exit 1; fi; git commit -m x',
     'pytest -q | tail -3; if [ ${PIPESTATUS[0]} -ne 0 ]; then exit 1; fi; git commit -m x',
@@ -245,6 +259,13 @@ DECIDES = [
     "pytest -q && git commit -m x && pytest -q",
 ]
 NO_RUN = [
+    'pytest --help | head; git commit -m x',
+    'pytest -h | head; git commit -m x',
+    'pytest -V | head; git commit -m x',
+    'pytest --version | head; git commit -m x',
+    'pytest --collect-only | head; git commit -m x',
+    'docker exec a which pytest; git commit -m x',
+    'make -n test; git commit -m x',
     "git commit -m x",
     "grep FAILED /tmp/old.log | tail -3; git commit -m x",
     "grep -n -- pytest notes | head; git commit -m x",
