@@ -346,8 +346,20 @@ def page_seen(call: flows.Call):
             changed[name] = max(changed.get(name, 0.0), at)
     if not changed:   # another session stored it, or it was made outside the conversation
         return None
-    return _answer([f"You have not looked at the page {n} since it last changed. Open it in the size of a phone, read the picture, and then send it."
+    return _answer([f"You have not looked at the page {n} since it last changed{_since(at, looked)}. Open it in the size of a phone, read the picture, and then send it."
                     for n, at in sorted(changed.items()) if looked < at or not looked])
+
+
+def _since(changed: float, looked: float) -> str:
+    """When a page changed and when the session looked last, as far as both are known."""
+    if not changed:
+        return ""
+    return f" (at {_clock(changed)}, and {f'your last look was at {_clock(looked)}' if looked else 'you have looked at no picture'})"
+
+
+def _clock(at: float) -> str:
+    """A time as a person here reads it. The day stands beside it, because a look can be days old."""
+    return f"{dt.datetime.fromtimestamp(at):%H:%M on %Y-%m-%d}"
 
 
 # -- claims and numbers

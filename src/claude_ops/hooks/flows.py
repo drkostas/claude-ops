@@ -534,7 +534,7 @@ def _judge(config: dict, payload: dict) -> tuple[list[str], list[str], dict | No
         # a hold that nobody can remember would come again at each try
         refusals, exits = ([x for n, x in enumerate(kept) if n not in once] for kept in (refusals, exits))
     elif once and len(once) == len(refusals):
-        refusals.append("Repair it and send it again. It is held only once.")
+        refusals.append("Repair it and send it again. It is held only once, so the next try goes out, also unchanged.")
     # the sentence about the comment is for a call that the comment would let pass whole
     if refusals and all(exits) and call.event == BEFORE and call.tool == "Bash":
         refusals.append("When this call is right as it is, add the comment `# meant so: <why>` to it.")
