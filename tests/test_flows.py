@@ -672,3 +672,16 @@ def test_a_log_that_may_only_be_written_still_gets_its_line(tmp_path):
     assert asked(tmp_path, cfg) == ["a: not yet"]
     log.chmod(0o600)
     assert len(log.read_text().splitlines()) == 1
+
+
+def test_a_replayed_call_names_the_conversation_it_came_from(tmp_path):
+    use = {"timestamp": "2026-03-01T10:00:00Z", "cwd": "/work",
+           "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "a", "name": "Bash", "input": {}}]}}
+    (tmp_path / "one.jsonl").write_text("\n" + json.dumps(use) + "\n")
+    (tmp_path / "one" / "subagents").mkdir(parents=True)
+    use["message"]["content"][0]["id"] = "b"
+    (tmp_path / "one" / "subagents" / "agent-x.jsonl").write_text(json.dumps(use) + "\n")
+    calls = {c.get("agent_id"): c for c in flows.past_calls(str(tmp_path), "2026-03-01", "2026-03-02")}
+    assert calls[None]["past_transcript"] == str(tmp_path / "one.jsonl") and calls[None]["transcript_lines"] == 2
+    assert calls["x"]["transcript_lines"] == 1
+    assert all("transcript_path" not in c for c in calls.values())   # a reader without a line limit gets nothing
