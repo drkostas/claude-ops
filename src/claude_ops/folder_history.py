@@ -37,6 +37,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -119,38 +120,40 @@ def left_out(rel: str, patterns: list[str]) -> bool:
     return False
 
 
-def _still_there(folder: Path) -> None:
-    """Raise when the saved folder itself has gone, as then everything in it would look deleted."""
-    folder.stat()
+def _top(folder: Path, was: tuple | None = None) -> tuple:
+    """Which folder the saved one is. Raises when it is missing, is not a folder, or is another one than `was`,
+    as everything in it would then look deleted."""
+    st = os.stat(f"{folder}/.")
+    if was not in (None, (st.st_dev, st.st_ino)):
+        raise FileNotFoundError(f"{folder} was replaced while it was read")
+    return st.st_dev, st.st_ino
+
+
+def _unless_gone(read, path):
+    """What `read` gives for the path, or None when the path went away. The caller ends its pass with `_top`."""
+    try:
+        return read(path)
+    except GONE:
+        return None
 
 
 def walk(folder: Path):
     """(relative path, stat) of every plain file, with no links and nothing inside a `.git`."""
-    stack = [""]
+    top, stack = _top(folder), [""]
     while stack:
         base = stack.pop()
-        try:
-            listing = os.scandir(folder / base)
-        except GONE:
-            if not base:
-                raise
-            _still_there(folder)
+        listing = _unless_gone(os.scandir, folder / base)
+        if listing is None:
             continue
         with listing as entries:
             for e in entries:
                 rel = f"{base}{e.name}"
-                try:
-                    if e.name == ".git" or e.is_symlink():
-                        continue
-                    below = e.is_dir()
-                    st = e.stat() if not below and e.is_file() else None
-                except GONE:
-                    _still_there(folder)
-                    continue
-                if below:
+                st = None if e.name == ".git" else _unless_gone(os.lstat, e.path)
+                if st and stat.S_ISDIR(st.st_mode):
                     stack.append(rel + "/")
-                elif st is not None:
+                elif st and stat.S_ISREG(st.st_mode):
                     yield rel, st
+    _top(folder, top)
 
 
 def blob_id(data: bytes) -> str:
@@ -201,11 +204,10 @@ def files(cfg: dict) -> tuple[dict, dict]:
         if old and old[0] == key:
             kinds, sha = old[1], old[2]
         else:
-            try:
-                data, text = _read(cfg["folder"] / rel)
-            except GONE:
-                _still_there(cfg["folder"])
+            got = _unless_gone(_read, cfg["folder"] / rel)
+            if got is None:
                 continue
+            data, text = got
             kinds = None if text is None else _kinds(cfg, rel, data, text)
             sha = None if data is None else blob_id(data)
         seen[rel] = [key, kinds, sha]
@@ -224,11 +226,10 @@ def scan(cfg: dict) -> dict:
     """Every text file of the folder, left out or not, that shows a kind of secret: path -> kinds."""
     out = {}
     for rel, _ in walk(cfg["folder"]):
-        try:
-            data, text = _read(cfg["folder"] / rel)
-        except GONE:
-            _still_there(cfg["folder"])
+        got = _unless_gone(_read, cfg["folder"] / rel)
+        if got is None:
             continue
+        data, text = got
         kinds = [] if text is None else _kinds(cfg, rel, data, text)
         if text is None:
             kinds = kinds_in(os.path.basename(rel), "")
@@ -275,6 +276,7 @@ def commit(cfg: dict) -> dict:
     """Save what changed. A file that left the folder leaves the newest version and stays in the
     older ones. A held file keeps the version saved before it was held."""
     ready(cfg)
+    top = _top(cfg["folder"])
     save, held = files(cfg)
     have = {}
     for row in _names(git(cfg, "ls-files", "-s", "-z")):
@@ -285,18 +287,15 @@ def commit(cfg: dict) -> dict:
         mode = "100755" if st.st_mode & 0o100 else "100644"
         if have.get(rel) == (mode, sha):
             continue
-        try:
-            data = (cfg["folder"] / rel).read_bytes()
-        except GONE:
-            _still_there(cfg["folder"])
-            continue
-        if blob_id(data) != sha:
-            continue                                  # written since its scan: the next run takes it
+        data = _unless_gone(Path.read_bytes, cfg["folder"] / rel)
+        if data is None or blob_id(data) != sha:
+            continue                                  # gone or written since its scan: the next run takes it
         git(cfg, "hash-object", "-w", "--stdin", data=data)
         new.append(f"{mode} {sha}\t{rel}")
     if new:
         git(cfg, "update-index", "-z", "--index-info", data=_nul(new))
     gone = [n for n in _names(git(cfg, "ls-files", "-z")) if not os.path.lexists(cfg["folder"] / n)]
+    _top(cfg["folder"], top)
     if gone:
         git(cfg, "update-index", "--remove", "-z", "--stdin", data=_nul(gone))
     changed = _names(git(cfg, "diff", "--cached", "--name-only", "--no-renames", "-z"))
@@ -356,6 +355,7 @@ def upload(cfg: dict, private=is_private) -> str:
 def check(cfg: dict, now: float | None = None) -> dict:
     """Compare the folder with the history itself, so a saver that runs and saves nothing is seen."""
     now = time.time() if now is None else now
+    top = _top(cfg["folder"])
     save, held = files(cfg)
     saved = {}
     if (cfg["history"] / "HEAD").exists() and git(cfg, "rev-parse", "-q", "--verify", "HEAD", ok=(0, 1)).strip():
@@ -366,13 +366,10 @@ def check(cfg: dict, now: float | None = None) -> dict:
     for rel, (st, _) in save.items():
         if now - max(st.st_mtime, st.st_ctime) < cfg["late_after_minutes"] * 60:
             continue
-        try:
-            data = (cfg["folder"] / rel).read_bytes()
-        except GONE:
-            _still_there(cfg["folder"])
-            continue
-        if blob_id(data) != saved.get(rel):
+        data = _unless_gone(Path.read_bytes, cfg["folder"] / rel)
+        if data is not None and blob_id(data) != saved.get(rel):
             late.append(rel)
+    _top(cfg["folder"], top)
     up = waiting(cfg) if cfg["remote"] and saved else []
     upload_late = bool(up) and now - min(up) > cfg["upload_late_after_minutes"] * 60
     return {"files": len(save), "late": sorted(late), "held": held, "saves_waiting_for_upload": len(up),

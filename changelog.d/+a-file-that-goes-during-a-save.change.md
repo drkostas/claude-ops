@@ -1,1 +1,1 @@
-`claude-ops folder-history` no longer ends with an error when a file or folder is deleted while it reads. It leaves that path out of the pass. It still ends with an error when the saved folder itself has gone.
+`claude-ops folder-history` no longer ends with an error when a file or folder is deleted while it reads. It leaves that path out of the pass. It still ends with an error, and removes nothing from the newest version, when the saved folder itself is missing or is replaced during the pass.

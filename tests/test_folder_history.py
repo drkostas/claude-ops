@@ -1,6 +1,7 @@
 import contextlib
 import json
 import os
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -244,20 +245,37 @@ def test_an_address_with_a_space_in_it_is_one_address(made, tmp_path):
     assert fh.run(cfg, private=yes)["upload"] == "uploaded"
 
 
-def as_listed(monkeypatch, folder, then):
-    """Run `then` once, after `folder` was listed and before anything listed is read."""
+def while_listing(monkeypatch, folder, moment, then):
+    """Run `then` once: before `folder` is opened, once it is open, or once all its names were read."""
     real, done = os.scandir, []
 
     def scandir(path):
         if done or Path(path) != folder:
             return real(path)
         done.append(True)
-        with real(path) as it:
-            entries = sorted(it, key=lambda e: e.name, reverse=True)      # walk takes the last folder first
+        if moment == "before":
+            then()
+            return real(path)
+        it = real(path)
+        if moment == "listed":
+            with it:
+                it = contextlib.nullcontext(list(it))
         then()
-        return contextlib.nullcontext(entries)
+        return it
 
     monkeypatch.setattr(os, "scandir", scandir)
+
+
+def after_files(monkeypatch, then):
+    """Run `then` once the files were listed and scanned, and before they are read again."""
+    real = fh.files
+
+    def files(cfg):
+        out = real(cfg)
+        then()
+        return out
+
+    monkeypatch.setattr(fh, "files", files)
 
 
 def test_a_path_deleted_during_a_save_is_left_out(made, monkeypatch):
@@ -266,28 +284,72 @@ def test_a_path_deleted_during_a_save_is_left_out(made, monkeypatch):
     fh.run(cfg, private=yes)
     put(folder, "kept.md", "k\n")
     put(folder, "b-later/y.md", "y\n")
-    as_listed(monkeypatch, cfg["folder"], lambda: (gone.unlink(), inner.unlink(), inner.parent.rmdir()))
+    while_listing(monkeypatch, cfg["folder"], "listed", lambda: (gone.unlink(), shutil.rmtree(inner.parent)))
     fh.commit(cfg)
     assert in_history(cfg) == {"kept.md", "b-later/y.md"}
     assert git_out("--git-dir", str(cfg["history"]), "show", "HEAD~1:gone.md") == "old\n"
 
 
-@pytest.mark.parametrize("during", [True, False])
-def test_a_saved_folder_that_has_gone_ends_the_pass(made, monkeypatch, tmp_path, during):
+@pytest.mark.parametrize("now_a_file", [False, True])
+def test_a_folder_that_goes_before_it_is_listed_is_left_out(made, monkeypatch, tmp_path, now_a_file):
+    folder, _, cfg = made
+    put(folder, "sub/a.md", "x\n")
+    put(folder, "kept.md", "k\n")
+
+    def away():
+        (folder / "sub").rename(tmp_path / "moved")
+        if now_a_file:
+            put(folder, "sub", "a file now\n")
+
+    while_listing(monkeypatch, cfg["folder"] / "sub", "before", away)
+    assert set(fh.files(cfg)[0]) == {"kept.md"}
+
+
+def lose(folder, how):
+    """Take the saved folder away, and perhaps put something else in its place."""
+    if how == "deleted":
+        return shutil.rmtree(folder)
+    folder.rename(folder.with_name("moved"))
+    if how == "an empty folder":
+        folder.mkdir()
+    elif how == "a file":
+        folder.write_text("a file now\n")
+
+
+PASSES = {"files": fh.files, "scan": fh.scan, "commit": fh.commit,
+          "check": lambda cfg: fh.check(cfg, now=time.time() + LATER)}
+
+
+@pytest.mark.parametrize("how,moment", [
+    ("deleted", "start"), ("a file", "start"),
+    *((how, moment) for how in ("deleted", "moved", "an empty folder", "a file") for moment in ("opened", "listed")),
+])
+@pytest.mark.parametrize("name", ["files", "scan", "commit"])
+def test_a_saved_folder_that_goes_ends_the_pass(made, monkeypatch, name, how, moment):
     folder, _, cfg = made
     put(folder, "a.md", "one\n")
     put(folder, "sub/b.md", "two\n")
     fh.run(cfg, private=yes)
-
-    def away():
-        folder.rename(tmp_path / "moved")
-
-    as_listed(monkeypatch, cfg["folder"], away) if during else away()
-    with pytest.raises(FileNotFoundError):
-        fh.files(cfg)                              # runs no git, which would fail on the missing folder by itself
-    with pytest.raises(FileNotFoundError):
-        fh.commit(cfg)
+    if moment == "start":
+        lose(folder, how)
+    else:
+        while_listing(monkeypatch, cfg["folder"], moment, lambda: lose(folder, how))
+    with pytest.raises(fh.GONE):
+        PASSES[name](cfg)
     assert in_history(cfg) == {"a.md", "sub/b.md"}
+
+
+@pytest.mark.parametrize("how", ["deleted", "moved", "an empty folder", "a file"])
+@pytest.mark.parametrize("name", ["commit", "check"])
+def test_a_saved_folder_that_goes_after_its_scan_ends_the_pass(made, monkeypatch, name, how):
+    folder, _, cfg = made
+    put(folder, "a.md", "one\n")
+    fh.run(cfg, private=yes)
+    put(folder, "new.md", "new\n")
+    after_files(monkeypatch, lambda: lose(folder, how))
+    with pytest.raises(fh.GONE):
+        PASSES[name](cfg)
+    assert in_history(cfg) == {"a.md"}
 
 
 @pytest.mark.parametrize("read,seam", [("files", "wanted"), ("commit", "files"), ("check", "files"), ("scan", "walk")])
@@ -330,3 +392,12 @@ def test_another_error_still_ends_the_pass(made, monkeypatch):
     monkeypatch.setattr(os, "scandir", scandir)
     with pytest.raises(PermissionError):
         fh.files(cfg)
+
+
+def test_a_file_that_became_a_folder_still_ends_the_pass(made, monkeypatch):
+    folder, _, cfg = made
+    a = put(folder, "a.md", "x\n")
+    fh.ready(cfg)
+    after_files(monkeypatch, lambda: (a.unlink(), a.mkdir()))
+    with pytest.raises(IsADirectoryError):
+        fh.commit(cfg)
