@@ -1,1 +1,1 @@
-The check for a failed test run before a commit no longer counts a passing check's name, a file name behind `--`, or a run on a change that the same command takes back.
+Before a commit, a line that marks one check as passed no longer counts as a failed run, and a program that only reads files runs no test behind its `--`.

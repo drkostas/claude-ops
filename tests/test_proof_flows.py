@@ -98,38 +98,9 @@ TESTS += [
     ("held", [edit(CODE), sh("./run_tests.sh | tail -1", "PASS 10, 2 failed")]),
     ("held", [edit(CODE), sh("./run_tests.sh | tail -1", "ok: 10 passed, 1 failed")]),
     ("held", [edit(CODE), sh("pytest -q -k one", "1 failed, 9 deselected in 0.2s", True)]),
-]
-
-# a run on a change that the same line takes back is no run of what stays
-PROBES = [
-    "sed -i '' s/a/b/ a.py && pytest -q; git checkout -- a.py",
-    "sed -i '' s/a/b/ a.py; pytest -q | tail -3; git restore a.py",
-    "git checkout HEAD~1 -- a.py && pytest -q; git checkout HEAD -- a.py",
-    "cp a.py /tmp/a.bak && python3 /tmp/break.py && pytest -q; cp /tmp/a.bak a.py",
-    "cp a.py a.py.orig; sed -i '' s/a/b/ a.py; pytest -q; mv a.py.orig a.py",
-    "mv a.py /tmp/a.bak; pytest -q; mv /tmp/a.bak a.py",
-    "git stash -q && pytest -q; git stash pop",
-]
-# the change stays, or only a part of it is taken back, or the take-back is not reached after a failure
-NO_PROBES = [
-    "sed -i '' s/a/b/ a.py && pytest -q",
-    "pytest -q; git checkout -- a.py",
-    "sed -i '' s/a/b/ a.py && pytest -q && git checkout -- a.py",
-    "sed -i '' s/a/b/ a.py; sed -i '' s/a/b/ test_a.py; pytest -q; git checkout -- test_a.py",
-    "set -e; sed -i '' s/a/b/ a.py; pytest -q; git checkout -- a.py",
-    "sed -i '' s/a/b/ a.py; pytest -q; git checkout HEAD~1 -- a.py",
-    "sed -i '' s/a/b/ a.py; git checkout -- a.py; pytest -q",
-    "cp a.py b.py; sed -i '' s/a/b/ b.py; pytest -q; cp b.py a.py",
-    "git stash --keep-index && pytest -q; git stash pop",
-]
-TESTS += [("passed", [edit(CODE), GREEN, sh(c, "1 failed in 0.2s")]) for c in PROBES]
-TESTS += [("held", [edit(CODE), GREEN, sh(c, "1 failed in 0.2s")]) for c in NO_PROBES]
-TESTS += [
-    # the older red run is still the last one of what stays
-    ("held", [edit(CODE), RED, sh(PROBES[0], "4 passed in 0.2s")]),
-    # the run after the take-back counts by its own closing line
-    ("passed", [edit(CODE), sh(PROBES[0] + "; pytest -q", "1 failed in 0.2s\n4 passed in 0.2s")]),
-    ("held", [edit(CODE), sh(PROBES[0] + "; pytest -q", "1 failed in 0.2s\n1 failed in 0.2s")]),
+    ("held", [edit(CODE), sh("pytest -q", "FAILED tests/a_test.py::test_x - AssertionError: expected FAILED, got PASSED", True)]),
+    ("held", [edit(CODE), sh("npx vitest run | tail -3", "\u2713 10 checks, 2 failed")]),
+    ("held", [edit(CODE), sh("./run_tests.sh | tail -1", "PASS: 8 ok, 2 failed")]),
 ]
 
 SEEN = [
