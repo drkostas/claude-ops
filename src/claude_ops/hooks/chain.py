@@ -45,7 +45,9 @@ things say that it was skipped:
 - the chain leaves a note, one line for each skipped call, in the file `<step>.log` of `--state`, else
   `CLAUDE_OPS_HOOK_CHAIN_STATE`, else a folder of this config file's own in `~/.local/state/claude-ops/hook-chain`,
   so a trial with a copy of the settings never writes into the notes of the chain that guards the sessions. A line
-  holds the time and the kind of error, never the call. The first call the step judges again adds a line that says so, and a note
+  holds the time, the kind of error and, for an error that was raised, the file name and line number of the place
+  (`IndexError at commandline.py:183`). That is the deepest line inside this package, else the deepest of all. The
+  error's message and the call are never written, because they can hold a password. The first call the step judges again adds a line that says so, and a note
   that has said so for a week is removed. `--broken` prints what the notes say as JSON, one object for each
   step, and `broken(folder)` returns it.
 - a step can name the calls that must not go on without it:
@@ -283,7 +285,7 @@ def settings(argv: list[str], state: str | None = None) -> tuple[list[dict], flo
             return [], LIMIT_S
         if isinstance(e, FileNotFoundError) and not os.path.exists(kept):
             return [], LIMIT_S                # a chain nobody configured is not a broken one
-        note(state, "config", type(e).__name__)
+        note(state, "config", ending.kind(e))
         try:
             with open(kept) as f:
                 text = f.read()
@@ -325,14 +327,16 @@ def _note_file(state: str, name: str) -> str:
 
 
 def note(state: str | None, name: str, why: str) -> None:
-    """One line, the time and the kind of error, in the note of the step `name`. Never raises."""
+    """One line, the time, the kind of error and where it was raised when `why` knows that (`ending.Kind`), in the note
+    of the step `name`. Never raises."""
     if not state:
         return
     path = _note_file(state, name)
+    where = getattr(why, "where", "")
     with contextlib.suppress(OSError):
         os.makedirs(state, exist_ok=True)
         with open(path, "a") as f:
-            f.write(f"{time.time():.0f} {re.sub(r'[^A-Za-z0-9_. -]', '_', why)[:80]}\n")
+            f.write(f"{time.time():.0f} {re.sub(r'[^A-Za-z0-9_. -]', '_', why)[:80]}{' at ' + where if where else ''}\n")
             size = f.tell()
         if size > NOTE_MAX:
             with open(path) as f:
@@ -512,7 +516,7 @@ def run_module(name: str, args: list[str], raw: str) -> tuple[int, str, str] | B
             return Broken(rc.why)
         return (rc if isinstance(rc, int) else 0), out.getvalue(), err.getvalue()
     except Exception as e:  # noqa: BLE001 - a broken hook must never stop work
-        return Broken(type(e).__name__)
+        return Broken(ending.kind(e, below=1))                  # the line here that calls the step says nothing
     finally:
         sys.stdin, sys.argv = saved
 
@@ -527,7 +531,7 @@ def run_command(step: dict, raw: str, passed: list[str]) -> tuple[int, str, str]
         p = subprocess.run([os.path.expanduser(a) for a in argv], input=raw, capture_output=True, text=True,
                            env=env, timeout=float(step.get("timeout") or 30))
     except (OSError, subprocess.SubprocessError, ValueError) as e:
-        return Broken(type(e).__name__)
+        return Broken(ending.kind(e))
     return p.returncode, p.stdout, p.stderr
 
 
@@ -718,7 +722,7 @@ def main(argv: list[str] | None = None, age: float | None = 0.0) -> int:
         steps, limit = settings(args, state)
         rc, out, err = chain(sys.stdin.read(), steps, state, limit, age)
     except Exception as e:  # noqa: BLE001 - a broken hook must never stop work
-        note(state, "chain", type(e).__name__)
+        note(state, "chain", ending.kind(e))
         return 0
     if out:
         print(out)

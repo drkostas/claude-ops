@@ -1,0 +1,1 @@
+The note the hook chain keeps about a step that raised an error also names the file and the line where it was raised (`IndexError at commandline.py:183`), so the cause can be found. The error's message and the call are never written.
