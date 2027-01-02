@@ -86,6 +86,52 @@ TESTS = [
         "make test-unit", "make -C app check", "npm run check:all", "npm --prefix web run verify", "yarn ci",
         "yarn workspace web check", "pnpm --filter web check")],
 ]
+# a passing check whose name holds the words of failure, and a file name behind `--`
+TESTS += [
+    ("passed", [edit(CODE), sh("pytest -q", "4 passed in 0.2s"),
+                sh("python3 tests/a_test.py", "ok    a run with 1 failed is held\nPASS  FAIL lines: 2 errors are read\n12 passed")]),
+    ("passed", [edit(CODE), sh("./run_tests.sh | tail -4", "ok    1 failed is reported\n  ✓ shows 3 errors\ntest_x (m.T.test_x) ... ok")]),
+    ("passed", [edit(CODE), sh("grep FAILED -- tests/a_test.py", "FAILED to sync the calendar")]),
+    ("passed", [edit(CODE), sh("diff -- a_test.py b_test.py", "FAILED to start", True)]),
+    ("held", [edit(CODE), sh("heavy.sh -- ./run_tests.sh | tail -1", "FAILED (failures=1)")]),
+    ("held", [edit(CODE), sh("./run_tests.sh | tail -2", "ok    first check\nFAIL  second check")]),
+    ("held", [edit(CODE), sh("./run_tests.sh | tail -1", "PASS 10, 2 failed")]),
+    ("held", [edit(CODE), sh("./run_tests.sh | tail -1", "ok: 10 passed, 1 failed")]),
+    ("held", [edit(CODE), sh("pytest -q -k one", "1 failed, 9 deselected in 0.2s", True)]),
+]
+
+# a run on a change that the same line takes back is no run of what stays
+PROBES = [
+    "sed -i '' s/a/b/ a.py && pytest -q; git checkout -- a.py",
+    "sed -i '' s/a/b/ a.py; pytest -q | tail -3; git restore a.py",
+    "git checkout HEAD~1 -- a.py && pytest -q; git checkout HEAD -- a.py",
+    "cp a.py /tmp/a.bak && python3 /tmp/break.py && pytest -q; cp /tmp/a.bak a.py",
+    "cp a.py a.py.orig; sed -i '' s/a/b/ a.py; pytest -q; mv a.py.orig a.py",
+    "mv a.py /tmp/a.bak; pytest -q; mv /tmp/a.bak a.py",
+    "git stash -q && pytest -q; git stash pop",
+]
+# the change stays, or only a part of it is taken back, or the take-back is not reached after a failure
+NO_PROBES = [
+    "sed -i '' s/a/b/ a.py && pytest -q",
+    "pytest -q; git checkout -- a.py",
+    "sed -i '' s/a/b/ a.py && pytest -q && git checkout -- a.py",
+    "sed -i '' s/a/b/ a.py; sed -i '' s/a/b/ test_a.py; pytest -q; git checkout -- test_a.py",
+    "set -e; sed -i '' s/a/b/ a.py; pytest -q; git checkout -- a.py",
+    "sed -i '' s/a/b/ a.py; pytest -q; git checkout HEAD~1 -- a.py",
+    "sed -i '' s/a/b/ a.py; git checkout -- a.py; pytest -q",
+    "cp a.py b.py; sed -i '' s/a/b/ b.py; pytest -q; cp b.py a.py",
+    "git stash --keep-index && pytest -q; git stash pop",
+]
+TESTS += [("passed", [edit(CODE), GREEN, sh(c, "1 failed in 0.2s")]) for c in PROBES]
+TESTS += [("held", [edit(CODE), GREEN, sh(c, "1 failed in 0.2s")]) for c in NO_PROBES]
+TESTS += [
+    # the older red run is still the last one of what stays
+    ("held", [edit(CODE), RED, sh(PROBES[0], "4 passed in 0.2s")]),
+    # the run after the take-back counts by its own closing line
+    ("passed", [edit(CODE), sh(PROBES[0] + "; pytest -q", "1 failed in 0.2s\n4 passed in 0.2s")]),
+    ("held", [edit(CODE), sh(PROBES[0] + "; pytest -q", "1 failed in 0.2s\n1 failed in 0.2s")]),
+]
+
 SEEN = [
     ("held", [edit(PAGE)]),
     ("held", [edit(PAGE), sh("screencapture /tmp/a.png")]),

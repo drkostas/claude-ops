@@ -47,6 +47,12 @@ FAILED = re.compile(r"\b[1-9]\d* (?:failed|errors?)\b|^FAILED\b|^--- FAIL\b|^FAI
 COUNTED = re.compile(r"\b\d+ (?:passed|passing)\b|^Ran \d+ tests?\b|^Tests:\s+\d+|^ok\s+\S+|test result: ok", re.M)
 #: the closing line of a run, also when it is read later from a file
 SUMMARY = re.compile(r"^(?:=+ )?\d+ (?:passed|failed|errors?)\b[^\n]*\bin [\d.]+ ?s|^Ran \d+ tests? in |^Tests:\s+\d+", re.M)
+#: a line that marks one check as passed, so the words of failure in it are the name of that check. A line with a tally
+#: behind the mark (`PASS 10, 2 failed`) is a count of the run and stays
+PASSED_LINE = re.compile(r"^[ \t]*(?:(?:ok|PASS(?:ED)?)\b|[✓✔])(?![ \t:=]*\d+(?:[ \t]*(?:[,;/|]|pass|tests?\b|$)))"
+                         r"(?![^\n]*\b\d+ pass(?:ed|ing)\b)[^\n]*$|^[^\n]*(?: \.\.\. ok| PASSED(?: +\[ *\d+%\])?)$", re.M)
+#: programs that never run what follows their `--`, which is the name of a file to them
+NOT_CARRIERS = commandline.READERS | {"less", "rm", "cp", "mv", "chmod", "touch"}
 NOT_RUN = re.compile(r"hook error|^Blocked:|doesn't want to proceed|Permission to use")
 
 
@@ -95,11 +101,15 @@ def _is_test(words: list[str]) -> bool:
         return _is_test(words[1:])
     if name in ("uv", "poetry", "pdm") and words[1:2] == ["run"]:
         return _is_test(words[2:])
-    if "--" in words and name not in ("git", "npm", "yarn", "pnpm"):
+    if "--" in words and name not in NOT_CARRIERS | {"git", "npm", "yarn", "pnpm"}:
         return _is_test(commandline.unwrap(words[words.index("--") + 1:]))
     if name in ("npm", "yarn", "pnpm", "bun", "go", "cargo", "make"):
         return any(w == "test" or w.startswith("test:") for w in words[1:3])
     return name in RUNNERS or bool(SCRIPT.search(name))
+
+
+def _tells_failure(text: str) -> bool:
+    return bool(FAILED.search(PASSED_LINE.sub("", text)))
 
 
 def _closings(output: str) -> list[bool]:
@@ -109,7 +119,7 @@ def _closings(output: str) -> list[bool]:
     for at, match in enumerate(found):
         text = output[match.start():found[at + 1].start() if at + 1 < len(found) else len(output)]
         # unittest gives its verdict below this line
-        failed.append(bool(FAILED.search(text if text.startswith("Ran ") else text.split("\n", 1)[0])))
+        failed.append(_tells_failure(text if text.startswith("Ran ") else text.split("\n", 1)[0]))
     return failed
 
 
@@ -119,7 +129,7 @@ def _verdict(output: str) -> tuple[bool, bool]:
     closings = _closings(output)
     if closings:
         return any(closings), True
-    return bool(FAILED.search(output)), bool(COUNTED.search(output))
+    return _tells_failure(output), bool(COUNTED.search(output))
 
 
 def _written(cmd: dict, here: str) -> list[str]:
@@ -140,6 +150,105 @@ def _written(cmd: dict, here: str) -> list[str]:
     return [os.path.normpath(os.path.join(here, t)) for t in targets]
 
 
+def _moved(cmd: dict, here: str) -> tuple[str, list[str]]:
+    """What one step does to whole files: `copy` or `move` with [source, target], `back` with the files git puts back
+    as they were, `other` with the files git takes from another commit, `stash`, `unstash`, or nothing."""
+    words = cmd["words"]
+    program = os.path.basename(words[0])
+
+    def full(folder: str, names: list[str]) -> list[str]:
+        return [os.path.normpath(os.path.join(folder, commandline.expand(n, cmd.get("names")))) for n in names]
+
+    if program in ("cp", "mv"):
+        plain = [w for w in words[1:] if not w.startswith("-")]
+        return ("copy" if program == "cp" else "move", full(here, plain)) if len(plain) == 2 else ("", [])
+    git = commandline.parse_git(words[1:], here, cmd.get("names")) if program == "git" else None
+    if not git:
+        return "", []
+    sub, args = git["sub"], git["args"]
+    plain = [a for a in args if not a.startswith("-")]
+    if sub == "stash":
+        if args[:1] in (["pop"], ["apply"]):
+            return "unstash", []
+        # what is kept in the index or not named stays in the folder, and the run is then of what will be committed
+        whole = all(a in ("push", "save", "-u", "--include-untracked", "-q", "--quiet") for a in args)
+        return ("stash", []) if whole else ("", [])
+    if sub == "checkout":
+        if "--" in args:
+            cut = args.index("--")
+            source, files = [a for a in args[:cut] if not a.startswith("-")], args[cut + 1:]
+        else:
+            source, files = (plain[:1], plain[1:]) if len(plain) > 1 else ([], plain)
+        return ("back" if source in ([], ["HEAD"]) else "other"), full(git["dir"], files)
+    if sub == "restore":
+        if {"--staged", "-S"} & set(args) and not {"--worktree", "-W"} & set(args):
+            return "", []
+        source, files, rest = "HEAD", [], iter(args)
+        for a in rest:
+            if a in ("-s", "--source"):
+                source = next(rest, "")
+            elif a.startswith("--source="):
+                source = a.split("=", 1)[1]
+            elif not a.startswith("-"):
+                files.append(a)
+        return ("back" if source == "HEAD" else "other"), full(git["dir"], files)
+    return "", []
+
+
+def _taken_back(command: str, steps: list) -> tuple[set[int], set[str]]:
+    """(the steps that run on a change which a later step of the same line takes back, the files of those changes).
+    Such a run is made to prove a test and tells nothing of the code that stays. Every file the line changed before the
+    run has to be taken back, by a step that is reached when the run fails too."""
+    if re.search(r"(?:^|[;&|\n]\s*)set -\w*e", command):
+        return set(), set()                   # a red run ends the line there, and the change stays
+    moved = [_moved(cmd, here) for cmd, here, _edits in steps]
+    reached = [at == 0 or steps[at - 1][0]["after"] != "&&" for at in range(len(steps))]
+    probes, files = set(), set()
+    for run, (cmd, _here, _edits) in enumerate(steps):
+        if not _is_test(cmd["words"]):
+            continue
+        changed, copies, stashed = set(), {}, 0        # copies: a saved copy -> (the file it holds, the step)
+        for at, ((kind, paths), (_cmd, _where, edits)) in enumerate(zip(moved[:run], steps[:run])):
+            written = {p for _, p in edits}
+            if kind in ("copy", "move"):
+                source, target = paths
+                if target in copies and copies[target][0] == source:
+                    changed.discard(source)            # put back before the run
+                    continue
+                if copies.get(source, ("",))[0] == target:
+                    changed.discard(target)
+                    continue
+                copies[target] = (source, at)
+                written |= {target} | ({source} if kind == "move" else set())
+            elif kind == "back":
+                changed -= set(paths)
+            elif kind == "other":
+                written |= set(paths)
+            elif kind in ("stash", "unstash"):
+                stashed += 1 if kind == "stash" else -1
+            for p in written:
+                if p in copies and kind not in ("copy", "move"):
+                    del copies[p]                      # written again, so it is no saved copy any more
+            changed |= written
+        saved = {source for copy, (source, at) in copies.items() if run - at > 1}
+        restored = set()
+        for at in range(run + 1, len(steps)):
+            kind, paths = moved[at]
+            if not reached[at]:
+                continue
+            if kind == "back":
+                restored |= set(paths) & changed
+            elif kind in ("copy", "move") and copies.get(paths[0], ("",))[0] == paths[1] and paths[1] in changed | saved:
+                restored.add(paths[1])
+        left = {p for p in changed - restored - set(copies) if _counts(p)}
+        unstashed = stashed > 0 and any(kind == "unstash" and reached[at]
+                                        for at, (kind, _paths) in enumerate(moved) if at > run)
+        if unstashed or restored and not left:
+            probes.add(run)
+            files |= restored
+    return probes, files
+
+
 def _bash(command: str, cwd: str, output: str, error: bool, root: str | None = None):
     """The events of one shell call that ran, in the order of its steps. The value of a `test` is (whether it passed, or
     None when nobody can tell, its folder or None, whether it counted its tests). `root`: the repository that is asked
@@ -158,10 +267,15 @@ def _bash(command: str, cwd: str, output: str, error: bool, root: str | None = N
     elif len(folders) > 1 and not (passed is False and root and all(_inside(f, root) for f in folders)) or runs and any(_counts(p) for s in steps[runs[0]:runs[-1]] for _, p in s[2]):
         each = [None] * len(runs)                # one answer for runs of different files or folders tells of none of them
     told = bool(runs)
+    probes, undone = _taken_back(command, steps) if runs else (set(), set())
+    if probes and len(closings) != len(runs):
+        each = [None] * len(runs)                # the one answer holds that of the probe too
     for at, (cmd, here, edits) in enumerate(steps):
-        found += edits
+        found += [e for e in edits if e[1] not in undone]
         name = os.path.basename(cmd["words"][0])
-        if at in runs:
+        if at in probes:
+            continue
+        elif at in runs:
             found.append(("test", (each[runs.index(at)], here, counted or failed)))
         elif not told and _may_test(cmd["words"]):
             found.append(("test", (False, None, True) if failed else (True if closings else None, here, bool(closings))))
